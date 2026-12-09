@@ -18,7 +18,13 @@ import javax.net.ssl.SSLSocketFactory
 object SocksHttp {
     data class Response(val status: Int, val body: String)
 
-    fun get(socksPort: Int, host: String, path: String, timeoutMs: Int = 30_000): Response {
+    fun get(
+        socksPort: Int,
+        host: String,
+        path: String,
+        timeoutMs: Int = 30_000,
+        userAgent: String = "WayOut",
+    ): Response {
         val raw = Socket()
         try {
             raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
@@ -61,7 +67,7 @@ object SocksHttp {
             ssl.startHandshake()
             val tlsOut = ssl.getOutputStream()
             val httpRequest =
-                "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: WayOut\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: $userAgent\r\nAccept: */*\r\nConnection: close\r\n\r\n"
             tlsOut.write(httpRequest.toByteArray(Charsets.UTF_8))
             tlsOut.flush()
             val responseBytes = ssl.getInputStream().readBytes()

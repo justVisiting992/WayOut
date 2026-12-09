@@ -212,6 +212,12 @@ object ProxyLink {
     }
 
     internal fun regionOf(name: String): Region {
+        val code = countryCodeOf(name) ?: return Region.UNKNOWN
+        return regionOfCountry(code)
+    }
+
+    /** The two-letter country code carried by the flag emoji in a config name, or null when the name has none. */
+    fun countryCodeOf(name: String): String? {
         var i = 0
         while (i + 1 < name.length) {
             // Regional indicator symbols are surrogate pairs: D83C DDE6..DDFF per letter.
@@ -219,13 +225,13 @@ object ProxyLink {
                 val first = 'A' + (name[i + 1].code - 0xDDE6)
                 if (i + 3 < name.length && name[i + 2].code == 0xD83C && name[i + 3].code in 0xDDE6..0xDDFF) {
                     val second = 'A' + (name[i + 3].code - 0xDDE6)
-                    return regionOfCountry("$first$second")
+                    return "$first$second"
                 }
-                return Region.UNKNOWN
+                return null
             }
             i++
         }
-        return Region.UNKNOWN
+        return null
     }
 
     private fun regionOfCountry(code: String): Region =

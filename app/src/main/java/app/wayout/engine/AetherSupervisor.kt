@@ -167,6 +167,44 @@ object AetherSupervisor {
         }
     }
 
+    /**
+     * A short entry probe on the already-running process, PattNG's rule
+     * again: one held connection, and the greeting answer on that same
+     * connection is the verdict. Used by health checks and network-change
+     * handling; never a reconnect loop.
+     */
+    fun probeGreeting(timeoutMs: Long = 10_000): Boolean {
+        val proc = process ?: return false
+        if (!proc.isAlive) return false
+        var socket: Socket? = null
+        return try {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            val held = Socket()
+            socket = held
+            held.connect(InetSocketAddress("127.0.0.1", PORT), 2_000)
+            held.soTimeout = 3_000
+            held.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+            held.getOutputStream().flush()
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isAlive) return false
+                try {
+                    val first = held.getInputStream().read()
+                    if (first == 0x05) {
+                        return held.getInputStream().read() == 0x00
+                    }
+                    if (first < 0) return false
+                } catch (e: java.net.SocketTimeoutException) {
+                    // Held by the listener until the tunnel answers; keep waiting on it.
+                }
+            }
+            false
+        } catch (e: Exception) {
+            false
+        } finally {
+            runCatching { socket?.close() }
+        }
+    }
+
     /** A user stop: cancel any start in progress, then kill the process. */
     fun stop() {
         cancelRequested = true

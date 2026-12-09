@@ -1,0 +1,252 @@
+package app.wayout.engine
+
+import android.content.Context
+import android.graphics.Color
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * IP cleanness, Bettbox's method copied (plan D7): one fetch per exit IP of
+ * the Scamalytics page through the active chain, with Bettbox's desktop
+ * Chrome user agent, and regex parsing of the raw HTML: the fraud score, the
+ * risk level word, and the check tables walked in document order. The page's
+ * own level word wins; otherwise Bettbox's buckets apply. Its home broadband
+ * rule stands: checks present with zero hits keeps a score of 0; any other 0
+ * is rewritten to 1. The card percent is the direct inversion, 100 minus the
+ * fraud score. Cache is Bettbox's: per IP, cache-first, failures never
+ * cached, 30-day TTL, 1024-entry FIFO.
+ */
+object Cleanness {
+    enum class Level { LOW, MEDIUM, HIGH, VERY_HIGH }
+
+    data class Check(val name: String, val group: String, val hit: Boolean?)
+
+    data class Result(
+        val ip: String,
+        val fraudScore: Int,
+        val level: Level,
+        val countryCode: String?,
+        val homeBroadband: Boolean,
+        val checks: List<Check>,
+        val fetchedAtMs: Long,
+    ) {
+        val percent: Int get() = 100 - fraudScore
+    }
+
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+    private const val TTL_MS = 30L * 24 * 60 * 60 * 1000
+    private const val MAX_ENTRIES = 1024
+
+    private val commentReg = Regex("""<!--[\s\S]*?-->""")
+    private val scoreReg = Regex("""Fraud Score:\s*(\d+)""")
+    private val jsonScoreReg = Regex(""""score"\s*:\s*"(\d+)"""")
+    private val jsonRiskReg = Regex(""""risk"\s*:\s*"([^"]+)"""")
+    private val panelRiskReg = Regex("""class="panel_title[^"]*"[^>]*>([^<]+)<""")
+    private val rowReg = Regex("""<th\s+class="title[^"]*"[^>]*>([\s\S]*?)</th>|<th>([\s\S]*?)</th>\s*<td[^>]*>([\s\S]*?)</td>""")
+    private val tagReg = Regex("""<[^>]+>""")
+
+    private var cacheFile: File? = null
+    private var cache: LinkedHashMap<String, Result>? = null
+
+    /** Cache-first lookup; a fresh fetch happens only on a miss or with force. A failed fetch is never cached. */
+    fun resultFor(context: Context, ip: String, socksPort: Int, force: Boolean = false): Result? {
+        if (!force) {
+            cached(context, ip)?.let { return it }
+        }
+        val fetched = fetch(ip, socksPort) ?: return null
+        store(context, fetched)
+        return fetched
+    }
+
+    fun cached(context: Context, ip: String): Result? {
+        val all = loadCache(context)
+        val hit = all[ip] ?: return null
+        if (System.currentTimeMillis() - hit.fetchedAtMs > TTL_MS) {
+            all.remove(ip)
+            saveCache(context)
+            return null
+        }
+        return hit
+    }
+
+    private fun fetch(ip: String, socksPort: Int): Result? {
+        val response = try {
+            SocksHttp.get(socksPort, "scamalytics.com", "/ip/$ip", 10_000, userAgent = BROWSER_UA)
+        } catch (e: Exception) {
+            LivingLog.log("CLEAN", "cleanness fetch failed", mapOf("ip" to ip, "error" to (e.message ?: e.javaClass.simpleName)))
+            return null
+        }
+        if (response.status != 200) {
+            LivingLog.log("CLEAN", "cleanness fetch refused", mapOf("ip" to ip, "status" to response.status.toString()))
+            return null
+        }
+        val parsed = parse(ip, response.body)
+        if (parsed == null) {
+            LivingLog.log("CLEAN", "cleanness parse failed", mapOf("ip" to ip))
+        }
+        return parsed
+    }
+
+    /** Bettbox's parser, step for step. Null when the page carries no fraud score. */
+    fun parse(ip: String, htmlRaw: String, nowMs: Long = System.currentTimeMillis()): Result? {
+        val html = htmlRaw.replace(commentReg, "")
+        val scoreText = scoreReg.find(html)?.groupValues?.get(1) ?: jsonScoreReg.find(html)?.groupValues?.get(1) ?: return null
+        var score = scoreText.toIntOrNull()?.coerceIn(0, 100) ?: return null
+
+        val riskWord = jsonRiskReg.find(html)?.groupValues?.get(1) ?: panelRiskReg.find(html)?.groupValues?.get(1)
+        val wordLevel = riskWord?.let { levelOfWord(it) }
+
+        val checks = ArrayList<Check>()
+        val info = LinkedHashMap<String, String>()
+        var section = ""
+        for (match in rowReg.findAll(html)) {
+            val header = match.groups[1]?.value
+            if (header != null) {
+                section = cleanText(header).lowercase()
+                continue
+            }
+            val name = cleanText(match.groups[2]?.value ?: continue)
+            val value = cleanText(match.groups[3]?.value ?: "")
+            if (name.isEmpty()) continue
+            val hit: Boolean? = when {
+                value.equals("yes", ignoreCase = true) -> true
+                value.equals("no", ignoreCase = true) -> false
+                else -> null
+            }
+            when (section) {
+                "datacenter" -> checks.add(Check(name, "datacenter", hit))
+                "external blacklists" -> checks.add(Check(name, "blacklist", hit))
+                "proxies" -> checks.add(Check(name, "proxy", hit))
+                "residential proxy" -> if (name == "Residential Proxy") checks.add(Check(name, "datacenter", hit))
+                else -> {
+                    if (!info.containsKey(name) && !value.equals("n/a", ignoreCase = true)) info[name] = value
+                }
+            }
+        }
+        // Bettbox's fix-up: a Server hit implies the Datacenter check.
+        if (checks.any { it.group == "proxy" && it.name == "Server" && it.hit == true }) {
+            val idx = checks.indexOfFirst { it.group == "datacenter" && it.name == "Datacenter" && it.hit == null }
+            if (idx >= 0) checks[idx] = checks[idx].copy(hit = true)
+        }
+        val homeBroadband = checks.isNotEmpty() &&
+            checks.any { it.group == "datacenter" } &&
+            checks.none { it.hit == true }
+        if (!homeBroadband && score == 0) score = 1
+        val level = wordLevel ?: when {
+            score >= 90 -> Level.VERY_HIGH
+            score >= 60 -> Level.HIGH
+            score >= 30 -> Level.MEDIUM
+            else -> Level.LOW
+        }
+        return Result(
+            ip = ip,
+            fraudScore = score,
+            level = level,
+            countryCode = info["Country Code"]?.uppercase(),
+            homeBroadband = homeBroadband,
+            checks = checks,
+            fetchedAtMs = nowMs,
+        )
+    }
+
+    private fun levelOfWord(word: String): Level? {
+        val w = word.lowercase()
+        return when {
+            w.contains("very high") -> Level.VERY_HIGH
+            w.contains("high") -> Level.HIGH
+            w.contains("medium") -> Level.MEDIUM
+            w.contains("low") -> Level.LOW
+            else -> null
+        }
+    }
+
+    private fun cleanText(raw: String): String {
+        var text = raw.replace(tagReg, " ")
+        text = text
+            .replace("&amp;", "&")
+            .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&rsquo;", "'")
+        return text.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /** Bettbox's score color: a continuous gradient, green to amber over 0-50, amber to red over 50-100. */
+    fun scoreColor(fraudScore: Int): Int {
+        val green = Color.rgb(0x4C, 0xAF, 0x50)
+        val amber = Color.rgb(0xC5, 0x7F, 0x0A)
+        val red = Color.rgb(0xF4, 0x43, 0x36)
+        val score = fraudScore.coerceIn(0, 100)
+        return if (score <= 50) {
+            lerpColor(green, amber, score / 50f)
+        } else {
+            lerpColor(amber, red, (score - 50) / 50f)
+        }
+    }
+
+    private fun lerpColor(from: Int, to: Int, fraction: Float): Int = Color.rgb(
+        (Color.red(from) + (Color.red(to) - Color.red(from)) * fraction).toInt(),
+        (Color.green(from) + (Color.green(to) - Color.green(from)) * fraction).toInt(),
+        (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * fraction).toInt(),
+    )
+
+    private fun loadCache(context: Context): LinkedHashMap<String, Result> {
+        cache?.let { return it }
+        val file = File(context.filesDir, "clean_cache.json")
+        cacheFile = file
+        val map = LinkedHashMap<String, Result>()
+        if (file.exists()) {
+            runCatching {
+                val root = JSONObject(file.readText())
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val ip = keys.next()
+                    val entry = root.getJSONObject(ip)
+                    map[ip] = Result(
+                        ip = ip,
+                        fraudScore = entry.getInt("score"),
+                        level = Level.valueOf(entry.getString("level")),
+                        countryCode = entry.optString("country").ifEmpty { null },
+                        homeBroadband = entry.optBoolean("home"),
+                        checks = emptyList(),
+                        fetchedAtMs = entry.getLong("at"),
+                    )
+                }
+            }
+        }
+        cache = map
+        return map
+    }
+
+    private fun store(context: Context, result: Result) {
+        val all = loadCache(context)
+        all.remove(result.ip)
+        all[result.ip] = result
+        while (all.size > MAX_ENTRIES) {
+            val eldest = all.keys.firstOrNull() ?: break
+            all.remove(eldest)
+        }
+        saveCache(context)
+    }
+
+    private fun saveCache(context: Context) {
+        val all = cache ?: return
+        val file = cacheFile ?: File(context.filesDir, "clean_cache.json").also { cacheFile = it }
+        runCatching {
+            val root = JSONObject()
+            for ((ip, result) in all) {
+                val entry = JSONObject()
+                entry.put("score", result.fraudScore)
+                entry.put("level", result.level.name)
+                entry.put("country", result.countryCode ?: "")
+                entry.put("home", result.homeBroadband)
+                entry.put("at", result.fetchedAtMs)
+                root.put(ip, entry)
+            }
+            file.writeText(root.toString())
+        }
+    }
+}
