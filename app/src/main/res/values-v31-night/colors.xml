@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- The window background: the same system tone the dark palette
-         takes its surface from. -->
-    <color name="wayout_window_bg">@android:color/system_neutral1_900</color>
-</resources>
