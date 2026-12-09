@@ -40,8 +40,8 @@ object AetherSupervisor {
     fun isRunning(): Boolean = process?.isAlive == true
 
     fun start(context: Context): Boolean {
+        stopProcess()
         cancelRequested = false
-        stop()
         reapStale(context)
         val binary = File(context.applicationInfo.nativeLibraryDir, "libaether.so")
         if (!binary.exists()) {
@@ -69,7 +69,7 @@ object AetherSupervisor {
                 return true
             }
             LivingLog.log("ENTRY", "aether did not answer greeting, rotating sni", mapOf("sni" to sni))
-            stop()
+            stopProcess()
         }
         LivingLog.log("ENTRY", "aether failed on every sni")
         return false
@@ -167,8 +167,14 @@ object AetherSupervisor {
         }
     }
 
+    /** A user stop: cancel any start in progress, then kill the process. */
     fun stop() {
         cancelRequested = true
+        stopProcess()
+    }
+
+    /** Kill the process without touching the cancel flag, for start() cleanup and SNI rotation. */
+    private fun stopProcess() {
         val proc = process ?: return
         process = null
         runningSni = null
