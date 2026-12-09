@@ -37,21 +37,31 @@ class WayOutVpnService : VpnService() {
         working = true
         startForegroundNotification()
         Thread({
-            val prepared = Engine.prepare(this)
-            if (!prepared) {
-                LivingLog.log("APP", "prepare failed, service stopping")
-                stopAll()
-                return@Thread
+            try {
+                val prepared = Engine.prepare(this)
+                if (!prepared) {
+                    LivingLog.log("APP", "prepare failed, service stopping")
+                    stopAll()
+                    return@Thread
+                }
+                if (!raiseTun()) {
+                    Engine.shutdown()
+                    stopAll()
+                    return@Thread
+                }
+                // ZedSecure's proof: read the counters after a short interval.
+                Thread.sleep(6_000)
+                val carrying = Engine.zeptunCarrying()
+                LivingLog.log("TUN", "carrying verdict", mapOf("carrying" to carrying.toString(), "stats" to Engine.zeptunStatsLine()))
+            } catch (e: Throwable) {
+                // Nothing on this thread may kill the process.
+                LivingLog.log(
+                    "APP",
+                    "engine thread error",
+                    mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+                )
+                runCatching { stopAll() }
             }
-            if (!raiseTun()) {
-                Engine.shutdown()
-                stopAll()
-                return@Thread
-            }
-            // ZedSecure's proof: read the counters after a short interval.
-            Thread.sleep(6_000)
-            val carrying = Engine.zeptunCarrying()
-            LivingLog.log("TUN", "carrying verdict", mapOf("carrying" to carrying.toString(), "stats" to Engine.zeptunStatsLine()))
         }, "wayout-engine").start()
         return START_STICKY
     }

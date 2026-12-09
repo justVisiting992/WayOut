@@ -31,12 +31,16 @@ object AetherSupervisor {
     private var process: Process? = null
 
     @Volatile
+    private var cancelRequested = false
+
+    @Volatile
     var runningSni: String? = null
         private set
 
     fun isRunning(): Boolean = process?.isAlive == true
 
     fun start(context: Context): Boolean {
+        cancelRequested = false
         stop()
         reapStale(context)
         val binary = File(context.applicationInfo.nativeLibraryDir, "libaether.so")
@@ -46,10 +50,20 @@ object AetherSupervisor {
         }
         val workDir = File(context.filesDir, "aether").apply { mkdirs() }
         for (sni in SNIS) {
+            if (cancelRequested) {
+                LivingLog.log("ENTRY", "aether start cancelled")
+                return false
+            }
             LivingLog.log("ENTRY", "starting aether", mapOf("sni" to sni, "port" to PORT.toString()))
             val proc = spawn(context, binary, workDir, sni) ?: continue
             process = proc
-            if (awaitGreeting(proc, PORT, 75_000)) {
+            // First provisioning on a filtered network takes minutes, not
+            // seconds: Aether's registration ladder falls back through API
+            // hosts and edge addresses with long timeouts. PattNG gives
+            // registration class work 4 minutes. Killing the process
+            // mid-provisioning discards the enrolled key, so the deadline
+            // is generous and rotation only happens between full attempts.
+            if (awaitGreeting(proc, PORT, 240_000)) {
                 runningSni = sni
                 LivingLog.log("ENTRY", "aether tunnel up", mapOf("sni" to sni))
                 return true
@@ -108,6 +122,7 @@ object AetherSupervisor {
         var socket: Socket? = null
         try {
             while (System.currentTimeMillis() < deadline) {
+                if (cancelRequested) return false
                 if (!proc.isAlive) return false
                 if (socket == null) {
                     socket = Socket()
@@ -136,6 +151,14 @@ object AetherSupervisor {
                     }
                 } catch (e: java.net.SocketTimeoutException) {
                     // The listener is holding the probe until the tunnel is up. Keep waiting on it.
+                } catch (e: Exception) {
+                    // The listener went away under the probe (the core exited
+                    // or reset the connection). Drop the probe and let the
+                    // loop notice the dead process; never throw out of here.
+                    runCatching { socket?.close() }
+                    socket = null
+                    if (!proc.isAlive) return false
+                    Thread.sleep(300)
                 }
             }
             return false
@@ -145,6 +168,7 @@ object AetherSupervisor {
     }
 
     fun stop() {
+        cancelRequested = true
         val proc = process ?: return
         process = null
         runningSni = null

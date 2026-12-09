@@ -24,6 +24,29 @@ object LivingLog {
             val dir = File(context.filesDir, "logs").apply { mkdirs() }
             file = File(dir, "wayout-log.jsonl")
         }
+        installCrashRecorder(context)
+    }
+
+    /** Records an uncaught exception into the log file before the process dies, so a crash explains itself in the next export. */
+    private fun installCrashRecorder(context: Context) {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        if (previous != null && previous.javaClass.name.contains("LivingLog")) return
+        val appContext = context.applicationContext
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                init(appContext)
+                log(
+                    "APP",
+                    "crash on thread ${thread.name}",
+                    mapOf(
+                        "error" to (error.message ?: error.javaClass.simpleName),
+                        "type" to error.javaClass.name,
+                    ),
+                )
+            } catch (ignored: Throwable) {
+            }
+            previous?.uncaughtException(thread, error)
+        }
     }
 
     fun addListener(listener: (String) -> Unit) {

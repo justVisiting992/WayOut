@@ -43,6 +43,9 @@ object Engine {
     var pingMs: Long = -1
         private set
 
+    @Volatile
+    private var stopped = false
+
     private fun setPhase(p: Phase, status: String) {
         phase = p
         statusLine = status
@@ -51,13 +54,15 @@ object Engine {
 
     /** Runs the pre-TUN stages. Returns true when the serving core is up and proven. */
     fun prepare(context: Context): Boolean {
+        stopped = false
         LivingLog.init(context)
         setPhase(Phase.ENTRY, "Connecting entry")
         CoreManager.init(context)
         if (!AetherSupervisor.start(context)) {
-            setPhase(Phase.FAILED, "Entry down")
+            if (!stopped) setPhase(Phase.FAILED, "Entry down")
             return false
         }
+        if (stopped) return false
         setPhase(Phase.LIST, "Fetching list")
         val body = fetchList(context)
         if (body == null) {
@@ -72,6 +77,7 @@ object Engine {
             AetherSupervisor.stop()
             return false
         }
+        if (stopped) return false
         setPhase(Phase.TESTING, "Testing configs")
         val ranked = PriorityRanker.rank(candidates)
         val winner = CoreManager.firstWorking(ranked)
@@ -144,6 +150,7 @@ object Engine {
     private fun counter(index: Int): Long = runCatching { Zeptun.nativeCounter(index) }.getOrDefault(-1L)
 
     fun shutdown() {
+        stopped = true
         runCatching { Zeptun.nativeStop() }
         CoreManager.stopServing()
         AetherSupervisor.stop()
