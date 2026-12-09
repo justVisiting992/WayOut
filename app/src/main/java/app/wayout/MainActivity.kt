@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private var darkMode: Boolean = false
     private lateinit var heroKey: HeroKeyView
     private lateinit var keyLabel: TextView
+    private lateinit var statusView: TextView
     private lateinit var glowBack: View
     private lateinit var glowFront: View
     private var glowOnFront: Boolean = true
@@ -182,6 +183,27 @@ class MainActivity : Activity() {
             ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setMargins(0, dp(space.S2), 0, 0)
+            },
+        )
+        // The live status line under the key label: a running caption
+        // of the engine's current action (Engine.displayStatus), the
+        // Aether stage while the entry rises, wave progress, proofs,
+        // failovers, cleanness, entry events. Gone only while Off,
+        // where the key label alone speaks.
+        statusView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            gravity = Gravity.CENTER
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.2f)
+        }
+        keyColumn.addView(
+            statusView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(space.S1), 0, 0)
             },
         )
         keySection.addView(
@@ -548,6 +570,10 @@ class MainActivity : Activity() {
         val connecting = phase == Engine.Phase.ENTRY || phase == Engine.Phase.LIST ||
             phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING
         val failed = phase == Engine.Phase.FAILED
+        // The status line narrates the engine's current action at all
+        // times; it is hidden only while Off.
+        statusView.text = Engine.displayStatus
+        statusView.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
         // The hero key is the M3 primary filled control in every state;
         // the state reads from the ring, the halo and the glow: a
         // luminous primary ring when connected, the determinate connect
@@ -624,9 +650,16 @@ class MainActivity : Activity() {
                 renderGauge()
             }
             connected -> {
-                line1View.text = "Connected"
+                // Defensive only: since the PROVING gate, CONNECTED is
+                // set only after a proof has landed and the exit fields
+                // are never cleared while connected, so the branch above
+                // is the one that renders. If this branch were ever
+                // reached, it still shows the live status and the
+                // heartbeat latency rather than a bare "Connected" over
+                // an empty line.
+                line1View.text = Engine.displayStatus
                 line1View.setTextColor(palette.onSurface)
-                line2View.text = ""
+                line2View.text = if (Engine.pingMs > 0) "${Engine.pingMs} ms" else ""
                 renderGauge()
             }
             connecting -> {

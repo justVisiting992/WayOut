@@ -38,6 +38,54 @@ object AetherSupervisor {
         private set
 
     /**
+     * The ENTRY stage callback: invoked with a short human status text
+     * whenever Aether's own output moves to a new stage (provisioning,
+     * registration, gateway hunt, tunnel setup). The engine installs it
+     * and surfaces the text as the status line during ENTRY, so a long
+     * entry narrates what Aether is doing instead of sitting on one
+     * frozen word. Unrecognized lines never fire it: the last stage
+     * text stands until a later stage replaces it.
+     */
+    @Volatile
+    var stageListener: ((String) -> Unit)? = null
+
+    @Volatile
+    private var lastStage: String? = null
+
+    /**
+     * Maps one Aether 2.4.0 output line to its stage text, or null when
+     * the line carries no stage change. The patterns are the lines
+     * Aether actually prints (checked against exported session logs):
+     * the account ladder's registration and key-enrollment lines, the
+     * identity-ready lines, the gateway hunt and selection lines, and
+     * the connect-ip / data-plane validation lines. Enrollment is
+     * checked before registration, and the full "connect-ip request
+     * sent" phrase is used so the hunt banner (which mentions
+     * connect-ip in passing) cannot match it.
+     */
+    private fun stageOf(line: String): String? = when {
+        line.contains("no masque identity found; provisioning") -> "Provisioning WARP identity"
+        line.contains("enrolling MASQUE key") || line.contains("key enrollment") -> "Enrolling MASQUE key"
+        line.contains("registration") -> "Registering with Cloudflare"
+        line.contains("enabling warp") -> "Enabling WARP"
+        line.contains("identity ready") ||
+            line.contains("loaded existing masque identity") ||
+            line.contains("provisioned and saved new masque identity") -> "Identity ready"
+        line.contains("hunting for a working MASQUE gateway") ||
+            line.contains("rescanning") ||
+            line.contains("scanning fresh") -> "Hunting for a working gateway"
+        line.contains("connect-ip request sent") -> "Opening the tunnel"
+        line.contains("validating data-plane") -> "Validating tunnel"
+        line.contains("selected MASQUE gateway") ||
+            line.contains("using cloudflare edge") ||
+            line.contains("connecting tcp to") ||
+            line.contains("cached gateway") ||
+            line.contains("retrying last known-good gateway") ||
+            line.contains("verifying cached gateway") -> "Connecting to gateway"
+        else -> null
+    }
+
+    /**
      * The MASQUE gateway Aether last selected, captured from its own
      * output line. The Diagnose ladder's raw-network layer uses it as a
      * direct-connect target: an address Aether itself uses, learned from
@@ -128,11 +176,17 @@ object AetherSupervisor {
             env["TMPDIR"] = context.cacheDir.absolutePath
             env["WAYOUT_AETHER_OWNER"] = android.os.Process.myPid().toString()
             val proc = builder.start()
+            lastStage = null
             Thread({
                 runCatching {
                     proc.inputStream.bufferedReader().forEachLine { line ->
                         gatewayReg.find(line)?.let { lastGatewayHost = it.groupValues[1] }
                         LivingLog.log("ENTRY", "aether: $line")
+                        val stage = stageOf(line)
+                        if (stage != null && stage != lastStage) {
+                            lastStage = stage
+                            runCatching { stageListener?.invoke(stage) }
+                        }
                     }
                 }
             }, "aether-output").apply { isDaemon = true }.start()

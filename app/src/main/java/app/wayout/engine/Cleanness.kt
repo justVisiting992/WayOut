@@ -50,6 +50,8 @@ object Cleanness {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
     private const val TTL_MS = 30L * 24 * 60 * 60 * 1000
     private const val MAX_ENTRIES = 1024
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 30_000
 
     private val commentReg = Regex("""<!--[\s\S]*?-->""")
     private val scoreReg = Regex("""Fraud Score:\s*(\d+)""")
@@ -95,15 +97,44 @@ object Cleanness {
         return hit
     }
 
+    /**
+     * One page fetch, sized for a heavy HTML page through a two-hop
+     * chain: an explicit 15 s connect timeout and a 30 s read timeout
+     * (the single 10 s timeout this used before starved the page on a
+     * slow night; a full session's fetches all died on read timeouts).
+     * Exactly one retry on a timeout, connect or read; any other
+     * failure, a refusal, or a parse failure is final for this fetch,
+     * and a failed fetch is never cached, as before.
+     */
     private fun fetch(ip: String, socksPort: Int): Result? {
-        fetchCounter.incrementAndGet()
         val startedAt = System.currentTimeMillis()
-        val response = try {
-            SocksHttp.get(socksPort, "scamalytics.com", "/ip/$ip", 10_000, userAgent = BROWSER_UA)
-        } catch (e: Exception) {
-            LivingLog.log("CLEAN", "cleanness fetch failed", mapOf("ip" to ip, "error" to (e.message ?: e.javaClass.simpleName)))
-            return null
+        var attempt = 0
+        var fetched: SocksHttp.Response? = null
+        while (fetched == null) {
+            attempt++
+            try {
+                fetchCounter.incrementAndGet()
+                fetched = SocksHttp.get(
+                    socksPort, "scamalytics.com", "/ip/$ip",
+                    READ_TIMEOUT_MS, userAgent = BROWSER_UA, connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                )
+            } catch (e: java.net.SocketTimeoutException) {
+                if (attempt < 2) {
+                    LivingLog.log(
+                        "CLEAN",
+                        "cleanness fetch timed out, retrying once",
+                        mapOf("ip" to ip, "attempt" to attempt.toString(), "error" to (e.message ?: "timeout")),
+                    )
+                    continue
+                }
+                LivingLog.log("CLEAN", "cleanness fetch failed", mapOf("ip" to ip, "error" to (e.message ?: e.javaClass.simpleName)))
+                return null
+            } catch (e: Exception) {
+                LivingLog.log("CLEAN", "cleanness fetch failed", mapOf("ip" to ip, "error" to (e.message ?: e.javaClass.simpleName)))
+                return null
+            }
         }
+        val response = fetched
         if (response.status != 200) {
             LivingLog.log("CLEAN", "cleanness fetch refused", mapOf("ip" to ip, "status" to response.status.toString()))
             return null

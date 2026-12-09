@@ -24,10 +24,11 @@ object SocksHttp {
         path: String,
         timeoutMs: Int = 30_000,
         userAgent: String = "WayOut",
+        connectTimeoutMs: Int = timeoutMs,
     ): Response {
         val raw = Socket()
         try {
-            raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
+            raw.connect(InetSocketAddress("127.0.0.1", socksPort), connectTimeoutMs)
             raw.soTimeout = timeoutMs
             val out = raw.getOutputStream()
             val input = raw.getInputStream()

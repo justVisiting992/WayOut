@@ -255,8 +255,65 @@ object Engine {
     private fun setPhase(p: Phase, status: String) {
         phase = p
         statusLine = status
+        narration = status
         LivingLog.log("APP", "phase $p", mapOf("status" to status))
         fireStateListener()
+    }
+
+    // ------------------------------------------------------------ narration
+
+    /**
+     * The one narration funnel for the status line (the user's standing
+     * order: the line must say everything the engine is doing behind the
+     * scenes, in short plain words, at the moment it happens). Every
+     * meaningful engine event, the same events that go to the living log,
+     * updates the line through here or through the pool's onEvent
+     * callback: Aether's entry stages, list loading, wave progress and
+     * outcomes, proofs, deaths and failovers, takeovers, rotations,
+     * retargets, cleanness, diagnosis verdicts, entry events. A phase
+     * transition re-anchors the line to the phase's own status; a
+     * narration then stands until the next event replaces it, never
+     * blanked on a timer. When nothing is happening while connected,
+     * the narration is null and the line settles to the phase status,
+     * "Connected". Texts never carry a config name, protocol, transport
+     * or server detail: configs are referred to by role only; country
+     * names and the exit IP are exit properties and allowed.
+     */
+    @Volatile
+    private var narration: String? = null
+
+    /** The status line's live text: the current narration, or the phase status when the engine is at rest. */
+    val displayStatus: String
+        get() = narration ?: statusLine
+
+    private fun narrate(text: String) {
+        narration = text
+        fireStateListener()
+    }
+
+    /** Ends a during-action narration, but only while it is still the current one. */
+    private fun endNarration(text: String) {
+        if (narration == text) {
+            narration = null
+            fireStateListener()
+        }
+    }
+
+    /** Ends any of the given during-action narrations, while one of them is still current. */
+    private fun endNarration(vararg texts: String) {
+        val current = narration ?: return
+        if (current in texts) {
+            narration = null
+            fireStateListener()
+        }
+    }
+
+    /** A finished wave run hands the line back: its progress caption family clears to the resting status. */
+    private fun endTestingCaption() {
+        if (narration?.startsWith("Testing configs") == true) {
+            narration = null
+            fireStateListener()
+        }
     }
 
     fun isStopped(): Boolean = stopped
@@ -347,6 +404,7 @@ object Engine {
             "country retarget started",
             mapOf("from" to exitCountry.ifEmpty { "unproven" }, "to" to code, "actualExit" to exitCountry),
         )
+        narrate("Looking for a ${Countries.nameOf(code)} exit in the pool")
         // Branch 1: the pool already holds a proven exit for the country.
         var members = currentPool.countryMembers(code)
         if (members.isNotEmpty()) {
@@ -356,6 +414,7 @@ object Engine {
                 mapOf("country" to code, "found" to members.size.toString()),
             )
             if (currentPool.switchToCountry(code) != null) {
+                narrate("Country switched to ${Countries.nameOf(code)}")
                 if (sessionAlive(gen)) ensureTopUp()
                 return
             }
@@ -376,6 +435,7 @@ object Engine {
             }
             if (flagged.isNotEmpty()) {
                 LivingLog.log("POOL", "country retarget wave", mapOf("country" to code, "candidates" to flagged.size.toString()))
+                narrate("Testing ${Countries.nameOf(code)} configs")
                 // A wave like the pool's own (the adaptive probe design):
                 // the baseline-scaled deadline, no synthesized failures,
                 // and an early cancel once one fast result has landed.
@@ -446,6 +506,7 @@ object Engine {
                 mapOf("country" to code, "found" to members.size.toString()),
             )
             if (currentPool.switchToCountry(code) != null) {
+                narrate("Country switched to ${Countries.nameOf(code)}")
                 if (sessionAlive(gen)) ensureTopUp()
                 return
             }
@@ -459,6 +520,7 @@ object Engine {
             "country retarget: no proven exit for the country, keeping the current exit, priority fallback",
             mapOf("country" to code, "actualExit" to exitCountry),
         )
+        narrate("No ${Countries.nameOf(code)} exit found, keeping the current exit")
         if (sessionAlive(gen)) ensureTopUp()
     }
 
@@ -484,7 +546,12 @@ object Engine {
         val gen = sessionGen.get()
         Thread({
             try {
+                narrate(
+                    "Testing configs · ${currentPool.verifiedCount()} of " +
+                        "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET} verified",
+                )
                 if (sessionAlive(gen)) currentPool.topUp { !sessionAlive(gen) }
+                endTestingCaption()
             } finally {
                 topUpInFlight.set(false)
             }
@@ -516,7 +583,11 @@ object Engine {
         Thread({
             try {
                 if (!sessionAlive(gen)) return@Thread
-                currentPool.rotateActive()
+                narrate("Switching to another exit")
+                val outcome = currentPool.rotateActive()
+                if (outcome !is PoolManager.RotateOutcome.Rotated) {
+                    endNarration("Switching to another exit")
+                }
                 if (sessionAlive(gen)) ensureTopUp()
             } finally {
                 nextExitInFlight.set(false)
@@ -552,10 +623,18 @@ object Engine {
         }
         counterTotalAtSummary = -1
         summaryWindowStartedAtMs = 0
+        exitProven = false
+        narration = null
         CoreManager.resetProbeStats()
         noteConnectFloor(5)
         setPhase(Phase.ENTRY, "Connecting entry")
         CoreManager.init(context)
+        // The ENTRY narration follows Aether's own stages for as long as
+        // the entry is the current phase; later phases re-anchor the
+        // line, and the handler checks the phase before speaking.
+        AetherSupervisor.stageListener = { stage ->
+            if (phase == Phase.ENTRY) narrate(stage)
+        }
         if (!AetherSupervisor.start(context)) {
             if (sessionAlive(gen)) setPhase(Phase.FAILED, "Entry down")
             return false
@@ -574,6 +653,7 @@ object Engine {
             AetherSupervisor.stop()
             return false
         }
+        narrate("Parsing list")
         val parseStartedAt = System.currentTimeMillis()
         val candidates = ProxyLink.parseAll(body)
         LivingLog.log(
@@ -625,40 +705,60 @@ object Engine {
         }
         noteConnectFloor(85)
         setPhase(Phase.PROVING, "Proving exit")
-        // Attempt 1 of the exit proof; the retries run after the TUN is up.
-        CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)?.let { applyExitProof(it) }
+        // Connected means proven: the proof attempts run here, inside
+        // PROVING, with growing timeouts (20 s, 30 s, 45 s, then cycling
+        // at 45 s), and CONNECTED is set only when a proof has actually
+        // landed through applyExitProof. The service raises the TUN on
+        // CONNECTED, so the TUN now comes up after the proof; the proof
+        // path is the serving SOCKS and never needed the TUN (in the
+        // working Germany session the proof landed before TUN start
+        // too). The build before this one connected after a single 20 s
+        // attempt regardless of outcome and left the user with a bare
+        // "Connected" over an unproven exit: no IP, no score. A stop
+        // during PROVING cancels the loop like every other stage,
+        // through the session generation.
+        val proofTimeouts = longArrayOf(20_000L, 30_000L, 45_000L)
+        var proofAttempt = 0
+        while (sessionAlive(gen) && !exitProven) {
+            proofAttempt++
+            val timeoutMs = proofTimeouts[minOf(proofAttempt - 1, proofTimeouts.lastIndex)]
+            narrate(if (proofAttempt == 1) "Proving exit" else "Proving exit · attempt $proofAttempt")
+            if (proofAttempt > 1) {
+                LivingLog.log(
+                    "CHAIN",
+                    "exit proof retry",
+                    mapOf("attempt" to proofAttempt.toString(), "timeoutMs" to timeoutMs.toString()),
+                )
+            }
+            val proof = CoreManager.fetchTrace(CoreManager.SOCKS_PORT, timeoutMs.toInt())
+            if (proof != null && sessionAlive(gen)) applyExitProof(proof)
+        }
+        if (!exitProven || !sessionAlive(gen)) return false
         connectedSinceMs = System.currentTimeMillis()
         lastSessionSummaryMs = connectedSinceMs
         setPhase(Phase.CONNECTED, "Connected")
         return true
     }
 
-    /** Called by the service once the TUN bridge is up: proof retries, the background fill, and the heartbeat. */
+    /** Called by the service once the TUN bridge is up: the background fill and the heartbeat. The exit is already proven by then (prepare's PROVING loop), so no proof work lives here anymore. */
     fun onTunUp(context: Context) {
         val currentPool = pool ?: return
         val gen = sessionGen.get()
         tunUpAtMs = System.currentTimeMillis()
-        Thread({
-            // Exit proof retries with growing timeouts (attempts 2 and 3).
-            val timeouts = longArrayOf(30_000L, 45_000L)
-            var attempt = 1
-            for (timeout in timeouts) {
-                if (!sessionAlive(gen) || exitProven) break
-                attempt++
-                Thread.sleep(2_000)
-                if (!sessionAlive(gen)) break
-                LivingLog.log("CHAIN", "exit proof retry", mapOf("attempt" to attempt.toString(), "timeoutMs" to timeout.toString()))
-                CoreManager.fetchTrace(CoreManager.SOCKS_PORT, timeout.toInt())?.let { applyExitProof(it) }
-            }
-            if (!exitProven && sessionAlive(gen)) LivingLog.log("CHAIN", "exit proof still unproven after retries")
-        }, "wayout-proof").start()
         Thread({
             // The connect-time fill is the standing top-up's first run;
             // the flag is held across it so a trigger firing during the
             // fill cannot start a second wave loop over the same pool.
             topUpInFlight.set(true)
             try {
+                if (currentPool.verifiedCount() < PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET) {
+                    narrate(
+                        "Testing configs · ${currentPool.verifiedCount()} of " +
+                            "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET} verified",
+                    )
+                }
                 currentPool.topUp { !sessionAlive(gen) }
+                endTestingCaption()
             } finally {
                 topUpInFlight.set(false)
             }
@@ -853,6 +953,7 @@ object Engine {
             if (!currentPool.entryFrozen) {
                 currentPool.openEntryEvent(0)
                 LivingLog.log("NET", "heartbeat opened an entry event: the greeting does not answer")
+                narrate("Entry problem, exits unharmed")
             }
         } else if (currentPool.entryFrozen) {
             // Recovery is noticed promptly because probing never stopped:
@@ -865,6 +966,7 @@ object Engine {
                     try {
                         if (sessionAlive(gen) && Diagnose.entryAnswers()) {
                             currentPool.onEntryRecovered()
+                            narrate("Entry recovered")
                             reverifyActiveOnce(currentPool, gen)
                             // The event is closed: anything the freeze
                             // held below the pool's target resumes now.
@@ -1066,6 +1168,7 @@ object Engine {
                 if (!sessionAlive(gen)) return@Thread
                 if (!greeting && !probeEntry()) {
                     LivingLog.log("NET", "entry did not answer after network change, verdicts frozen")
+                    narrate("Entry problem, exits unharmed")
                     return@Thread
                 }
                 reverifyActiveOnce(currentPool, gen)
@@ -1139,6 +1242,13 @@ object Engine {
                 ),
             )
         }
+        // The failover's closing caption, and the same for any later
+        // switch (rotation, takeover, retarget) whose proof just landed:
+        // a new exit is actually serving now. During the initial PROVING
+        // the phase transition to CONNECTED re-anchors the line instead.
+        if (deathStamp > 0 || (ipChanged && phase == Phase.CONNECTED)) {
+            narrate("New exit active")
+        }
         if (proof.warp == "on") {
             LivingLog.log("CHAIN", "warning: trace reports warp on, traffic may not be leaving through the config")
         }
@@ -1208,9 +1318,11 @@ object Engine {
         pendingCleanProof = null
         val gen = sessionGen.get()
         Thread({
+            narrate("Checking exit cleanness")
             val result = Cleanness.resultFor(context, ip, CoreManager.SOCKS_PORT, force = true)
             if (result == null) {
                 LivingLog.log("CLEAN", "on-demand check failed, exit stays unscored", mapOf("ip" to ip))
+                endNarration("Checking exit cleanness")
                 return@Thread
             }
             if (sessionAlive(gen) && ip == exitIp) applyCleanResult(result, ip, exitCountry)
@@ -1219,9 +1331,11 @@ object Engine {
 
     /** Bettbox cleanness for the proven exit, plus the D6 country agreement between the trace and the cleanness page. */
     private fun scoreExit(context: Context, proof: CoreManager.ExitProof) {
+        narrate("Checking exit cleanness")
         val result = Cleanness.resultFor(context, proof.ip, CoreManager.SOCKS_PORT) ?: run {
             LivingLog.log("CLEAN", "exit unscored, will retry later", mapOf("ip" to proof.ip))
             if (proof.ip == exitIp) pendingCleanProof = proof
+            endNarration("Checking exit cleanness")
             return
         }
         applyCleanResult(result, proof.ip, proof.country)
@@ -1231,6 +1345,14 @@ object Engine {
         cleanPercent = result.percent
         cleanLevel = result.level.name
         exitRisk = result
+        narrate(
+            "Exit scored: " + when (result.level) {
+                Cleanness.Level.LOW -> "low risk"
+                Cleanness.Level.MEDIUM -> "medium risk"
+                Cleanness.Level.HIGH -> "high risk"
+                Cleanness.Level.VERY_HIGH -> "very high risk"
+            },
+        )
         val agree = result.countryCode != null && result.countryCode.equals(traceCountry, ignoreCase = true)
         LivingLog.log(
             "CLEAN",
@@ -1265,8 +1387,19 @@ object Engine {
                 LivingLog.log("CHAIN", "exit re-proof", mapOf("reason" to reason))
                 val proof = CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)
                 if (!sessionAlive(gen)) return@Thread
+                // A failed re-proof never clears the proven exit: the
+                // fields below are written only on a landed proof. It
+                // only ends the switching caption that was waiting on it,
+                // since no switch actually happened.
                 proof?.let { applyExitProof(it) }
-                    ?: LivingLog.log("CHAIN", "exit re-proof failed", mapOf("reason" to reason))
+                    ?: run {
+                        LivingLog.log("CHAIN", "exit re-proof failed", mapOf("reason" to reason))
+                        endNarration(
+                            "Exit stopped answering, switching",
+                            "Exit route blocked, switching",
+                            "Switching to another exit",
+                        )
+                    }
             } finally {
                 proving.set(false)
             }
@@ -1314,11 +1447,24 @@ object Engine {
 
         override fun probeEntry(): Boolean = this@Engine.probeEntry()
 
-        override fun diagnose(candidate: ProxyCandidate?): Diagnose.Verdict = Diagnose.diagnose(candidate)
+        override fun diagnose(candidate: ProxyCandidate?): Diagnose.Verdict {
+            val verdict = Diagnose.diagnose(candidate)
+            // The session-level verdicts speak on the status line in
+            // plain words; per-config verdicts (chain, exit) steer the
+            // pool silently, as before.
+            when (verdict.layer) {
+                Diagnose.Layer.NETWORK_DOWN -> narrate("Network is down, waiting")
+                Diagnose.Layer.ENTRY_DOWN -> narrate("Entry problem, exits unharmed")
+                else -> {}
+            }
+            return verdict
+        }
 
         override fun onBelowTarget() {
             ensureTopUp()
         }
+
+        override fun onEvent(text: String) = narrate(text)
     }
 
     // ------------------------------------------------------------------ tun
@@ -1366,6 +1512,7 @@ object Engine {
         // torn down, so nothing of the session logs or acts after OFF.
         sessionGen.incrementAndGet()
         stopped = true
+        AetherSupervisor.stageListener = null
         runCatching { Zeptun.nativeStop() }
         runCatching { HevBridge.stop() }
         CoreManager.stopServing()
@@ -1424,6 +1571,7 @@ object Engine {
                     "list from cache, cache-first",
                     mapOf("bytes" to text.length.toString(), "ageH" to ageH.toString()),
                 )
+                narrate("Reading cached list")
                 return text
             }
             LivingLog.log("LIST", "on-device cache unusable, fetching")

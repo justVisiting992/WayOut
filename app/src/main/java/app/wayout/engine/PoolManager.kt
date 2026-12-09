@@ -54,6 +54,15 @@ class PoolManager(
 
         /** The pool dropped below its 5 awake / 20 asleep target while connected: resume the top-up. */
         fun onBelowTarget()
+
+        /**
+         * A user-visible pool event, worded for the status line (wave
+         * progress, the pool reaching its target, the active exit dying,
+         * a takeover, a reserve coming back). The engine narrates it
+         * verbatim through its one status funnel. Texts carry no config
+         * names or endpoints: configs are referred to by role only.
+         */
+        fun onEvent(text: String)
     }
 
     /**
@@ -319,12 +328,19 @@ class PoolManager(
         while (true) {
             if (isStopped()) return
             if (entryFrozen && !awaitEntryRecovery(isStopped)) return
+            var poolFull = false
             val wave = synchronized(lock) {
                 if (verifiedCountLocked() >= AWAKE_TARGET + ASLEEP_TARGET) {
                     LivingLog.log("POOL", "pool full at 5 awake / 20 asleep", counts())
-                    return
+                    poolFull = true
+                    emptyList()
+                } else {
+                    takeWaveLocked()
                 }
-                takeWaveLocked()
+            }
+            if (poolFull) {
+                callbacks.onEvent("Pool full: $AWAKE_TARGET awake, $ASLEEP_TARGET asleep")
+                return
             }
             if (wave.isEmpty()) {
                 LivingLog.log("POOL", "fill ended: candidate list exhausted", counts())
@@ -580,6 +596,11 @@ class PoolManager(
             callbacks.onActiveChanged(slot)
         } else if (awakeChanged && !isStopped()) {
             callbacks.onAwakeSetChanged()
+        }
+        if (delay > 0 && !isStopped()) {
+            callbacks.onEvent(
+                "Testing configs · ${verifiedCount()} of ${AWAKE_TARGET + ASLEEP_TARGET} verified",
+            )
         }
     }
 
@@ -838,6 +859,7 @@ class PoolManager(
         }
         if (isStopped()) return
         var promoted: Slot? = null
+        var wasActive = false
         val failuresAtDeath = synchronized(lock) { slot.consecutiveFailures }
         synchronized(lock) {
             slot.state = State.DEAD
@@ -846,6 +868,7 @@ class PoolManager(
             slot.recheckRound = 0
             slot.nextRecheckMs = now + RECHECK_LADDER_MS[0]
             if (active === slot) {
+                wasActive = true
                 active = null
                 // The failover gap opens here; the engine closes it when
                 // the replacement exit is proven serving.
@@ -865,6 +888,7 @@ class PoolManager(
         )
         callbacks.onAwakeSetChanged()
         callbacks.onActiveChanged(synchronized(lock) { active })
+        if (wasActive) callbacks.onEvent("Exit stopped answering, switching")
         // A death drops the pool below its standing target; the top-up
         // resumes on its own instead of waiting for the next connect.
         if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
@@ -903,7 +927,10 @@ class PoolManager(
             ),
         )
         callbacks.onAwakeSetChanged()
-        if (wasActive) callbacks.onActiveChanged(synchronized(lock) { active })
+        if (wasActive) {
+            callbacks.onActiveChanged(synchronized(lock) { active })
+            callbacks.onEvent("Exit route blocked, switching")
+        }
         if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
     }
 
@@ -1057,6 +1084,8 @@ class PoolManager(
     /** Applies a recheck pass (shared by the plain path and the diagnosis path). True when the awake set changed. */
     private fun applyRecheckPass(slot: Slot, delay: Long): Boolean {
         var changed = false
+        var promoted = false
+        var tookOver = false
         synchronized(lock) {
             slot.delayMs = delay
             slot.cached = false
@@ -1067,12 +1096,19 @@ class PoolManager(
             if (slots.count { it.state == State.AWAKE } < AWAKE_TARGET) {
                 slot.state = State.AWAKE
                 changed = true
+                promoted = true
             } else if (considerTakeoverLocked(slot)) {
                 changed = true
+                tookOver = true
             } else {
                 slot.state = State.ASLEEP
             }
             LivingLog.log("POOL", "recheck passed", mapOf("name" to slot.candidate.name, "delayMs" to delay.toString(), "state" to slot.state.name))
+        }
+        if (tookOver) {
+            callbacks.onEvent("Switched to a faster exit")
+        } else if (promoted) {
+            callbacks.onEvent("A reserve exit is back")
         }
         return changed
     }
