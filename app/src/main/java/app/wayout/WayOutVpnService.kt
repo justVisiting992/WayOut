@@ -86,6 +86,10 @@ class WayOutVpnService : VpnService() {
             return
         }
         Thread.sleep(6_000)
+        // A stop during the proof window ends the session: the bridge
+        // verdict belongs to the session that raised the TUN, and nothing
+        // of it may act after shutdown (item 4).
+        if (!working) return
         val carrying = Engine.zeptunCarrying()
         LivingLog.log("TUN", "carrying verdict", mapOf("carrying" to carrying.toString(), "stats" to Engine.zeptunStatsLine()))
         if (carrying) return

@@ -2,6 +2,7 @@ package app.wayout.engine
 
 import android.content.Context
 import android.graphics.Color
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -21,6 +22,11 @@ object Cleanness {
 
     data class Check(val name: String, val group: String, val hit: Boolean?)
 
+    /**
+     * Bettbox's full IpRisk model (dossier section 8): the score pipeline
+     * plus the page's own info fields, all from the same single fetch. The
+     * info fields are nullable; the UI hides what the page did not carry.
+     */
     data class Result(
         val ip: String,
         val fraudScore: Int,
@@ -29,6 +35,13 @@ object Cleanness {
         val homeBroadband: Boolean,
         val checks: List<Check>,
         val fetchedAtMs: Long,
+        val hostname: String? = null,
+        val asn: String? = null,
+        val isp: String? = null,
+        val organization: String? = null,
+        val countryName: String? = null,
+        val region: String? = null,
+        val city: String? = null,
     ) {
         val percent: Int get() = 100 - fraudScore
     }
@@ -49,10 +62,22 @@ object Cleanness {
     private var cacheFile: File? = null
     private var cache: LinkedHashMap<String, Result>? = null
 
+    private val fetchCounter = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Real network fetches performed (cache hits never count). The engine's session summary diffs this across a session. */
+    val fetchCount: Long get() = fetchCounter.get()
+
     /** Cache-first lookup; a fresh fetch happens only on a miss or with force. A failed fetch is never cached. */
     fun resultFor(context: Context, ip: String, socksPort: Int, force: Boolean = false): Result? {
         if (!force) {
-            cached(context, ip)?.let { return it }
+            cached(context, ip)?.let {
+                LivingLog.log(
+                    "CLEAN",
+                    "cleanness cache hit",
+                    mapOf("ip" to ip, "score" to it.fraudScore.toString(), "level" to it.level.name),
+                )
+                return it
+            }
         }
         val fetched = fetch(ip, socksPort) ?: return null
         store(context, fetched)
@@ -71,6 +96,8 @@ object Cleanness {
     }
 
     private fun fetch(ip: String, socksPort: Int): Result? {
+        fetchCounter.incrementAndGet()
+        val startedAt = System.currentTimeMillis()
         val response = try {
             SocksHttp.get(socksPort, "scamalytics.com", "/ip/$ip", 10_000, userAgent = BROWSER_UA)
         } catch (e: Exception) {
@@ -84,6 +111,17 @@ object Cleanness {
         val parsed = parse(ip, response.body)
         if (parsed == null) {
             LivingLog.log("CLEAN", "cleanness parse failed", mapOf("ip" to ip))
+        } else {
+            LivingLog.log(
+                "CLEAN",
+                "cleanness fetched",
+                mapOf(
+                    "ip" to ip,
+                    "durationMs" to (System.currentTimeMillis() - startedAt).toString(),
+                    "score" to parsed.fraudScore.toString(),
+                    "level" to parsed.level.name,
+                ),
+            )
         }
         return parsed
     }
@@ -139,6 +177,10 @@ object Cleanness {
             score >= 30 -> Level.MEDIUM
             else -> Level.LOW
         }
+        // Bettbox's info fields, pulled from the info map by exact row
+        // name (dossier section 1.6). The ASN is prefixed with AS when the
+        // page did not already carry it.
+        val asnRaw = info["ASN"]?.takeIf { it.isNotEmpty() }
         return Result(
             ip = ip,
             fraudScore = score,
@@ -147,6 +189,13 @@ object Cleanness {
             homeBroadband = homeBroadband,
             checks = checks,
             fetchedAtMs = nowMs,
+            hostname = info["Hostname"]?.takeIf { it.isNotEmpty() },
+            asn = asnRaw?.let { if (it.startsWith("AS", ignoreCase = true)) it else "AS$it" },
+            isp = info["ISP Name"]?.takeIf { it.isNotEmpty() },
+            organization = info["Organization Name"]?.takeIf { it.isNotEmpty() },
+            countryName = info["Country Name"]?.takeIf { it.isNotEmpty() },
+            region = info["State / Province"]?.takeIf { it.isNotEmpty() },
+            city = info["City"]?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -174,11 +223,19 @@ object Cleanness {
         return text.replace(Regex("\\s+"), " ").trim()
     }
 
+    /** The three stops of Bettbox's score gradient: Flutter's Material green, its pinned amber, Material red. */
+    fun gradientColors(): IntArray = intArrayOf(
+        Color.rgb(0x4C, 0xAF, 0x50),
+        Color.rgb(0xC5, 0x7F, 0x0A),
+        Color.rgb(0xF4, 0x43, 0x36),
+    )
+
     /** Bettbox's score color: a continuous gradient, green to amber over 0-50, amber to red over 50-100. */
     fun scoreColor(fraudScore: Int): Int {
-        val green = Color.rgb(0x4C, 0xAF, 0x50)
-        val amber = Color.rgb(0xC5, 0x7F, 0x0A)
-        val red = Color.rgb(0xF4, 0x43, 0x36)
+        val stops = gradientColors()
+        val green = stops[0]
+        val amber = stops[1]
+        val red = stops[2]
         val score = fraudScore.coerceIn(0, 100)
         return if (score <= 50) {
             lerpColor(green, amber, score / 50f)
@@ -205,14 +262,39 @@ object Cleanness {
                 while (keys.hasNext()) {
                     val ip = keys.next()
                     val entry = root.getJSONObject(ip)
+                    val checks = ArrayList<Check>()
+                    val checkArray = entry.optJSONArray("checks")
+                    if (checkArray != null) {
+                        for (i in 0 until checkArray.length()) {
+                            val c = checkArray.getJSONObject(i)
+                            checks.add(
+                                Check(
+                                    name = c.getString("n"),
+                                    group = c.getString("g"),
+                                    hit = when (c.optInt("h", -1)) {
+                                        1 -> true
+                                        0 -> false
+                                        else -> null
+                                    },
+                                ),
+                            )
+                        }
+                    }
                     map[ip] = Result(
                         ip = ip,
                         fraudScore = entry.getInt("score"),
                         level = Level.valueOf(entry.getString("level")),
                         countryCode = entry.optString("country").ifEmpty { null },
                         homeBroadband = entry.optBoolean("home"),
-                        checks = emptyList(),
+                        checks = checks,
                         fetchedAtMs = entry.getLong("at"),
+                        hostname = entry.optString("hostname").ifEmpty { null },
+                        asn = entry.optString("asn").ifEmpty { null },
+                        isp = entry.optString("isp").ifEmpty { null },
+                        organization = entry.optString("org").ifEmpty { null },
+                        countryName = entry.optString("countryName").ifEmpty { null },
+                        region = entry.optString("region").ifEmpty { null },
+                        city = entry.optString("city").ifEmpty { null },
                     )
                 }
             }
@@ -244,6 +326,26 @@ object Cleanness {
                 entry.put("country", result.countryCode ?: "")
                 entry.put("home", result.homeBroadband)
                 entry.put("at", result.fetchedAtMs)
+                entry.put("hostname", result.hostname ?: "")
+                entry.put("asn", result.asn ?: "")
+                entry.put("isp", result.isp ?: "")
+                entry.put("org", result.organization ?: "")
+                entry.put("countryName", result.countryName ?: "")
+                entry.put("region", result.region ?: "")
+                entry.put("city", result.city ?: "")
+                val checkArray = JSONArray()
+                for (check in result.checks) {
+                    val c = JSONObject()
+                    c.put("n", check.name)
+                    c.put("g", check.group)
+                    c.put("h", when (check.hit) {
+                        true -> 1
+                        false -> 0
+                        null -> -1
+                    })
+                    checkArray.put(c)
+                }
+                entry.put("checks", checkArray)
                 root.put(ip, entry)
             }
             file.writeText(root.toString())

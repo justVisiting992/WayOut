@@ -12,7 +12,11 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -35,6 +39,52 @@ object CoreManager {
     // PattNG's measurement concurrency (plan D4).
     private const val MEASURE_CONCURRENCY = 16
 
+    /**
+     * The adaptive baseline (user-approved probe design): speed is judged
+     * against the network the app is actually on, never against a fixed
+     * millisecond cap. The baseline is the median of the last
+     * [BASELINE_WINDOW] successful measurement delays across all pool
+     * probing; the fast threshold is twice the baseline and is used ONLY
+     * for wave early-exit decisions and ranking preference, never as a
+     * failure. A returned delay of any size is a liveness pass; only a -1
+     * from the library is a failure. Before the first baseline exists
+     * there is no fast threshold and waves run to the pre-baseline
+     * deadline; the baseline seeds itself from the first wave's successes.
+     */
+    private const val BASELINE_WINDOW = 32
+    private const val FAST_MULTIPLIER = 2L
+    private const val WAVE_DEADLINE_MULTIPLIER = 6L
+    private const val WAVE_DEADLINE_MIN_MS = 4_000L
+    private const val WAVE_DEADLINE_MAX_MS = 20_000L
+    private const val PRE_BASELINE_WAVE_DEADLINE_MS = 20_000L
+
+    /**
+     * The app-side wait bound for one measurement: PattNG's chained-test
+     * budget (AetherDelayTester TEST_BUDGET_MS, 12 s for the whole test).
+     * The native measurement's own ceilings are a 6 s TLS handshake and a
+     * 12 s HTTP client timeout per attempt, 2 attempts, minimum wins
+     * (dossier section 2.4); past the budget the app cancels the batch
+     * natively instead of waiting on a hanging outbound.
+     */
+    private const val MEASURE_ONE_DEADLINE_MS = 12_000L
+
+    /** How long a second caller waits on an in-flight measurement of the same outbound: the budget plus the native cancel grace (a cancelled batch's stalled measurements return within 3 s, dossier section 2.2). */
+    private const val SHARED_WAIT_MS = 15_000L
+
+    /**
+     * The default app-side wait bound for a batch that is not a wave (the
+     * awake sweep), PattNG's way: a deadline plus cancelOutboundDelays for
+     * that batch ID. Derivation: the largest batch is 33 candidates at
+     * concurrency 16, so 3 rounds; a round is bounded by the 12 s
+     * per-measurement budget; 3 rounds plus slack is 45 s. One hanging
+     * outbound never holds a batch hostage past it. Waves pass their own
+     * adaptive deadline instead (see waveDeadlineMs).
+     */
+    private const val BATCH_DEADLINE_MS = 45_000L
+
+    /** Grace for cancelled workers to report after a batch deadline, per the native cancel semantics above. */
+    private const val BATCH_CANCEL_GRACE_MS = 3_000L
+
     data class ExitProof(val ip: String, val country: String, val warp: String)
 
     @Volatile
@@ -44,6 +94,119 @@ object CoreManager {
     private var controller: CoreController? = null
 
     private val batchCounter = AtomicLong(0)
+
+    /**
+     * Per-outbound single-flight (item 10c): probing across DIFFERENT
+     * outbounds is parallel by design (native batch, PattNG concurrency
+     * 16), but the same outbound is never measured twice at once. Whoever
+     * arrives second, a heartbeat beat while a wave holds the outbound or
+     * a wave while a beat does, reads the in-flight measurement's result
+     * instead of launching a duplicate.
+     */
+    private val inFlight = ConcurrentHashMap<String, CompletableFuture<Long>>()
+
+    // The rolling baseline window (see the constants above): every
+    // successful measurement in the app feeds it, at the single point in
+    // measureOneInBatch. Guarded by baselineLock; the median is computed
+    // on demand over at most BASELINE_WINDOW samples.
+    private val baselineLock = Any()
+    private val baselineSamples = ArrayDeque<Long>()
+    private var lastLoggedBaselineMs: Long = -1
+
+    // Probe counters for the session summary (item 11): every native
+    // measurement is counted once, at the point it actually runs, under
+    // the lane of whoever launched it (a shared waiter never double
+    // counts, because only the owner reaches measureOneInBatch).
+    private val probeTotal = AtomicLong(0)
+    private val probeLanes = ConcurrentHashMap<String, AtomicLong>()
+
+    /** The current baseline: the median of the last [BASELINE_WINDOW] successful delays, or null before the first success. */
+    fun baselineMs(): Long? = synchronized(baselineLock) {
+        if (baselineSamples.isEmpty()) null else medianOf(baselineSamples)
+    }
+
+    /** Twice the baseline, or null before any baseline exists. A preference threshold only, never a failure line. */
+    fun fastThresholdMs(): Long? = baselineMs()?.let { it * FAST_MULTIPLIER }
+
+    /** A wave's hard deadline: 6x the baseline clamped to [4 s, 20 s]; 20 s before any baseline exists. */
+    fun waveDeadlineMs(): Long {
+        val baseline = baselineMs() ?: return PRE_BASELINE_WAVE_DEADLINE_MS
+        return (baseline * WAVE_DEADLINE_MULTIPLIER).coerceIn(WAVE_DEADLINE_MIN_MS, WAVE_DEADLINE_MAX_MS)
+    }
+
+    /** baselineMs and fastThresholdMs as log fields, "none" while no baseline exists. */
+    fun baselineFields(): Map<String, String> = mapOf(
+        "baselineMs" to (baselineMs()?.toString() ?: "none"),
+        "fastMs" to (fastThresholdMs()?.toString() ?: "none"),
+    )
+
+    /** The median of a set of delays (the mean of the two middle values on an even count). -1 on empty. */
+    fun medianOf(values: Collection<Long>): Long {
+        if (values.isEmpty()) return -1
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2
+    }
+
+    /**
+     * Feeds one successful delay into the baseline window. A baseline
+     * change is logged only when the median moves by more than 10 percent
+     * (change-only discipline); the seeding of the very first baseline is
+     * logged once.
+     */
+    private fun recordBaselineSample(delay: Long) {
+        var seedLog: Long? = null
+        var moveLog: Pair<Long, Long>? = null
+        synchronized(baselineLock) {
+            baselineSamples.addLast(delay)
+            while (baselineSamples.size > BASELINE_WINDOW) baselineSamples.removeFirst()
+            val median = medianOf(baselineSamples)
+            val last = lastLoggedBaselineMs
+            when {
+                last <= 0 -> {
+                    lastLoggedBaselineMs = median
+                    seedLog = median
+                }
+                kotlin.math.abs(median - last) * 10 > last -> {
+                    moveLog = last to median
+                    lastLoggedBaselineMs = median
+                }
+            }
+        }
+        seedLog?.let {
+            LivingLog.log("TEST", "baseline seeded", mapOf("baselineMs" to it.toString(), "fastMs" to (it * FAST_MULTIPLIER).toString()))
+        }
+        moveLog?.let { (from, to) ->
+            LivingLog.log(
+                "TEST",
+                "baseline moved",
+                mapOf("fromMs" to from.toString(), "baselineMs" to to.toString(), "fastMs" to (to * FAST_MULTIPLIER).toString()),
+            )
+        }
+    }
+
+    private fun noteProbe(lane: String) {
+        probeTotal.incrementAndGet()
+        probeLanes.getOrPut(lane) { AtomicLong(0) }.incrementAndGet()
+    }
+
+    /** A snapshot of the probe counters: total plus one count per lane. Real in-memory counters, reset per session. */
+    fun probeStats(): Map<String, Long> {
+        val out = LinkedHashMap<String, Long>()
+        out["total"] = probeTotal.get()
+        for ((lane, count) in probeLanes) out[lane] = count.get()
+        return out
+    }
+
+    fun resetProbeStats() {
+        probeTotal.set(0)
+        probeLanes.clear()
+    }
+
+    /** Runs single measurements off the caller's thread so the app-side deadline can bound the wait; daemon threads, a cancelled native call frees its thread within the cancel grace. */
+    private val measureExecutor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "wayout-measure").apply { isDaemon = true }
+    }
 
     fun init(context: Context) {
         if (inited) return
@@ -62,14 +225,34 @@ object CoreManager {
      * in ms, -1 for a failed candidate), so First Light does not wait for
      * the whole wave. When shouldStop reports the quotas are full, no new
      * measurement starts and the batch is cancelled natively (plan D4).
+     * The wait is bounded the way PattNG bounds a batch: a deadline, then
+     * cancelOutboundDelays for this batch ID (never reused, rule R4).
+     * What a deadline does to still-unreported candidates is the caller's
+     * choice: deadlineFailsUnreported true delivers them as failures (the
+     * awake sweep's health checks, where an answer was owed); false leaves
+     * them unmeasured (waves: a candidate the app stopped waiting for has
+     * no verdict, and its owner returns it to the queue untouched). A
+     * shouldStop stop is always the second kind: unmeasured candidates
+     * stay unmeasured, not failed. Candidates already in flight when a
+     * stop lands deliver whatever the library returns for them, including
+     * the -1 a natively cancelled measurement returns, exactly as in
+     * PattNG.
      */
     fun measureBatch(
         candidates: List<ProxyCandidate>,
         shouldStop: () -> Boolean = { false },
+        deadlineMs: Long = BATCH_DEADLINE_MS,
+        deadlineFailsUnreported: Boolean = true,
+        lane: String = "wave",
         onResult: (ProxyCandidate, Long) -> Unit,
     ) {
         if (candidates.isEmpty()) return
         val batch = newBatchId()
+        val reported = ConcurrentHashMap.newKeySet<String>()
+        val deliver: (ProxyCandidate, Long) -> Unit = { candidate, delay ->
+            if (reported.add(candidate.raw)) onResult(candidate, delay)
+        }
+        val deadline = System.currentTimeMillis() + deadlineMs
         val index = AtomicInteger(0)
         val pool = Executors.newFixedThreadPool(minOf(MEASURE_CONCURRENCY, candidates.size))
         try {
@@ -78,33 +261,115 @@ object CoreManager {
                     Callable {
                         while (true) {
                             if (shouldStop()) break
+                            if (System.currentTimeMillis() >= deadline) break
                             val next = index.getAndIncrement()
                             if (next >= candidates.size) break
                             val candidate = candidates[next]
-                            onResult(candidate, measureOneInBatch(batch, candidate))
+                            deliver(candidate, measureShared(batch, candidate, lane))
                         }
                         null
                     },
                 )
             }
-            workers.forEach { runCatching { it.get() } }
+            for (worker in workers) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) break
+                try {
+                    worker.get(remaining, TimeUnit.MILLISECONDS)
+                } catch (e: TimeoutException) {
+                    break
+                } catch (e: Exception) {
+                    break
+                }
+            }
+            val deadlineHit = System.currentTimeMillis() >= deadline && !shouldStop()
+            if (deadlineHit) {
+                // PattNG's cancel shape: job cancel on our side, and a
+                // native cancelOutboundDelays for this batch, because a
+                // measurement blocked inside JNI cannot hear the first.
+                runCatching { Libv2ray.cancelOutboundDelays(batch) }
+                workers.forEach { runCatching { it.get(BATCH_CANCEL_GRACE_MS, TimeUnit.MILLISECONDS) } }
+                val unreported = candidates.filter { it.raw !in reported }
+                if (unreported.isNotEmpty()) {
+                    if (deadlineFailsUnreported) {
+                        LivingLog.log(
+                            "TEST",
+                            "batch deadline reached, unreported candidates counted as failed",
+                            mapOf("batch" to batch, "unreported" to unreported.size.toString()),
+                        )
+                        unreported.forEach { deliver(it, -1L) }
+                    } else {
+                        LivingLog.log(
+                            "TEST",
+                            "batch deadline reached, unreported candidates left unmeasured",
+                            mapOf("batch" to batch, "unreported" to unreported.size.toString()),
+                        )
+                    }
+                }
+            }
         } finally {
             runCatching { Libv2ray.cancelOutboundDelays(batch) }
             pool.shutdownNow()
         }
     }
 
-    /** A single-candidate measurement under its own fresh batch ID: retests and re-verifications. */
-    fun measureOne(candidate: ProxyCandidate): Long {
+    /**
+     * A single-candidate measurement under its own fresh batch ID:
+     * heartbeat beats, retests, rechecks, re-verifications, the Diagnose
+     * ladder's L3. The wait is bounded at MEASURE_ONE_DEADLINE_MS on a
+     * worker thread; past it the batch is cancelled natively and the
+     * measurement counts as failed.
+     */
+    fun measureOne(candidate: ProxyCandidate, lane: String = "single"): Long {
         val batch = newBatchId()
         return try {
-            measureOneInBatch(batch, candidate)
+            val future = measureExecutor.submit(Callable { measureShared(batch, candidate, lane) })
+            try {
+                future.get(MEASURE_ONE_DEADLINE_MS, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                LivingLog.log(
+                    "TEST",
+                    "measurement deadline reached, batch cancelled",
+                    mapOf("name" to candidate.name, "endpoint" to endpoint(candidate), "batch" to batch),
+                )
+                -1L
+            } catch (e: Exception) {
+                -1L
+            }
         } finally {
             runCatching { Libv2ray.cancelOutboundDelays(batch) }
         }
     }
 
-    private fun measureOneInBatch(batch: String, candidate: ProxyCandidate): Long {
+    /**
+     * The per-outbound single-flight: the first caller measures (under its
+     * own batch ID), concurrent callers for the same outbound wait for and
+     * return that measurement's result. Different outbounds never wait on
+     * each other.
+     */
+    private fun measureShared(batch: String, candidate: ProxyCandidate, lane: String): Long {
+        val mine = CompletableFuture<Long>()
+        val existing = inFlight.putIfAbsent(candidate.raw, mine)
+        if (existing != null) {
+            return try {
+                existing.get(SHARED_WAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                -1L
+            }
+        }
+        return try {
+            val delay = measureOneInBatch(batch, candidate, lane)
+            mine.complete(delay)
+            delay
+        } catch (e: Exception) {
+            mine.complete(-1L)
+            -1L
+        } finally {
+            inFlight.remove(candidate.raw, mine)
+        }
+    }
+
+    private fun measureOneInBatch(batch: String, candidate: ProxyCandidate, lane: String): Long {
         val testConfig = testConfig(candidate) ?: run {
             LivingLog.log(
                 "TEST",
@@ -113,6 +378,7 @@ object CoreManager {
             )
             return -1L
         }
+        noteProbe(lane)
         val delay = try {
             Libv2ray.measureOutboundDelayInBatch(batch, testConfig, PROBE_URL)
         } catch (e: Exception) {
@@ -128,7 +394,14 @@ object CoreManager {
             )
             -1L
         }
+        // The single verdict point for every measurement in the app
+        // (waves, beats, sweeps, rechecks, retests, the ladder's L3): a
+        // returned delay of ANY size is a liveness pass. It feeds the
+        // rolling baseline, the caller's per-config history and ranking;
+        // it is never compared against a fixed cap. Only the library's
+        // -1 is a failure.
         if (delay > 0) {
+            recordBaselineSample(delay)
             LivingLog.log(
                 "TEST",
                 "candidate verified",
@@ -137,13 +410,13 @@ object CoreManager {
                     "endpoint" to endpoint(candidate),
                     "batch" to batch,
                     "delayMs" to delay.toString(),
-                ),
+                ) + baselineFields(),
             )
         } else {
             LivingLog.log(
                 "TEST",
                 "candidate failed",
-                mapOf("name" to candidate.name, "endpoint" to endpoint(candidate), "batch" to batch),
+                mapOf("name" to candidate.name, "endpoint" to endpoint(candidate), "batch" to batch) + baselineFields(),
             )
         }
         return delay

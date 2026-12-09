@@ -263,7 +263,12 @@ object OutboundBuilder {
                         "tlsSettings",
                         buildJsonObject {
                             parts.params["sni"]?.takeIf { it.isNotEmpty() }?.let { put("serverName", it) }
-                            if (insecure) put("allowInsecure", true)
+                            if (insecure) {
+                                put(
+                                    "verifyPeerCertByName",
+                                    parts.params["sni"]?.takeIf { it.isNotEmpty() } ?: candidate.server,
+                                )
+                            }
                             parts.params["alpn"]?.takeIf { it.isNotEmpty() }?.let { alpn ->
                                 put("alpn", buildJsonArray { alpn.split(',').forEach { add(JsonPrimitive(it.trim())) } })
                             }
@@ -397,7 +402,14 @@ object OutboundBuilder {
                             sni?.let { put("serverName", it) }
                             fp?.let { put("fingerprint", it) }
                             alpn?.let { put("alpn", buildJsonArray { it.split(',').forEach { a -> add(JsonPrimitive(a.trim())) } }) }
-                            if (params["allowInsecure"] == "1" || params["insecure"] == "1") put("allowInsecure", true)
+                            // The forked core removed allowInsecure; the
+                            // migration it names (and the Collector's
+                            // convert.go made for the same core
+                            // generation) is verifyPeerCertByName carrying
+                            // the server name the link intends.
+                            if (params["allowInsecure"] == "1" || params["insecure"] == "1") {
+                                put("verifyPeerCertByName", sni ?: candidate.server)
+                            }
                         },
                     )
                 }

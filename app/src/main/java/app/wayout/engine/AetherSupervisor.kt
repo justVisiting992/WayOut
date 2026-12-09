@@ -37,9 +37,22 @@ object AetherSupervisor {
     var runningSni: String? = null
         private set
 
+    /**
+     * The MASQUE gateway Aether last selected, captured from its own
+     * output line. The Diagnose ladder's raw-network layer uses it as a
+     * direct-connect target: an address Aether itself uses, learned from
+     * Aether, never hardcoded here.
+     */
+    @Volatile
+    var lastGatewayHost: String? = null
+        private set
+
+    private val gatewayReg = Regex("""selected MASQUE gateway ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):\d+""")
+
     fun isRunning(): Boolean = process?.isAlive == true
 
     fun start(context: Context): Boolean {
+        val startStartedAt = System.currentTimeMillis()
         stopProcess()
         cancelRequested = false
         reapStale(context)
@@ -55,6 +68,7 @@ object AetherSupervisor {
                 return false
             }
             LivingLog.log("ENTRY", "starting aether", mapOf("sni" to sni, "port" to PORT.toString()))
+            val attemptStartedAt = System.currentTimeMillis()
             val proc = spawn(context, binary, workDir, sni) ?: continue
             process = proc
             // First provisioning on a filtered network takes minutes, not
@@ -65,10 +79,27 @@ object AetherSupervisor {
             // is generous and rotation only happens between full attempts.
             if (awaitGreeting(proc, PORT, 240_000)) {
                 runningSni = sni
-                LivingLog.log("ENTRY", "aether tunnel up", mapOf("sni" to sni))
+                LivingLog.log(
+                    "ENTRY",
+                    "aether tunnel up",
+                    mapOf(
+                        "sni" to sni,
+                        "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
+                        "totalMs" to (System.currentTimeMillis() - startStartedAt).toString(),
+                        "gateway" to (lastGatewayHost ?: "unknown"),
+                    ),
+                )
                 return true
             }
-            LivingLog.log("ENTRY", "aether did not answer greeting, rotating sni", mapOf("sni" to sni))
+            LivingLog.log(
+                "ENTRY",
+                "aether did not answer greeting, rotating sni",
+                mapOf(
+                    "sni" to sni,
+                    "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
+                    "outcome" to "no greeting",
+                ),
+            )
             stopProcess()
         }
         LivingLog.log("ENTRY", "aether failed on every sni")
@@ -100,6 +131,7 @@ object AetherSupervisor {
             Thread({
                 runCatching {
                     proc.inputStream.bufferedReader().forEachLine { line ->
+                        gatewayReg.find(line)?.let { lastGatewayHost = it.groupValues[1] }
                         LivingLog.log("ENTRY", "aether: $line")
                     }
                 }

@@ -1,6 +1,7 @@
 package app.wayout.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import app.wayout.proxy.Countries
 import app.wayout.proxy.PriorityRanker
 import app.wayout.proxy.ProxyCandidate
@@ -9,6 +10,7 @@ import dev.zeptun.Zeptun
 import java.io.File
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The connect sequence, in the order the plan fixes: entry first, list
@@ -17,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * itself is blocked. The first verified config serves at once (First
  * Light); the pool then fills to 5 awake and 20 asleep behind the
  * connection, the exit is proven by trace fetches through the serving
- * SOCKS, and a monitor keeps the pool's lifecycle rules running: a dead
+ * SOCKS, and the heartbeat keeps the pool.s lifecycle rules running: a dead
  * active config is replaced by exactly one refill, a sick entry freezes
  * verdicts instead, and a network change costs one entry probe and one
  * re-verification, never a rescan.
@@ -58,6 +60,11 @@ object Engine {
     var cleanLevel: String = ""
         private set
 
+    /** The current exit's full Bettbox IpRisk model, for the detail sheet. Null while the exit is unscored. */
+    @Volatile
+    var exitRisk: Cleanness.Result? = null
+        private set
+
     @Volatile
     var selectedCountryCode: String? = null
         private set
@@ -80,6 +87,118 @@ object Engine {
 
     @Volatile
     private var lastNetworkChangeMs = 0L
+
+    /**
+     * Session generation: prepare and shutdown both advance it, and every
+     * background thread of a session captures its generation and goes
+     * quiet the moment the generation moves on. Nothing of a session runs
+     * after its shutdown, even when a measurement was in flight across it.
+     */
+    private val sessionGen = AtomicInteger(0)
+
+    @Volatile
+    private var tunUpAtMs = 0L
+
+    /** The proven exit whose cleanness fetch is deferred until the tunnel settles. */
+    @Volatile
+    private var pendingCleanProof: CoreManager.ExitProof? = null
+
+    private val netRecovery = AtomicBoolean(false)
+
+    // ------------------------------------------------------------- heartbeat
+
+    @Volatile
+    private var heartbeatThread: Thread? = null
+
+    private val heartbeatRunning = AtomicBoolean(false)
+
+    /** The last beat's start, for the watchdog. */
+    @Volatile
+    private var lastBeatAtMs = 0L
+
+    /** True while a beat's work (or a recovery diagnosis) is on the heartbeat thread. */
+    private val beatInProgress = AtomicBoolean(false)
+
+    /** Single-flight guard: at most one active-config measurement exists at any moment. */
+    private val activeMeasureInFlight = AtomicBoolean(false)
+
+    private val sweepInFlight = AtomicBoolean(false)
+
+    private val entryRestartInFlight = AtomicBoolean(false)
+
+    private val entryVerifyInFlight = AtomicBoolean(false)
+
+    // ---------------------------------------------------------- session stats
+
+    /**
+     * Real in-memory counters for the session summary (item 11): kept as
+     * the events happen, never reconstructed. Reset by prepare, read by
+     * the periodic and disconnect summaries.
+     */
+    @Volatile
+    private var connectStartedAtMs = 0L
+
+    @Volatile
+    private var connectedSinceMs = 0L
+
+    @Volatile
+    private var lastSessionSummaryMs = 0L
+
+    private val exitIpsUsed = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    @Volatile
+    private var failoverCount = 0
+
+    @Volatile
+    private var lastFailoverGapMs = -1L
+
+    @Volatile
+    private var worstFailoverGapMs = -1L
+
+    @Volatile
+    private var sessionBaselineMinMs = -1L
+
+    @Volatile
+    private var sessionBaselineMaxMs = -1L
+
+    @Volatile
+    private var sessionListBytes = 0L
+
+    @Volatile
+    private var cleanFetchCountAtStart = 0L
+
+    // The heartbeat summary window: the active config's beat delays since
+    // the last summary, and how many of those beats were degraded.
+    private val beatStatsLock = Any()
+    private val beatDelayWindow = ArrayList<Long>()
+    private var degradedBeatsInWindow = 0
+
+    @Volatile
+    private var counterTotalAtSummary = -1L
+
+    @Volatile
+    private var summaryWindowStartedAtMs = 0L
+
+    /** Folds the current baseline into the session's observed range. */
+    private fun noteBaselineRange() {
+        val baseline = CoreManager.baselineMs() ?: return
+        if (sessionBaselineMinMs < 0 || baseline < sessionBaselineMinMs) sessionBaselineMinMs = baseline
+        if (baseline > sessionBaselineMaxMs) sessionBaselineMaxMs = baseline
+    }
+
+    // ------------------------------------------------------------------ list
+
+    private val listRefetchInFlight = AtomicBoolean(false)
+
+    /** When the list in use was fetched: the cache file's mtime on a cache-first load, the fetch time on a fresh one. */
+    @Volatile
+    private var cacheFetchedAtMs = 0L
+
+    /** The exit IP whose metered cleanness deferral was already logged, so the log line fires once per pending IP. */
+    @Volatile
+    private var cleanMeteredLoggedFor: String? = null
+
+    private fun sessionAlive(gen: Int): Boolean = !stopped && gen == sessionGen.get()
 
     private fun setPhase(p: Phase, status: String) {
         phase = p
@@ -106,12 +225,13 @@ object Engine {
         }
     }
 
-    private fun retargetCountry(context: Context, currentPool: PoolManager, code: String) {
+    private fun retargetCountry(context: Context, currentPool: PoolManager, code: String, retriedAfterRefetch: Boolean = false) {
+        val gen = sessionGen.get()
         // Proven members first: no new traffic if the pool already holds one.
         var members = currentPool.countryMembers(code)
         if (members.isEmpty()) {
             for (slot in currentPool.awakeSlots()) {
-                if (stopped) return
+                if (!sessionAlive(gen)) return
                 if (slot.exitCountry.isEmpty()) currentPool.proveCountry(context, slot)
             }
             members = currentPool.countryMembers(code)
@@ -119,14 +239,69 @@ object Engine {
         if (members.isEmpty()) {
             // Test a bounded wave of name-flagged candidates, then prove them.
             val flagged = currentPool.queuedCountrySlots(code).take(16)
+            if (flagged.isEmpty() && !retriedAfterRefetch) {
+                // The cache holds no flagged candidate for this country at
+                // all (item 8a): one background refetch, then one retry.
+                LivingLog.log("POOL", "country retarget found no flagged candidates, refetching the list once", mapOf("country" to code))
+                maybeRefetchList("country retarget lacks flagged candidates") {
+                    if (sessionAlive(gen)) retargetCountry(context, currentPool, code, retriedAfterRefetch = true)
+                }
+                return
+            }
             if (flagged.isNotEmpty()) {
                 LivingLog.log("POOL", "country retarget wave", mapOf("country" to code, "candidates" to flagged.size.toString()))
-                CoreManager.measureBatch(flagged.map { it.candidate }, shouldStop = { stopped }) { candidate, delay ->
+                // A wave like the pool's own (the adaptive probe design):
+                // the baseline-scaled deadline, no synthesized failures,
+                // and an early cancel once one fast result has landed.
+                // Candidates the batch never reached stay QUEUED and
+                // untouched; slower passes are still accepted when they
+                // land, availability over score.
+                val fastAtStart = CoreManager.fastThresholdMs()
+                val waveDeadlineMs = CoreManager.waveDeadlineMs()
+                val deliveredCount = java.util.concurrent.atomic.AtomicInteger(0)
+                val passedCount = java.util.concurrent.atomic.AtomicInteger(0)
+                val fastPasses = java.util.concurrent.atomic.AtomicInteger(0)
+                val waveStartedAt = System.currentTimeMillis()
+                CoreManager.measureBatch(
+                    flagged.map { it.candidate },
+                    shouldStop = { !sessionAlive(gen) || (fastAtStart != null && fastPasses.get() >= 1) },
+                    deadlineMs = waveDeadlineMs,
+                    deadlineFailsUnreported = false,
+                    lane = "wave",
+                ) { candidate, delay ->
                     val slot = currentPool.slotOf(candidate) ?: return@measureBatch
-                    if (delay > 0) currentPool.recordExternalPass(slot, delay) else currentPool.recordExternalFailure(slot)
+                    deliveredCount.incrementAndGet()
+                    if (delay > 0) {
+                        passedCount.incrementAndGet()
+                        if (fastAtStart != null && delay <= fastAtStart) fastPasses.incrementAndGet()
+                        currentPool.recordExternalPass(slot, delay)
+                    } else {
+                        currentPool.recordExternalFailure(slot)
+                    }
                 }
+                val waveDurationMs = System.currentTimeMillis() - waveStartedAt
+                LivingLog.log(
+                    "POOL",
+                    "wave complete",
+                    mapOf(
+                        "purpose" to "retarget",
+                        "country" to code,
+                        "sent" to flagged.size.toString(),
+                        "measured" to deliveredCount.get().toString(),
+                        "passed" to passedCount.get().toString(),
+                        "failed" to (deliveredCount.get() - passedCount.get()).toString(),
+                        "unmeasured" to (flagged.size - deliveredCount.get()).toString(),
+                        "durationMs" to waveDurationMs.toString(),
+                        "outcome" to when {
+                            fastAtStart != null && fastPasses.get() >= 1 -> "quota"
+                            deliveredCount.get() >= flagged.size -> "exhausted"
+                            waveDurationMs >= waveDeadlineMs -> "deadline"
+                            else -> "stopped"
+                        },
+                    ) + CoreManager.baselineFields(),
+                )
                 for (slot in flagged) {
-                    if (stopped) return
+                    if (!sessionAlive(gen)) return
                     if (slot.state == PoolManager.State.ASLEEP && slot.exitCountry.isEmpty()) {
                         currentPool.proveCountry(context, slot)
                     }
@@ -153,31 +328,65 @@ object Engine {
     /** Runs the pre-TUN stages. Returns true when the serving core is up on the First Light config. */
     fun prepare(context: Context): Boolean {
         stopped = false
+        val gen = sessionGen.incrementAndGet()
         appContext = context.applicationContext
         LivingLog.init(context)
         loadSelection(context)
+        // A new session starts its counters from zero (item 11).
+        connectStartedAtMs = System.currentTimeMillis()
+        connectedSinceMs = 0
+        lastSessionSummaryMs = 0
+        exitIpsUsed.clear()
+        failoverCount = 0
+        lastFailoverGapMs = -1
+        worstFailoverGapMs = -1
+        sessionBaselineMinMs = -1
+        sessionBaselineMaxMs = -1
+        sessionListBytes = 0
+        cleanFetchCountAtStart = Cleanness.fetchCount
+        synchronized(beatStatsLock) {
+            beatDelayWindow.clear()
+            degradedBeatsInWindow = 0
+        }
+        counterTotalAtSummary = -1
+        summaryWindowStartedAtMs = 0
+        CoreManager.resetProbeStats()
         setPhase(Phase.ENTRY, "Connecting entry")
         CoreManager.init(context)
         if (!AetherSupervisor.start(context)) {
-            if (!stopped) setPhase(Phase.FAILED, "Entry down")
+            if (sessionAlive(gen)) setPhase(Phase.FAILED, "Entry down")
             return false
         }
-        if (stopped) return false
+        LivingLog.log(
+            "ENTRY",
+            "entry ready",
+            mapOf("totalMs" to (System.currentTimeMillis() - connectStartedAtMs).toString()),
+        )
+        if (!sessionAlive(gen)) return false
         setPhase(Phase.LIST, "Fetching list")
-        val body = fetchList(context)
+        val body = loadList(context)
         if (body == null) {
             setPhase(Phase.FAILED, "No list")
             AetherSupervisor.stop()
             return false
         }
+        val parseStartedAt = System.currentTimeMillis()
         val candidates = ProxyLink.parseAll(body)
-        LivingLog.log("LIST", "candidates parsed", mapOf("count" to candidates.size.toString()))
+        LivingLog.log(
+            "LIST",
+            "candidates parsed",
+            mapOf(
+                "count" to candidates.size.toString(),
+                "bytes" to body.length.toString(),
+                "parseMs" to (System.currentTimeMillis() - parseStartedAt).toString(),
+            ),
+        )
         if (candidates.isEmpty()) {
             setPhase(Phase.FAILED, "No configs")
             AetherSupervisor.stop()
             return false
         }
-        if (stopped) return false
+        if (!sessionAlive(gen)) return false
         setPhase(Phase.TESTING, "Testing configs")
         val rankedAll = PriorityRanker.rank(candidates)
         val selected = selectedCountryCode
@@ -196,9 +405,9 @@ object Engine {
         }
         val newPool = PoolManager(ordered, selected, poolCallbacks)
         pool = newPool
-        val first = newPool.fillUntilFirstLight { stopped }
+        val first = newPool.fillUntilFirstLight { !sessionAlive(gen) }
         if (first == null) {
-            if (!stopped) setPhase(Phase.FAILED, "No working config")
+            if (sessionAlive(gen)) setPhase(Phase.FAILED, "No working config")
             AetherSupervisor.stop()
             return false
         }
@@ -212,117 +421,388 @@ object Engine {
         setPhase(Phase.PROVING, "Proving exit")
         // Attempt 1 of the exit proof; the retries run after the TUN is up.
         CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)?.let { applyExitProof(it) }
+        connectedSinceMs = System.currentTimeMillis()
+        lastSessionSummaryMs = connectedSinceMs
         setPhase(Phase.CONNECTED, "Connected")
         return true
     }
 
-    /** Called by the service once the TUN bridge is up: proof retries, the background fill, and the monitor. */
+    /** Called by the service once the TUN bridge is up: proof retries, the background fill, and the heartbeat. */
     fun onTunUp(context: Context) {
         val currentPool = pool ?: return
+        val gen = sessionGen.get()
+        tunUpAtMs = System.currentTimeMillis()
         Thread({
             // Exit proof retries with growing timeouts (attempts 2 and 3).
             val timeouts = longArrayOf(30_000L, 45_000L)
             var attempt = 1
             for (timeout in timeouts) {
-                if (stopped || exitProven) break
+                if (!sessionAlive(gen) || exitProven) break
                 attempt++
                 Thread.sleep(2_000)
+                if (!sessionAlive(gen)) break
                 LivingLog.log("CHAIN", "exit proof retry", mapOf("attempt" to attempt.toString(), "timeoutMs" to timeout.toString()))
                 CoreManager.fetchTrace(CoreManager.SOCKS_PORT, timeout.toInt())?.let { applyExitProof(it) }
             }
-            if (!exitProven) LivingLog.log("CHAIN", "exit proof still unproven after retries")
+            if (!exitProven && sessionAlive(gen)) LivingLog.log("CHAIN", "exit proof still unproven after retries")
         }, "wayout-proof").start()
         Thread({
-            currentPool.fillRest { stopped }
+            currentPool.fillRest { !sessionAlive(gen) }
+            // Cache-first list upkeep (item 8a): a stale cache, or a pool
+            // the cache could not fill to 25, earns one background refetch
+            // through the tunnel. It never touches the live pool.
+            if (sessionAlive(gen)) {
+                val cacheAgeMs = if (cacheFetchedAtMs > 0) System.currentTimeMillis() - cacheFetchedAtMs else 0L
+                if (cacheAgeMs > LIST_STALE_MS || currentPool.verifiedCount() < PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET) {
+                    maybeRefetchList("cache stale or pool thin after fill")
+                }
+            }
             // Prove the awake set's countries through their own chains, so a
             // later country selection can be served from the pool at once.
             for (slot in currentPool.awakeSlots()) {
-                if (stopped) break
+                if (!sessionAlive(gen)) break
                 if (slot.exitCountry.isEmpty()) currentPool.proveCountry(context, slot)
             }
             val selected = selectedCountryCode
-            if (selected != null && !exitCountry.equals(selected, ignoreCase = true)) {
+            if (selected != null && sessionAlive(gen) && !exitCountry.equals(selected, ignoreCase = true)) {
                 retargetCountry(context, currentPool, selected)
             }
         }, "wayout-fill").start()
-        Thread({ monitorLoop(context) }, "wayout-monitor").start()
+        startHeartbeat(context, gen)
+        startHeartbeatWatchdog(context, gen)
     }
 
-    // -------------------------------------------------------------- monitor
+    // ------------------------------------------------------------ heartbeat
 
-    private fun monitorLoop(context: Context) {
-        while (!stopped && phase == Phase.CONNECTED) {
-            try {
-                Thread.sleep(MONITOR_PERIOD_MS)
-            } catch (e: InterruptedException) {
-                return
-            }
-            if (stopped || phase != Phase.CONNECTED) return
-            val currentPool = pool ?: return
-            LivingLog.log(
-                "APP",
-                "heartbeat",
-                currentPool.counts() + mapOf(
-                    "active" to activeName,
-                    "exit" to exitIp,
-                    "tun" to zeptunStatsLine(),
-                ),
-            )
-            currentPool.runRechecks { stopped }
-            if (currentPool.entryFrozen) {
-                if (probeEntry()) {
-                    currentPool.onEntryRecovered()
-                    reverifyActiveOnce(currentPool)
+    /**
+     * The heartbeat (item 9, as corrected): the pulse everything else
+     * hangs off, and the only periodic loop of the session. One beat every
+     * 2 s while connected, always on, whether or not user traffic flows:
+     * probing is how the app knows a config broke, so no beat is ever
+     * skipped. Each beat does the local checks (Aether process alive, the
+     * held-connection greeting, the TUN counter delta) and dispatches one
+     * active-config measurement through the library, single-flight: a
+     * measurement still in flight at the next beat means that beat records
+     * no config result, and measurements never stack. Two consecutive
+     * failed beats for the active config run the death path at once, so
+     * worst case from an exit dying to failover starting is about 4 s.
+     * Every 30th beat (60 s, the observatory's rhythm) carries the full
+     * awake sweep, the due asleep rechecks and the deferred cleanness
+     * fetch. All failures are attributed through the Diagnose ladder
+     * (PoolManager's death paths and event discipline): a beat that fails
+     * while the entry probe fails is charged to the entry event and
+     * advances no death counter. Serving health inside the core stays the
+     * observatory's and leastLoad balancer's job; the heartbeat owns the
+     * test path only, and there is no serving-path death path and no
+     * re-proof fetch on a health event (item 2).
+     */
+    private fun startHeartbeat(context: Context, gen: Int) {
+        if (!heartbeatRunning.compareAndSet(false, true)) return
+        val thread = Thread({ heartbeatLoop(context, gen) }, "wayout-heartbeat")
+        heartbeatThread = thread
+        thread.start()
+    }
+
+    private fun heartbeatLoop(context: Context, gen: Int) {
+        var beat = 0
+        var lastGreeting: Boolean? = null
+        var lastCounterTotal = -1L
+        var counterWasMoving: Boolean? = null
+        try {
+            while (sessionAlive(gen) && phase == Phase.CONNECTED) {
+                val beatStart = System.currentTimeMillis()
+                lastBeatAtMs = beatStart
+                beat++
+                beatInProgress.set(true)
+                try {
+                    beatOnce(context, gen, beat, lastGreeting, lastCounterTotal, counterWasMoving)
+                    // beatOnce returns the flip state it observed; read it back.
+                    lastGreeting = lastBeatGreeting
+                    lastCounterTotal = lastBeatCounterTotal
+                    counterWasMoving = lastBeatCounterMoving
+                } catch (e: Exception) {
+                    LivingLog.log("APP", "heartbeat beat error", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                } finally {
+                    beatInProgress.set(false)
                 }
-                continue
-            }
-            val delay = CoreManager.measureServingDelay()
-            if (delay > 0) {
-                pingMs = delay
-            } else {
-                LivingLog.log("POOL", "serving health check failed, running the death path")
-                currentPool.onActiveFailure { stopped }
-                if (!stopped && currentPool.awakeCount() < PoolManager.AWAKE_TARGET) {
-                    currentPool.refillByTesting { stopped }
+                if (beat % SUMMARY_EVERY_BEATS == 0) {
+                    val currentPool = pool
+                    // The window's beat-delay shape and degraded count,
+                    // aggregated from the beats themselves (item 11): the
+                    // summary is the only per-beat record, never a firehose.
+                    val windowDelays: List<Long>
+                    val windowDegraded: Int
+                    synchronized(beatStatsLock) {
+                        windowDelays = ArrayList(beatDelayWindow)
+                        windowDegraded = degradedBeatsInWindow
+                        beatDelayWindow.clear()
+                        degradedBeatsInWindow = 0
+                    }
+                    val fields = LinkedHashMap<String, String>()
+                    fields.putAll(currentPool?.counts() ?: emptyMap())
+                    fields["beat"] = beat.toString()
+                    fields["active"] = activeName
+                    fields["activeDelayMs"] = pingMs.toString()
+                    fields["exit"] = exitIp
+                    if (windowDelays.isNotEmpty()) {
+                        fields["activeDelayMinMs"] = windowDelays.min().toString()
+                        fields["activeDelayMedianMs"] = CoreManager.medianOf(windowDelays).toString()
+                        fields["activeDelayMaxMs"] = windowDelays.max().toString()
+                    }
+                    fields["degradedBeats"] = windowDegraded.toString()
+                    // TUN throughput over the window, as a rate rather
+                    // than raw totals; skipped when the counters are
+                    // unreadable (the Hev bridge).
+                    val nowMs = System.currentTimeMillis()
+                    val totalNow = lastBeatCounterTotal
+                    if (totalNow >= 0 && counterTotalAtSummary >= 0 && summaryWindowStartedAtMs > 0) {
+                        val windowMs = nowMs - summaryWindowStartedAtMs
+                        if (windowMs > 0) {
+                            fields["tunPacketsPerSec"] =
+                                ((totalNow - counterTotalAtSummary) * 1000 / windowMs).toString()
+                        }
+                    }
+                    if (totalNow >= 0) {
+                        counterTotalAtSummary = totalNow
+                        summaryWindowStartedAtMs = nowMs
+                    }
+                    LivingLog.log("APP", "heartbeat summary", fields)
+                    noteBaselineRange()
                 }
-                if (!stopped) refreshExitProof("after refill")
+                if (System.currentTimeMillis() - lastSessionSummaryMs >= SESSION_SUMMARY_PERIOD_MS) {
+                    lastSessionSummaryMs = System.currentTimeMillis()
+                    logSessionSummary("periodic")
+                }
+                val elapsed = System.currentTimeMillis() - beatStart
+                val rest = HEARTBEAT_PERIOD_MS - elapsed
+                if (rest > 0) {
+                    try {
+                        Thread.sleep(rest)
+                    } catch (e: InterruptedException) {
+                        return
+                    }
+                }
             }
+        } finally {
+            heartbeatRunning.set(false)
         }
     }
 
+    // The last beat's observations, carried between beats by the loop.
+    @Volatile
+    private var lastBeatGreeting: Boolean? = null
+
+    @Volatile
+    private var lastBeatCounterTotal = -1L
+
+    @Volatile
+    private var lastBeatCounterMoving: Boolean? = null
+
+    private fun beatOnce(
+        context: Context,
+        gen: Int,
+        beat: Int,
+        prevGreeting: Boolean?,
+        prevCounterTotal: Long,
+        prevCounterMoving: Boolean?,
+    ) {
+        val currentPool = pool ?: return
+        // (1) Entry liveness: process alive, plus the greeting on a held
+        // connection. A dead process is restarted once, off this thread,
+        // by the existing dead-process case in probeEntry.
+        val alive = AetherSupervisor.isRunning()
+        val greeting = alive && AetherSupervisor.probeGreeting(BEAT_GREETING_MS)
+        lastBeatGreeting = greeting
+        if (prevGreeting != null && prevGreeting != greeting) {
+            LivingLog.log(
+                "ENTRY",
+                "entry greeting flipped",
+                mapOf("greeting" to greeting.toString(), "processAlive" to alive.toString()),
+            )
+        }
+        if (!alive && entryRestartInFlight.compareAndSet(false, true)) {
+            Thread({
+                try {
+                    if (sessionAlive(gen)) probeEntry()
+                } finally {
+                    entryRestartInFlight.set(false)
+                }
+            }, "wayout-entry-restart").start()
+        }
+        if (!greeting) {
+            // The entry does not answer: blame freezes here, probing does
+            // not. Beats keep measuring; their failures charge this event.
+            if (!currentPool.entryFrozen) {
+                currentPool.openEntryEvent(0)
+                LivingLog.log("NET", "heartbeat opened an entry event: the greeting does not answer")
+            }
+        } else if (currentPool.entryFrozen) {
+            // Recovery is noticed promptly because probing never stopped:
+            // one full entry check (greeting plus a real fetch through
+            // Aether alone) on its own thread, so a slow fetch eats no
+            // beats; then the event closes and the active config is
+            // re-verified exactly once.
+            if (entryVerifyInFlight.compareAndSet(false, true)) {
+                Thread({
+                    try {
+                        if (sessionAlive(gen) && Diagnose.entryAnswers()) {
+                            currentPool.onEntryRecovered()
+                            reverifyActiveOnce(currentPool, gen)
+                        }
+                    } finally {
+                        entryVerifyInFlight.set(false)
+                    }
+                }, "wayout-entry-verify").start()
+            }
+        }
+        // (2) TUN counters: read and record the delta. A flip between
+        // moving and stalled is a change worth one log line; the total is
+        // -1 when the counters are unreadable (the Hev bridge), and then
+        // no stall verdict is recorded either way.
+        val total = tunPacketTotal()
+        lastBeatCounterTotal = total
+        if (total >= 0 && prevCounterTotal >= 0) {
+            val moving = total > prevCounterTotal
+            lastBeatCounterMoving = moving
+            if (prevCounterMoving != null && prevCounterMoving != moving) {
+                LivingLog.log(
+                    "TUN",
+                    if (moving) "tun counters moving again" else "tun counters stalled",
+                    mapOf("packets" to total.toString()),
+                )
+            }
+        } else {
+            lastBeatCounterMoving = prevCounterMoving
+        }
+        // (3) The active config, measured through the library,
+        // single-flight: a slow network may hold a probe past a beat, and
+        // that beat then records no result for the config.
+        dispatchActiveMeasure(context, gen, currentPool)
+        // (4) Every 30th beat: the 60 s sweep on its own thread, so a long
+        // sweep never eats beats.
+        if (beat % SWEEP_EVERY_BEATS == 0) {
+            dispatchSweep(context, gen, currentPool)
+        }
+    }
+
+    private fun dispatchActiveMeasure(context: Context, gen: Int, currentPool: PoolManager) {
+        if (!activeMeasureInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                val slot = currentPool.activeSlot() ?: return@Thread
+                val delay = CoreManager.measureOne(slot.candidate, lane = "beat")
+                if (!sessionAlive(gen)) return@Thread
+                if (delay > 0) {
+                    val degraded = currentPool.onActiveBeatPass(slot, delay)
+                    pingMs = delay
+                    synchronized(beatStatsLock) {
+                        beatDelayWindow.add(delay)
+                        if (degraded) degradedBeatsInWindow++
+                    }
+                    // A degraded beat is a pass, never a death step: it
+                    // only asks for one early challenger sweep, which the
+                    // normal takeover rule judges.
+                    if (degraded) dispatchSweep(context, gen, currentPool)
+                } else {
+                    currentPool.onActiveBeatFailure { !sessionAlive(gen) }
+                }
+            } finally {
+                activeMeasureInFlight.set(false)
+            }
+        }, "wayout-beat-measure").start()
+    }
+
+    /** The 60 s work: due asleep rechecks on the ladder, the awake sweep, and the deferred cleanness fetch. */
+    private fun dispatchSweep(context: Context, gen: Int, currentPool: PoolManager) {
+        if (!sweepInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                if (!sessionAlive(gen)) return@Thread
+                currentPool.runRechecks { !sessionAlive(gen) }
+                if (!sessionAlive(gen)) return@Thread
+                val active = currentPool.activeSlot()
+                val others = currentPool.awakeSlots().filter { it !== active }
+                if (others.isNotEmpty()) {
+                    CoreManager.measureBatch(
+                        others.map { it.candidate },
+                        shouldStop = { !sessionAlive(gen) },
+                        lane = "sweep",
+                    ) { candidate, delay ->
+                        val slot = currentPool.slotOf(candidate) ?: return@measureBatch
+                        currentPool.onAwakeSweepResult(slot, delay) { !sessionAlive(gen) }
+                    }
+                }
+                if (sessionAlive(gen)) scorePendingClean()
+            } finally {
+                sweepInFlight.set(false)
+            }
+        }, "wayout-sweep").start()
+    }
+
+    /**
+     * The heartbeat supervises itself: if its thread died, or no beat has
+     * started for 20 s while no beat is in progress (a badly overrun
+     * loop), the watchdog restarts the loop and logs the restart. It is
+     * tied to the session generation like everything else, so nothing
+     * beats after OFF.
+     */
+    private fun startHeartbeatWatchdog(context: Context, gen: Int) {
+        Thread({
+            while (sessionAlive(gen)) {
+                try {
+                    Thread.sleep(WATCHDOG_PERIOD_MS)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                if (!sessionAlive(gen) || phase != Phase.CONNECTED) continue
+                val thread = heartbeatThread
+                val stale = System.currentTimeMillis() - lastBeatAtMs > WATCHDOG_STALE_MS
+                if (thread == null || !thread.isAlive || (stale && !beatInProgress.get())) {
+                    LivingLog.log(
+                        "APP",
+                        "heartbeat watchdog restarting the loop",
+                        mapOf(
+                            "threadAlive" to (thread?.isAlive ?: false).toString(),
+                            "stale" to stale.toString(),
+                        ),
+                    )
+                    if (stale && thread != null && thread.isAlive) thread.interrupt()
+                    heartbeatRunning.set(false)
+                    startHeartbeat(context, gen)
+                }
+            }
+        }, "wayout-heartbeat-watchdog").start()
+    }
+
     /** One re-verification of the active config (network change, entry recovery): a single measurement, never a rescan. */
-    private fun reverifyActiveOnce(currentPool: PoolManager) {
+    private fun reverifyActiveOnce(currentPool: PoolManager, gen: Int) {
         val active = currentPool.activeSlot() ?: return
-        val delay = CoreManager.measureOne(active.candidate)
+        val delay = CoreManager.measureOne(active.candidate, lane = "reverify")
+        if (!sessionAlive(gen)) return
         if (delay > 0) {
             pingMs = delay
             LivingLog.log("NET", "active config re-verified", mapOf("name" to active.candidate.name, "delayMs" to delay.toString()))
         } else {
             LivingLog.log("NET", "active config failed re-verification", mapOf("name" to active.candidate.name))
-            currentPool.onActiveFailure { stopped }
+            currentPool.onActiveFailure { !sessionAlive(gen) }
         }
     }
 
     /**
-     * The entry probe the pool's fault discipline asks for: the greeting on
-     * a held connection, plus a real payload (a trace fetch) through the
-     * entry alone. A dead Aether process is restarted once.
+     * The entry probe the pool's fault discipline asks for: the Diagnose
+     * ladder's L1 (the greeting on a held connection, plus a real payload,
+     * a trace fetch, through the entry alone). A dead Aether process is
+     * restarted once: the only app-level Aether restart there is.
      */
     fun probeEntry(): Boolean {
-        val greeting = AetherSupervisor.probeGreeting(10_000)
-        val payload = greeting && CoreManager.fetchTrace(AetherSupervisor.PORT, 15_000) != null
-        LivingLog.log(
-            "ENTRY",
-            "entry probe",
-            mapOf("greeting" to greeting.toString(), "payload" to payload.toString()),
-        )
-        if (payload) return true
+        val ok = Diagnose.entryAnswers()
+        LivingLog.log("ENTRY", "entry probe", mapOf("answers" to ok.toString()))
+        if (ok) return true
         val context = appContext ?: return false
         if (!AetherSupervisor.isRunning()) {
             LivingLog.log("ENTRY", "aether process is dead, restarting it")
             if (AetherSupervisor.start(context)) {
-                return AetherSupervisor.probeGreeting(10_000) &&
-                    CoreManager.fetchTrace(AetherSupervisor.PORT, 15_000) != null
+                return Diagnose.entryAnswers()
             }
         }
         return false
@@ -332,24 +812,77 @@ object Engine {
     fun onNetworkChanged() {
         if (phase != Phase.CONNECTED || stopped) return
         val now = System.currentTimeMillis()
+        // Our own VPN establishment fires a burst of default-network
+        // callbacks in its first seconds; those are not network changes,
+        // and answering them crowds the fresh tunnel with re-verification
+        // traffic. The window is ignored entirely.
+        if (tunUpAtMs > 0 && now - tunUpAtMs < ESTABLISHMENT_GUARD_MS) {
+            LivingLog.log("NET", "network callback inside the establishment window, ignored")
+            return
+        }
         if (now - lastNetworkChangeMs < NETWORK_CHANGE_GUARD_MS) return
+        // One recovery at a time: a burst while one is already running is
+        // the same change still settling.
+        if (!netRecovery.compareAndSet(false, true)) return
         lastNetworkChangeMs = now
-        val currentPool = pool ?: return
+        val gen = sessionGen.get()
+        val currentPool = pool ?: run {
+            netRecovery.set(false)
+            return
+        }
         LivingLog.log("NET", "network changed, short recovery path")
         Thread({
-            val greeting = AetherSupervisor.probeGreeting(10_000)
-            LivingLog.log("NET", "entry re-probe after network change", mapOf("greeting" to greeting.toString()))
-            if (!greeting && !probeEntry()) {
-                LivingLog.log("NET", "entry did not answer after network change, verdicts frozen")
-                return@Thread
+            try {
+                if (!sessionAlive(gen)) return@Thread
+                val greeting = AetherSupervisor.probeGreeting(10_000)
+                LivingLog.log("NET", "entry re-probe after network change", mapOf("greeting" to greeting.toString()))
+                if (!sessionAlive(gen)) return@Thread
+                if (!greeting && !probeEntry()) {
+                    LivingLog.log("NET", "entry did not answer after network change, verdicts frozen")
+                    return@Thread
+                }
+                reverifyActiveOnce(currentPool, gen)
+            } finally {
+                netRecovery.set(false)
             }
-            reverifyActiveOnce(currentPool)
         }, "wayout-netchange").start()
+    }
+
+    /**
+     * One APP session summary line (item 11): at disconnect and every 10
+     * minutes while connected. Every number is a real counter kept in
+     * memory as the events happened: probe counts by lane from
+     * CoreManager's measurement point, failover gaps from the death
+     * stamps and their proofs, the baseline range sampled from the live
+     * baseline, list bytes actually fetched from the network, cleanness
+     * fetches actually performed. Nothing is reconstructed or estimated.
+     */
+    private fun logSessionSummary(reason: String) {
+        if (connectedSinceMs <= 0) return
+        noteBaselineRange()
+        val fields = LinkedHashMap<String, String>()
+        fields["reason"] = reason
+        fields["connectedMs"] = (System.currentTimeMillis() - connectedSinceMs).toString()
+        fields["exitsUsed"] = exitIpsUsed.size.toString()
+        fields["failovers"] = failoverCount.toString()
+        fields["lastGapMs"] = lastFailoverGapMs.toString()
+        fields["worstGapMs"] = worstFailoverGapMs.toString()
+        fields["baselineMinMs"] = sessionBaselineMinMs.toString()
+        fields["baselineMaxMs"] = sessionBaselineMaxMs.toString()
+        val stats = CoreManager.probeStats()
+        fields["probes"] = (stats["total"] ?: 0).toString()
+        for ((lane, count) in stats) {
+            if (lane != "total") fields["probes_$lane"] = count.toString()
+        }
+        fields["listBytes"] = sessionListBytes.toString()
+        fields["cleanFetches"] = (Cleanness.fetchCount - cleanFetchCountAtStart).toString()
+        LivingLog.log("APP", "session summary", fields)
     }
 
     // ------------------------------------------------------------ exit proof
 
     private fun applyExitProof(proof: CoreManager.ExitProof) {
+        val ipChanged = proof.ip != exitIp
         exitProven = true
         exitIp = proof.ip
         exitCountry = proof.country
@@ -358,32 +891,130 @@ object Engine {
             "exit proven through serving socks",
             mapOf("ip" to proof.ip, "loc" to proof.country, "warp" to proof.warp),
         )
+        exitIpsUsed.add(proof.ip)
+        // The failover gap closes here: this proof is the first evidence
+        // that the replacement exit is actually serving. One CHAIN line
+        // carries the headline number, death-to-serving in ms.
+        val deathStamp = pool?.consumeActiveDeathStamp() ?: 0
+        if (deathStamp > 0) {
+            val gapMs = System.currentTimeMillis() - deathStamp
+            failoverCount++
+            lastFailoverGapMs = gapMs
+            if (gapMs > worstFailoverGapMs) worstFailoverGapMs = gapMs
+            LivingLog.log(
+                "CHAIN",
+                "failover complete, replacement exit serving",
+                mapOf(
+                    "gapMs" to gapMs.toString(),
+                    "ip" to proof.ip,
+                    "failovers" to failoverCount.toString(),
+                    "worstGapMs" to worstFailoverGapMs.toString(),
+                ),
+            )
+        }
         if (proof.warp == "on") {
             LivingLog.log("CHAIN", "warning: trace reports warp on, traffic may not be leaving through the config")
         }
+        if (ipChanged) {
+            // A new exit starts unscored; the old exit's verdict never
+            // carries over to it.
+            cleanPercent = -1
+            cleanLevel = ""
+            exitRisk = null
+            pendingCleanProof = proof
+        } else if (exitRisk == null) {
+            pendingCleanProof = proof
+        }
+        // The cleanness fetch waits for a settled tunnel (the heartbeat's
+        // first 60 s sweep) instead of joining the post-connect burst,
+        // unless the tunnel has long settled already.
+        if (tunnelSettled()) scorePendingClean()
+    }
+
+    private fun tunnelSettled(): Boolean =
+        tunUpAtMs > 0 && System.currentTimeMillis() - tunUpAtMs >= TUNNEL_SETTLE_MS
+
+    /** True on a metered network (ConnectivityManager): the luxuries defer there (item 8c). */
+    private fun isMetered(): Boolean {
+        val context = appContext ?: return false
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        return runCatching { manager.isActiveNetworkMetered }.getOrDefault(false)
+    }
+
+    /**
+     * Runs the deferred cleanness fetch for the current exit, if one is
+     * pending. Called by the heartbeat's 60 s sweep and by proofs landing
+     * late. Two gates, both keeping the pending proof in place: the tunnel
+     * must have settled (item 2's anti-crowding window), and on a metered
+     * network the fetch waits for an unmetered one or the user's Check
+     * now, which is never gated (item 8c).
+     */
+    private fun scorePendingClean() {
+        val proof = pendingCleanProof ?: return
         val context = appContext ?: return
-        Thread({ scoreExit(context, proof) }, "wayout-clean").start()
+        if (stopped || proof.ip != exitIp) return
+        if (!tunnelSettled()) return
+        if (isMetered()) {
+            if (cleanMeteredLoggedFor != proof.ip) {
+                cleanMeteredLoggedFor = proof.ip
+                LivingLog.log("CLEAN", "cleanness fetch deferred on a metered network", mapOf("ip" to proof.ip))
+            }
+            return
+        }
+        pendingCleanProof = null
+        val gen = sessionGen.get()
+        Thread({
+            if (sessionAlive(gen)) scoreExit(context, proof)
+        }, "wayout-clean").start()
+    }
+
+    /**
+     * The detail sheet's Check now (Bettbox's force-refresh): an on-demand
+     * cleanness fetch for the current exit through the chain, cache
+     * bypassed, whenever the user asks, settled tunnel or not.
+     */
+    fun checkCleannessNow() {
+        if (phase != Phase.CONNECTED || stopped) return
+        val context = appContext ?: return
+        val ip = exitIp
+        if (ip.isEmpty()) return
+        pendingCleanProof = null
+        val gen = sessionGen.get()
+        Thread({
+            val result = Cleanness.resultFor(context, ip, CoreManager.SOCKS_PORT, force = true)
+            if (result == null) {
+                LivingLog.log("CLEAN", "on-demand check failed, exit stays unscored", mapOf("ip" to ip))
+                return@Thread
+            }
+            if (sessionAlive(gen) && ip == exitIp) applyCleanResult(result, ip, exitCountry)
+        }, "wayout-clean-now").start()
     }
 
     /** Bettbox cleanness for the proven exit, plus the D6 country agreement between the trace and the cleanness page. */
     private fun scoreExit(context: Context, proof: CoreManager.ExitProof) {
         val result = Cleanness.resultFor(context, proof.ip, CoreManager.SOCKS_PORT) ?: run {
             LivingLog.log("CLEAN", "exit unscored, will retry later", mapOf("ip" to proof.ip))
+            if (proof.ip == exitIp) pendingCleanProof = proof
             return
         }
+        applyCleanResult(result, proof.ip, proof.country)
+    }
+
+    private fun applyCleanResult(result: Cleanness.Result, ip: String, traceCountry: String) {
         cleanPercent = result.percent
         cleanLevel = result.level.name
-        val agree = result.countryCode != null && result.countryCode.equals(proof.country, ignoreCase = true)
+        exitRisk = result
+        val agree = result.countryCode != null && result.countryCode.equals(traceCountry, ignoreCase = true)
         LivingLog.log(
             "CLEAN",
             "exit scored",
             mapOf(
-                "ip" to proof.ip,
+                "ip" to ip,
                 "fraudScore" to result.fraudScore.toString(),
                 "level" to result.level.name,
                 "percent" to result.percent.toString(),
                 "cleanCountry" to (result.countryCode ?: "none"),
-                "traceCountry" to proof.country,
+                "traceCountry" to traceCountry,
                 "agree" to agree.toString(),
                 "homeBroadband" to result.homeBroadband.toString(),
             ),
@@ -392,18 +1023,22 @@ object Engine {
         val active = currentPool.activeSlot() ?: return
         currentPool.setFraudScore(active, result.fraudScore)
         synchronized(active) {
-            active.exitIp = proof.ip
-            if (agree) active.exitCountry = proof.country
+            active.exitIp = ip
+            if (agree) active.exitCountry = traceCountry
         }
     }
 
     /** Re-runs the serving trace after a pool change and refreshes the displayed exit and its score. */
     fun refreshExitProof(reason: String) {
         if (!proving.compareAndSet(false, true)) return
+        val gen = sessionGen.get()
         Thread({
             try {
+                if (!sessionAlive(gen)) return@Thread
                 LivingLog.log("CHAIN", "exit re-proof", mapOf("reason" to reason))
-                CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)?.let { applyExitProof(it) }
+                val proof = CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)
+                if (!sessionAlive(gen)) return@Thread
+                proof?.let { applyExitProof(it) }
                     ?: LivingLog.log("CHAIN", "exit re-proof failed", mapOf("reason" to reason))
             } finally {
                 proving.set(false)
@@ -418,6 +1053,16 @@ object Engine {
             activeName = slot.candidate.name
             pingMs = slot.delayMs
             LivingLog.log("POOL", "first light", mapOf("name" to slot.candidate.name, "delayMs" to slot.delayMs.toString()))
+            if (connectStartedAtMs > 0) {
+                LivingLog.log(
+                    "CHAIN",
+                    "time to first light",
+                    mapOf(
+                        "firstLightMs" to (System.currentTimeMillis() - connectStartedAtMs).toString(),
+                        "name" to slot.candidate.name,
+                    ),
+                )
+            }
         }
 
         override fun onAwakeSetChanged() {
@@ -441,6 +1086,8 @@ object Engine {
         }
 
         override fun probeEntry(): Boolean = this@Engine.probeEntry()
+
+        override fun diagnose(candidate: ProxyCandidate?): Diagnose.Verdict = Diagnose.diagnose(candidate)
     }
 
     // ------------------------------------------------------------------ tun
@@ -464,11 +1111,29 @@ object Engine {
     fun zeptunStatsLine(): String =
         "rx=${counter(0)} tx=${counter(2)} tcp=${counter(15)} failed=${counter(19)}"
 
+    /**
+     * Total TUN packets (Zeptun's rx + tx counters), for the heartbeat's
+     * per-beat delta. -1 when either counter is unreadable, which is the
+     * Hev bridge's normal state: no stall verdict is taken from it there.
+     */
+    fun tunPacketTotal(): Long {
+        val rx = counter(0)
+        val tx = counter(2)
+        return if (rx < 0 || tx < 0) -1L else rx + tx
+    }
+
     private fun counter(index: Int): Long = runCatching { Zeptun.nativeCounter(index) }.getOrDefault(-1L)
 
     // -------------------------------------------------------------- shutdown
 
     fun shutdown() {
+        // The session's closing summary is written before anything is
+        // torn down, while its counters are still the session's own.
+        if (connectedSinceMs > 0) logSessionSummary("disconnect")
+        // Advancing the generation first silences every thread of this
+        // session (heartbeat, rechecks, proofs, scoring) before anything is
+        // torn down, so nothing of the session logs or acts after OFF.
+        sessionGen.incrementAndGet()
         stopped = true
         runCatching { Zeptun.nativeStop() }
         runCatching { HevBridge.stop() }
@@ -481,15 +1146,64 @@ object Engine {
         pingMs = -1
         cleanPercent = -1
         cleanLevel = ""
+        exitRisk = null
+        pendingCleanProof = null
+        tunUpAtMs = 0L
+        netRecovery.set(false)
         exitProven = false
+        // The heartbeat and watchdog threads see the advanced generation
+        // and stop; the flags reset so a later session starts clean.
+        heartbeatThread = null
+        lastBeatAtMs = 0L
+        activeMeasureInFlight.set(false)
+        sweepInFlight.set(false)
+        entryRestartInFlight.set(false)
+        entryVerifyInFlight.set(false)
+        listRefetchInFlight.set(false)
+        cacheFetchedAtMs = 0L
+        cleanMeteredLoggedFor = null
+        connectedSinceMs = 0
+        connectStartedAtMs = 0
+        exitIpsUsed.clear()
         setPhase(Phase.OFF, "Off")
     }
 
     // ------------------------------------------------------------------ list
 
-    private fun fetchList(context: Context): String? {
+    /**
+     * Cache-first list loading (item 8a): a usable on-device cache is
+     * parsed and fills the pool immediately, at any age, so a warm connect
+     * fetches zero list bytes. Only a missing or unreadable cache pays for
+     * a network fetch on the connect path; freshness is the background
+     * refetch's job, never First Light's.
+     */
+    private fun loadList(context: Context): String? {
         val cache = File(context.filesDir, "mixed_cache.txt")
-        // Primary route: through the MASQUE tunnel.
+        if (cache.exists()) {
+            val text = runCatching { cache.readText() }.getOrDefault("")
+            if (text.contains("://")) {
+                cacheFetchedAtMs = cache.lastModified()
+                val ageH = (System.currentTimeMillis() - cacheFetchedAtMs) / 3_600_000L
+                LivingLog.log(
+                    "LIST",
+                    "list from cache, cache-first",
+                    mapOf("bytes" to text.length.toString(), "ageH" to ageH.toString()),
+                )
+                return text
+            }
+            LivingLog.log("LIST", "on-device cache unusable, fetching")
+        }
+        val body = fetchListBody(context) ?: run {
+            LivingLog.log("LIST", "no list available from any route")
+            return null
+        }
+        storeCache(context, body)
+        cacheFetchedAtMs = System.currentTimeMillis()
+        return body
+    }
+
+    /** The list body from the network: through the MASQUE tunnel first, direct behind it. No cache logic here. */
+    private fun fetchListBody(context: Context): String? {
         try {
             val response = SocksHttp.get(
                 AetherSupervisor.PORT,
@@ -498,7 +1212,7 @@ object Engine {
                 45_000,
             )
             if (response.status == 200 && response.body.contains("://")) {
-                runCatching { cache.writeText(response.body) }
+                sessionListBytes += response.body.length
                 LivingLog.log("LIST", "list fetched through tunnel", mapOf("bytes" to response.body.length.toString()))
                 return response.body
             }
@@ -506,31 +1220,90 @@ object Engine {
         } catch (e: Exception) {
             LivingLog.log("LIST", "tunnel fetch failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
         }
-        // Fallback: direct.
         try {
             val text = URL("https://raw.githubusercontent.com/justVisiting992/xray-Config-Collector/main/mixed_iran.txt").readText()
             if (text.contains("://")) {
-                runCatching { cache.writeText(text) }
+                sessionListBytes += text.length
                 LivingLog.log("LIST", "list fetched direct", mapOf("bytes" to text.length.toString()))
                 return text
             }
         } catch (e: Exception) {
             LivingLog.log("LIST", "direct fetch failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
         }
-        // Last resort: the on-device cache.
-        if (cache.exists()) {
-            val text = runCatching { cache.readText() }.getOrDefault("")
-            if (text.contains("://")) {
-                LivingLog.log("LIST", "list from cache", mapOf("bytes" to text.length.toString()))
-                return text
+        return null
+    }
+
+    /** Atomic cache replacement: write the temp file, then rename it over the cache, so a killed write never truncates the list. */
+    private fun storeCache(context: Context, text: String) {
+        val cache = File(context.filesDir, "mixed_cache.txt")
+        val tmp = File(context.filesDir, "mixed_cache.txt.tmp")
+        runCatching {
+            tmp.writeText(text)
+            if (!tmp.renameTo(cache)) {
+                cache.writeText(text)
+                tmp.delete()
             }
         }
-        LivingLog.log("LIST", "no list available from any route")
-        return null
+    }
+
+    /**
+     * One background list refetch (item 8a), guarded single-flight and
+     * deferred on metered networks (item 8c). It replaces the cache
+     * atomically, re-parses and re-ranks, and adds only NEW candidates to
+     * the pool for the next refill; the live pool is never disturbed.
+     * onDone runs afterwards when the session is still alive (the country
+     * retarget retry).
+     */
+    private fun maybeRefetchList(reason: String, onDone: (() -> Unit)? = null) {
+        val context = appContext ?: return
+        if (isMetered()) {
+            LivingLog.log("LIST", "background list refetch deferred on a metered network", mapOf("reason" to reason))
+            return
+        }
+        if (!listRefetchInFlight.compareAndSet(false, true)) return
+        val gen = sessionGen.get()
+        Thread({
+            try {
+                val body = fetchListBody(context) ?: run {
+                    LivingLog.log("LIST", "background list refetch failed", mapOf("reason" to reason))
+                    return@Thread
+                }
+                storeCache(context, body)
+                cacheFetchedAtMs = System.currentTimeMillis()
+                val parseStartedAt = System.currentTimeMillis()
+                val parsed = ProxyLink.parseAll(body)
+                val parseMs = System.currentTimeMillis() - parseStartedAt
+                val candidates = PriorityRanker.rank(parsed)
+                val added = pool?.addCandidates(candidates) ?: 0
+                LivingLog.log(
+                    "LIST",
+                    "background list refetch done",
+                    mapOf(
+                        "reason" to reason,
+                        "bytes" to body.length.toString(),
+                        "candidates" to candidates.size.toString(),
+                        "parseMs" to parseMs.toString(),
+                        "added" to added.toString(),
+                    ),
+                )
+                if (onDone != null && sessionAlive(gen)) onDone.invoke()
+            } finally {
+                listRefetchInFlight.set(false)
+            }
+        }, "wayout-list-refetch").start()
     }
 
     private const val PREFS = "wayout_prefs"
     private const val KEY_COUNTRY = "country"
-    private const val MONITOR_PERIOD_MS = 60_000L
+    private const val TUNNEL_SETTLE_MS = 60_000L
     private const val NETWORK_CHANGE_GUARD_MS = 10_000L
+    private const val ESTABLISHMENT_GUARD_MS = 10_000L
+    private const val LIST_STALE_MS = 24L * 60 * 60 * 1000
+    private const val HEARTBEAT_PERIOD_MS = 2_000L
+    private const val BEAT_GREETING_MS = 2_500L
+    private const val SWEEP_EVERY_BEATS = 30
+    private const val SUMMARY_EVERY_BEATS = 20
+    private const val WATCHDOG_PERIOD_MS = 5_000L
+    private const val WATCHDOG_STALE_MS = 20_000L
+    private const val SESSION_SUMMARY_PERIOD_MS = 600_000L
 }
