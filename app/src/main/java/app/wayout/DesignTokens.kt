@@ -134,6 +134,14 @@ object DesignTokens {
         val errorContainer: Int,
         val onErrorContainer: Int,
         val scrim: Int,
+        /**
+         * The one signal green: the connected state's color for the
+         * pulse ring, the burst, the glow and the live dot. Like the
+         * error roles it is NOT wallpaper-derived (Material You could
+         * hand back any hue, and connected must always read green), so
+         * both resolutions use the fixed values in paletteOf.
+         */
+        val connectedGreen: Int,
     ) {
         // Aliases kept for surfaces styled before the M3 rebuild; the
         // VPN service's notification reads only these two.
@@ -168,6 +176,10 @@ object DesignTokens {
         errorContainer = if (dark) M3Error.DarkContainer else M3Error.LightContainer,
         onErrorContainer = if (dark) M3Error.OnDarkContainer else M3Error.OnLightContainer,
         scrim = ScrimColor,
+        // Dark: the seed's tone-80 green, luminous on the tone-6
+        // surface. Light: a mid green that keeps its contrast on the
+        // tone-98 surface.
+        connectedGreen = if (dark) Seed.P80 else Color.rgb(0x16, 0xA3, 0x4A),
     )
 
     /** The seed scheme (API < 31, or dynamic resolution failed). M3 tone assignments. */

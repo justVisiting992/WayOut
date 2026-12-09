@@ -1,11 +1,15 @@
 package app.wayout
 
+import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -14,9 +18,11 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -27,6 +33,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -34,8 +41,13 @@ import androidx.core.content.FileProvider
 import app.wayout.engine.Cleanness
 import app.wayout.engine.Engine
 import app.wayout.engine.LivingLog
+import app.wayout.engine.NarrationStep
+import app.wayout.engine.StepKind
+import app.wayout.engine.StepTone
 import app.wayout.proxy.Countries
-import kotlin.math.abs
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -71,6 +83,18 @@ class MainActivity : Activity() {
     private lateinit var heroKey: HeroKeyView
     private lateinit var keyLabel: TextView
     private lateinit var statusView: TextView
+    private lateinit var notifNote: TextView
+    // The connected state's rings around the key: the calm breathing
+    // pulse and the one-shot burst on entering CONNECTED. Both are
+    // PulseRingViews animated through view properties only.
+    private lateinit var pulseRing: PulseRingView
+    private lateinit var burstRing: PulseRingView
+    private var pulseAnimator: ObjectAnimator? = null
+    private var burstAnimator: ObjectAnimator? = null
+    private var lastRingPhase: Engine.Phase = Engine.Phase.OFF
+    // Line 2's live dot: pulses once per heartbeat update while visible.
+    private lateinit var liveDot: View
+    private var dotAnimator: ObjectAnimator? = null
     private lateinit var glowBack: View
     private lateinit var glowFront: View
     private var glowOnFront: Boolean = true
@@ -102,6 +126,7 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LivingLog.init(this)
@@ -111,6 +136,17 @@ class MainActivity : Activity() {
         darkMode = dark
         palette = DesignTokens.palette(this, dark)
         val space = DesignTokens.Space
+
+        // One uniform background for the whole app: the system bars
+        // take the surface color itself, so the wordmark sits directly
+        // on the app background with no darker strip above it.
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = palette.surface
+        window.navigationBarColor = palette.surface
+        if (!dark) {
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -155,6 +191,29 @@ class MainActivity : Activity() {
         glowFront.alpha = 1f
         glowBack.alpha = 0f
         glowColorShown = palette.primary
+        // The connected rings, under the key column: same size, same
+        // center. Hidden until refresh() runs them; they draw one
+        // static circle each and are animated by properties only.
+        pulseRing = PulseRingView(this).apply {
+            ringColor = palette.connectedGreen
+            visibility = View.GONE
+        }
+        burstRing = PulseRingView(this).apply {
+            ringColor = palette.connectedGreen
+            visibility = View.GONE
+        }
+        for (ring in listOf(pulseRing, burstRing)) {
+            keySection.addView(
+                ring,
+                FrameLayout.LayoutParams(keySize, keySize).apply {
+                    // Top-aligned with the key itself (the column starts
+                    // with the key), so the ring's center is the disc's
+                    // center exactly; CENTER gravity would sink it by
+                    // half the label and status height below.
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                },
+            )
+        }
         val keyColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -195,7 +254,20 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.2f)
+            // The status line is a pill: a tinted rounded surface with
+            // comfortable padding, one calm object. It is also the tap
+            // target for the session steps sheet, and the ripple plus
+            // press scale make that visible.
+            setPadding(dp(space.S2), dp(6), dp(space.S2), dp(6))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                rounded(palette.surfaceContainer, DesignTokens.Radius.Full),
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+            contentDescription = "Status. Tap for this session's steps."
+            setOnClickListener { showHistorySheet() }
         }
+        addPressScale(statusView)
         keyColumn.addView(
             statusView,
             LinearLayout.LayoutParams(
@@ -204,6 +276,31 @@ class MainActivity : Activity() {
             ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 setMargins(0, dp(space.S1), 0, 0)
+            },
+        )
+        // The notification permission note (issue 2): shown only while
+        // connecting or connected with the permission denied, because
+        // that is exactly when the missing persistent notification
+        // matters. Tapping it asks again, or opens the notification
+        // settings when the system will not ask anymore.
+        notifNote = TextView(this).apply {
+            text = "Notifications are off, so the persistent notification cannot show. Tap to allow."
+            textSize = DesignTokens.Type.Small
+            gravity = Gravity.CENTER
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+            setPadding(dp(space.S2), dp(4), dp(space.S2), 0)
+            visibility = View.GONE
+            setOnClickListener { askNotificationsAgain() }
+        }
+        keyColumn.addView(
+            notifNote,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(space.S1 / 2), 0, 0)
             },
         )
         keySection.addView(
@@ -237,14 +334,33 @@ class MainActivity : Activity() {
             runCatching { fontFeatureSettings = "tnum" }
         }
         statusCard.addView(line1View)
+        // Line 2 rides in a row with the live dot: the dot sits beside
+        // the latency and pulses once per heartbeat update while
+        // connected, so the line reads as alive, not static text.
+        val line2Row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(space.S1 / 2), 0, 0)
+        }
+        liveDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette.connectedGreen)
+            }
+            visibility = View.GONE
+        }
+        line2Row.addView(
+            liveDot,
+            LinearLayout.LayoutParams(dp(8), dp(8)).apply { setMargins(0, 0, dp(6), 0) },
+        )
         line2View = TextView(this).apply {
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(space.S1 / 2), 0, 0)
             setLineSpacing(0f, 1.25f)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        statusCard.addView(line2View)
+        line2Row.addView(line2View)
+        statusCard.addView(line2Row)
         line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -302,7 +418,16 @@ class MainActivity : Activity() {
             )
             contentDescription = "Next exit. Switch to another tested exit."
             setOnClickListener { Engine.nextExit() }
+            // The skip-next line icon, tinted to the label color.
+            val nextIcon = getDrawable(R.drawable.ic_next)?.mutate()?.apply {
+                setTint(palette.onSecondaryContainer)
+            }
+            if (nextIcon != null) {
+                setCompoundDrawablesWithIntrinsicBounds(nextIcon, null, null, null)
+                compoundDrawablePadding = dp(4)
+            }
         }
+        addPressScale(nextExitButton)
         root.addView(
             nextExitButton,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -328,6 +453,14 @@ class MainActivity : Activity() {
                 rounded(Color.WHITE, DesignTokens.Radius.Chip),
             )
             setOnClickListener { shareLog() }
+            // The share line icon, tinted to the label color.
+            val shareIcon = getDrawable(R.drawable.ic_share)?.mutate()?.apply {
+                setTint(palette.primary)
+            }
+            if (shareIcon != null) {
+                setCompoundDrawablesWithIntrinsicBounds(shareIcon, null, null, null)
+                compoundDrawablePadding = dp(4)
+            }
         }
         root.addView(
             share,
@@ -364,6 +497,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
         })
         countryCard.setOnClickListener { showCountryDialog() }
+        addPressScale(countryCard)
         root.addView(countryCard)
 
         setContentView(root)
@@ -374,10 +508,18 @@ class MainActivity : Activity() {
         super.onStart()
         if (::heroKey.isInitialized) heroKey.setMotionEnabled(true)
         handler.post(ticker)
+        if (::pulseRing.isInitialized) updateRings(force = true)
     }
 
     override fun onStop() {
         handler.removeCallbacks(ticker)
+        // The rings run only while the activity is started.
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        burstAnimator?.cancel()
+        burstAnimator = null
+        dotAnimator?.cancel()
+        dotAnimator = null
         // Nothing animates while the activity is paused: the key's
         // pulse stops and the glow snaps to its settled state.
         if (::heroKey.isInitialized) heroKey.setMotionEnabled(false)
@@ -391,6 +533,169 @@ class MainActivity : Activity() {
         }
         pingAnimator?.cancel()
         super.onStop()
+    }
+
+    // ------------------------------------------------- rings, dot, press
+
+    /**
+     * Drives the two key rings from the phase. CONNECTED (which means
+     * proven) is the only state they run in: entering it fires the
+     * one-shot burst once, then the breathing pulse owns the state.
+     * Both animate view properties only (scale and alpha, composited),
+     * so the cost is the compositor's, not the app's.
+     */
+    private fun updateRings(force: Boolean = false) {
+        if (!::pulseRing.isInitialized) return
+        val phase = Engine.phase
+        val entering = phase == Engine.Phase.CONNECTED && lastRingPhase != Engine.Phase.CONNECTED
+        if (!force && !entering && phase == lastRingPhase) return
+        lastRingPhase = phase
+        if (phase != Engine.Phase.CONNECTED) {
+            stopPulse()
+            return
+        }
+        if (entering) fireBurst()
+        startPulse()
+    }
+
+    private fun startPulse() {
+        pulseRing.visibility = View.VISIBLE
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            // Reduced motion: a static green ring at rest alpha, and
+            // nothing runs.
+            pulseAnimator?.cancel()
+            pulseAnimator = null
+            pulseRing.scaleX = 1f
+            pulseRing.scaleY = 1f
+            pulseRing.alpha = 0.85f
+            return
+        }
+        if (pulseAnimator?.isRunning == true) return
+        pulseRing.scaleX = 1f
+        pulseRing.scaleY = 1f
+        pulseAnimator = ObjectAnimator.ofPropertyValuesHolder(
+            pulseRing,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.10f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.10f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0.85f, 0f),
+        ).apply {
+            duration = 2400
+            interpolator = DecelerateInterpolator()
+            repeatCount = ObjectAnimator.INFINITE
+            repeatMode = ObjectAnimator.RESTART
+            start()
+        }
+    }
+
+    private fun stopPulse() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        if (::pulseRing.isInitialized) pulseRing.visibility = View.GONE
+    }
+
+    /** The one-shot burst on entering CONNECTED: one ring out to 1.35, fading, about 600 ms, once per connect. */
+    private fun fireBurst() {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        burstAnimator?.cancel()
+        burstRing.visibility = View.VISIBLE
+        burstRing.scaleX = 1f
+        burstRing.scaleY = 1f
+        burstRing.alpha = 0.8f
+        burstAnimator = ObjectAnimator.ofPropertyValuesHolder(
+            burstRing,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.35f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.35f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0.8f, 0f),
+        ).apply {
+            duration = 600
+            interpolator = DecelerateInterpolator()
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    burstRing.visibility = View.GONE
+                }
+            })
+            start()
+        }
+    }
+
+    /** One alpha pulse of the live dot, fired when the heartbeat lands a new latency on line 2. */
+    private fun pulseDot() {
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            liveDot.alpha = 1f
+            return
+        }
+        dotAnimator?.cancel()
+        liveDot.alpha = 0.25f
+        dotAnimator = ObjectAnimator.ofFloat(liveDot, View.ALPHA, 0.25f, 1f).apply {
+            duration = 350
+            start()
+        }
+    }
+
+    /**
+     * Press feedback: a slight scale to 0.98 on touch down and back on
+     * release, alongside whatever ripple the view already carries. The
+     * listener never consumes the event, so clicks and ripples behave
+     * exactly as before.
+     */
+    private fun addPressScale(view: View) {
+        view.setOnTouchListener { v, event ->
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN ->
+                        v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).start()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(150).start()
+                }
+            }
+            false
+        }
+    }
+
+    // ------------------------------------------------------- notifications
+
+    private val reqNotifications = 42
+
+    private fun notificationsGranted(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * The Android 13+ runtime request (issue 2): declaring
+     * POST_NOTIFICATIONS is not enough, the permission is denied until
+     * asked for, and without it the persistent notification never
+     * shows. Asked on every Connect tap while ungranted.
+     */
+    private fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted()) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqNotifications)
+        }
+    }
+
+    /** The note's tap: ask again while the system still allows asking, else open the app's notification settings. */
+    private fun askNotificationsAgain() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqNotifications)
+            return
+        }
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                },
+            )
+        }.onFailure { requestNotificationsIfNeeded() }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == reqNotifications) refresh()
     }
 
     // -------------------------------------------------------------- styling
@@ -574,6 +879,13 @@ class MainActivity : Activity() {
         // times; it is hidden only while Off.
         statusView.text = Engine.displayStatus
         statusView.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
+        // The notification note lives only while connecting or
+        // connected with the permission denied (issue 2).
+        if (::notifNote.isInitialized) {
+            notifNote.visibility =
+                if ((connecting || connected) && !notificationsGranted()) View.VISIBLE else View.GONE
+        }
+        updateRings()
         // The hero key is the M3 primary filled control in every state;
         // the state reads from the ring, the halo and the glow: a
         // luminous primary ring when connected, the determinate connect
@@ -587,7 +899,7 @@ class MainActivity : Activity() {
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
                 )
-                setGlow(palette.primary, animate = true)
+                setGlow(palette.connectedGreen, animate = true)
             }
             connecting -> {
                 keyLabel.text = "Connecting"
@@ -615,7 +927,7 @@ class MainActivity : Activity() {
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.outlineVariant, palette.outlineVariant, HeroKeyView.RingMode.HAIRLINE, animate = true,
                 )
-                setGlow(palette.primary, animate = true)
+                setGlow(palette.outlineVariant, animate = true)
             }
         }
         // The status rectangle, one state at a time.
@@ -626,8 +938,12 @@ class MainActivity : Activity() {
                 // Line 2's latency follows the heartbeat: Engine.pingMs
                 // is written on every beat pass, and the number tweens
                 // to each new measurement instead of snapping.
+                liveDot.visibility = View.VISIBLE
                 val target = Engine.pingMs
                 if (target > 0 && target != pingTarget) {
+                    // A new heartbeat measurement landed on line 2:
+                    // the live dot pulses once for it.
+                    pulseDot()
                     pingTarget = target
                     val from = if (pingShown > 0) pingShown else target
                     pingAnimator?.cancel()
@@ -659,11 +975,13 @@ class MainActivity : Activity() {
                 // an empty line.
                 line1View.text = Engine.displayStatus
                 line1View.setTextColor(palette.onSurface)
+                liveDot.visibility = if (Engine.pingMs > 0) View.VISIBLE else View.GONE
                 line2View.text = if (Engine.pingMs > 0) "${Engine.pingMs} ms" else ""
                 renderGauge()
             }
             connecting -> {
                 stopPingTween()
+                liveDot.visibility = View.GONE
                 val selected = Countries.of(Engine.selectedCountryCode)
                 line1View.text = if (selected != null) "${selected.flag} ${selected.name}" else "Automatic"
                 line1View.setTextColor(palette.onSurface)
@@ -672,6 +990,7 @@ class MainActivity : Activity() {
             }
             failed -> {
                 stopPingTween()
+                liveDot.visibility = View.GONE
                 line1View.text = Engine.statusLine
                 line1View.setTextColor(palette.error)
                 line2View.text = ""
@@ -679,6 +998,7 @@ class MainActivity : Activity() {
             }
             else -> {
                 stopPingTween()
+                liveDot.visibility = View.GONE
                 line1View.text = "Not connected"
                 line1View.setTextColor(palette.onSurfaceVariant)
                 line2View.text = ""
@@ -726,7 +1046,7 @@ class MainActivity : Activity() {
             }
             gaugeBar.setValue(percent / 100f, Cleanness.scoreColor(100 - percent))
         } else {
-            percentView.text = "—"
+            percentView.text = ""
             percentView.setTextColor(palette.onSurfaceVariant)
             levelView.text = "Not scored yet"
             gaugeBar.setValue(0f, palette.outlineVariant)
@@ -768,12 +1088,16 @@ class MainActivity : Activity() {
      * curve. With the system animator scale at 0, sheets appear and
      * disappear instantly, as the reduced-motion rule requires.
      */
-    private inner class SheetSession {
+    @Suppress("DEPRECATION")
+    private inner class SheetSession(heightFraction: Float = 0.78f) {
         private val dialog: Dialog
         private val scrim: View
         val sheet: LinearLayout
         private val sheetHeightPx: Int =
-            (resources.displayMetrics.heightPixels * 0.78).toInt()
+            (resources.displayMetrics.heightPixels * heightFraction).toInt()
+        /** The card's bottom margin: the exit travel clears height plus margin. */
+        private val bottomMarginPx: Int = dp(16)
+        private val travelPx: Int = sheetHeightPx + bottomMarginPx
         private var dismissing = false
         private var sheetAnimator: ValueAnimator? = null
         private var animGen = 0
@@ -786,7 +1110,15 @@ class MainActivity : Activity() {
             scrim = View(this@MainActivity).apply {
                 setBackgroundColor(palette.scrim)
                 alpha = 0f
-                setOnClickListener { dismiss() }
+                // The whole non-sheet area dismisses on touch, the top
+                // strip included: the dialog window covers the full
+                // screen (see the window flags below) and this handler
+                // sits on all of it. A touch listener on ACTION_DOWN,
+                // not a click listener, so nothing in the area is dead.
+                setOnTouchListener { _, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) dismiss()
+                    true
+                }
             }
             root.addView(
                 scrim,
@@ -799,21 +1131,56 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 val pad = DesignTokens.Component.SheetPaddingDp
                 setPadding(dp(pad), 0, dp(pad), dp(DesignTokens.Space.S2))
+                // A floating card now, not a full-bleed sheet: rounded
+                // on all sides, a real elevation shadow, and the
+                // outline clips the shadow to the card's shape.
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    val r = dp(DesignTokens.Radius.SheetTop).toFloat()
-                    cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                    cornerRadius = dp(DesignTokens.Radius.SheetTop).toFloat()
                     setColor(palette.surfaceContainerLow)
                 }
+                elevation = dp(8).toFloat()
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(
+                            0, 0, view.width, view.height,
+                            dp(DesignTokens.Radius.SheetTop).toFloat(),
+                        )
+                    }
+                }
+                clipToOutline = true
                 // Parked below the window until show() animates it in.
-                translationY = sheetHeightPx.toFloat()
+                translationY = travelPx.toFloat()
             }
             root.addView(
                 sheet,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     sheetHeightPx,
-                ).apply { gravity = Gravity.BOTTOM },
+                ).apply {
+                    gravity = Gravity.BOTTOM
+                    // 5% of the screen width on each side, and the
+                    // bottom margin that makes the card float.
+                    val side = (resources.displayMetrics.widthPixels * 0.05f).toInt()
+                    leftMargin = side
+                    rightMargin = side
+                    bottomMargin = bottomMarginPx
+                },
+            )
+            // The soft top highlight edge: a 1dp light line inset from
+            // the card's sides, so the floating card reads as a lit
+            // surface.
+            sheet.addView(
+                View(this@MainActivity).apply {
+                    setBackgroundColor(
+                        if (darkMode) Color.argb(51, 255, 255, 255) else Color.argb(120, 255, 255, 255),
+                    )
+                },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    leftMargin = dp(DesignTokens.Radius.SheetTop)
+                    rightMargin = dp(DesignTokens.Radius.SheetTop)
+                    topMargin = dp(1)
+                },
             )
             // The drag zone: the M3 handle (32dp, outlineVariant)
             // centered in the top 48dp, all of it grabbable.
@@ -864,6 +1231,19 @@ class MainActivity : Activity() {
                 setBackgroundDrawableResource(android.R.color.transparent)
                 // The scrim is ours; the window adds no dim of its own.
                 setDimAmount(0f)
+                // The window covers the full screen including the
+                // status bar area, so the scrim (and its dismiss touch)
+                // reaches the top strip over the app header too.
+                addFlags(
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
+                )
+                statusBarColor = Color.TRANSPARENT
+                navigationBarColor = Color.TRANSPARENT
+                decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             }
         }
 
@@ -878,63 +1258,98 @@ class MainActivity : Activity() {
                 0f,
                 DesignTokens.Motion.SheetEnterMs,
                 DesignTokens.Motion.emphasizedDecelerate(),
-                scaleByDistance = true,
                 onEnd = null,
             )
         }
 
         /** The one and only way a sheet leaves. Safe to call twice. */
-        fun dismiss() {
+        fun dismiss() = dismiss(0f)
+
+        /**
+         * The exit, shared by every dismissal path. It always starts
+         * at the sheet's exact current translation: nothing resets the
+         * position at release, nothing re-lays out. When the release
+         * carries a tracked finger velocity, the duration is derived
+         * from it (a decelerate curve's initial slope is twice its
+         * average, so 2 x remaining / velocity leaves the finger at
+         * the finger's own speed) and the curve starts fast: the sheet
+         * continues the motion the finger had, instead of stopping
+         * and restarting, which was the visible hiccup at lift.
+         */
+        private fun dismiss(velocityY: Float) {
             if (dismissing || !dialog.isShowing) return
             dismissing = true
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 dialog.dismiss()
                 return
             }
+            val remaining = (travelPx - sheet.translationY).coerceAtLeast(0f)
+            if (velocityY > 1f) {
+                val byVelocity = (2f * remaining / velocityY * 1000f).toLong()
+                animateSheet(
+                    travelPx.toFloat(),
+                    byVelocity.coerceIn(80L, 500L),
+                    DecelerateInterpolator(),
+                    onEnd = { dialog.dismiss() },
+                )
+            } else {
+                val scaled = (DesignTokens.Motion.SheetExitMs *
+                    (remaining / travelPx).coerceIn(0f, 1f)).toLong()
+                animateSheet(
+                    travelPx.toFloat(),
+                    scaled.coerceAtLeast(80L),
+                    DesignTokens.Motion.emphasizedAccelerate(),
+                    onEnd = { dialog.dismiss() },
+                )
+            }
+        }
+
+        /** The spring back to rest after a short drag, continuing at the finger's velocity the same way. */
+        private fun springBack(velocityY: Float) {
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                sheet.translationY = 0f
+                scrim.alpha = DesignTokens.ScrimAlpha
+                return
+            }
+            val distance = sheet.translationY.coerceAtLeast(0f)
+            val duration = if (velocityY < -1f) {
+                (2f * distance / -velocityY * 1000f).toLong()
+                    .coerceIn(80L, DesignTokens.Motion.SpringBackMs)
+            } else {
+                (DesignTokens.Motion.SpringBackMs *
+                    (distance / sheetHeightPx).coerceIn(0f, 1f)).toLong().coerceAtLeast(80L)
+            }
             animateSheet(
-                sheetHeightPx.toFloat(),
-                DesignTokens.Motion.SheetExitMs,
-                DesignTokens.Motion.emphasizedAccelerate(),
-                scaleByDistance = true,
-                onEnd = { dialog.dismiss() },
+                0f,
+                duration,
+                DecelerateInterpolator(),
+                onEnd = null,
             )
         }
 
         /**
-         * Animates the sheet to [toY], the scrim fading in proportion.
-         * Duration scales with the distance left to travel, so a
-         * release mid-drag continues at the drag's own pace instead of
-         * restarting from rest. A generation counter keeps a cancelled
-         * animator's end callback from firing a stale completion.
+         * Animates the sheet from its current translation to [toY],
+         * the scrim fading in proportion. A generation counter keeps a
+         * cancelled animator's end callback from firing a stale
+         * completion.
          */
         private fun animateSheet(
             toY: Float,
-            baseDurationMs: Long,
+            durationMs: Long,
             interpolator: Interpolator,
-            scaleByDistance: Boolean,
             onEnd: (() -> Unit)?,
         ) {
             val gen = ++animGen
             sheetAnimator?.cancel()
             val fromY = sheet.translationY
-            val fraction = if (sheetHeightPx > 0) {
-                (abs(toY - fromY) / sheetHeightPx).coerceIn(0f, 1f)
-            } else {
-                1f
-            }
-            val duration = if (scaleByDistance) {
-                (baseDurationMs * fraction).toLong().coerceAtLeast(60L)
-            } else {
-                baseDurationMs
-            }
             sheetAnimator = ValueAnimator.ofFloat(fromY, toY).apply {
-                this.duration = duration
+                duration = durationMs
                 this.interpolator = interpolator
                 addUpdateListener { animator ->
                     val y = animator.animatedValue as Float
                     sheet.translationY = y
                     scrim.alpha = DesignTokens.ScrimAlpha *
-                        (1f - (y / sheetHeightPx).coerceIn(0f, 1f))
+                        (1f - (y / travelPx).coerceIn(0f, 1f))
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
@@ -968,7 +1383,7 @@ class MainActivity : Activity() {
                         .coerceAtLeast(0f)
                     sheet.translationY = newT
                     scrim.alpha = DesignTokens.ScrimAlpha *
-                        (1f - (newT / sheetHeightPx).coerceIn(0f, 1f))
+                        (1f - (newT / travelPx).coerceIn(0f, 1f))
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     var velocityY = 0f
@@ -979,37 +1394,14 @@ class MainActivity : Activity() {
                         tracker.recycle()
                     }
                     velocityTracker = null
+                    // The release hands the exact lift position and the
+                    // tracked velocity to the one exit / spring path:
+                    // no reset of translation, no re-layout at lift.
                     val flickPxPerSec = dp(400).toFloat()
                     if (sheet.translationY > sheetHeightPx * 0.25f || velocityY > flickPxPerSec) {
-                        dismissing = true
-                        if (!ValueAnimator.areAnimatorsEnabled()) {
-                            dialog.dismiss()
-                        } else {
-                            // The exit continues from the dragged
-                            // position; a flick's velocity becomes the
-                            // exit's pace rather than restarting it.
-                            val remaining = sheetHeightPx - sheet.translationY
-                            val byVelocity = if (velocityY > 1f) {
-                                (remaining / velocityY * 1000f).toLong()
-                            } else {
-                                DesignTokens.Motion.SheetExitMs
-                            }
-                            animateSheet(
-                                sheetHeightPx.toFloat(),
-                                byVelocity.coerceIn(100L, DesignTokens.Motion.SheetExitMs),
-                                DesignTokens.Motion.emphasizedAccelerate(),
-                                scaleByDistance = false,
-                                onEnd = { dialog.dismiss() },
-                            )
-                        }
+                        dismiss(velocityY)
                     } else {
-                        animateSheet(
-                            0f,
-                            DesignTokens.Motion.SpringBackMs,
-                            DesignTokens.Motion.emphasizedDecelerate(),
-                            scaleByDistance = true,
-                            onEnd = null,
-                        )
+                        springBack(velocityY)
                     }
                 }
             }
@@ -1018,7 +1410,10 @@ class MainActivity : Activity() {
     }
 
     private fun showCountryDialog() {
-        val session = SheetSession()
+        // The country sheet is capped at 55% of the screen height (the
+        // recording showed it taking about 78%); the list scrolls
+        // inside the cap.
+        val session = SheetSession(0.55f)
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Exit country"
@@ -1059,6 +1454,7 @@ class MainActivity : Activity() {
                 refresh()
             }
         }
+        addPressScale(row)
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
             text = label
@@ -1084,11 +1480,98 @@ class MainActivity : Activity() {
         return row
     }
 
+    // ------------------------------------------------------- history sheet
+
+    /**
+     * The session steps sheet: the plain-words semi-log of everything
+     * the status line has shown this session, in order. It reads
+     * Engine's narration history, which is recorded inside the same
+     * narration funnel, so the sheet can never tell a different story
+     * than the line did. The exported technical log and its Share
+     * action are a separate thing and do not change.
+     */
+    private fun showHistorySheet() {
+        val session = SheetSession()
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(sheetTitle("Session steps"))
+        val steps = Engine.narrationHistory
+        if (steps.isEmpty()) {
+            content.addView(TextView(this).apply {
+                text = "Nothing yet this session."
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurfaceVariant)
+                setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
+            })
+        } else {
+            val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+            for (step in steps) {
+                content.addView(stepRow(step, timeFormat))
+            }
+        }
+        finishSheet(session, content)
+    }
+
+    private fun stepRow(step: NarrationStep, timeFormat: SimpleDateFormat): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(7), 0, dp(7))
+        }
+        row.addView(
+            ImageView(this).apply {
+                setImageResource(stepIcon(step.kind))
+                setColorFilter(stepTint(step))
+            },
+            LinearLayout.LayoutParams(dp(22), dp(22)),
+        )
+        row.addView(TextView(this).apply {
+            text = timeFormat.format(Date(step.atMs))
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1), 0)
+            runCatching { fontFeatureSettings = "tnum" }
+        })
+        row.addView(
+            TextView(this).apply {
+                text = step.text
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurface)
+                setLineSpacing(0f, 1.2f)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        return row
+    }
+
+    private fun stepIcon(kind: StepKind): Int = when (kind) {
+        StepKind.ENTRY -> R.drawable.ic_step_entry
+        StepKind.LIST -> R.drawable.ic_step_list
+        StepKind.TEST -> R.drawable.ic_step_test
+        StepKind.POOL -> R.drawable.ic_step_pool
+        StepKind.PROOF -> R.drawable.ic_step_proof
+        StepKind.CHAIN -> R.drawable.ic_step_chain
+        StepKind.CLEAN -> R.drawable.ic_step_clean
+        StepKind.NET -> R.drawable.ic_step_net
+        StepKind.STATE -> R.drawable.ic_step_state
+        StepKind.WARN -> R.drawable.ic_step_warn
+    }
+
+    /** Success and recovery green, warnings amber, failures the error color, progress the accent or the quiet variant. */
+    private fun stepTint(step: NarrationStep): Int = when (step.tone) {
+        StepTone.GOOD -> palette.connectedGreen
+        StepTone.WARN -> Cleanness.gradientColors()[1]
+        StepTone.BAD -> palette.error
+        StepTone.NEUTRAL -> when (step.kind) {
+            StepKind.ENTRY, StepKind.LIST, StepKind.TEST, StepKind.PROOF -> palette.primary
+            else -> palette.onSurfaceVariant
+        }
+    }
+
     // ------------------------------------------------------- cleanness sheet
 
     /**
      * Bettbox's "More IP Information" sheet, in this app's design
-     * language: the IP card, the fraud score card with its gradient bar,
+     * language: the IP card, the safety score card with its gradient bar,
      * the three check groups as chip flows, the info rows, and the source
      * line. Not connected: the sheet says so plainly (the honest option).
      * Connected but unscored: it says so and offers Check now, Bettbox's
@@ -1206,8 +1689,13 @@ class MainActivity : Activity() {
     private fun scoreCard(risk: Cleanness.Result): View {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val card = sheetCard()
-        val score = risk.fraudScore
-        val scoreColor = Cleanness.scoreColor(score)
+        // The SAME safety meter as the main screen's bar (the user's
+        // gauge-unity ruling): the safety value, higher is safer, the
+        // same reversed gradient (red at the left, green at the
+        // right), the marker at the safety percent in the same score
+        // color the main bar uses. There is no second, opposite meter.
+        val safety = risk.percent
+        val scoreColor = Cleanness.scoreColor(risk.fraudScore)
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1217,7 +1705,7 @@ class MainActivity : Activity() {
             gravity = Gravity.BOTTOM
         }
         number.addView(TextView(this).apply {
-            text = score.toString()
+            text = safety.toString()
             textSize = 40f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(scoreColor)
@@ -1247,15 +1735,17 @@ class MainActivity : Activity() {
         })
         card.addView(head)
         card.addView(TextView(this).apply {
-            text = "Fraud score"
+            text = "Safety score"
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
         })
-        // Bettbox's gradient bar, the shared builder: fraud colors at
-        // their true positions, clipped at the score, ring marker there.
-        val bar = GradientBar(Cleanness.gradientColors())
-        bar.setValue(score / 100f, scoreColor)
+        // The shared gradient bar builder, with the main bar's exact
+        // arrangement: the reversed gradient, safety colors at their
+        // true positions, clipped at the safety value, ring marker
+        // there.
+        val bar = GradientBar(Cleanness.gradientColors().reversedArray())
+        bar.setValue(safety / 100f, scoreColor)
         card.addView(
             bar.root,
             LinearLayout.LayoutParams(
@@ -1268,12 +1758,12 @@ class MainActivity : Activity() {
             setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
         }
         ends.addView(TextView(this).apply {
-            text = "Low risk"
+            text = "High risk"
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         ends.addView(TextView(this).apply {
-            text = "High risk"
+            text = "Low risk"
             textSize = DesignTokens.Type.Small
             gravity = Gravity.END
             setTextColor(palette.onSurfaceVariant)
@@ -1403,6 +1893,7 @@ class MainActivity : Activity() {
     }
 
     private fun startEngine() {
+        requestNotificationsIfNeeded()
         val intent = Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_START)
         startForegroundService(intent)
     }

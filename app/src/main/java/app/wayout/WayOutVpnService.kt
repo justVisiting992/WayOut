@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -14,6 +15,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.service.quicksettings.TileService
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.HevBridge
@@ -261,7 +263,26 @@ class WayOutVpnService : VpnService() {
      * formatted totals (whose formatting granularity is the totals
      * bucket).
      */
+    /** The last phase the Quick Settings tile was told about; the tile refreshes on phase changes only. */
+    private var lastTilePhase: Engine.Phase? = null
+
+    /**
+     * Asks SystemUI to re-read the tile on a phase change, so the tile
+     * tracks the engine without polling. Guarded: when the tile is not
+     * placed this is a no-op, and any failure is swallowed, the tile
+     * must never take the service down.
+     */
+    private fun refreshTile() {
+        val phase = Engine.phase
+        if (phase == lastTilePhase) return
+        lastTilePhase = phase
+        runCatching {
+            TileService.requestListeningState(this, ComponentName(this, WayOutTileService::class.java))
+        }
+    }
+
     private fun refreshNotification() {
+        refreshTile()
         if (!working) return
         synchronized(notifyLock) {
             if (!working) return

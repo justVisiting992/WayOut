@@ -75,6 +75,16 @@ object Diagnose {
         }
     }
 
+    /**
+     * L0 alone, unlogged: true when every direct connect fails, which
+     * is the raw network being gone. The Engine's outage watcher uses
+     * it to confirm a platform network loss before the app goes quiet:
+     * the platform callback alone flickers on VPN rebinds, the direct
+     * connects do not lie. The app's sockets bypass the TUN, so this
+     * tests the physical network even while connected.
+     */
+    fun networkDown(): Boolean = l0Targets().none { (host, port) -> directConnect(host, port) }
+
     /** L1 alone, unlogged: the recovery polls' entry test (greeting, then one real fetch through Aether alone). */
     fun entryAnswers(): Boolean =
         AetherSupervisor.probeGreeting(L1_GREETING_MS) &&

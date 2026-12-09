@@ -62,7 +62,7 @@ class PoolManager(
          * verbatim through its one status funnel. Texts carry no config
          * names or endpoints: configs are referred to by role only.
          */
-        fun onEvent(text: String)
+        fun onEvent(text: String, kind: StepKind, tone: StepTone)
     }
 
     /**
@@ -339,7 +339,7 @@ class PoolManager(
                 }
             }
             if (poolFull) {
-                callbacks.onEvent("Pool full: $AWAKE_TARGET awake, $ASLEEP_TARGET asleep")
+                callbacks.onEvent("Pool full: $AWAKE_TARGET awake, $ASLEEP_TARGET asleep", StepKind.POOL, StepTone.GOOD)
                 return
             }
             if (wave.isEmpty()) {
@@ -600,6 +600,7 @@ class PoolManager(
         if (delay > 0 && !isStopped()) {
             callbacks.onEvent(
                 "Testing configs · ${verifiedCount()} of ${AWAKE_TARGET + ASLEEP_TARGET} verified",
+                StepKind.TEST, StepTone.NEUTRAL,
             )
         }
     }
@@ -888,7 +889,7 @@ class PoolManager(
         )
         callbacks.onAwakeSetChanged()
         callbacks.onActiveChanged(synchronized(lock) { active })
-        if (wasActive) callbacks.onEvent("Exit stopped answering, switching")
+        if (wasActive) callbacks.onEvent("Exit stopped answering, switching", StepKind.CHAIN, StepTone.BAD)
         // A death drops the pool below its standing target; the top-up
         // resumes on its own instead of waiting for the next connect.
         if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
@@ -929,7 +930,7 @@ class PoolManager(
         callbacks.onAwakeSetChanged()
         if (wasActive) {
             callbacks.onActiveChanged(synchronized(lock) { active })
-            callbacks.onEvent("Exit route blocked, switching")
+            callbacks.onEvent("Exit route blocked, switching", StepKind.CHAIN, StepTone.BAD)
         }
         if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
     }
@@ -1106,9 +1107,9 @@ class PoolManager(
             LivingLog.log("POOL", "recheck passed", mapOf("name" to slot.candidate.name, "delayMs" to delay.toString(), "state" to slot.state.name))
         }
         if (tookOver) {
-            callbacks.onEvent("Switched to a faster exit")
+            callbacks.onEvent("Switched to a faster exit", StepKind.POOL, StepTone.GOOD)
         } else if (promoted) {
-            callbacks.onEvent("A reserve exit is back")
+            callbacks.onEvent("A reserve exit is back", StepKind.POOL, StepTone.GOOD)
         }
         return changed
     }

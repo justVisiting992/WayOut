@@ -2,6 +2,9 @@ package app.wayout.engine
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import app.wayout.proxy.Countries
 import app.wayout.proxy.PriorityRanker
 import app.wayout.proxy.ProxyCandidate
@@ -24,6 +27,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * verdicts instead, and a network change costs one entry probe and one
  * re-verification, never a rescan.
  */
+/** The kind of a narration step: which part of the flow was speaking. The status history sheet icons and tints key off it. */
+enum class StepKind { ENTRY, LIST, TEST, POOL, PROOF, CHAIN, CLEAN, NET, STATE, WARN }
+
+/** How a narration step reads: calm progress, a good outcome, a warning, a failure. */
+enum class StepTone { NEUTRAL, GOOD, WARN, BAD }
+
+/** One recorded narration step: when it was shown, its kind and tone, and the exact text the status line carried. */
+data class NarrationStep(val atMs: Long, val kind: StepKind, val tone: StepTone, val text: String)
+
 object Engine {
     enum class Phase { OFF, ENTRY, LIST, TESTING, PROVING, CONNECTED, FAILED }
 
@@ -102,6 +114,21 @@ object Engine {
     /** The proven exit whose cleanness fetch is deferred until the tunnel settles. */
     @Volatile
     private var pendingCleanProof: CoreManager.ExitProof? = null
+
+    /**
+     * The exit IP the currently displayed score belongs to. A score is
+     * only ever valid for its own IP: every invalidation decision keys
+     * off this, never off exitIp, because onActiveChanged copies a new
+     * IP into exitIp from the slot's own proof before the serving
+     * re-proof lands, which used to hide the change from applyExitProof
+     * and let the old exit's score survive every switch.
+     */
+    @Volatile
+    private var scoredForIp: String = ""
+
+    /** A re-proof request that arrived while one was in flight: it runs when the in-flight one ends, never dropped silently. */
+    @Volatile
+    private var reproofPending = false
 
     private val netRecovery = AtomicBoolean(false)
 
@@ -256,6 +283,22 @@ object Engine {
         phase = p
         statusLine = status
         narration = status
+        recordStep(
+            when (p) {
+                Phase.ENTRY -> StepKind.ENTRY
+                Phase.LIST -> StepKind.LIST
+                Phase.TESTING -> StepKind.TEST
+                Phase.PROVING -> StepKind.PROOF
+                Phase.FAILED -> StepKind.WARN
+                Phase.CONNECTED, Phase.OFF -> StepKind.STATE
+            },
+            when (p) {
+                Phase.CONNECTED -> StepTone.GOOD
+                Phase.FAILED -> StepTone.WARN
+                else -> StepTone.NEUTRAL
+            },
+            status,
+        )
         LivingLog.log("APP", "phase $p", mapOf("status" to status))
         fireStateListener()
     }
@@ -286,8 +329,40 @@ object Engine {
     val displayStatus: String
         get() = narration ?: statusLine
 
-    private fun narrate(text: String) {
+    // ------------------------------------------------------ step history
+
+    /**
+     * The session's narration steps, in the order the status line
+     * showed them: the plain-words semi-log behind the history sheet.
+     * It is fed here, inside the one narration funnel (and by setPhase,
+     * which also speaks), so it can never diverge from what the line
+     * showed. Bounded: the oldest steps drop past the cap. Consecutive
+     * identical texts record once, as the line itself only changes
+     * once. Cleared when a session's prepare begins; the exported
+     * technical log is a separate thing and does not change.
+     */
+    private val historyLock = Any()
+    private val history = ArrayDeque<NarrationStep>()
+
+    /** A snapshot of the session's narration steps, oldest first. */
+    val narrationHistory: List<NarrationStep>
+        get() = synchronized(historyLock) { ArrayList(history) }
+
+    private fun recordStep(kind: StepKind, tone: StepTone, text: String) {
+        synchronized(historyLock) {
+            if (history.lastOrNull()?.text == text) return
+            history.addLast(NarrationStep(System.currentTimeMillis(), kind, tone, text))
+            while (history.size > HISTORY_CAP) history.removeFirst()
+        }
+    }
+
+    private fun clearHistory() {
+        synchronized(historyLock) { history.clear() }
+    }
+
+    private fun narrate(text: String, kind: StepKind = StepKind.STATE, tone: StepTone? = null) {
         narration = text
+        recordStep(kind, tone ?: if (kind == StepKind.WARN) StepTone.WARN else StepTone.NEUTRAL, text)
         fireStateListener()
     }
 
@@ -398,13 +473,19 @@ object Engine {
      * so the sequence reads as one event chain.
      */
     private fun retargetCountry(context: Context, currentPool: PoolManager, code: String, retriedAfterRefetch: Boolean = false) {
+        if (networkWaiting) {
+            // The selection is already applied (setCountry ran first);
+            // only the pool work waits for the network to return.
+            narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+            return
+        }
         val gen = sessionGen.get()
         LivingLog.log(
             "POOL",
             "country retarget started",
             mapOf("from" to exitCountry.ifEmpty { "unproven" }, "to" to code, "actualExit" to exitCountry),
         )
-        narrate("Looking for a ${Countries.nameOf(code)} exit in the pool")
+        narrate("Looking for a ${Countries.nameOf(code)} exit in the pool", StepKind.POOL)
         // Branch 1: the pool already holds a proven exit for the country.
         var members = currentPool.countryMembers(code)
         if (members.isNotEmpty()) {
@@ -414,7 +495,7 @@ object Engine {
                 mapOf("country" to code, "found" to members.size.toString()),
             )
             if (currentPool.switchToCountry(code) != null) {
-                narrate("Country switched to ${Countries.nameOf(code)}")
+                narrate("Country switched to ${Countries.nameOf(code)}", StepKind.POOL, StepTone.GOOD)
                 if (sessionAlive(gen)) ensureTopUp()
                 return
             }
@@ -435,7 +516,7 @@ object Engine {
             }
             if (flagged.isNotEmpty()) {
                 LivingLog.log("POOL", "country retarget wave", mapOf("country" to code, "candidates" to flagged.size.toString()))
-                narrate("Testing ${Countries.nameOf(code)} configs")
+                narrate("Testing ${Countries.nameOf(code)} configs", StepKind.TEST)
                 // A wave like the pool's own (the adaptive probe design):
                 // the baseline-scaled deadline, no synthesized failures,
                 // and an early cancel once one fast result has landed.
@@ -450,7 +531,7 @@ object Engine {
                 val waveStartedAt = System.currentTimeMillis()
                 CoreManager.measureBatch(
                     flagged.map { it.candidate },
-                    shouldStop = { !sessionAlive(gen) || (fastAtStart != null && fastPasses.get() >= 1) },
+                    shouldStop = { !sessionAlive(gen) || networkWaiting || (fastAtStart != null && fastPasses.get() >= 1) },
                     deadlineMs = waveDeadlineMs,
                     deadlineFailsUnreported = false,
                     lane = "wave",
@@ -506,7 +587,7 @@ object Engine {
                 mapOf("country" to code, "found" to members.size.toString()),
             )
             if (currentPool.switchToCountry(code) != null) {
-                narrate("Country switched to ${Countries.nameOf(code)}")
+                narrate("Country switched to ${Countries.nameOf(code)}", StepKind.POOL, StepTone.GOOD)
                 if (sessionAlive(gen)) ensureTopUp()
                 return
             }
@@ -520,7 +601,7 @@ object Engine {
             "country retarget: no proven exit for the country, keeping the current exit, priority fallback",
             mapOf("country" to code, "actualExit" to exitCountry),
         )
-        narrate("No ${Countries.nameOf(code)} exit found, keeping the current exit")
+        narrate("No ${Countries.nameOf(code)} exit found, keeping the current exit", StepKind.POOL, StepTone.WARN)
         if (sessionAlive(gen)) ensureTopUp()
     }
 
@@ -539,6 +620,7 @@ object Engine {
      * connect-time fill runs the same loop directly with the flag held.
      */
     private fun ensureTopUp() {
+        if (networkWaiting) return
         if (phase != Phase.CONNECTED || stopped) return
         val currentPool = pool ?: return
         if (currentPool.verifiedCount() >= PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET) return
@@ -549,8 +631,9 @@ object Engine {
                 narrate(
                     "Testing configs · ${currentPool.verifiedCount()} of " +
                         "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET} verified",
+                    StepKind.TEST,
                 )
-                if (sessionAlive(gen)) currentPool.topUp { !sessionAlive(gen) }
+                if (sessionAlive(gen)) currentPool.topUp { !sessionAlive(gen) || networkWaiting }
                 endTestingCaption()
             } finally {
                 topUpInFlight.set(false)
@@ -576,6 +659,7 @@ object Engine {
      * sweeps and rechecks keep running throughout.
      */
     fun nextExit() {
+        if (networkWaiting) return
         if (phase != Phase.CONNECTED || stopped) return
         val currentPool = pool ?: return
         if (!nextExitInFlight.compareAndSet(false, true)) return
@@ -583,7 +667,7 @@ object Engine {
         Thread({
             try {
                 if (!sessionAlive(gen)) return@Thread
-                narrate("Switching to another exit")
+                narrate("Switching to another exit", StepKind.CHAIN)
                 val outcome = currentPool.rotateActive()
                 if (outcome !is PoolManager.RotateOutcome.Rotated) {
                     endNarration("Switching to another exit")
@@ -595,9 +679,193 @@ object Engine {
         }, "wayout-next-exit").start()
     }
 
+    // ---------------------------------------------------- outage waiting
+
+    /**
+     * The outage waiting state (the user's ruling after the 2026-12-09
+     * total-outage session): when the phone's network is gone entirely,
+     * the app goes quiet and waits instead of scanning into a dead
+     * network. Tonight's log showed the gap: Aether rescanning for ten
+     * minutes while the scheduler threw 39 beats and 14 sweeps at
+     * nothing. Waiting is a modifier on the engine, NOT a new phase:
+     * the phase keeps its one meaning, the TUN stays up, the panel
+     * keeps the last proven exit, and no lane runs and no verdict is
+     * produced while it lasts.
+     *
+     * Detection is the platform's own signal, confirmed: a
+     * ConnectivityManager callback watches the physical networks (the
+     * request excludes VPN networks, so our own TUN never counts as
+     * the network being up). A loss must persist about 3 s and then
+     * fail Diagnose's L0 direct check before waiting begins, so
+     * callback flicker and VPN rebinds never trigger it. The watcher
+     * is registered by prepare and unregistered by shutdown: alive
+     * exactly while the engine is not OFF.
+     */
+    @Volatile
+    private var networkWaiting = false
+
+    /** True while the engine is in the outage waiting state. */
+    val isNetworkWaiting: Boolean
+        get() = networkWaiting
+
+    @Volatile
+    private var waitingSinceMs = 0L
+
+    @Volatile
+    private var netWatcher: ConnectivityManager.NetworkCallback? = null
+
+    /** The physical networks currently up, per the watcher callback. */
+    private val watcherNetworks = java.util.Collections.synchronizedSet(HashSet<Network>())
+
+    private val waitConfirmInFlight = AtomicBoolean(false)
+
+    private val resumeInFlight = AtomicBoolean(false)
+
+    private fun registerNetWatcher(context: Context) {
+        if (netWatcher != null) return
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                watcherNetworks.add(network)
+                if (networkWaiting) resumeFromOutage()
+            }
+
+            override fun onLost(network: Network) {
+                watcherNetworks.remove(network)
+                if (watcherNetworks.isEmpty()) scheduleOutageConfirm()
+            }
+        }
+        if (runCatching { manager.registerNetworkCallback(request, callback) }.isSuccess) {
+            netWatcher = callback
+        }
+    }
+
+    private fun unregisterNetWatcher() {
+        val callback = netWatcher ?: return
+        netWatcher = null
+        val context = appContext ?: return
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { manager.unregisterNetworkCallback(callback) }
+    }
+
+    /** A lost network earns a waiting state only if it stays lost and L0 confirms there is no route at all. */
+    private fun scheduleOutageConfirm() {
+        if (networkWaiting || stopped) return
+        if (phase == Phase.OFF || phase == Phase.FAILED) return
+        if (!waitConfirmInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                try {
+                    Thread.sleep(OUTAGE_CONFIRM_MS)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                if (stopped || networkWaiting) return@Thread
+                if (watcherNetworks.isNotEmpty()) return@Thread
+                if (phase == Phase.OFF || phase == Phase.FAILED) return@Thread
+                // L0 is the honest check: the platform callback can
+                // flicker, direct connects cannot pretend to fail.
+                if (!Diagnose.networkDown()) return@Thread
+                if (watcherNetworks.isNotEmpty()) return@Thread
+                enterWaiting()
+            } finally {
+                waitConfirmInFlight.set(false)
+            }
+        }, "wayout-netwatch").start()
+    }
+
+    /**
+     * Enters the waiting state: the entry event opens so any verdict
+     * already in flight charges the outage, Aether stops instead of
+     * rescanning into the void, and the narration settles. The lanes
+     * stop through their own guards (the heartbeat idles, pool
+     * shouldStop lambdas include the flag); nothing else is torn down.
+     */
+    private fun enterWaiting() {
+        if (networkWaiting) return
+        networkWaiting = true
+        waitingSinceMs = System.currentTimeMillis()
+        LivingLog.log("NET", "network wait started", mapOf("phase" to phase.name))
+        pool?.let { if (!it.entryFrozen) it.openEntryEvent(0) }
+        AetherSupervisor.stop()
+        narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+    }
+
+    /** Parks the calling engine thread until the network returns or the session ends. */
+    private fun awaitNetwork(gen: Int): Boolean {
+        while (networkWaiting && sessionAlive(gen)) {
+            try {
+                Thread.sleep(300)
+            } catch (e: InterruptedException) {
+                return false
+            }
+        }
+        return sessionAlive(gen)
+    }
+
+    /**
+     * The network is back: the resume runs on its own thread. While
+     * connected, the entry restarts on the saved identity BEFORE the
+     * flag clears, so the lanes wake to a live entry; then the
+     * existing recovery machinery takes it: one entry check, the entry
+     * event closes, the active config is re-verified once, and a failed
+     * re-verification falls into the normal failover path. A connect
+     * attempt parked in prepare needs only the flag cleared: its loop
+     * restarts the connect from ENTRY itself.
+     */
+    private fun resumeFromOutage() {
+        if (!resumeInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                val gen = sessionGen.get()
+                if (stopped) return@Thread
+                if (phase == Phase.CONNECTED) {
+                    val context = appContext ?: return@Thread
+                    AetherSupervisor.start(context)
+                }
+                val waitedMs = if (waitingSinceMs > 0) System.currentTimeMillis() - waitingSinceMs else 0L
+                networkWaiting = false
+                waitingSinceMs = 0L
+                LivingLog.log("NET", "network wait ended", mapOf("durationMs" to waitedMs.toString()))
+                if (!sessionAlive(gen)) return@Thread
+                val currentPool = pool
+                if (phase == Phase.CONNECTED && currentPool != null) {
+                    if (Diagnose.entryAnswers()) {
+                        currentPool.onEntryRecovered()
+                        narrate("Network back, entry recovered", StepKind.NET, StepTone.GOOD)
+                        reverifyActiveOnce(currentPool, gen)
+                        ensureTopUp()
+                    } else {
+                        if (!currentPool.entryFrozen) currentPool.openEntryEvent(0)
+                        narrate("Entry problem, exits unharmed", StepKind.WARN)
+                    }
+                } else if (phase == Phase.ENTRY || phase == Phase.LIST ||
+                    phase == Phase.TESTING || phase == Phase.PROVING
+                ) {
+                    narrate("Network back", StepKind.NET, StepTone.GOOD)
+                }
+            } finally {
+                resumeInFlight.set(false)
+            }
+        }, "wayout-netwait-resume").start()
+    }
+
     // -------------------------------------------------------------- prepare
 
-    /** Runs the pre-TUN stages. Returns true when the serving core is up on the First Light config. */
+    private enum class AttemptOutcome { OK, FAILED, PAUSED }
+
+    /**
+     * Runs the pre-TUN stages. Returns true when the serving core is up
+     * on the First Light config. A connect attempt interrupted by a
+     * total outage pauses into the waiting state and restarts from
+     * ENTRY when the network returns (issue 1e): the attempt loop runs
+     * the stages again from the top, with the session's counters and
+     * history kept, because it is one connect, resumed.
+     */
     fun prepare(context: Context): Boolean {
         stopped = false
         val gen = sessionGen.incrementAndGet()
@@ -605,10 +873,7 @@ object Engine {
         LivingLog.init(context)
         loadSelection(context)
         // A new session starts its counters from zero (item 11).
-        connectFloor = 0
         connectStartedAtMs = System.currentTimeMillis()
-        connectedSinceMs = 0
-        lastSessionSummaryMs = 0
         exitIpsUsed.clear()
         failoverCount = 0
         lastFailoverGapMs = -1
@@ -617,6 +882,30 @@ object Engine {
         sessionBaselineMaxMs = -1
         sessionListBytes = 0
         cleanFetchCountAtStart = Cleanness.fetchCount
+        clearHistory()
+        registerNetWatcher(context)
+        while (true) {
+            when (prepareAttempt(context, gen)) {
+                AttemptOutcome.OK -> return true
+                AttemptOutcome.FAILED -> return false
+                AttemptOutcome.PAUSED -> {
+                    // The serving core may already be up (an outage in
+                    // PROVING); the restart from ENTRY rebuilds it.
+                    CoreManager.stopServing()
+                    if (!awaitNetwork(gen)) return false
+                }
+            }
+        }
+    }
+
+    /** One run of the pre-TUN stages; PAUSED means an outage parked it and the caller restarts it from ENTRY. */
+    private fun prepareAttempt(context: Context, gen: Int): AttemptOutcome {
+        // Per-attempt state only: the session counters and the step
+        // history live in prepare, so an outage restart from ENTRY
+        // continues the same connect instead of faking a new one.
+        connectFloor = 0
+        connectedSinceMs = 0
+        lastSessionSummaryMs = 0
         synchronized(beatStatsLock) {
             beatDelayWindow.clear()
             degradedBeatsInWindow = 0
@@ -633,11 +922,22 @@ object Engine {
         // the entry is the current phase; later phases re-anchor the
         // line, and the handler checks the phase before speaking.
         AetherSupervisor.stageListener = { stage ->
-            if (phase == Phase.ENTRY) narrate(stage)
+            if (phase == Phase.ENTRY) narrate(stage, StepKind.ENTRY)
         }
         if (!AetherSupervisor.start(context)) {
-            if (sessionAlive(gen)) setPhase(Phase.FAILED, "Entry down")
-            return false
+            if (!sessionAlive(gen)) return AttemptOutcome.FAILED
+            // A start that died because the network is gone is not an
+            // entry failure: the attempt parks and restarts from ENTRY
+            // when the network returns. Waiting may already be entered
+            // (the watcher's stop is what cancelled the start), or the
+            // L0 check confirms the outage on the spot.
+            if (networkWaiting) return AttemptOutcome.PAUSED
+            if (Diagnose.networkDown()) {
+                enterWaiting()
+                return AttemptOutcome.PAUSED
+            }
+            setPhase(Phase.FAILED, "Entry down")
+            return AttemptOutcome.FAILED
         }
         noteConnectFloor(30)
         LivingLog.log(
@@ -645,15 +945,17 @@ object Engine {
             "entry ready",
             mapOf("totalMs" to (System.currentTimeMillis() - connectStartedAtMs).toString()),
         )
-        if (!sessionAlive(gen)) return false
+        if (!sessionAlive(gen)) return AttemptOutcome.FAILED
+        if (networkWaiting) return AttemptOutcome.PAUSED
         setPhase(Phase.LIST, "Fetching list")
         val body = loadList(context)
         if (body == null) {
+            if (networkWaiting && sessionAlive(gen)) return AttemptOutcome.PAUSED
             setPhase(Phase.FAILED, "No list")
             AetherSupervisor.stop()
-            return false
+            return AttemptOutcome.FAILED
         }
-        narrate("Parsing list")
+        narrate("Parsing list", StepKind.LIST)
         val parseStartedAt = System.currentTimeMillis()
         val candidates = ProxyLink.parseAll(body)
         LivingLog.log(
@@ -669,9 +971,9 @@ object Engine {
         if (candidates.isEmpty()) {
             setPhase(Phase.FAILED, "No configs")
             AetherSupervisor.stop()
-            return false
+            return AttemptOutcome.FAILED
         }
-        if (!sessionAlive(gen)) return false
+        if (!sessionAlive(gen)) return AttemptOutcome.FAILED
         setPhase(Phase.TESTING, "Testing configs")
         val rankedAll = PriorityRanker.rank(candidates)
         val selected = selectedCountryCode
@@ -690,18 +992,19 @@ object Engine {
         }
         val newPool = PoolManager(ordered, selected, poolCallbacks)
         pool = newPool
-        val first = newPool.fillUntilFirstLight { !sessionAlive(gen) }
+        val first = newPool.fillUntilFirstLight { !sessionAlive(gen) || networkWaiting }
         if (first == null) {
+            if (networkWaiting && sessionAlive(gen)) return AttemptOutcome.PAUSED
             if (sessionAlive(gen)) setPhase(Phase.FAILED, "No working config")
             AetherSupervisor.stop()
-            return false
+            return AttemptOutcome.FAILED
         }
         activeName = first.candidate.name
         pingMs = first.delayMs
         if (!CoreManager.startServing(newPool.awakeSet())) {
             setPhase(Phase.FAILED, "Core failed")
             AetherSupervisor.stop()
-            return false
+            return AttemptOutcome.FAILED
         }
         noteConnectFloor(85)
         setPhase(Phase.PROVING, "Proving exit")
@@ -719,10 +1022,13 @@ object Engine {
         // through the session generation.
         val proofTimeouts = longArrayOf(20_000L, 30_000L, 45_000L)
         var proofAttempt = 0
-        while (sessionAlive(gen) && !exitProven) {
+        while (sessionAlive(gen) && !exitProven && !networkWaiting) {
             proofAttempt++
             val timeoutMs = proofTimeouts[minOf(proofAttempt - 1, proofTimeouts.lastIndex)]
-            narrate(if (proofAttempt == 1) "Proving exit" else "Proving exit · attempt $proofAttempt")
+            narrate(
+                if (proofAttempt == 1) "Proving exit" else "Proving exit · attempt $proofAttempt",
+                StepKind.PROOF,
+            )
             if (proofAttempt > 1) {
                 LivingLog.log(
                     "CHAIN",
@@ -733,11 +1039,17 @@ object Engine {
             val proof = CoreManager.fetchTrace(CoreManager.SOCKS_PORT, timeoutMs.toInt())
             if (proof != null && sessionAlive(gen)) applyExitProof(proof)
         }
-        if (!exitProven || !sessionAlive(gen)) return false
+        if (!exitProven) {
+            // An outage parks the attempt (prepare restarts it from
+            // ENTRY on return); a stop ends it outright.
+            if (networkWaiting && sessionAlive(gen)) return AttemptOutcome.PAUSED
+            return AttemptOutcome.FAILED
+        }
+        if (!sessionAlive(gen)) return AttemptOutcome.FAILED
         connectedSinceMs = System.currentTimeMillis()
         lastSessionSummaryMs = connectedSinceMs
         setPhase(Phase.CONNECTED, "Connected")
-        return true
+        return AttemptOutcome.OK
     }
 
     /** Called by the service once the TUN bridge is up: the background fill and the heartbeat. The exit is already proven by then (prepare's PROVING loop), so no proof work lives here anymore. */
@@ -755,9 +1067,10 @@ object Engine {
                     narrate(
                         "Testing configs · ${currentPool.verifiedCount()} of " +
                             "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET} verified",
+                        StepKind.TEST,
                     )
                 }
-                currentPool.topUp { !sessionAlive(gen) }
+                currentPool.topUp { !sessionAlive(gen) || networkWaiting }
                 endTestingCaption()
             } finally {
                 topUpInFlight.set(false)
@@ -826,6 +1139,17 @@ object Engine {
             while (sessionAlive(gen) && phase == Phase.CONNECTED) {
                 val beatStart = System.currentTimeMillis()
                 lastBeatAtMs = beatStart
+                if (networkWaiting) {
+                    // The outage waiting state: the heartbeat idles.
+                    // No measurements, no verdicts, nothing thrown at a
+                    // dead network; the watcher owns the resume.
+                    try {
+                        Thread.sleep(500)
+                    } catch (e: InterruptedException) {
+                        return
+                    }
+                    continue
+                }
                 beat++
                 beatInProgress.set(true)
                 try {
@@ -953,7 +1277,7 @@ object Engine {
             if (!currentPool.entryFrozen) {
                 currentPool.openEntryEvent(0)
                 LivingLog.log("NET", "heartbeat opened an entry event: the greeting does not answer")
-                narrate("Entry problem, exits unharmed")
+                narrate("Entry problem, exits unharmed", StepKind.WARN)
             }
         } else if (currentPool.entryFrozen) {
             // Recovery is noticed promptly because probing never stopped:
@@ -966,7 +1290,7 @@ object Engine {
                     try {
                         if (sessionAlive(gen) && Diagnose.entryAnswers()) {
                             currentPool.onEntryRecovered()
-                            narrate("Entry recovered")
+                            narrate("Entry recovered", StepKind.NET, StepTone.GOOD)
                             reverifyActiveOnce(currentPool, gen)
                             // The event is closed: anything the freeze
                             // held below the pool's target resumes now.
@@ -1027,7 +1351,7 @@ object Engine {
                     // normal takeover rule judges.
                     if (degraded) dispatchSweep(context, gen, currentPool)
                 } else {
-                    currentPool.onActiveBeatFailure { !sessionAlive(gen) }
+                    currentPool.onActiveBeatFailure { !sessionAlive(gen) || networkWaiting }
                 }
             } finally {
                 activeMeasureInFlight.set(false)
@@ -1041,18 +1365,18 @@ object Engine {
         Thread({
             try {
                 if (!sessionAlive(gen)) return@Thread
-                currentPool.runRechecks { !sessionAlive(gen) }
+                currentPool.runRechecks { !sessionAlive(gen) || networkWaiting }
                 if (!sessionAlive(gen)) return@Thread
                 val active = currentPool.activeSlot()
                 val others = currentPool.awakeSlots().filter { it !== active }
                 if (others.isNotEmpty()) {
                     CoreManager.measureBatch(
                         others.map { it.candidate },
-                        shouldStop = { !sessionAlive(gen) },
+                        shouldStop = { !sessionAlive(gen) || networkWaiting },
                         lane = "sweep",
                     ) { candidate, delay ->
                         val slot = currentPool.slotOf(candidate) ?: return@measureBatch
-                        currentPool.onAwakeSweepResult(slot, delay) { !sessionAlive(gen) }
+                        currentPool.onAwakeSweepResult(slot, delay) { !sessionAlive(gen) || networkWaiting }
                     }
                 }
                 if (sessionAlive(gen)) scorePendingClean()
@@ -1084,6 +1408,7 @@ object Engine {
                     return@Thread
                 }
                 if (!sessionAlive(gen) || phase != Phase.CONNECTED) continue
+                if (networkWaiting) continue
                 val thread = heartbeatThread
                 val stale = System.currentTimeMillis() - lastBeatAtMs > WATCHDOG_STALE_MS
                 if (thread == null || !thread.isAlive || (stale && !beatInProgress.get())) {
@@ -1113,7 +1438,7 @@ object Engine {
             LivingLog.log("NET", "active config re-verified", mapOf("name" to active.candidate.name, "delayMs" to delay.toString()))
         } else {
             LivingLog.log("NET", "active config failed re-verification", mapOf("name" to active.candidate.name))
-            currentPool.onActiveFailure { !sessionAlive(gen) }
+            currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
         }
     }
 
@@ -1139,6 +1464,7 @@ object Engine {
 
     /** Network change while connected (plan M5): entry re-probe and one re-verification of the active config. Never a rescan. */
     fun onNetworkChanged() {
+        if (networkWaiting) return
         if (phase != Phase.CONNECTED || stopped) return
         val now = System.currentTimeMillis()
         // Our own VPN establishment fires a burst of default-network
@@ -1168,7 +1494,7 @@ object Engine {
                 if (!sessionAlive(gen)) return@Thread
                 if (!greeting && !probeEntry()) {
                     LivingLog.log("NET", "entry did not answer after network change, verdicts frozen")
-                    narrate("Entry problem, exits unharmed")
+                    narrate("Entry problem, exits unharmed", StepKind.WARN)
                     return@Thread
                 }
                 reverifyActiveOnce(currentPool, gen)
@@ -1247,18 +1573,16 @@ object Engine {
         // a new exit is actually serving now. During the initial PROVING
         // the phase transition to CONNECTED re-anchors the line instead.
         if (deathStamp > 0 || (ipChanged && phase == Phase.CONNECTED)) {
-            narrate("New exit active")
+            narrate("New exit active", StepKind.CHAIN, StepTone.GOOD)
         }
         if (proof.warp == "on") {
             LivingLog.log("CHAIN", "warning: trace reports warp on, traffic may not be leaving through the config")
         }
-        if (ipChanged) {
-            // A new exit starts unscored; the old exit's verdict never
-            // carries over to it.
-            cleanPercent = -1
-            cleanLevel = ""
-            exitRisk = null
-            pendingCleanProof = proof
+        if (proof.ip != scoredForIp) {
+            // The displayed score belongs to another exit (or to
+            // none): it never carries over. Keyed off the score's own
+            // IP, not exitIp, for the reason scoredForIp documents.
+            invalidateScore(proof)
         } else if (exitRisk == null) {
             pendingCleanProof = proof
         }
@@ -1318,7 +1642,7 @@ object Engine {
         pendingCleanProof = null
         val gen = sessionGen.get()
         Thread({
-            narrate("Checking exit cleanness")
+            narrate("Checking exit cleanness", StepKind.CLEAN)
             val result = Cleanness.resultFor(context, ip, CoreManager.SOCKS_PORT, force = true)
             if (result == null) {
                 LivingLog.log("CLEAN", "on-demand check failed, exit stays unscored", mapOf("ip" to ip))
@@ -1331,7 +1655,7 @@ object Engine {
 
     /** Bettbox cleanness for the proven exit, plus the D6 country agreement between the trace and the cleanness page. */
     private fun scoreExit(context: Context, proof: CoreManager.ExitProof) {
-        narrate("Checking exit cleanness")
+        narrate("Checking exit cleanness", StepKind.CLEAN)
         val result = Cleanness.resultFor(context, proof.ip, CoreManager.SOCKS_PORT) ?: run {
             LivingLog.log("CLEAN", "exit unscored, will retry later", mapOf("ip" to proof.ip))
             if (proof.ip == exitIp) pendingCleanProof = proof
@@ -1341,10 +1665,32 @@ object Engine {
         applyCleanResult(result, proof.ip, proof.country)
     }
 
+    /**
+     * The one invalidation funnel for the displayed score: the panel
+     * goes back to unscored at once (never the previous exit's number)
+     * and scoring re-pends for the new exit when its proof is known.
+     */
+    private fun invalidateScore(newProof: CoreManager.ExitProof?) {
+        val oldIp = scoredForIp
+        cleanPercent = -1
+        cleanLevel = ""
+        exitRisk = null
+        scoredForIp = ""
+        if (newProof != null) pendingCleanProof = newProof
+        if (oldIp.isNotEmpty() && oldIp != newProof?.ip) {
+            LivingLog.log(
+                "CLEAN",
+                "score invalidated by exit change",
+                mapOf("oldIp" to oldIp, "newIp" to (newProof?.ip ?: exitIp)),
+            )
+        }
+    }
+
     private fun applyCleanResult(result: Cleanness.Result, ip: String, traceCountry: String) {
         cleanPercent = result.percent
         cleanLevel = result.level.name
         exitRisk = result
+        scoredForIp = ip
         narrate(
             "Exit scored: " + when (result.level) {
                 Cleanness.Level.LOW -> "low risk"
@@ -1352,6 +1698,7 @@ object Engine {
                 Cleanness.Level.HIGH -> "high risk"
                 Cleanness.Level.VERY_HIGH -> "very high risk"
             },
+            StepKind.CLEAN, StepTone.GOOD,
         )
         val agree = result.countryCode != null && result.countryCode.equals(traceCountry, ignoreCase = true)
         LivingLog.log(
@@ -1379,7 +1726,14 @@ object Engine {
 
     /** Re-runs the serving trace after a pool change and refreshes the displayed exit and its score. */
     fun refreshExitProof(reason: String) {
-        if (!proving.compareAndSet(false, true)) return
+        if (!proving.compareAndSet(false, true)) {
+            // Not dropped: a queued request runs when the in-flight
+            // re-proof ends (see its finally), so a switch that lands
+            // during another re-proof still gets its proof, and with
+            // it the score invalidation that keys off the proof.
+            reproofPending = true
+            return
+        }
         val gen = sessionGen.get()
         Thread({
             try {
@@ -1402,6 +1756,10 @@ object Engine {
                     }
             } finally {
                 proving.set(false)
+                if (reproofPending) {
+                    reproofPending = false
+                    if (sessionAlive(gen)) refreshExitProof("queued re-proof")
+                }
             }
         }, "wayout-reproof").start()
     }
@@ -1441,6 +1799,17 @@ object Engine {
             if (slot.exitIp.isNotEmpty()) {
                 exitIp = slot.exitIp
                 exitCountry = slot.exitCountry
+                if (slot.exitIp != scoredForIp) {
+                    // The slot's own-chain proof already knows the new
+                    // exit: the old exit's score dies here, at once,
+                    // and scoring pends from the slot's proof (warp
+                    // unmeasured on this path, hence empty), so the
+                    // sweep fetches the new exit's score even if the
+                    // serving re-proof below is queued or fails. The
+                    // pending gate (proof.ip == exitIp) holds because
+                    // exitIp was just copied from the same slot.
+                    invalidateScore(CoreManager.ExitProof(slot.exitIp, slot.exitCountry, ""))
+                }
             }
             if (phase == Phase.CONNECTED) refreshExitProof("active changed")
         }
@@ -1453,8 +1822,8 @@ object Engine {
             // plain words; per-config verdicts (chain, exit) steer the
             // pool silently, as before.
             when (verdict.layer) {
-                Diagnose.Layer.NETWORK_DOWN -> narrate("Network is down, waiting")
-                Diagnose.Layer.ENTRY_DOWN -> narrate("Entry problem, exits unharmed")
+                Diagnose.Layer.NETWORK_DOWN -> narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+                Diagnose.Layer.ENTRY_DOWN -> narrate("Entry problem, exits unharmed", StepKind.WARN)
                 else -> {}
             }
             return verdict
@@ -1464,7 +1833,7 @@ object Engine {
             ensureTopUp()
         }
 
-        override fun onEvent(text: String) = narrate(text)
+        override fun onEvent(text: String, kind: StepKind, tone: StepTone) = narrate(text, kind, tone)
     }
 
     // ------------------------------------------------------------------ tun
@@ -1512,6 +1881,13 @@ object Engine {
         // torn down, so nothing of the session logs or acts after OFF.
         sessionGen.incrementAndGet()
         stopped = true
+        // The outage watcher lives exactly while the engine is not
+        // OFF: a user Stop during waiting cancels it with everything
+        // else, and the waiting flag resets so no stale wait survives.
+        unregisterNetWatcher()
+        networkWaiting = false
+        waitingSinceMs = 0L
+        watcherNetworks.clear()
         AetherSupervisor.stageListener = null
         runCatching { Zeptun.nativeStop() }
         runCatching { HevBridge.stop() }
@@ -1526,6 +1902,8 @@ object Engine {
         cleanPercent = -1
         cleanLevel = ""
         exitRisk = null
+        scoredForIp = ""
+        reproofPending = false
         pendingCleanProof = null
         tunUpAtMs = 0L
         netRecovery.set(false)
@@ -1571,7 +1949,7 @@ object Engine {
                     "list from cache, cache-first",
                     mapOf("bytes" to text.length.toString(), "ageH" to ageH.toString()),
                 )
-                narrate("Reading cached list")
+                narrate("Reading cached list", StepKind.LIST)
                 return text
             }
             LivingLog.log("LIST", "on-device cache unusable, fetching")
@@ -1689,4 +2067,10 @@ object Engine {
     private const val WATCHDOG_PERIOD_MS = 5_000L
     private const val WATCHDOG_STALE_MS = 20_000L
     private const val SESSION_SUMMARY_PERIOD_MS = 600_000L
+
+    /** How long a lost network must stay lost before the outage waiting state engages. */
+    private const val OUTAGE_CONFIRM_MS = 3_000L
+
+    /** The narration history cap: the session's most recent steps. */
+    private const val HISTORY_CAP = 120
 }
