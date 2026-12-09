@@ -857,7 +857,7 @@ object Engine {
                 if (stopped) return@Thread
                 if (phase == Phase.CONNECTED) {
                     val context = appContext ?: return@Thread
-                    AetherSupervisor.start(context)
+                    AetherSupervisor.ensureStarted(context)
                 }
                 val waitedMs = if (waitingSinceMs > 0) System.currentTimeMillis() - waitingSinceMs else 0L
                 networkWaiting = false
@@ -1428,14 +1428,25 @@ object Engine {
         val context = appContext ?: return false
         if (!AetherSupervisor.isRunning()) {
             LivingLog.log("ENTRY", "aether process is dead, restarting it")
-            if (AetherSupervisor.start(context)) {
+            if (AetherSupervisor.ensureStarted(context)) {
                 return Diagnose.entryAnswers()
             }
         }
         return false
     }
 
-    /** Network change while connected (plan M5): entry re-probe and one re-verification of the active config. Never a rescan. */
+    /**
+     * Network change while connected: PattNG's handover rule, the Aether
+     * half of its in-place reload. Its NetworkMonitor claims a handover
+     * about a second after the default network changes and the reload
+     * restarts the Aether core fresh on the new network, because the old
+     * tunnel's connection belongs to the network that is gone. WayOut's
+     * earlier path only re-probed and waited for the old process to
+     * notice and rescan in place, which the 2026-12-10 01:01 log showed
+     * taking minutes. A greeting that still answers proves the entry
+     * survived the change, and then nothing is touched beyond one
+     * re-verification of the active config.
+     */
     fun onNetworkChanged() {
         if (networkWaiting) return
         if (phase != Phase.CONNECTED || stopped) return
@@ -1462,15 +1473,25 @@ object Engine {
         Thread({
             try {
                 if (!sessionAlive(gen)) return@Thread
-                val greeting = AetherSupervisor.probeGreeting(10_000)
+                val greeting = AetherSupervisor.probeGreeting(3_000)
                 LivingLog.log("NET", "entry re-probe after network change", mapOf("greeting" to greeting.toString()))
                 if (!sessionAlive(gen)) return@Thread
-                if (!greeting && !probeEntry()) {
-                    LivingLog.log("NET", "entry did not answer after network change, verdicts frozen")
-                    narrate("Entry issue, exits safe", StepKind.WARN)
+                if (greeting) {
+                    reverifyActiveOnce(currentPool, gen)
                     return@Thread
                 }
-                reverifyActiveOnce(currentPool, gen)
+                val context = appContext ?: return@Thread
+                LivingLog.log("NET", "network changed, restarting entry on the new network")
+                if (AetherSupervisor.start(context) && sessionAlive(gen)) {
+                    currentPool.onEntryRecovered()
+                    reverifyActiveOnce(currentPool, gen)
+                    ensureTopUp()
+                } else {
+                    if (!sessionAlive(gen)) return@Thread
+                    LivingLog.log("NET", "entry restart after network change failed, verdicts frozen")
+                    if (!currentPool.entryFrozen) currentPool.openEntryEvent(0)
+                    narrate("Entry issue, exits safe", StepKind.WARN)
+                }
             } finally {
                 netRecovery.set(false)
             }

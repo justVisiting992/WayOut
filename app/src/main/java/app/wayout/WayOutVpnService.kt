@@ -215,10 +215,15 @@ class WayOutVpnService : VpnService() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                // PattNG keeps the VPN's underlying networks on the
+                // network that actually carries the tunnel, updated the
+                // moment it changes (its onUnderlyingNetworksChanged).
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
                 Engine.onNetworkChanged()
             }
 
             override fun onLost(network: Network) {
+                runCatching { setUnderlyingNetworks(null) }
                 Engine.onNetworkChanged()
             }
         }

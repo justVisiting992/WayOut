@@ -14,6 +14,15 @@ import java.util.concurrent.TimeUnit
  * connection, and no app-level reconnect loop (Aether owns reconnect,
  * cooldown and reprovisioning). The MASQUE SNI is rotated through the
  * working list on start failure, www.chatgpt.com first.
+ *
+ * Every start and stop is serialized on one fair lock, PattNG's
+ * single-thread lifecycle executor reduced to our single process: a
+ * start asked for while another is running queues behind it instead of
+ * spawning a rival. The 2026-12-10 01:02 log showed why: the health
+ * check's dead-process restart and the user's connect ran two start
+ * loops at once, each killing the other's process about every half
+ * second, twelve starts in three seconds, entry declared down on a
+ * network where Aether only needed to be left alone.
  */
 object AetherSupervisor {
     const val PORT = 10819
@@ -29,6 +38,13 @@ object AetherSupervisor {
 
     @Volatile
     private var process: Process? = null
+
+    /**
+     * The one lifecycle lock serializing every start and stop (see the
+     * class doc). Fair, so queued callers run in arrival order, the way
+     * PattNG's single-thread lifecycle executor queues its tasks.
+     */
+    private val lifecycleLock = java.util.concurrent.locks.ReentrantLock(true)
 
     @Volatile
     private var cancelRequested = false
@@ -99,7 +115,38 @@ object AetherSupervisor {
 
     fun isRunning(): Boolean = process?.isAlive == true
 
+    /**
+     * A full start: any current process is stopped and Aether is
+     * launched fresh. Serialized on the lifecycle lock; a caller that
+     * arrives while another start or stop holds it queues behind that
+     * work instead of racing it.
+     */
     fun start(context: Context): Boolean {
+        lifecycleLock.lock()
+        try {
+            return startBody(context)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    /**
+     * Start only when no process is alive: the health check's and the
+     * outage resume's restart path. A live process is left exactly as
+     * it is, because restarting it would throw away its gateway hunt
+     * and make it walk its remembered gateways again from the top.
+     */
+    fun ensureStarted(context: Context): Boolean {
+        lifecycleLock.lock()
+        try {
+            if (isRunning()) return true
+            return startBody(context)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    private fun startBody(context: Context): Boolean {
         val startStartedAt = System.currentTimeMillis()
         stopProcess()
         cancelRequested = false
@@ -119,13 +166,17 @@ object AetherSupervisor {
             val attemptStartedAt = System.currentTimeMillis()
             val proc = spawn(context, binary, workDir, sni) ?: continue
             process = proc
-            // First provisioning on a filtered network takes minutes, not
-            // seconds: Aether's registration ladder falls back through API
-            // hosts and edge addresses with long timeouts. PattNG gives
-            // registration class work 4 minutes. Killing the process
-            // mid-provisioning discards the enrolled key, so the deadline
-            // is generous and rotation only happens between full attempts.
-            if (awaitGreeting(proc, PORT, 240_000)) {
+            // PattNG's warm-up rule, copied as it is: the wait for the
+            // listener runs in bounded rounds repeated for as long as
+            // the core is running, and nothing ever kills a live core
+            // for being slow. A hunt on a hostile network takes minutes
+            // (the 2026-12-10 01:13 log: 40 s walking remembered
+            // gateways, then a scan finding candidates one by one), and
+            // a deadline that discards it only buys the same hunt again
+            // from zero. The wait ends when the greeting answers, when
+            // the process dies, or when a stop cancels it; rotation to
+            // the next SNI happens only between such full attempts.
+            if (awaitGreeting(proc, PORT)) {
                 runningSni = sni
                 LivingLog.log(
                     "ENTRY",
@@ -207,13 +258,15 @@ object AetherSupervisor {
      * PattNG's readiness rule: hold one probe connection and wait for the
      * greeting on that same connection. A listener bound before its tunnel
      * is up accepts into its backlog and says nothing, so reconnecting in a
-     * loop would only queue dead probes.
+     * loop would only queue dead probes. There is no deadline: the wait
+     * runs while the process lives and no stop has been requested, the
+     * way PattNG repeats its 30 s warm-up rounds for as long as its core
+     * is running.
      */
-    private fun awaitGreeting(proc: Process, port: Int, timeoutMs: Long): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
+    private fun awaitGreeting(proc: Process, port: Int): Boolean {
         var socket: Socket? = null
         try {
-            while (System.currentTimeMillis() < deadline) {
+            while (true) {
                 if (cancelRequested) return false
                 if (!proc.isAlive) return false
                 if (socket == null) {
@@ -297,10 +350,20 @@ object AetherSupervisor {
         }
     }
 
-    /** A user stop: cancel any start in progress, then kill the process. */
+    /**
+     * A user stop: cancel any start in progress, then kill the process.
+     * The cancel flag is set before the lock is taken, so a start
+     * holding the lock aborts its greeting wait within one read cycle
+     * and frees the lock; the kill itself is serialized behind it.
+     */
     fun stop() {
         cancelRequested = true
-        stopProcess()
+        lifecycleLock.lock()
+        try {
+            stopProcess()
+        } finally {
+            lifecycleLock.unlock()
+        }
     }
 
     /** Kill the process without touching the cancel flag, for start() cleanup and SNI rotation. */
