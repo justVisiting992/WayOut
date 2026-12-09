@@ -33,7 +33,7 @@ import app.wayout.proxy.ProxyProtocol
  */
 class PoolManager(
     private val ranked: List<ProxyCandidate>,
-    private val targetCountry: String?,
+    targetCountry: String?,
     private val callbacks: Callbacks,
 ) {
     interface Callbacks {
@@ -51,6 +51,25 @@ class PoolManager(
 
         /** The four-way fault ladder (Diagnose): which layer is broken, entry-only when the candidate is null. */
         fun diagnose(candidate: ProxyCandidate?): Diagnose.Verdict
+
+        /** The pool dropped below its 5 awake / 20 asleep target while connected: resume the top-up. */
+        fun onBelowTarget()
+    }
+
+    /**
+     * The selection the pool's ordering and refills aim at, null for
+     * Automatic. It starts as the connect-time selection and follows
+     * every later country change (Engine.setCountry), so a connected
+     * retarget re-aims the pool instead of leaving it ordered by the
+     * country chosen at connect time. Read under the pool lock wherever
+     * ordering is decided (poolOrder's call sites all hold it).
+     */
+    @Volatile
+    private var targetCountry: String? = targetCountry
+
+    /** Points the pool's ordering and refills at a (new) selection, from the next ordering decision on. */
+    fun setTargetCountry(code: String?) {
+        synchronized(lock) { targetCountry = code }
     }
 
     enum class State { QUEUED, AWAKE, ASLEEP, BENCHED, DEAD }
@@ -122,6 +141,17 @@ class PoolManager(
     private val queue: ArrayDeque<Slot> = ArrayDeque(slots)
     private var firstLight: Slot? = null
     private var active: Slot? = null
+
+    /**
+     * The head of the asleep set: the config a user rotation most
+     * recently rotated out. It left the serving set alive, with its
+     * verified state intact, and it is the first asleep config a later
+     * promotion takes. The pointer is lazy: it counts only while the
+     * slot is actually ASLEEP, and any other demotion or expiry of that
+     * slot clears it.
+     */
+    private var asleepHead: Slot? = null
+
     private var lastTakeoverMs: Long = 0
     private var hy2Tested: Boolean = false
 
@@ -263,13 +293,37 @@ class PoolManager(
         }
     }
 
-    /** Continues the fill behind the connection until 5 awake and 20 asleep are verified, then stops testing. */
-    fun fillRest(isStopped: () -> Boolean) {
+    /**
+     * The pool's permanent connected-state target, not a connect-time-only
+     * fill: 5 awake and 20 asleep verified configs. topUp runs waves until
+     * the pool holds the full 25, then stops; it is the connect-time fill
+     * and every later resumption (death, rotation, retarget, entry-event
+     * recovery all re-enter here through Engine.ensureTopUp) in one loop.
+     * Waves wait out an open entry event through the fill's recovery poll
+     * rather than dying under it. Under a selected country the waves hunt
+     * that country first (takeWaveLocked prefers its flagged candidates);
+     * under Automatic they draw the queue in its priority order.
+     */
+    fun topUp(isStopped: () -> Boolean) {
+        if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) {
+            LivingLog.log(
+                "POOL",
+                "fill resumed",
+                counts() + mapOf(
+                    "targetAwake" to AWAKE_TARGET.toString(),
+                    "targetAsleep" to ASLEEP_TARGET.toString(),
+                    "country" to (targetCountry ?: "automatic"),
+                ),
+            )
+        }
         while (true) {
             if (isStopped()) return
             if (entryFrozen && !awaitEntryRecovery(isStopped)) return
             val wave = synchronized(lock) {
-                if (verifiedCountLocked() >= AWAKE_TARGET + ASLEEP_TARGET) return
+                if (verifiedCountLocked() >= AWAKE_TARGET + ASLEEP_TARGET) {
+                    LivingLog.log("POOL", "pool full at 5 awake / 20 asleep", counts())
+                    return
+                }
                 takeWaveLocked()
             }
             if (wave.isEmpty()) {
@@ -440,8 +494,23 @@ class PoolManager(
         // candidates in it will fail; the batch is cancelled by the caller
         // the moment First Light lands.
         val want = minOf(queue.size, remaining + WAVE_SLACK)
-        repeat(want) {
-            if (queue.isEmpty()) return@repeat
+        // Under a selected country the wave hunts that country first:
+        // its name-flagged candidates jump the queue (they still have to
+        // verify, and they count as members of the country only once
+        // their own chain proves the exit). Under Automatic the queue's
+        // priority order stands exactly as ranked.
+        val target = targetCountry
+        if (target != null) {
+            val flagged = queue.filter {
+                app.wayout.proxy.ProxyLink.countryCodeOf(it.candidate.name).equals(target, ignoreCase = true)
+            }
+            for (slot in flagged) {
+                if (wave.size >= want) break
+                queue.remove(slot)
+                wave.add(slot)
+            }
+        }
+        while (wave.size < want && queue.isNotEmpty()) {
             wave.add(queue.removeFirst())
         }
         return wave
@@ -796,6 +865,9 @@ class PoolManager(
         )
         callbacks.onAwakeSetChanged()
         callbacks.onActiveChanged(synchronized(lock) { active })
+        // A death drops the pool below its standing target; the top-up
+        // resumes on its own instead of waiting for the next connect.
+        if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
     }
 
     /**
@@ -832,6 +904,75 @@ class PoolManager(
         )
         callbacks.onAwakeSetChanged()
         if (wasActive) callbacks.onActiveChanged(synchronized(lock) { active })
+        if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
+    }
+
+    /** The outcome of a user-requested rotation (Engine.nextExit). */
+    sealed interface RotateOutcome {
+        data class Rotated(val from: Slot, val to: Slot) : RotateOutcome
+        data class TooFewAwake(val awakeCount: Int) : RotateOutcome
+        data object NoActive : RotateOutcome
+    }
+
+    /**
+     * A user-requested rotation (Next exit): the active config leaves the
+     * serving set alive, with its verified state intact (no failure
+     * counters, no death, no ladder step: the user just wants a different
+     * exit), and becomes the head of the asleep set; the next awake config
+     * in pool order becomes active. The serving rebuild and the new exit's
+     * proof run through the same callbacks a takeover uses:
+     * onAwakeSetChanged rebuilds serving without the rotated-out config, so
+     * the balancer cannot drift back to it, and onActiveChanged re-proves
+     * the exit. The caller runs the top-up that restores the awake count
+     * from the same selected-country candidate set. A rotation is not a
+     * death: the failover gap stamp is untouched and the switch duration
+     * rides on the POOL line instead. With fewer than two awake configs
+     * there is nothing to rotate to: the request is a logged no-op and the
+     * live exit is never disturbed. The active config is re-read under the
+     * pool lock, so a rotation racing a death or a takeover resolves
+     * through the same lock instead of assuming a stale active.
+     */
+    fun rotateActive(): RotateOutcome {
+        val startedAt = System.currentTimeMillis()
+        var from: Slot? = null
+        var to: Slot? = null
+        synchronized(lock) {
+            val current = active
+            val awake = orderedAwakeLocked()
+            if (current == null || current !in awake) return RotateOutcome.NoActive
+            if (awake.size < 2) {
+                LivingLog.log(
+                    "POOL",
+                    "user next exit requested but fewer than two awake configs, no switch",
+                    mapOf(
+                        "awake" to awake.size.toString(),
+                        "country" to (targetCountry ?: "automatic"),
+                    ),
+                )
+                return RotateOutcome.TooFewAwake(awake.size)
+            }
+            from = current
+            to = awake.first { it !== current }
+            current.state = State.ASLEEP
+            asleepHead = current
+            active = to
+        }
+        val f = from!!
+        val t = to!!
+        LivingLog.log(
+            "POOL",
+            "user next exit",
+            mapOf(
+                "from" to f.candidate.name,
+                "to" to t.candidate.name,
+                "reason" to "user next exit",
+                "country" to (targetCountry ?: "automatic"),
+                "durationMs" to (System.currentTimeMillis() - startedAt).toString(),
+            ),
+        )
+        callbacks.onAwakeSetChanged()
+        callbacks.onActiveChanged(t)
+        return RotateOutcome.Rotated(f, t)
     }
 
     /** Promotes the best asleep config into a free awake slot, or tests fresh candidates until one verifies. */
@@ -839,7 +980,12 @@ class PoolManager(
         if (slots.count { it.state == State.AWAKE } >= AWAKE_TARGET) return null
         val asleep = slots.filter { it.state == State.ASLEEP }
         if (asleep.isNotEmpty()) {
-            val best = asleep.minWithOrNull(poolOrder) ?: return null
+            // The asleep set's head (a user-rotated config) is promoted
+            // before the pool order is consulted; it left serving alive
+            // and first in line.
+            val head = asleepHead?.takeIf { it.state == State.ASLEEP }
+            val best = head ?: asleep.minWithOrNull(poolOrder) ?: return null
+            if (best === head) asleepHead = null
             best.state = State.AWAKE
             return best
         }
@@ -979,6 +1125,7 @@ class PoolManager(
             for (slot in slots) {
                 if (slot.state == State.ASLEEP && now - slot.verdictAtMs > ASLEEP_TTL_MS) {
                     slot.state = State.QUEUED
+                    if (slot === asleepHead) asleepHead = null
                     slot.cached = true
                     queue.addLast(slot)
                     LivingLog.log("POOL", "asleep verdict expired, requeued", mapOf("name" to slot.candidate.name))
@@ -1084,6 +1231,7 @@ class PoolManager(
         )
         if (!wins) return false
         incumbent.state = State.ASLEEP
+        if (incumbent === asleepHead) asleepHead = null
         incumbent.verdictAtMs = now
         challenger.state = State.AWAKE
         lastTakeoverMs = now
@@ -1135,15 +1283,59 @@ class PoolManager(
         }.sortedWith(poolOrder)
     }
 
+    /**
+     * The pool-hit country switch: the awake set is rebuilt around the
+     * configs already proven for [code]. Awake non-members demote to
+     * asleep, proven asleep members promote in pool order until the awake
+     * set is full or the members run out, and the best member becomes
+     * active. This is the piece the connected retarget always lacked: the
+     * old setActive only relabeled one member inside the same five
+     * outbounds, so the balancer kept exiting through the old country. No
+     * config is loaded or tested for the switch itself; the callbacks
+     * rebuild serving on the new set and re-prove the exit, exactly as
+     * after a takeover. Null when the pool holds nothing proven for the
+     * country, in which case nothing here has moved.
+     */
+    fun switchToCountry(code: String): Slot? {
+        var newActive: Slot? = null
+        synchronized(lock) {
+            val members = slots.filter {
+                (it.state == State.AWAKE || it.state == State.ASLEEP) &&
+                    it.exitCountry.equals(code, ignoreCase = true)
+            }.sortedWith(poolOrder)
+            if (members.isEmpty()) return null
+            for (slot in slots) {
+                if (slot.state == State.AWAKE && slot !in members) slot.state = State.ASLEEP
+            }
+            for (member in members) {
+                if (slots.count { it.state == State.AWAKE } >= AWAKE_TARGET) break
+                member.state = State.AWAKE
+            }
+            newActive = members.firstOrNull { it.state == State.AWAKE } ?: members.first()
+            active = newActive
+        }
+        val result = newActive ?: return null
+        LivingLog.log(
+            "POOL",
+            "serving switched to selected country",
+            counts() + mapOf("country" to code, "name" to result.candidate.name),
+        )
+        callbacks.onAwakeSetChanged()
+        callbacks.onActiveChanged(result)
+        return result
+    }
+
     /** Marks a slot as the displayed active config (country retarget, promotion). */
     fun setActive(slot: Slot) {
         synchronized(lock) {
             if (slot.state == State.ASLEEP) {
                 slot.state = State.AWAKE
+                if (slot === asleepHead) asleepHead = null
                 val overflow = slots.filter { it.state == State.AWAKE && it !== slot }
                     .maxByOrNull { it.effectiveDelay() }
                 if (slots.count { it.state == State.AWAKE } > AWAKE_TARGET && overflow != null) {
                     overflow.state = State.ASLEEP
+                    if (overflow === asleepHead) asleepHead = null
                 }
             }
             active = slot

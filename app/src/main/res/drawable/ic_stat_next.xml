@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Next exit glyph: two horizontal arrows trading places (the
+  Material swap-horiz mark), as a single filled path. Notification
+  small icons are alpha masks, so only the path's shape matters; the
+  fill is what the mask reads.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M6.99,11L3,15l3.99,4V16H14v-2H6.99v-3zM21,9l-3.99,-4v3H10v2h7.01v3L21,9z"
+        android:fillColor="#FF000000" />
+</vector>

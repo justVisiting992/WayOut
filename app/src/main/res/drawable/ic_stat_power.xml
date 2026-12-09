@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The power glyph HeroKeyView draws (an arc open at the top, endpoints
+  52 degrees either side of top, and a vertical stem), as a single-path
+  stroke vector. Notification small icons are alpha masks, so only the
+  path's shape matters; the stroke is what the mask reads.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M17.52,7.69 A7,7 0 1 1 6.48,7.69 M12,4.2 L12,13.05"
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round" />
+</vector>

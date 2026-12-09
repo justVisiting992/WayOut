@@ -3,17 +3,25 @@ package app.wayout
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.HevBridge
 import app.wayout.engine.LivingLog
+import app.wayout.engine.formatBytes
+import app.wayout.engine.formatRate
+import app.wayout.engine.ltrIsolate
+import app.wayout.proxy.Countries
 import dev.zeptun.Zeptun
 
 /**
@@ -37,14 +45,50 @@ class WayOutVpnService : VpnService() {
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    // ---------------------------------------------------------- notification
+
+    /** Serializes notification refreshes: they arrive from setPhase on engine threads and from the heartbeat. */
+    private val notifyLock = Any()
+
+    private var foregroundStarted = false
+
+    /** ZedSecure's dedupe: the last posted display key; a refresh whose key matches posts nothing. */
+    private var lastShownKey: String? = null
+
+    /** Elapsed-realtime of the last stats read; the next delta's span is measured from here. */
+    private var lastStatsAtMs = 0L
+
+    private var sessionDownBytes = 0L
+
+    private var sessionUpBytes = 0L
+
+    private var statsFailureLogged = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopAll()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_NEXT_EXIT) {
+            // The notification's Next exit: Engine guards the phase and
+            // the rotation's single flight; a press that cannot switch
+            // changes nothing and disturbs nothing.
+            Engine.nextExit()
+            return START_STICKY
+        }
         if (working) return START_STICKY
         working = true
-        startForegroundNotification()
+        createNotificationChannel()
+        synchronized(notifyLock) {
+            foregroundStarted = false
+            lastShownKey = null
+            lastStatsAtMs = 0L
+            sessionDownBytes = 0L
+            sessionUpBytes = 0L
+            statsFailureLogged = false
+        }
+        Engine.stateListener = { refreshNotification() }
+        refreshNotification()
         registerNetworkCallback()
         Thread({
             try {
@@ -187,26 +231,204 @@ class WayOutVpnService : VpnService() {
         runCatching { manager.unregisterNetworkCallback(callback) }
     }
 
-    private fun startForegroundNotification() {
-        val channelId = "wayout"
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(channelId, "WayOut", NotificationManager.IMPORTANCE_LOW),
-        )
-        val notification = Notification.Builder(this, channelId)
-            .setContentTitle("WayOut")
-            .setContentText("Connecting")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(1, notification)
+    /** ZedSecure's channel discipline: low importance, no badge, no vibration, no sound. */
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(CHANNEL_ID, "WayOut", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "Connection status and live speeds"
+            setShowBadge(false)
+            enableVibration(false)
+            setSound(null, null)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    /**
+     * The state-driven foreground notification, modeled on ZedSecure's
+     * VpnNotifications: while connecting it names the phase; once
+     * connected it carries the live speeds line ("↓ <down> • ↑ <up>"),
+     * the session totals in the expanded text, and the connected
+     * duration as a running chronometer. The user never sees the serving
+     * config's identity here (or anywhere in the app): the exit config
+     * is internal plumbing behind the MASQUE entry, so the connected
+     * title is the proven exit's country name ("WayOut" until an exit is
+     * proven) and the sub text is the exit IP. Two actions while
+     * connected, Stop and Next exit; Stop alone in every other state.
+     * It is refreshed from Engine's state listener (phase transitions
+     * and heartbeat beats, no thread of its own) and, following
+     * ZedSecure's posting discipline, re-posts only when the display key
+     * changes: phase, title, sub text, the formatted speeds, and the
+     * formatted totals (whose formatting granularity is the totals
+     * bucket).
+     */
+    private fun refreshNotification() {
+        if (!working) return
+        synchronized(notifyLock) {
+            if (!working) return
+            val phase = Engine.phase
+            val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            val palette = DesignTokens.palette(dark)
+            val builder = Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_power)
+                .setContentIntent(openAppIntent())
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                // No setPriority: on every supported API (29+) the
+                // channel's IMPORTANCE_LOW is the priority, and the
+                // framework builder's priority field is deprecated.
+                .setColor(palette.accent)
+            val key: String
+            when (phase) {
+                Engine.Phase.CONNECTED -> {
+                    val speeds = pollSpeeds()
+                    val countryName = Engine.exitCountry.takeIf { it.isNotEmpty() }?.let { Countries.nameOf(it) }
+                    val title = countryName ?: "WayOut"
+                    val sub = exitSubText(titleIsCountry = countryName != null)
+                    builder.setContentTitle(title)
+                        .setContentText(speeds.first)
+                        .setStyle(Notification.BigTextStyle().bigText("${speeds.first}\n${speeds.second}"))
+                        .addAction(stopAction("Stop"))
+                        .addAction(nextExitAction())
+                    if (sub != null) builder.setSubText(sub)
+                    val connectedAt = Engine.connectedAtMs
+                    if (connectedAt > 0) {
+                        builder.setWhen(connectedAt)
+                            .setShowWhen(true)
+                            .setUsesChronometer(true)
+                    } else {
+                        builder.setShowWhen(false)
+                    }
+                    key = listOf(phase.name, title, sub ?: "", speeds.first, speeds.second).joinToString("|")
+                }
+                Engine.Phase.FAILED -> {
+                    val text = Engine.statusLine.ifBlank { "Failed" }
+                    builder.setContentTitle("WayOut")
+                        .setContentText(text)
+                        .setColor(palette.danger)
+                        .setShowWhen(false)
+                        .addAction(stopAction("Stop"))
+                    key = listOf(phase.name, text).joinToString("|")
+                }
+                else -> {
+                    // OFF only in the instant before prepare enters ENTRY;
+                    // it reads as the first phase, which prepare sets at once.
+                    val word = when (phase) {
+                        Engine.Phase.LIST -> "List"
+                        Engine.Phase.TESTING -> "Testing"
+                        Engine.Phase.PROVING -> "Proving"
+                        else -> "Entry"
+                    }
+                    builder.setContentTitle("WayOut")
+                        .setContentText(word)
+                        .setShowWhen(false)
+                        .addAction(stopAction("Stop"))
+                    key = listOf(phase.name, word).joinToString("|")
+                }
+            }
+            if (key == lastShownKey) return
+            lastShownKey = key
+            val notification = builder.build()
+            if (!foregroundStarted) {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+                foregroundStarted = true
+            } else {
+                getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
+            }
         }
     }
 
+    /**
+     * One stats poll, on the heartbeat's cadence: the library hands back
+     * the exit bytes moved since the previous read (its counters reset
+     * as they are read), so the rates are that delta over the real span
+     * since the last read, and the session totals accumulate the deltas.
+     * A failed or unparseable read shows zero speeds and is logged once,
+     * never guessed at. Returns the speeds line and the totals line.
+     */
+    private fun pollSpeeds(): Pair<String, String> {
+        var downBps = 0L
+        var upBps = 0L
+        val now = SystemClock.elapsedRealtime()
+        val delta = CoreManager.servingTrafficDelta()
+        if (delta == null) {
+            if (!statsFailureLogged) {
+                statsFailureLogged = true
+                LivingLog.log("NET", "traffic stats unavailable, notification speeds show zero")
+            }
+        } else {
+            sessionDownBytes += delta.first
+            sessionUpBytes += delta.second
+            if (lastStatsAtMs > 0) {
+                val spanMs = (now - lastStatsAtMs).coerceAtLeast(1)
+                downBps = delta.first * 1000 / spanMs
+                upBps = delta.second * 1000 / spanMs
+            }
+            lastStatsAtMs = now
+        }
+        val (dl, dlUnit) = formatRate(downBps)
+        val (ul, ulUnit) = formatRate(upBps)
+        val speeds = ltrIsolate("↓ $dl $dlUnit • ↑ $ul $ulUnit")
+        val totals = ltrIsolate("↓ ${formatBytes(sessionDownBytes)} • ↑ ${formatBytes(sessionUpBytes)}")
+        return speeds to totals
+    }
+
+    /**
+     * The proven exit as the sub text. When the title already carries the
+     * country, the sub text is the exit IP alone ("47.253.226.114"); when
+     * the title is "WayOut", it is country and IP together
+     * ("United States · 47.253.226.114"). Blank until the exit is proven.
+     */
+    private fun exitSubText(titleIsCountry: Boolean): String? {
+        val ip = Engine.exitIp
+        if (ip.isEmpty()) return null
+        if (titleIsCountry) return ip
+        val country = Engine.exitCountry
+        return if (country.isEmpty()) ip else "${Countries.nameOf(country)} · $ip"
+    }
+
+    private fun openAppIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return PendingIntent.getActivity(
+            this, REQ_OPEN, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    /** The same stop the app itself sends: ACTION_STOP into onStartCommand, which runs stopAll. */
+    private fun stopIntent(): PendingIntent {
+        val intent = Intent(this, WayOutVpnService::class.java).setAction(ACTION_STOP)
+        return PendingIntent.getService(
+            this, REQ_STOP, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun stopAction(label: String): Notification.Action =
+        Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_power), label, stopIntent()).build()
+
+    /** The rotation command: ACTION_NEXT_EXIT into onStartCommand, which runs Engine.nextExit. */
+    private fun nextExitIntent(): PendingIntent {
+        val intent = Intent(this, WayOutVpnService::class.java).setAction(ACTION_NEXT_EXIT)
+        return PendingIntent.getService(
+            this, REQ_NEXT_EXIT, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun nextExitAction(): Notification.Action =
+        Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_next), "Next exit", nextExitIntent()).build()
+
     private fun stopAll() {
         working = false
+        Engine.stateListener = null
         Engine.shutdown()
         runCatching { descriptor?.close() }
         descriptor = null
@@ -220,6 +442,7 @@ class WayOutVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        Engine.stateListener = null
         unregisterNetworkCallback()
         runCatching { Zeptun.nativeStop() }
         runCatching { HevBridge.stop() }
@@ -231,6 +454,12 @@ class WayOutVpnService : VpnService() {
     companion object {
         const val ACTION_START = "app.wayout.START"
         const val ACTION_STOP = "app.wayout.STOP"
+        const val ACTION_NEXT_EXIT = "app.wayout.NEXT_EXIT"
+        private const val CHANNEL_ID = "wayout"
+        private const val NOTIFICATION_ID = 1
+        private const val REQ_OPEN = 0
+        private const val REQ_STOP = 1
+        private const val REQ_NEXT_EXIT = 2
         private const val TUN_MTU = 1500
         private const val TUN_ADDRESS = "172.19.0.1"
     }

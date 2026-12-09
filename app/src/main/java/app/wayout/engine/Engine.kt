@@ -138,8 +138,60 @@ object Engine {
     @Volatile
     private var connectStartedAtMs = 0L
 
+    /**
+     * The connect attempt's progress (final interface batch, item 3):
+     * the highest milestone the current attempt has reached, on the
+     * fixed criteria: ENTRY runs 5 (attempt start) to 30 (tunnel up),
+     * LIST 30 to 45 (list parsed), TESTING 45 to 85 (scaled by the
+     * verified count toward the pool's 25), PROVING 85 to 100 (exit
+     * proven and TUN up = CONNECTED). Milestones only ever rise within
+     * an attempt, so the number never decreases; prepare resets it.
+     */
+    @Volatile
+    private var connectFloor = 0
+
+    private fun noteConnectFloor(value: Int) {
+        if (value > connectFloor) connectFloor = value
+    }
+
+    /** The current connect attempt's percentage, 0 while off, 100 once connected. */
+    val connectPercent: Int
+        get() = when (phase) {
+            Phase.CONNECTED -> 100
+            Phase.PROVING -> maxOf(connectFloor, 85).also { noteConnectFloor(it) }
+            Phase.TESTING -> {
+                val target = PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET
+                val verified = pool?.verifiedCount() ?: 0
+                maxOf(connectFloor, minOf(85, 45 + 40 * verified / target))
+                    .also { noteConnectFloor(it) }
+            }
+            Phase.LIST -> maxOf(connectFloor, 30).also { noteConnectFloor(it) }
+            Phase.ENTRY -> maxOf(connectFloor, 5).also { noteConnectFloor(it) }
+            Phase.FAILED -> connectFloor
+            Phase.OFF -> 0
+        }
+
     @Volatile
     private var connectedSinceMs = 0L
+
+    /** Wall-clock moment the current session reached CONNECTED, 0 while not connected. The notification's chronometer reads it. */
+    val connectedAtMs: Long
+        get() = connectedSinceMs
+
+    /**
+     * The VPN service's notification hook, its only subscriber: fired
+     * from setPhase on every transition and once per heartbeat beat,
+     * always on a thread the engine already runs, so the foreground
+     * notification follows the session without any thread of its own.
+     * The service installs it on start and clears it on stop.
+     */
+    @Volatile
+    var stateListener: (() -> Unit)? = null
+
+    private fun fireStateListener() {
+        val listener = stateListener ?: return
+        runCatching { listener() }
+    }
 
     @Volatile
     private var lastSessionSummaryMs = 0L
@@ -204,6 +256,7 @@ object Engine {
         phase = p
         statusLine = status
         LivingLog.log("APP", "phase $p", mapOf("status" to status))
+        fireStateListener()
     }
 
     fun isStopped(): Boolean = stopped
@@ -215,28 +268,101 @@ object Engine {
         selectedCountryCode = prefs.getString(KEY_COUNTRY, null)
     }
 
+    private val retargetInFlight = AtomicBoolean(false)
+
     fun setCountry(context: Context, code: String?) {
+        if (code == selectedCountryCode) {
+            LivingLog.log("POOL", "country selection unchanged", mapOf("country" to (code ?: "automatic")))
+            return
+        }
+        val previous = selectedCountryCode
         selectedCountryCode = code
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_COUNTRY, code).apply()
-        LivingLog.log("POOL", "country selection changed", mapOf("country" to (code ?: "automatic")))
+        LivingLog.log(
+            "POOL",
+            "country selection changed",
+            mapOf("from" to (previous ?: "automatic"), "country" to (code ?: "automatic")),
+        )
         val currentPool = pool
-        if (code != null && currentPool != null && phase == Phase.CONNECTED) {
-            Thread({ retargetCountry(context.applicationContext, currentPool, code) }, "wayout-country").start()
+        // The pool's targeting follows the selection at once, connected or
+        // not: ordering and refills aim at the new selection from here on,
+        // including while a retarget is still proving its switch.
+        currentPool?.setTargetCountry(code)
+        if (currentPool == null || phase != Phase.CONNECTED) return
+        if (code == null) {
+            // Back to Automatic while connected: no forced switch (the
+            // current exit is a valid priority-pool exit); the priority
+            // ordering and the standing top-up resume under Automatic.
+            // This branch used to be skipped entirely, which made picking
+            // Automatic while connected a guaranteed no-op.
+            LivingLog.log("POOL", "country retarget: automatic reselected, priority pool resumes", mapOf("actualExit" to exitCountry))
+            ensureTopUp()
+            return
         }
+        if (!retargetInFlight.compareAndSet(false, true)) {
+            LivingLog.log("POOL", "country retarget already in progress, selection and pool target updated", mapOf("country" to code))
+            return
+        }
+        Thread({
+            try {
+                retargetCountry(context.applicationContext, currentPool, code)
+            } finally {
+                retargetInFlight.set(false)
+            }
+        }, "wayout-country").start()
     }
 
+    /**
+     * A connected-state country change. The entry is never touched in this
+     * path: no AetherSupervisor start or stop, no SNI rotation, no tunnel
+     * teardown, no entry-state reset; the MASQUE tunnel and the TUN stay up
+     * throughout, and the old exit keeps serving until the switch. Two
+     * branches, in order:
+     *
+     * 1. Pool hit: a config already in the pool (awake or asleep) is proven
+     *    for the new country. Serving switches to the best of those
+     *    (PoolManager.switchToCountry rebuilds the awake set around them)
+     *    with no config loaded or tested for the switch itself.
+     * 2. Fresh load: only when the pool holds nothing proven for the
+     *    country, a bounded wave of its name-flagged candidates is tested
+     *    through the existing entry and each pass is proven through its own
+     *    chain; the first proven member switches the same way.
+     *
+     * The old implementation failed on both counts the user saw: its only
+     * switch was setActive, which relabeled one member inside the same
+     * five outbounds the balancer kept exiting through (the old country),
+     * and it spent minutes proving the old country's awake slots through
+     * OpenExit before the targeted wave even started. If neither branch
+     * yields a proven exit, the settled fallback applies: the old exit
+     * keeps serving (a country change never costs the connection), the
+     * pool's targeting stays on the new selection, whose top-up hunts the
+     * country first and the priority queue behind it, and the status keeps
+     * showing the actual exit country. Every step logs its own POOL line,
+     * so the sequence reads as one event chain.
+     */
     private fun retargetCountry(context: Context, currentPool: PoolManager, code: String, retriedAfterRefetch: Boolean = false) {
         val gen = sessionGen.get()
-        // Proven members first: no new traffic if the pool already holds one.
+        LivingLog.log(
+            "POOL",
+            "country retarget started",
+            mapOf("from" to exitCountry.ifEmpty { "unproven" }, "to" to code, "actualExit" to exitCountry),
+        )
+        // Branch 1: the pool already holds a proven exit for the country.
         var members = currentPool.countryMembers(code)
-        if (members.isEmpty()) {
-            for (slot in currentPool.awakeSlots()) {
-                if (!sessionAlive(gen)) return
-                if (slot.exitCountry.isEmpty()) currentPool.proveCountry(context, slot)
+        if (members.isNotEmpty()) {
+            LivingLog.log(
+                "POOL",
+                "country retarget: pool hit",
+                mapOf("country" to code, "found" to members.size.toString()),
+            )
+            if (currentPool.switchToCountry(code) != null) {
+                if (sessionAlive(gen)) ensureTopUp()
+                return
             }
-            members = currentPool.countryMembers(code)
         }
-        if (members.isEmpty()) {
+        // Branch 2: load and test fresh candidates targeted at the country.
+        LivingLog.log("POOL", "country retarget: fresh load", mapOf("country" to code))
+        freshLoad@ run {
             // Test a bounded wave of name-flagged candidates, then prove them.
             val flagged = currentPool.queuedCountrySlots(code).take(16)
             if (flagged.isEmpty() && !retriedAfterRefetch) {
@@ -309,18 +435,93 @@ object Engine {
                 members = currentPool.countryMembers(code)
             }
         }
-        val member = members.firstOrNull()
-        if (member == null) {
+        // The fresh load either proved a member or it did not. A proven
+        // member switches serving the same way a pool hit does (the
+        // switch fires the active-changed callback, which re-proves the
+        // exit through the rebuilt serving set).
+        if (members.isNotEmpty()) {
             LivingLog.log(
                 "POOL",
-                "selected country has no proven working config, priority pool fallback",
-                mapOf("country" to code, "actualExit" to exitCountry),
+                "country retarget: fresh load proven",
+                mapOf("country" to code, "found" to members.size.toString()),
             )
-            return
+            if (currentPool.switchToCountry(code) != null) {
+                if (sessionAlive(gen)) ensureTopUp()
+                return
+            }
         }
-        LivingLog.log("POOL", "country retargeted", mapOf("country" to code, "name" to member.candidate.name))
-        currentPool.setActive(member)
-        refreshExitProof("country retarget")
+        // Fallback: nothing proven for the country. The old exit keeps
+        // serving; the top-up under the new targeting is the fallback's
+        // engine (country-flagged candidates first, the priority queue
+        // behind them), and the status keeps showing the actual exit.
+        LivingLog.log(
+            "POOL",
+            "country retarget: no proven exit for the country, keeping the current exit, priority fallback",
+            mapOf("country" to code, "actualExit" to exitCountry),
+        )
+        if (sessionAlive(gen)) ensureTopUp()
+    }
+
+    // ------------------------------------------------- pool top-up, next exit
+
+    private val topUpInFlight = AtomicBoolean(false)
+
+    /**
+     * The pool's standing resumption rule: while connected, counts below
+     * the 5 awake / 20 asleep target resume background waves on their own,
+     * under the current selection's targeting (Automatic fills from the
+     * automatic priority pool; a selected country fills from that country,
+     * its flagged candidates first), until the pool is full again. Death,
+     * rotation, retarget and entry-event recovery all land here, and the
+     * heartbeat's sweep re-checks as a backstop. Single-flight; the
+     * connect-time fill runs the same loop directly with the flag held.
+     */
+    private fun ensureTopUp() {
+        if (phase != Phase.CONNECTED || stopped) return
+        val currentPool = pool ?: return
+        if (currentPool.verifiedCount() >= PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET) return
+        if (!topUpInFlight.compareAndSet(false, true)) return
+        val gen = sessionGen.get()
+        Thread({
+            try {
+                if (sessionAlive(gen)) currentPool.topUp { !sessionAlive(gen) }
+            } finally {
+                topUpInFlight.set(false)
+            }
+        }, "wayout-topup").start()
+    }
+
+    private val nextExitInFlight = AtomicBoolean(false)
+
+    /**
+     * The user's Next exit (the notification action and the main-screen
+     * button): rotate the serving config inside the current awake set,
+     * which already holds only configs proven for the selected country (or
+     * the fallback pool under Automatic), so the country rule holds by
+     * construction and the rotation never reaches outside it. The pool
+     * performs the rotation under its lock and fires the usual callbacks:
+     * serving is rebuilt without the rotated-out config and the new exit
+     * is re-proven by the active-changed path, the same machinery a
+     * takeover uses. One top-up then restores the pool under the standing
+     * rule. A rotation already in progress makes further presses no-ops;
+     * with fewer than two awake configs the press only kicks the top-up,
+     * and the live exit is never disturbed either way. The heartbeat,
+     * sweeps and rechecks keep running throughout.
+     */
+    fun nextExit() {
+        if (phase != Phase.CONNECTED || stopped) return
+        val currentPool = pool ?: return
+        if (!nextExitInFlight.compareAndSet(false, true)) return
+        val gen = sessionGen.get()
+        Thread({
+            try {
+                if (!sessionAlive(gen)) return@Thread
+                currentPool.rotateActive()
+                if (sessionAlive(gen)) ensureTopUp()
+            } finally {
+                nextExitInFlight.set(false)
+            }
+        }, "wayout-next-exit").start()
     }
 
     // -------------------------------------------------------------- prepare
@@ -333,6 +534,7 @@ object Engine {
         LivingLog.init(context)
         loadSelection(context)
         // A new session starts its counters from zero (item 11).
+        connectFloor = 0
         connectStartedAtMs = System.currentTimeMillis()
         connectedSinceMs = 0
         lastSessionSummaryMs = 0
@@ -351,12 +553,14 @@ object Engine {
         counterTotalAtSummary = -1
         summaryWindowStartedAtMs = 0
         CoreManager.resetProbeStats()
+        noteConnectFloor(5)
         setPhase(Phase.ENTRY, "Connecting entry")
         CoreManager.init(context)
         if (!AetherSupervisor.start(context)) {
             if (sessionAlive(gen)) setPhase(Phase.FAILED, "Entry down")
             return false
         }
+        noteConnectFloor(30)
         LivingLog.log(
             "ENTRY",
             "entry ready",
@@ -381,6 +585,7 @@ object Engine {
                 "parseMs" to (System.currentTimeMillis() - parseStartedAt).toString(),
             ),
         )
+        noteConnectFloor(45)
         if (candidates.isEmpty()) {
             setPhase(Phase.FAILED, "No configs")
             AetherSupervisor.stop()
@@ -418,6 +623,7 @@ object Engine {
             AetherSupervisor.stop()
             return false
         }
+        noteConnectFloor(85)
         setPhase(Phase.PROVING, "Proving exit")
         // Attempt 1 of the exit proof; the retries run after the TUN is up.
         CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)?.let { applyExitProof(it) }
@@ -447,7 +653,15 @@ object Engine {
             if (!exitProven && sessionAlive(gen)) LivingLog.log("CHAIN", "exit proof still unproven after retries")
         }, "wayout-proof").start()
         Thread({
-            currentPool.fillRest { !sessionAlive(gen) }
+            // The connect-time fill is the standing top-up's first run;
+            // the flag is held across it so a trigger firing during the
+            // fill cannot start a second wave loop over the same pool.
+            topUpInFlight.set(true)
+            try {
+                currentPool.topUp { !sessionAlive(gen) }
+            } finally {
+                topUpInFlight.set(false)
+            }
             // Cache-first list upkeep (item 8a): a stale cache, or a pool
             // the cache could not fill to 25, earns one background refetch
             // through the tunnel. It never touches the live pool.
@@ -525,6 +739,10 @@ object Engine {
                 } finally {
                     beatInProgress.set(false)
                 }
+                // The notification's speed poll rides this beat (its
+                // only cadence): the service differences the serving
+                // stats and re-posts only when its display key changed.
+                fireStateListener()
                 if (beat % SUMMARY_EVERY_BEATS == 0) {
                     val currentPool = pool
                     // The window's beat-delay shape and degraded count,
@@ -648,6 +866,9 @@ object Engine {
                         if (sessionAlive(gen) && Diagnose.entryAnswers()) {
                             currentPool.onEntryRecovered()
                             reverifyActiveOnce(currentPool, gen)
+                            // The event is closed: anything the freeze
+                            // held below the pool's target resumes now.
+                            ensureTopUp()
                         }
                     } finally {
                         entryVerifyInFlight.set(false)
@@ -733,6 +954,12 @@ object Engine {
                     }
                 }
                 if (sessionAlive(gen)) scorePendingClean()
+                // Backstop for the standing pool target: deaths and
+                // recheck expiries call their own triggers, and this
+                // once-a-sweep check catches anything they missed, so
+                // the pool cannot sit below 5 awake / 20 asleep while
+                // connected without waves resuming on their own.
+                if (sessionAlive(gen)) ensureTopUp()
             } finally {
                 sweepInFlight.set(false)
             }
@@ -1088,6 +1315,10 @@ object Engine {
         override fun probeEntry(): Boolean = this@Engine.probeEntry()
 
         override fun diagnose(candidate: ProxyCandidate?): Diagnose.Verdict = Diagnose.diagnose(candidate)
+
+        override fun onBelowTarget() {
+            ensureTopUp()
+        }
     }
 
     // ------------------------------------------------------------------ tun
@@ -1144,6 +1375,7 @@ object Engine {
         exitIp = ""
         exitCountry = ""
         pingMs = -1
+        connectFloor = 0
         cleanPercent = -1
         cleanLevel = ""
         exitRisk = null
@@ -1160,6 +1392,9 @@ object Engine {
         entryRestartInFlight.set(false)
         entryVerifyInFlight.set(false)
         listRefetchInFlight.set(false)
+        topUpInFlight.set(false)
+        nextExitInFlight.set(false)
+        retargetInFlight.set(false)
         cacheFetchedAtMs = 0L
         cleanMeteredLoggedFor = null
         connectedSinceMs = 0

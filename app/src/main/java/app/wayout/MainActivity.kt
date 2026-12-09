@@ -1,5 +1,7 @@
 package app.wayout
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
@@ -16,13 +18,16 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.Interpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.FileProvider
@@ -30,27 +35,35 @@ import app.wayout.engine.Cleanness
 import app.wayout.engine.Engine
 import app.wayout.engine.LivingLog
 import app.wayout.proxy.Countries
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
- * The one screen (user spec): header, the big on/off key, a status line
- * with flag, country, exit IP and ping, the cleanness card (tap opens
- * Bettbox's IP information sheet), and at the very bottom the country
- * card that opens the selection menu. Share log stays a minor
+ * The one screen (user spec): header, the big on/off key, and directly
+ * under the key's label ONE status rectangle with exactly three lines:
+ * the proven exit's flag and country, its IP and latency (refreshed by
+ * every heartbeat measurement), and the cleanness gauge as a Bettbox
+ * style bar. Under it the Next exit pill, and at the very bottom the
+ * country card that opens the selection menu. Tapping the rectangle
+ * opens Bettbox's IP information sheet. Share log stays a minor
  * affordance; the living log itself is export-only.
  *
- * All styling comes from DesignTokens (primitives, semantic roles,
- * component specs); no raw hex lives in this file. Both palettes are
- * explicit, from the phone's night mode. Nothing is left to theme
+ * The serving config's identity is never displayed anywhere on this
+ * screen: the user's traffic goes through the MASQUE entry and the exit
+ * config is internal plumbing, so the user sees the exit's country, IP,
+ * latency and cleanness only.
+ *
+ * All styling comes from DesignTokens, rebuilt on Material 3 with
+ * Material You dynamic color (item 4): roles, type scale, shape scale,
+ * state layers and emphasized motion. Nothing is left to theme
  * defaults: an unstyled button rendered invisible on the user's phone
  * once, and that bug does not come back.
  *
- * Elevation pass: the key is a circular hero key (HeroKeyView) in a
- * state-tinted ambient glow, cards carry gradient depth from the
- * cardTop/cardBottom tokens, and the cleanness card shows its percent
- * as a sweeping ring (CleanRingView). Layout order and behavior are
- * unchanged.
+ * Sheets are M3 modal bottom sheets (SheetSession): they rise with the
+ * emphasized easing while the scrim fades in, the drag handle actually
+ * drags (item 5), and EVERY dismissal, drag, scrim tap, back press,
+ * selection or programmatic, animates out the same way.
  */
 class MainActivity : Activity() {
     private lateinit var palette: DesignTokens.Palette
@@ -62,18 +75,19 @@ class MainActivity : Activity() {
     private var glowOnFront: Boolean = true
     private var glowColorShown: Int = 0
     private var glowAnimator: ValueAnimator? = null
-    private lateinit var statusView: TextView
-    private lateinit var detailView: TextView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var cleanCard: LinearLayout
-    private lateinit var cleanPercentView: TextView
-    private lateinit var cleanLevelView: TextView
-    private lateinit var cleanRing: CleanRingView
+    private lateinit var statusCard: LinearLayout
+    private lateinit var line1View: TextView
+    private lateinit var line2View: TextView
+    private lateinit var line3Row: LinearLayout
+    private lateinit var percentView: TextView
+    private lateinit var levelView: TextView
+    private lateinit var gaugeBar: GradientBar
+    private lateinit var nextExitButton: Button
     private lateinit var countryValueView: TextView
     private val handler = Handler(Looper.getMainLooper())
 
-    // The ping shown on the status line; it tweens to new measurements
-    // instead of snapping (the elevation pass's number transitions).
+    // The latency shown on line 2; it tweens to each new heartbeat
+    // measurement instead of snapping.
     private var pingShown: Long = -1
     private var pingTarget: Long = -1
     private var pingAnimator: ValueAnimator? = null
@@ -94,25 +108,25 @@ class MainActivity : Activity() {
         val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         darkMode = dark
-        palette = DesignTokens.palette(dark)
+        palette = DesignTokens.palette(this, dark)
         val space = DesignTokens.Space
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(space.S3), dp(space.S4), dp(space.S3), dp(space.S3))
-            setBackgroundColor(palette.background)
+            setBackgroundColor(palette.surface)
             // The ambient glow overflows its section on purpose.
             clipChildren = false
         }
 
-        // Header: the wordmark, larger and lighter with wider spacing.
+        // Header: the wordmark (M3 headlineLarge, light, no tracking).
         root.addView(TextView(this).apply {
             text = "WayOut"
             textSize = DesignTokens.Type.Wordmark
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             letterSpacing = DesignTokens.Type.WordmarkSpacing
             gravity = Gravity.CENTER
-            setTextColor(palette.textPrimary)
+            setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.15f)
         })
 
@@ -157,7 +171,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.KeyLabel
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setTextColor(palette.textPrimary)
+            setTextColor(palette.onSurface)
             setOnClickListener { toggle() }
         }
         keyColumn.addView(
@@ -185,111 +199,93 @@ class MainActivity : Activity() {
             ).apply { setMargins(0, dp(space.S4), 0, 0) },
         )
 
-        // Status line, detail, and the connecting indicator: the phases
-        // ENTRY, LIST, TESTING and PROVING read as one calm progress
-        // state, a subtle indeterminate bar near the status line, never
-        // a blocking spinner.
-        statusView = TextView(this).apply {
+        // The status rectangle (item 1): one filled M3 card, three
+        // lines. Line 1: flag + country. Line 2: exit IP + latency (or
+        // the connect percentage while connecting). Line 3: the
+        // cleanness gauge as a bar, Bettbox style, with the percent and
+        // the level word. The whole rectangle opens the cleanness
+        // sheet, as the old cleanness card did.
+        statusCard = filledCard()
+        statusCard.contentDescription = "Connection status. Tap for full IP information."
+        line1View = TextView(this).apply {
             textSize = DesignTokens.Type.Status
-            gravity = Gravity.CENTER
-            setTextColor(palette.textPrimary)
-            setPadding(0, dp(space.S2), 0, 0)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.2f)
+            runCatching { fontFeatureSettings = "tnum" }
         }
-        root.addView(statusView)
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            isIndeterminate = true
-            progressTintList = ColorStateList.valueOf(palette.accent)
-            indeterminateTintList = ColorStateList.valueOf(palette.accent)
-            visibility = View.GONE
-        }
-        root.addView(
-            progressBar,
-            LinearLayout.LayoutParams(dp(120), dp(3)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(space.S1), 0, 0)
-            },
-        )
-        detailView = TextView(this).apply {
+        statusCard.addView(line1View)
+        line2View = TextView(this).apply {
             textSize = DesignTokens.Type.Detail
-            gravity = Gravity.CENTER
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(space.S1 / 2), 0, 0)
             setLineSpacing(0f, 1.25f)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        root.addView(detailView)
-
-        // Cleanness card: tappable, opens the IP information sheet.
-        cleanCard = card()
-        cleanCard.contentDescription = "IP cleanness. Tap for full IP information."
-        val cleanHead = LinearLayout(this).apply {
+        statusCard.addView(line2View)
+        line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(space.S1), 0, 0)
         }
-        cleanHead.addView(TextView(this).apply {
-            text = "IP CLEANNESS"
-            textSize = DesignTokens.Type.Label
+        percentView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(palette.textMuted)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        cleanHead.addView(TextView(this).apply {
-            text = "›"
-            textSize = 22f
-            setTextColor(palette.textMuted)
-        })
-        cleanCard.addView(cleanHead)
-        val cleanRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(space.S1), 0, dp(space.S1))
-        }
-        // The percent as a ring: the arc carries Bettbox's score color,
-        // the number sits centered inside it in the primary text color
-        // (the score colors do not hold 4.5:1 as small text in both
-        // palettes; the level word beside the ring names the risk too,
-        // so meaning never rides on color alone).
-        val ringFrame = FrameLayout(this)
-        cleanRing = CleanRingView(this)
-        cleanRing.setColors(palette.track, palette.accent)
-        val ringSize = dp(DesignTokens.Component.CleanRingDiameterDp)
-        ringFrame.addView(cleanRing, FrameLayout.LayoutParams(ringSize, ringSize))
-        cleanPercentView = TextView(this).apply {
-            text = "—"
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurface)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        ringFrame.addView(
-            cleanPercentView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
+        line3Row.addView(percentView)
+        levelView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(dp(space.S1), 0, 0, 0)
+        }
+        line3Row.addView(levelView)
+        // The gauge's gradient runs red to green: the filled part is
+        // clipped at the cleanness percent, so a clean exit fills green.
+        gaugeBar = GradientBar(Cleanness.gradientColors().reversedArray())
+        line3Row.addView(
+            gaugeBar.root,
+            LinearLayout.LayoutParams(0, dp(DesignTokens.Component.BarHeightDp), 1f).apply {
+                setMargins(dp(space.S2), 0, 0, 0)
+            },
         )
-        cleanRow.addView(ringFrame)
-        cleanLevelView = TextView(this).apply {
-            text = "Not scored yet"
-            textSize = 14f
-            setTextColor(palette.textMuted)
-            setPadding(dp(space.S2), 0, 0, 0)
-        }
-        cleanRow.addView(cleanLevelView)
-        cleanCard.addView(cleanRow)
-        // The ring reports its displayed value while sweeping, so the
-        // centered number tweens with the arc.
-        cleanRing.valueListener = { shown ->
-            if (Engine.cleanPercent >= 0) {
-                cleanPercentView.text = "${shown.roundToInt()}%"
-            }
-        }
-        cleanCard.setOnClickListener { showCleannessSheet() }
+        statusCard.addView(line3Row)
+        statusCard.setOnClickListener { showCleannessSheet() }
         root.addView(
-            cleanCard,
+            statusCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(space.S4), 0, 0)
+                setMargins(0, dp(space.S3), 0, 0)
+            },
+        )
+
+        // Next exit pill, directly beneath the rectangle: the same
+        // rotation the notification's Next exit action runs
+        // (Engine.nextExit). An M3 tonal button: secondaryContainer
+        // fill, onSecondaryContainer text, full-round shape. In every
+        // state but Connected it stays visible but disabled at reduced
+        // alpha (chosen over hiding it, so the layout never jumps).
+        nextExitButton = Button(this).apply {
+            text = "Next exit"
+            textSize = DesignTokens.Type.Detail
+            typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
+            setTextColor(palette.onSecondaryContainer)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            setPadding(dp(space.S2), dp(space.S1), dp(space.S2), dp(space.S1))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
+                rounded(palette.secondaryContainer, DesignTokens.Radius.Full),
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+            contentDescription = "Next exit. Switch to another tested exit."
+            setOnClickListener { Engine.nextExit() }
+        }
+        root.addView(
+            nextExitButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(space.S2), 0, 0)
             },
         )
 
@@ -301,11 +297,11 @@ class MainActivity : Activity() {
             text = "Share log"
             textSize = DesignTokens.Type.Detail
             gravity = Gravity.CENTER
-            setTextColor(palette.accentText)
+            setTextColor(palette.primary)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             setPadding(dp(space.S2), dp(space.S1), dp(space.S2), dp(space.S1))
             background = RippleDrawable(
-                ColorStateList.valueOf(rippleColor()),
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 null,
                 rounded(Color.WHITE, DesignTokens.Radius.Chip),
             )
@@ -319,8 +315,8 @@ class MainActivity : Activity() {
             },
         )
 
-        // Country card at the very bottom.
-        val countryCard = card()
+        // Country card at the very bottom: an M3 outlined card.
+        val countryCard = outlinedCard()
         countryCard.orientation = LinearLayout.HORIZONTAL
         countryCard.gravity = Gravity.CENTER_VERTICAL
         countryCard.contentDescription = "Exit country. Tap to choose."
@@ -331,11 +327,11 @@ class MainActivity : Activity() {
             text = "EXIT COUNTRY"
             textSize = DesignTokens.Type.Label
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
         })
         countryValueView = TextView(this).apply {
             textSize = DesignTokens.Type.Body
-            setTextColor(palette.textPrimary)
+            setTextColor(palette.onSurface)
             setPadding(0, dp(2), 0, 0)
         }
         countryTexts.addView(countryValueView)
@@ -343,7 +339,7 @@ class MainActivity : Activity() {
         countryCard.addView(TextView(this).apply {
             text = "›"
             textSize = 26f
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
         })
         countryCard.setOnClickListener { showCountryDialog() }
         root.addView(countryCard)
@@ -377,29 +373,32 @@ class MainActivity : Activity() {
 
     // -------------------------------------------------------------- styling
 
-    private fun card(): LinearLayout = LinearLayout(this).apply {
+    /** An M3 filled card: surfaceContainer, large radius, outlineVariant hairline, no shadow. */
+    private fun filledCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         val pad = DesignTokens.Component.CardPaddingDp
         setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
-        background = cardSurface()
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
+            setColor(palette.surfaceContainer)
+            setStroke(dp(1), palette.outlineVariant)
+        }
         elevation = dp(DesignTokens.Component.CardElevationDp).toFloat()
     }
 
-    /**
-     * Card depth from the tokens: a vertical gradient from cardTop to
-     * cardBottom (the lighter top stop is the highlight edge) inside the
-     * 1dp hairline border. One GradientDrawable, drawn once and cached
-     * by the system; no layered drawables.
-     */
-    private fun cardSurface(): GradientDrawable =
-        GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(palette.cardTop, palette.cardBottom),
-        ).apply {
+    /** An M3 outlined card: surface fill, outlineVariant border. */
+    private fun outlinedCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val pad = DesignTokens.Component.CardPaddingDp
+        setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
+        background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
-            setStroke(dp(1), palette.border)
+            setColor(palette.surface)
+            setStroke(dp(1), palette.outlineVariant)
         }
+    }
 
     private fun rounded(color: Int, cornerDp: Int, stroke: Int? = null): GradientDrawable =
         GradientDrawable().apply {
@@ -409,13 +408,18 @@ class MainActivity : Activity() {
             if (stroke != null) setStroke(dp(1), stroke)
         }
 
-    private fun rippleColor(): Int = Color.argb(31, Color.red(palette.textPrimary), Color.green(palette.textPrimary), Color.blue(palette.textPrimary))
+    /** The M3 pressed state layer of [on] at 12%, as a ripple color. */
+    private fun rippleOf(on: Int): Int =
+        Color.argb(
+            (DesignTokens.StateLayer.Pressed * 255).roundToInt(),
+            Color.red(on), Color.green(on), Color.blue(on),
+        )
 
     /**
      * One static radial gradient per glow state: the state color at low
      * alpha in the center, fading to transparent at the radius. Near
-     * invisible in light mode by design (the brief's wash is a dark
-     * mode pleasure; light mode keeps only a hint of it).
+     * invisible in light mode by design (the wash is a dark mode
+     * pleasure; light mode keeps only a hint of it).
      */
     private fun glowDrawable(color: Int): GradientDrawable {
         val alpha = if (darkMode) 56 else 26
@@ -466,6 +470,76 @@ class MainActivity : Activity() {
         }
     }
 
+    // --------------------------------------------------- the gradient bar
+
+    /**
+     * Bettbox's gradient bar, shared by the status rectangle (line 3)
+     * and the cleanness sheet's score card: the full gradient dimmed as
+     * the track, full strength inside a clip frame only as wide as the
+     * value (so colors sit at their true positions, clipped at the
+     * value, never stretched into it), and a ring marker at the value.
+     * Widths are applied on layout and on every setValue, so the bar is
+     * correct at any width.
+     */
+    private inner class GradientBar(colors: IntArray) {
+        val root: FrameLayout = FrameLayout(this@MainActivity)
+        private val fillClip: FrameLayout = FrameLayout(this@MainActivity).apply { clipChildren = true }
+        private val fillView: View = View(this@MainActivity)
+        private val marker: View = View(this@MainActivity)
+        private var fraction: Float = 0f
+        private var markerColor: Int = Color.TRANSPARENT
+
+        init {
+            val h = dp(DesignTokens.Component.BarHeightDp)
+            val track = View(this@MainActivity).apply {
+                background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+                    cornerRadius = dp(5).toFloat()
+                }
+                alpha = 0.22f
+            }
+            root.addView(track, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h))
+            fillView.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+                cornerRadius = dp(5).toFloat()
+            }
+            fillClip.addView(fillView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h))
+            root.addView(fillClip, FrameLayout.LayoutParams(0, h))
+            root.addView(
+                marker,
+                FrameLayout.LayoutParams(
+                    dp(DesignTokens.Component.BarMarkerDp),
+                    dp(DesignTokens.Component.BarMarkerDp),
+                ),
+            )
+            root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyFraction() }
+        }
+
+        fun setValue(fraction: Float, markerColor: Int) {
+            this.fraction = fraction.coerceIn(0f, 1f)
+            this.markerColor = markerColor
+            applyFraction()
+        }
+
+        private fun applyFraction() {
+            val w = root.width
+            if (w <= 0) return
+            val h = dp(DesignTokens.Component.BarHeightDp)
+            // The fill keeps the bar's full width inside the clip, so
+            // the gradient is clipped at the value, not stretched.
+            fillView.layoutParams = FrameLayout.LayoutParams(w, h)
+            fillClip.layoutParams = FrameLayout.LayoutParams((w * fraction).toInt(), h)
+            marker.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(markerColor)
+                setStroke(dp(2), palette.surfaceContainer)
+            }
+            val markerSize = dp(DesignTokens.Component.BarMarkerDp)
+            marker.layoutParams = (marker.layoutParams as FrameLayout.LayoutParams).apply {
+                leftMargin = ((w * fraction).toInt() - markerSize / 2).coerceIn(0, w - markerSize)
+                topMargin = (h - markerSize) / 2
+            }
+        }
+    }
+
     // -------------------------------------------------------------- refresh
 
     private fun refresh() {
@@ -474,29 +548,29 @@ class MainActivity : Activity() {
         val connecting = phase == Engine.Phase.ENTRY || phase == Engine.Phase.LIST ||
             phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING
         val failed = phase == Engine.Phase.FAILED
-        val active = connected || connecting
-        // Key per state: primary slate disc to connect, accent green
-        // while connected (dark slate glyph on it: white would be
-        // 2.28:1), a sweeping accent arc while connecting, and a danger
-        // ring after a failure. The glow behind the key follows the
-        // same state color.
+        // The hero key is the M3 primary filled control in every state;
+        // the state reads from the ring, the halo and the glow: a
+        // luminous primary ring when connected, the determinate connect
+        // arc while connecting, an error ring after a failure, a quiet
+        // outlineVariant hairline while off.
         when {
             connected -> {
                 keyLabel.text = "Disconnect"
                 heroKey.contentDescription = "Disconnect"
                 heroKey.setVisual(
-                    palette.accent, palette.accentPressed, palette.onAccent,
-                    palette.accent, palette.border, HeroKeyView.RingMode.STEADY, animate = true,
+                    palette.primary, palette.primaryPressed, palette.onPrimary,
+                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
                 )
-                setGlow(palette.accent, animate = true)
+                setGlow(palette.primary, animate = true)
             }
             connecting -> {
                 keyLabel.text = "Connecting"
                 heroKey.contentDescription = "Connecting. Tap to cancel."
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.accent, palette.border, HeroKeyView.RingMode.SWEEP, animate = true,
+                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.SWEEP, animate = true,
                 )
+                heroKey.setProgress(Engine.connectPercent)
                 setGlow(palette.primary, animate = true)
             }
             failed -> {
@@ -504,80 +578,84 @@ class MainActivity : Activity() {
                 heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.danger, palette.border, HeroKeyView.RingMode.STEADY, animate = true,
+                    palette.error, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
                 )
-                setGlow(palette.danger, animate = true)
+                setGlow(palette.error, animate = true)
             }
             else -> {
                 keyLabel.text = "Connect"
                 heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.border, palette.border, HeroKeyView.RingMode.HAIRLINE, animate = true,
+                    palette.outlineVariant, palette.outlineVariant, HeroKeyView.RingMode.HAIRLINE, animate = true,
                 )
                 setGlow(palette.primary, animate = true)
             }
         }
-        progressBar.visibility = if (connecting) View.VISIBLE else View.GONE
-        if (connected && Engine.exitIp.isNotEmpty()) {
-            // The ping tweens to each new measurement instead of
-            // snapping; the first value lands directly.
-            val target = Engine.pingMs
-            if (target > 0 && target != pingTarget) {
-                pingTarget = target
-                val from = if (pingShown > 0) pingShown else target
-                pingAnimator?.cancel()
-                if (from == target || !ValueAnimator.areAnimatorsEnabled()) {
-                    pingShown = target
-                    pingAnimator = null
-                } else {
-                    pingAnimator = ValueAnimator.ofFloat(from.toFloat(), target.toFloat()).apply {
-                        duration = DesignTokens.Component.GlowFadeMs
-                        interpolator = DecelerateInterpolator()
-                        addUpdateListener { animator ->
-                            pingShown = (animator.animatedValue as Float).roundToLong()
-                            statusView.text = composeStatus()
+        // The status rectangle, one state at a time.
+        when {
+            connected && Engine.exitIp.isNotEmpty() -> {
+                line1View.text = "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
+                line1View.setTextColor(palette.onSurface)
+                // Line 2's latency follows the heartbeat: Engine.pingMs
+                // is written on every beat pass, and the number tweens
+                // to each new measurement instead of snapping.
+                val target = Engine.pingMs
+                if (target > 0 && target != pingTarget) {
+                    pingTarget = target
+                    val from = if (pingShown > 0) pingShown else target
+                    pingAnimator?.cancel()
+                    if (from == target || !ValueAnimator.areAnimatorsEnabled()) {
+                        pingShown = target
+                        pingAnimator = null
+                    } else {
+                        pingAnimator = ValueAnimator.ofFloat(from.toFloat(), target.toFloat()).apply {
+                            duration = DesignTokens.Component.GlowFadeMs
+                            interpolator = DecelerateInterpolator()
+                            addUpdateListener { animator ->
+                                pingShown = (animator.animatedValue as Float).roundToLong()
+                                line2View.text = composeLine2()
+                            }
+                            start()
                         }
-                        start()
                     }
                 }
+                line2View.text = composeLine2()
+                renderGauge()
             }
-            statusView.text = composeStatus()
-        } else {
-            pingAnimator?.cancel()
-            pingAnimator = null
-            pingTarget = -1
-            pingShown = -1
-            statusView.text = if (connected) "Connected" else Engine.statusLine
-        }
-        statusView.setTextColor(if (failed) palette.dangerText else palette.textPrimary)
-        runCatching { statusView.fontFeatureSettings = "tnum" }
-        detailView.text = when {
-            connected -> listOf(Engine.activeName, "SOCKS ${Engine.socksAddress}")
-                .filter { it.isNotEmpty() }
-                .joinToString(" · ")
-            active -> Engine.activeName
-            else -> ""
-        }
-        // Cleanness card: the ring sweeps to the percent (its listener
-        // tweens the centered number with the arc).
-        val percent = Engine.cleanPercent
-        if (percent >= 0) {
-            cleanRing.setColors(palette.track, Cleanness.scoreColor(100 - percent))
-            cleanPercentView.setTextColor(palette.textPrimary)
-            cleanLevelView.text = when (Engine.cleanLevel) {
-                "LOW" -> "Low risk"
-                "MEDIUM" -> "Medium risk"
-                "HIGH" -> "High risk"
-                "VERY_HIGH" -> "Very high risk"
-                else -> ""
+            connected -> {
+                line1View.text = "Connected"
+                line1View.setTextColor(palette.onSurface)
+                line2View.text = ""
+                renderGauge()
             }
-            cleanRing.setPercent(percent, animate = true)
-        } else {
-            cleanRing.setPercent(-1, animate = false)
-            cleanPercentView.text = "—"
-            cleanPercentView.setTextColor(palette.textMuted)
-            cleanLevelView.text = if (connected) "Not scored yet" else "Scores when connected"
+            connecting -> {
+                stopPingTween()
+                val selected = Countries.of(Engine.selectedCountryCode)
+                line1View.text = if (selected != null) "${selected.flag} ${selected.name}" else "Automatic"
+                line1View.setTextColor(palette.onSurface)
+                line2View.text = "${Engine.connectPercent}%"
+                dimGauge()
+            }
+            failed -> {
+                stopPingTween()
+                line1View.text = Engine.statusLine
+                line1View.setTextColor(palette.error)
+                line2View.text = ""
+                dimGauge()
+            }
+            else -> {
+                stopPingTween()
+                line1View.text = "Not connected"
+                line1View.setTextColor(palette.onSurfaceVariant)
+                line2View.text = ""
+                dimGauge()
+            }
+        }
+        // Next exit pill: live only while connected.
+        if (::nextExitButton.isInitialized) {
+            nextExitButton.isEnabled = connected
+            nextExitButton.alpha = if (connected) 1f else 0.45f
         }
         // Country card.
         val selected = Countries.of(Engine.selectedCountryCode)
@@ -588,129 +666,363 @@ class MainActivity : Activity() {
         }
     }
 
-    /** The connected status line, composed with the ping as currently displayed (it tweens). */
-    private fun composeStatus(): String {
-        val flag = Countries.flagOf(Engine.exitCountry)
-        val name = Countries.nameOf(Engine.exitCountry)
-        val ping = if (pingShown > 0) " · $pingShown ms" else ""
-        return "$flag $name · ${Engine.exitIp}$ping".trim()
+    private fun stopPingTween() {
+        pingAnimator?.cancel()
+        pingAnimator = null
+        pingTarget = -1
+        pingShown = -1
     }
 
-    // -------------------------------------------------------- country sheet
+    /** Line 2 while connected: the exit IP and the latency as currently displayed (it tweens). */
+    private fun composeLine2(): String =
+        if (pingShown > 0) "${Engine.exitIp} · $pingShown ms" else Engine.exitIp
+
+    /** Line 3 while connected: the cleanness percent, its level word, and the bar. */
+    private fun renderGauge() {
+        val percent = Engine.cleanPercent
+        line3Row.alpha = 1f
+        if (percent >= 0) {
+            percentView.text = "$percent%"
+            percentView.setTextColor(palette.onSurface)
+            levelView.text = when (Engine.cleanLevel) {
+                "LOW" -> "Low risk"
+                "MEDIUM" -> "Medium risk"
+                "HIGH" -> "High risk"
+                "VERY_HIGH" -> "Very high risk"
+                else -> ""
+            }
+            gaugeBar.setValue(percent / 100f, Cleanness.scoreColor(100 - percent))
+        } else {
+            percentView.text = "—"
+            percentView.setTextColor(palette.onSurfaceVariant)
+            levelView.text = "Not scored yet"
+            gaugeBar.setValue(0f, palette.outlineVariant)
+        }
+    }
+
+    /** Line 3 dormant: no numbers, the bar an empty dimmed track. */
+    private fun dimGauge() {
+        line3Row.alpha = 0.45f
+        percentView.text = ""
+        levelView.text = ""
+        gaugeBar.setValue(0f, palette.outlineVariant)
+    }
+
+    // ---------------------------------------------------------------- sheets
 
     /**
-     * Sheets rise over a fading scrim: the sheet's translation and the
-     * window's dim share the token duration and the decelerate curve.
-     * With animators disabled at the system level, the sheet simply
-     * appears, final state at once.
+     * An M3 modal bottom sheet session (item 5): a full-window dialog
+     * whose scrim is a real view, so the scrim fade, the sheet's rise
+     * and the drag all run on the app's own animators, in sync.
+     *
+     * Enter: the sheet rises from below with the emphasized-decelerate
+     * curve while the scrim fades to its 32% on the same duration.
+     * Exit: EVERY dismissal goes through [dismiss] (drag release past
+     * the threshold or a downward flick, scrim tap, back press, a
+     * selection, a button): the sheet slides down with the
+     * emphasized-accelerate curve, the scrim fades with it, and the
+     * dialog is dismissed only when the animation completes. There is
+     * no instant-vanish path; the dialog is not cancelable by the
+     * framework at all, so nothing can bypass the animation.
+     *
+     * Drag: the grab zone is the sheet's top 48dp (the M3 handle sits
+     * in it). The sheet follows the finger 1:1 from the first pixel:
+     * translation is set from the raw Y delta on every MOVE, with no
+     * touch slop and no dead zone. Release past 25% of the sheet
+     * height, or a downward flick, exits from the dragged position
+     * (a flick keeps its velocity as the exit's duration); below the
+     * threshold the sheet springs back with the emphasized-decelerate
+     * curve. With the system animator scale at 0, sheets appear and
+     * disappear instantly, as the reduced-motion rule requires.
      */
-    private fun showSheet(dialog: Dialog, sheet: View) {
-        dialog.show()
-        if (!ValueAnimator.areAnimatorsEnabled()) return
-        val window = dialog.window ?: return
-        val targetDim = window.attributes.dimAmount
-        if (targetDim > 0f) {
-            window.setDimAmount(0f)
-            ValueAnimator.ofFloat(0f, targetDim).apply {
-                duration = DesignTokens.Component.SheetRiseMs
-                interpolator = DecelerateInterpolator()
-                addUpdateListener { animator ->
-                    runCatching { window.setDimAmount(animator.animatedValue as Float) }
+    private inner class SheetSession {
+        private val dialog: Dialog
+        private val scrim: View
+        val sheet: LinearLayout
+        private val sheetHeightPx: Int =
+            (resources.displayMetrics.heightPixels * 0.78).toInt()
+        private var dismissing = false
+        private var sheetAnimator: ValueAnimator? = null
+        private var animGen = 0
+        private var dragStartRawY = 0f
+        private var dragStartTranslation = 0f
+        private var velocityTracker: VelocityTracker? = null
+
+        init {
+            val root = FrameLayout(this@MainActivity)
+            scrim = View(this@MainActivity).apply {
+                setBackgroundColor(palette.scrim)
+                alpha = 0f
+                setOnClickListener { dismiss() }
+            }
+            root.addView(
+                scrim,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            sheet = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                val pad = DesignTokens.Component.SheetPaddingDp
+                setPadding(dp(pad), 0, dp(pad), dp(DesignTokens.Space.S2))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    val r = dp(DesignTokens.Radius.SheetTop).toFloat()
+                    cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                    setColor(palette.surfaceContainerLow)
                 }
+                // Parked below the window until show() animates it in.
+                translationY = sheetHeightPx.toFloat()
+            }
+            root.addView(
+                sheet,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    sheetHeightPx,
+                ).apply { gravity = Gravity.BOTTOM },
+            )
+            // The drag zone: the M3 handle (32dp, outlineVariant)
+            // centered in the top 48dp, all of it grabbable.
+            val dragZone = FrameLayout(this@MainActivity)
+            val handle = View(this@MainActivity).apply {
+                background = rounded(
+                    palette.outlineVariant,
+                    DesignTokens.Component.HandleHeightDp / 2,
+                )
+            }
+            dragZone.addView(
+                handle,
+                FrameLayout.LayoutParams(
+                    dp(DesignTokens.Component.HandleWidthDp),
+                    dp(DesignTokens.Component.HandleHeightDp),
+                ).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
+                    topMargin = dp(DesignTokens.Space.S1)
+                },
+            )
+            dragZone.setOnTouchListener { _, event -> onDragTouch(event) }
+            sheet.addView(
+                dragZone,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(DesignTokens.Component.DragZoneDp),
+                ),
+            )
+            dialog = Dialog(this@MainActivity)
+            dialog.setContentView(root)
+            // Not framework-cancelable: back and outside touches reach
+            // the animated exit through our own handlers, never an
+            // instant framework dismiss.
+            dialog.setCancelable(false)
+            dialog.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    dismiss()
+                    true
+                } else {
+                    false
+                }
+            }
+            dialog.window?.apply {
+                setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                )
+                setBackgroundDrawableResource(android.R.color.transparent)
+                // The scrim is ours; the window adds no dim of its own.
+                setDimAmount(0f)
+            }
+        }
+
+        fun show() {
+            dialog.show()
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                sheet.translationY = 0f
+                scrim.alpha = DesignTokens.ScrimAlpha
+                return
+            }
+            animateSheet(
+                0f,
+                DesignTokens.Motion.SheetEnterMs,
+                DesignTokens.Motion.emphasizedDecelerate(),
+                scaleByDistance = true,
+                onEnd = null,
+            )
+        }
+
+        /** The one and only way a sheet leaves. Safe to call twice. */
+        fun dismiss() {
+            if (dismissing || !dialog.isShowing) return
+            dismissing = true
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                dialog.dismiss()
+                return
+            }
+            animateSheet(
+                sheetHeightPx.toFloat(),
+                DesignTokens.Motion.SheetExitMs,
+                DesignTokens.Motion.emphasizedAccelerate(),
+                scaleByDistance = true,
+                onEnd = { dialog.dismiss() },
+            )
+        }
+
+        /**
+         * Animates the sheet to [toY], the scrim fading in proportion.
+         * Duration scales with the distance left to travel, so a
+         * release mid-drag continues at the drag's own pace instead of
+         * restarting from rest. A generation counter keeps a cancelled
+         * animator's end callback from firing a stale completion.
+         */
+        private fun animateSheet(
+            toY: Float,
+            baseDurationMs: Long,
+            interpolator: Interpolator,
+            scaleByDistance: Boolean,
+            onEnd: (() -> Unit)?,
+        ) {
+            val gen = ++animGen
+            sheetAnimator?.cancel()
+            val fromY = sheet.translationY
+            val fraction = if (sheetHeightPx > 0) {
+                (abs(toY - fromY) / sheetHeightPx).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+            val duration = if (scaleByDistance) {
+                (baseDurationMs * fraction).toLong().coerceAtLeast(60L)
+            } else {
+                baseDurationMs
+            }
+            sheetAnimator = ValueAnimator.ofFloat(fromY, toY).apply {
+                this.duration = duration
+                this.interpolator = interpolator
+                addUpdateListener { animator ->
+                    val y = animator.animatedValue as Float
+                    sheet.translationY = y
+                    scrim.alpha = DesignTokens.ScrimAlpha *
+                        (1f - (y / sheetHeightPx).coerceIn(0f, 1f))
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (gen == animGen) onEnd?.invoke()
+                    }
+                })
                 start()
             }
         }
-        sheet.post {
-            val h = sheet.height
-            if (h > 0) {
-                sheet.translationY = h.toFloat()
-                sheet.animate().translationY(0f)
-                    .setDuration(DesignTokens.Component.SheetRiseMs)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
-            }
-        }
-    }
 
-    private fun sheetDialog(content: LinearLayout): Dialog {
-        val dialog = Dialog(this)
-        dialog.setContentView(content)
-        dialog.window?.apply {
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.78).toInt())
-            setGravity(Gravity.BOTTOM)
-            setBackgroundDrawableResource(android.R.color.transparent)
-        }
-        return dialog
-    }
-
-    /** A bottom sheet in the Bettbox language: 24dp top corners and a drag handle. */
-    private fun sheetRoot(): LinearLayout {
-        val sheet = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = DesignTokens.Component.SheetPaddingDp
-            setPadding(dp(pad), dp(DesignTokens.Space.S1), dp(pad), dp(DesignTokens.Space.S2))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadii = floatArrayOf(
-                    dp(DesignTokens.Radius.SheetTop).toFloat(), dp(DesignTokens.Radius.SheetTop).toFloat(),
-                    dp(DesignTokens.Radius.SheetTop).toFloat(), dp(DesignTokens.Radius.SheetTop).toFloat(),
-                    0f, 0f, 0f, 0f,
-                )
-                setColor(palette.card)
+        private fun onDragTouch(event: MotionEvent): Boolean {
+            // A sheet on its way out takes no new drags.
+            if (dismissing) return true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Grabbing mid-animation (a rise, a spring-back)
+                    // takes over from the current position, seamlessly.
+                    animGen++
+                    sheetAnimator?.cancel()
+                    sheetAnimator = null
+                    dragStartRawY = event.rawY
+                    dragStartTranslation = sheet.translationY
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
+                    // 1:1 from the first pixel: the raw delta, clamped
+                    // at rest above, no slop, no dead zone.
+                    val newT = (dragStartTranslation + (event.rawY - dragStartRawY))
+                        .coerceAtLeast(0f)
+                    sheet.translationY = newT
+                    scrim.alpha = DesignTokens.ScrimAlpha *
+                        (1f - (newT / sheetHeightPx).coerceIn(0f, 1f))
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    var velocityY = 0f
+                    velocityTracker?.let { tracker ->
+                        tracker.addMovement(event)
+                        tracker.computeCurrentVelocity(1000)
+                        velocityY = tracker.yVelocity
+                        tracker.recycle()
+                    }
+                    velocityTracker = null
+                    val flickPxPerSec = dp(400).toFloat()
+                    if (sheet.translationY > sheetHeightPx * 0.25f || velocityY > flickPxPerSec) {
+                        dismissing = true
+                        if (!ValueAnimator.areAnimatorsEnabled()) {
+                            dialog.dismiss()
+                        } else {
+                            // The exit continues from the dragged
+                            // position; a flick's velocity becomes the
+                            // exit's pace rather than restarting it.
+                            val remaining = sheetHeightPx - sheet.translationY
+                            val byVelocity = if (velocityY > 1f) {
+                                (remaining / velocityY * 1000f).toLong()
+                            } else {
+                                DesignTokens.Motion.SheetExitMs
+                            }
+                            animateSheet(
+                                sheetHeightPx.toFloat(),
+                                byVelocity.coerceIn(100L, DesignTokens.Motion.SheetExitMs),
+                                DesignTokens.Motion.emphasizedAccelerate(),
+                                scaleByDistance = false,
+                                onEnd = { dialog.dismiss() },
+                            )
+                        }
+                    } else {
+                        animateSheet(
+                            0f,
+                            DesignTokens.Motion.SpringBackMs,
+                            DesignTokens.Motion.emphasizedDecelerate(),
+                            scaleByDistance = true,
+                            onEnd = null,
+                        )
+                    }
+                }
             }
+            return true
         }
-        val handle = View(this).apply {
-            background = rounded(palette.border, 2)
-        }
-        sheet.addView(
-            handle,
-            LinearLayout.LayoutParams(dp(36), dp(4)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S2))
-            },
-        )
-        return sheet
     }
 
     private fun showCountryDialog() {
-        val sheet = sheetRoot()
+        val session = SheetSession()
+        val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Exit country"
             textSize = DesignTokens.Type.SheetTitle
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(palette.textPrimary)
+            setTextColor(palette.onSurface)
         })
         sheet.addView(TextView(this).apply {
             text = "Only exits proven to be in the country are used. With none working, the priority pool serves instead."
             textSize = DesignTokens.Type.Detail
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
             setLineSpacing(0f, 1.25f)
         })
-        val dialog = sheetDialog(sheet)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        list.addView(countryRow(dialog, null, "Automatic", "Priority pool, North America and Europe first"))
+        list.addView(countryRow(session, null, "Automatic", "Priority pool, North America and Europe first"))
         for (country in Countries.ALL) {
-            list.addView(countryRow(dialog, country.code, "${country.flag}  ${country.name}", null))
+            list.addView(countryRow(session, country.code, "${country.flag}  ${country.name}", null))
         }
         val scroll = ScrollView(this).apply { addView(list) }
         sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        showSheet(dialog, sheet)
+        session.show()
     }
 
-    private fun countryRow(dialog: Dialog, code: String?, label: String, sub: String?): View {
+    private fun countryRow(session: SheetSession, code: String?, label: String, sub: String?): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(DesignTokens.Component.MinTouchDp)
             setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
             val states = StateListDrawable()
-            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.track, DesignTokens.Radius.Chip))
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
             states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
             background = states
             setOnClickListener {
                 Engine.setCountry(this@MainActivity, code)
-                dialog.dismiss()
+                session.dismiss()
                 refresh()
             }
         }
@@ -718,13 +1030,13 @@ class MainActivity : Activity() {
         texts.addView(TextView(this).apply {
             text = label
             textSize = DesignTokens.Type.Body
-            setTextColor(palette.textPrimary)
+            setTextColor(palette.onSurface)
         })
         if (sub != null) {
             texts.addView(TextView(this).apply {
                 text = sub
                 textSize = DesignTokens.Type.Small
-                setTextColor(palette.textMuted)
+                setTextColor(palette.onSurfaceVariant)
             })
         }
         row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -733,7 +1045,7 @@ class MainActivity : Activity() {
                 text = "✓"
                 textSize = 17f
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(palette.accentText)
+                setTextColor(palette.primary)
             })
         }
         return row
@@ -750,8 +1062,8 @@ class MainActivity : Activity() {
      * force-refresh through the chain.
      */
     private fun showCleannessSheet() {
-        val sheet = sheetRoot()
-        val dialog = sheetDialog(sheet)
+        val session = SheetSession()
+        val sheet = session.sheet
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         if (Engine.phase != Engine.Phase.CONNECTED) {
@@ -759,16 +1071,16 @@ class MainActivity : Activity() {
             content.addView(TextView(this).apply {
                 text = "Not connected"
                 textSize = DesignTokens.Type.Body
-                setTextColor(palette.textPrimary)
+                setTextColor(palette.onSurface)
                 setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
             })
             content.addView(TextView(this).apply {
                 text = "Connect first. The exit's IP information appears here."
                 textSize = DesignTokens.Type.Detail
-                setTextColor(palette.textMuted)
+                setTextColor(palette.onSurfaceVariant)
                 setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
             })
-            finishSheet(sheet, dialog, content)
+            finishSheet(session, content)
             return
         }
 
@@ -778,7 +1090,7 @@ class MainActivity : Activity() {
             content.addView(TextView(this).apply {
                 text = "This exit has not been scored yet."
                 textSize = DesignTokens.Type.Body
-                setTextColor(palette.textPrimary)
+                setTextColor(palette.onSurface)
                 setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
             })
             val checkNow = Button(this).apply {
@@ -787,12 +1099,12 @@ class MainActivity : Activity() {
                 isAllCaps = false
                 setTextColor(palette.onPrimary)
                 val states = StateListDrawable()
-                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Chip))
-                states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Chip))
-                background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+                states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+                background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
                 setOnClickListener {
                     Engine.checkCleannessNow()
-                    dialog.dismiss()
+                    session.dismiss()
                 }
             }
             content.addView(
@@ -801,7 +1113,7 @@ class MainActivity : Activity() {
                     setMargins(0, dp(DesignTokens.Space.S2), 0, 0)
                 },
             )
-            finishSheet(sheet, dialog, content)
+            finishSheet(session, content)
             return
         }
 
@@ -813,31 +1125,26 @@ class MainActivity : Activity() {
             text = "Source Scamalytics"
             textSize = DesignTokens.Type.Small
             gravity = Gravity.END
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
         })
-        finishSheet(sheet, dialog, content)
+        finishSheet(session, content)
     }
 
-    private fun finishSheet(sheet: LinearLayout, dialog: Dialog, content: LinearLayout) {
+    private fun finishSheet(session: SheetSession, content: LinearLayout) {
         val scroll = ScrollView(this).apply { addView(content) }
-        sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        showSheet(dialog, sheet)
+        session.sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        session.show()
     }
 
     private fun sheetTitle(text: String): TextView = TextView(this).apply {
         this.text = text
         textSize = DesignTokens.Type.SheetTitle
         typeface = Typeface.DEFAULT_BOLD
-        setTextColor(palette.textPrimary)
+        setTextColor(palette.onSurface)
     }
 
-    private fun sheetCard(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        val pad = DesignTokens.Component.CardPaddingDp
-        setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
-        background = cardSurface()
-    }
+    private fun sheetCard(): LinearLayout = filledCard()
 
     private fun withTopMargin(view: View, marginDp: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -850,13 +1157,13 @@ class MainActivity : Activity() {
             text = "IP ADDRESS"
             textSize = DesignTokens.Type.Label
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
         })
         card.addView(TextView(this).apply {
             text = ip
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(palette.textPrimary)
+            setTextColor(palette.onSurface)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
         })
@@ -886,7 +1193,7 @@ class MainActivity : Activity() {
         number.addView(TextView(this).apply {
             text = " / 100"
             textSize = DesignTokens.Type.Body
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
             setPadding(0, 0, 0, dp(6))
             runCatching { fontFeatureSettings = "tnum" }
         })
@@ -909,53 +1216,20 @@ class MainActivity : Activity() {
         card.addView(TextView(this).apply {
             text = "Fraud score"
             textSize = DesignTokens.Type.Small
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
         })
-        // Bettbox's gradient bar: the full green-to-red gradient dimmed
-        // as the track, full strength up to the score, and a ring marker
-        // at the score position.
-        val bar = FrameLayout(this)
-        val gradient = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, Cleanness.gradientColors())
-        gradient.cornerRadius = dp(5).toFloat()
-        val trackView = View(this).apply {
-            background = gradient
-            alpha = 0.22f
-        }
-        bar.addView(trackView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(10)))
-        // The full-strength part: a full-width gradient inside a clip
-        // frame only as wide as the score, so the colors sit at their
-        // true positions and the bar is clipped at the score, not
-        // stretched into it.
-        val fillClip = FrameLayout(this).apply { clipChildren = true }
-        val fillView = View(this).apply {
-            val fillGradient = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, Cleanness.gradientColors())
-            fillGradient.cornerRadius = dp(5).toFloat()
-            background = fillGradient
-        }
-        fillClip.addView(fillView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(10)))
-        bar.addView(fillClip, FrameLayout.LayoutParams(0, dp(10)))
-        val marker = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(scoreColor)
-                setStroke(dp(2), palette.card)
-            }
-        }
-        bar.addView(marker, FrameLayout.LayoutParams(dp(16), dp(16)))
-        bar.post {
-            val w = bar.width
-            if (w > 0) {
-                fillView.layoutParams = FrameLayout.LayoutParams(w, dp(10))
-                fillClip.layoutParams = FrameLayout.LayoutParams((w * score / 100f).toInt(), dp(10))
-                val markerX = (w * score / 100f).toInt() - dp(8)
-                marker.layoutParams = (marker.layoutParams as FrameLayout.LayoutParams).apply {
-                    leftMargin = markerX.coerceIn(0, w - dp(16))
-                    topMargin = -dp(3)
-                }
-            }
-        }
-        card.addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(10)))
+        // Bettbox's gradient bar, the shared builder: fraud colors at
+        // their true positions, clipped at the score, ring marker there.
+        val bar = GradientBar(Cleanness.gradientColors())
+        bar.setValue(score / 100f, scoreColor)
+        card.addView(
+            bar.root,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(DesignTokens.Component.BarHeightDp),
+            ),
+        )
         val ends = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
@@ -963,13 +1237,13 @@ class MainActivity : Activity() {
         ends.addView(TextView(this).apply {
             text = "Low risk"
             textSize = DesignTokens.Type.Small
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         ends.addView(TextView(this).apply {
             text = "High risk"
             textSize = DesignTokens.Type.Small
             gravity = Gravity.END
-            setTextColor(palette.textMuted)
+            setTextColor(palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(ends)
         wrap.addView(card, withTopMargin(card, DesignTokens.Space.S2))
@@ -984,7 +1258,7 @@ class MainActivity : Activity() {
         )
         // Bettbox's hit color: the error color when the score is over 10,
         // else its pinned amber (the gradient's middle stop).
-        val hitColor = if (risk.fraudScore > 10) palette.danger else Cleanness.gradientColors()[1]
+        val hitColor = if (risk.fraudScore > 10) palette.error else Cleanness.gradientColors()[1]
         for ((group, title) in groups) {
             val checks = risk.checks.filter { it.group == group }
             val isHomeCase = group == "datacenter" && risk.homeBroadband
@@ -994,7 +1268,7 @@ class MainActivity : Activity() {
                 text = title
                 textSize = DesignTokens.Type.Label
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(palette.textMuted)
+                setTextColor(palette.onSurfaceVariant)
                 setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
             })
             val flow = FlowLayout(this).apply {
@@ -1009,8 +1283,8 @@ class MainActivity : Activity() {
                         true -> flow.addView(chip("! ${check.name}", hitColor, filled = false).apply {
                             typeface = Typeface.DEFAULT_BOLD
                         })
-                        false -> flow.addView(chip("○ ${check.name}", palette.textMuted, filled = false))
-                        null -> flow.addView(chip("? ${check.name}", palette.textMuted, filled = false))
+                        false -> flow.addView(chip("○ ${check.name}", palette.onSurfaceVariant, filled = false))
+                        null -> flow.addView(chip("? ${check.name}", palette.onSurfaceVariant, filled = false))
                     }
                 }
             }
@@ -1059,12 +1333,12 @@ class MainActivity : Activity() {
             line.addView(TextView(this).apply {
                 text = row.first
                 textSize = DesignTokens.Type.Detail
-                setTextColor(palette.textMuted)
+                setTextColor(palette.onSurfaceVariant)
             }, LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.WRAP_CONTENT))
             line.addView(TextView(this).apply {
                 text = row.second
                 textSize = DesignTokens.Type.Detail
-                setTextColor(palette.textPrimary)
+                setTextColor(palette.onSurface)
                 runCatching { fontFeatureSettings = "tnum" }
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             card.addView(line)

@@ -10,7 +10,6 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import kotlin.math.cos
 import kotlin.math.min
@@ -26,9 +25,10 @@ import kotlin.math.roundToInt
  * Ring language: Off is a quiet hairline in the border token; Connected
  * is a steady luminous stroke in the accent with a low-alpha halo
  * behind it; Failed tints the ring with the danger token; Connecting
- * breathes (a slow scale/alpha pulse) while an arc sweeps. One animator
- * drives both the pulse and the sweep, and it runs only in the
- * Connecting state.
+ * breathes (a slow scale/alpha pulse in the halo) while the ring's arc
+ * renders the connect percentage as a determinate sweep from the top
+ * (setProgress, final interface batch item 3). One animator drives the
+ * pulse, and it runs only in the Connecting state.
  *
  * Motion discipline: every animation honors the system animator scale.
  * With animators disabled, colors snap, the sweep stands still as a
@@ -57,9 +57,19 @@ class HeroKeyView(context: Context) : View(context) {
 
     private var colorAnimator: ValueAnimator? = null
     private var sweepAnimator: ValueAnimator? = null
-    private var sweepAngle: Float = 300f
     private var pulse: Float = 0f
     private var motionEnabled: Boolean = true
+
+    /** The connect percentage as a 0..1 fraction, drawn by the SWEEP arc. */
+    private var progress: Float = 0f
+
+    /** Feeds the determinate arc while connecting (Engine.connectPercent). */
+    fun setProgress(percent: Int) {
+        val value = percent.coerceIn(0, 100) / 100f
+        if (value == progress) return
+        progress = value
+        invalidate()
+    }
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -170,7 +180,8 @@ class HeroKeyView(context: Context) : View(context) {
             interpolator = LinearInterpolator()
             addUpdateListener { animator ->
                 val theta = (animator.animatedValue as Float).toDouble()
-                sweepAngle = (Math.toDegrees(theta) - 90.0).toFloat()
+                // The pulse only: the arc itself is the determinate
+                // connect percentage now, not a rotating sweep.
                 pulse = ((1.0 - cos(theta)) / 2.0).toFloat()
                 invalidate()
             }
@@ -257,13 +268,15 @@ class HeroKeyView(context: Context) : View(context) {
                 ringPaint.color = hairlineColor
                 ringPaint.alpha = 255
                 canvas.drawCircle(cx, cy, discR - dp(0.75f), ringPaint)
-                val r = discR - dp(DesignTokens.Component.KeyRingStrokeDp / 2f)
-                val oval = RectF(cx - r, cy - r, cx + r, cy + r)
-                ringPaint.strokeWidth = dp(DesignTokens.Component.KeyRingStrokeDp.toFloat())
-                ringPaint.color = ringColor
-                ringPaint.alpha = if (sweepAnimator != null) (190f + 65f * pulse).roundToInt() else 255
-                canvas.drawArc(oval, sweepAngle, 100f, false, ringPaint)
-                ringPaint.alpha = 255
+                if (progress > 0f) {
+                    val r = discR - dp(DesignTokens.Component.KeyRingStrokeDp / 2f)
+                    val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                    ringPaint.strokeWidth = dp(DesignTokens.Component.KeyRingStrokeDp.toFloat())
+                    ringPaint.color = ringColor
+                    ringPaint.alpha = if (sweepAnimator != null) (190f + 65f * pulse).roundToInt() else 255
+                    canvas.drawArc(oval, -90f, progress * 360f, false, ringPaint)
+                    ringPaint.alpha = 255
+                }
             }
         }
 
@@ -286,89 +299,5 @@ class HeroKeyView(context: Context) : View(context) {
         return Color.rgb(
             scale(Color.red(color)), scale(Color.green(color)), scale(Color.blue(color)),
         )
-    }
-}
-
-/**
- * The cleanness ring in the card (elevation pass): a track circle and
- * an arc that sweeps to the cleanness percent, colored with Bettbox's
- * score color. The percent number itself is a TextView centered over
- * this view by the activity; [valueListener] reports the displayed
- * value on every animation frame so the number tweens with the arc.
- * An unscored state (percent below zero) draws the track only.
- */
-class CleanRingView(context: Context) : View(context) {
-
-    private val density: Float = resources.displayMetrics.density
-    private fun dp(value: Float): Float = value * density
-
-    private var trackColor: Int = 0
-    private var arcColor: Int = 0
-    private var shown: Float = 0f
-    private var target: Int = -1
-    private var animator: ValueAnimator? = null
-
-    /** Fires with the displayed percent whenever it changes, snap or sweep. */
-    var valueListener: ((Float) -> Unit)? = null
-
-    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    fun setColors(track: Int, arc: Int) {
-        if (track == trackColor && arc == arcColor) return
-        trackColor = track
-        arcColor = arc
-        invalidate()
-    }
-
-    fun setPercent(percent: Int, animate: Boolean) {
-        if (percent == target) return
-        target = percent
-        if (percent < 0 || !animate || !ValueAnimator.areAnimatorsEnabled()) {
-            animator?.cancel()
-            animator = null
-            shown = if (percent < 0) 0f else percent.toFloat()
-            valueListener?.invoke(shown)
-            invalidate()
-            return
-        }
-        val from = shown
-        animator?.cancel()
-        animator = ValueAnimator.ofFloat(from, percent.toFloat()).apply {
-            duration = DesignTokens.Component.RingSweepMs
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { a ->
-                shown = a.animatedValue as Float
-                valueListener?.invoke(shown)
-                invalidate()
-            }
-            start()
-        }
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val stroke = dp(DesignTokens.Component.CleanRingStrokeDp.toFloat())
-        val cx = width / 2f
-        val cy = height / 2f
-        val r = (min(width, height) - stroke) / 2f - dp(1f)
-        if (r <= 0) return
-        trackPaint.strokeWidth = stroke
-        trackPaint.color = trackColor
-        canvas.drawCircle(cx, cy, r, trackPaint)
-        if (target >= 0 && shown > 0f) {
-            arcPaint.strokeWidth = stroke
-            arcPaint.color = arcColor
-            val oval = RectF(cx - r, cy - r, cx + r, cy + r)
-            canvas.drawArc(oval, -90f, shown * 3.6f, false, arcPaint)
-        }
-    }
-
-    override fun onDetachedFromWindow() {
-        animator?.cancel()
-        super.onDetachedFromWindow()
     }
 }

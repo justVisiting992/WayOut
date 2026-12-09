@@ -471,6 +471,43 @@ object CoreManager {
         return runCatching { ctrl.measureDelay(PROBE_URL) }.getOrDefault(-1L)
     }
 
+    /**
+     * The serving instance's exit traffic since the previous call, as
+     * (downlinkBytes, uplinkBytes): ZedSecure's readTrafficDelta against
+     * the same library. The stats query's contract, from the library's
+     * Go source, is retrieve-and-reset: each counter is zeroed as it is
+     * read (counter.Set(0)), so the returned string
+     * ("tag,direction,value;...") carries the bytes moved since the
+     * last read, never cumulative totals, and an empty string means
+     * nothing moved. Because a read consumes the counters, this must
+     * stay the only consumer. Only the exit members (proxy-*) are
+     * summed; the "aether" leg is the entry tunnel, not the exit.
+     * Null when there is no serving controller, the query throws, or a
+     * non-empty answer holds no parseable entry: the caller shows zero
+     * speeds rather than inventing numbers.
+     */
+    fun servingTrafficDelta(): Pair<Long, Long>? {
+        val ctrl = controller ?: return null
+        val raw = runCatching { ctrl.queryAllOutboundTrafficStats() }.getOrNull() ?: return null
+        if (raw.isEmpty()) return 0L to 0L
+        var down = 0L
+        var up = 0L
+        var entries = 0
+        for (entry in raw.split(';')) {
+            if (entry.isEmpty()) continue
+            val parts = entry.split(',')
+            if (parts.size != 3) continue
+            val value = parts[2].toLongOrNull() ?: continue
+            entries++
+            if (!parts[0].startsWith("proxy-")) continue
+            when (parts[1]) {
+                "downlink" -> down += value
+                "uplink" -> up += value
+            }
+        }
+        return if (entries == 0) null else down to up
+    }
+
     /** A trace fetch through any local SOCKS port: the serving instance, or an OpenExit port for one candidate's chain. */
     fun fetchTrace(socksPort: Int, timeoutMs: Int): ExitProof? {
         return try {

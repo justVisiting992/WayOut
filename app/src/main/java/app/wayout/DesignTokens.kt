@@ -1,138 +1,257 @@
 package app.wayout
 
+import android.content.Context
 import android.graphics.Color
+import android.os.Build
+import android.view.animation.Interpolator
+import android.view.animation.PathInterpolator
+import kotlin.math.roundToInt
 
 /**
- * The design system in code (item 5): three layers, and view code reads
- * only the outer two.
+ * The design system in code, rebuilt on Material 3 (final interface
+ * batch, item 4). Three layers, and view code reads only the outer two.
  *
- * Layer 1, primitives: the raw slate/green/red family from the design
- * search for a minimal privacy tool (shield-dark slate: background
- * #0F172A, card #192134, primary deep slate #1E3A5F, connected accent
- * green #22C55E, muted #94A3B8, destructive #DC2626).
- * Layer 2, semantic roles: background, card, border, textPrimary,
- * textMuted, accent, onAccent, primary, danger and friends, resolved
- * explicitly for light and dark from the night-mode flag.
- * Layer 3, component specs: sizes, radii, spacing and type scale that
- * reference the 8dp scale only.
+ * Layer 1, primitives: the seed tonal tables below, hand-computed from
+ * the app's green seed (#22C55E, CIELCh hue 143.8) in CIELAB, so a
+ * "tone" here is a true CIE L* value and tone-pair contrast follows
+ * the L* math exactly. Chroma per palette family follows M3's
+ * proportions: primary carries the seed chroma (gamut-clamped per
+ * tone), secondary about 45% of it, neutral 6, neutral-variant 12.
+ * The error roles are M3's baseline error palette (they are not
+ * wallpaper-derived on stock Android either).
  *
- * Contrast floor: every text/background pair in use is at least 4.5:1 in
- * both palettes (verified numerically). The known trap is designed out:
- * white on the accent green is 2.28:1, so text on the green key is slate
- * 950 (7.83:1); white on the destructive red is 4.83:1 and passes. The
- * anchor red as TEXT on the dark background is only 3.70:1, so dark mode
- * carries a lighter dangerText role (#F87171, 6.45:1) while the fill role
- * keeps the anchor #DC2626.
+ * Layer 2, semantic roles: the M3 color roles, resolved two ways.
+ * On API 31+ they come from the platform dynamic color palettes
+ * (android.R.color.system_accent1/2 and system_neutral1/2), which is
+ * Material You: the phone's own wallpaper tones. The resource suffix
+ * encodes the tone: 0=100, 10=99, 50=95, 100=90, 200=80, 300=70,
+ * 400=60, 500=50, 600=40, 700=30, 800=20, 900=10, 1000=0. M3's exact
+ * surface tones (98/96/94/92 light, 6/12/17 dark) have no resource at
+ * every step, so containers take the nearest resource tone: light
+ * surface 99, containerLow 95, container 95, containerHigh 90; dark
+ * surface 10, containerLow 10, container 20, containerHigh 20 (tone 20
+ * stands in for 12/17 so dark cards still separate from the tone-10
+ * background). Below API 31, or if a system color fails to resolve,
+ * the seed tables give the same scheme from the app's own seed.
  *
- * Elevation pass: card surfaces are a vertical gradient from cardTop to
- * cardBottom (the lighter top stop is the card's highlight), so text on
- * cards is verified against the gradient extremes: cardTop in dark mode
- * (the lightest dark surface) and cardBottom in light mode (the darkest
- * light surface). The hero key's ring, halo and ambient glow are
- * decoration and carry no text; the key's label sits on the background,
- * not on the disc.
+ * Contrast: every text pair passes 4.5:1 in light and dark under BOTH
+ * resolutions, verified numerically. Fallback (exact hex): the worst
+ * pair is primary on surfaceContainer, 5.51 light / 9.66 dark; all
+ * on* pairs are 6.41 or better. Dynamic (tone math, exact because
+ * relative luminance is a function of L* alone): the worst pair is
+ * primary on surfaceContainer, 5.70 light / 7.72 dark.
+ *
+ * Layer 3, component specs: M3 shape scale (cards large 16dp, sheet
+ * tops extra-large 28dp, buttons full round, chips small 8dp), the M3
+ * type scale, state-layer opacities, and M3 motion (emphasized
+ * easings and sheet durations).
  */
 object DesignTokens {
 
     // ---------------------------------------------------------- primitives
 
-    object Primitive {
-        val Slate950: Int = Color.rgb(0x0F, 0x17, 0x2A)
-        val Slate900Card: Int = Color.rgb(0x19, 0x21, 0x34)
-        val CardTopDark: Int = Color.rgb(0x1E, 0x27, 0x40)
-        val CardBottomDark: Int = Color.rgb(0x16, 0x1D, 0x2E)
-        val Slate50: Int = Color.rgb(0xF8, 0xFA, 0xFC)
-        val Slate800: Int = Color.rgb(0x1E, 0x29, 0x3B)
-        val Slate200: Int = Color.rgb(0xE2, 0xE8, 0xF0)
-        val Slate100: Int = Color.rgb(0xF1, 0xF5, 0xF9)
-        val Slate600: Int = Color.rgb(0x47, 0x55, 0x69)
-        val Primary: Int = Color.rgb(0x1E, 0x3A, 0x5F)
-        val PrimaryPressed: Int = Color.rgb(0x17, 0x2E, 0x4D)
-        val Green: Int = Color.rgb(0x22, 0xC5, 0x5E)
-        val GreenPressed: Int = Color.rgb(0x1D, 0xA8, 0x51)
-        val Green700: Int = Color.rgb(0x15, 0x80, 0x3D)
-        val MutedAnchor: Int = Color.rgb(0x94, 0xA3, 0xB8)
-        val Red: Int = Color.rgb(0xDC, 0x26, 0x26)
-        val Red400: Int = Color.rgb(0xF8, 0x71, 0x71)
-        val Red700: Int = Color.rgb(0xB9, 0x1C, 0x1C)
-        val White: Int = Color.WHITE
+    /** Seed tonal tables: CIE L* tone -> color, from the green seed. */
+    private object Seed {
+        // Primary family (seed chroma, gamut-clamped).
+        val P10: Int = Color.rgb(0x00, 0x22, 0x00)
+        val P20: Int = Color.rgb(0x00, 0x3A, 0x12)
+        val P30: Int = Color.rgb(0x00, 0x53, 0x20)
+        val P40: Int = Color.rgb(0x00, 0x6E, 0x2D)
+        val P80: Int = Color.rgb(0x4B, 0xE1, 0x77)
+        val P90: Int = Color.rgb(0x6D, 0xFE, 0x92)
+        val P100: Int = Color.rgb(0xFE, 0xFF, 0xFE)
+        // Secondary family (about 45% of the seed chroma).
+        val S10: Int = Color.rgb(0x00, 0x22, 0x00)
+        val S30: Int = Color.rgb(0x1B, 0x51, 0x29)
+        val S90: Int = Color.rgb(0xB7, 0xF0, 0xBF)
+        // Neutral family (chroma 6).
+        val N6: Int = Color.rgb(0x0D, 0x15, 0x0E)
+        val N10: Int = Color.rgb(0x16, 0x1D, 0x17)
+        val N12: Int = Color.rgb(0x1A, 0x21, 0x1B)
+        val N17: Int = Color.rgb(0x24, 0x2C, 0x25)
+        val N90: Int = Color.rgb(0xDB, 0xE5, 0xDC)
+        val N92: Int = Color.rgb(0xE1, 0xEB, 0xE2)
+        val N94: Int = Color.rgb(0xE7, 0xF0, 0xE7)
+        val N96: Int = Color.rgb(0xEC, 0xF6, 0xED)
+        val N98: Int = Color.rgb(0xF2, 0xFC, 0xF3)
+        // Neutral-variant family (chroma 12).
+        val NV30: Int = Color.rgb(0x3B, 0x4B, 0x3D)
+        val NV50: Int = Color.rgb(0x6A, 0x7B, 0x6C)
+        val NV60: Int = Color.rgb(0x83, 0x95, 0x85)
+        val NV80: Int = Color.rgb(0xB8, 0xCB, 0xBA)
+    }
+
+    /** M3 baseline error palette, shared by both resolutions. */
+    private object M3Error {
+        val Light: Int = Color.rgb(0xBA, 0x1A, 0x1A)
+        val OnLight: Int = Color.rgb(0xFF, 0xFF, 0xFF)
+        val LightContainer: Int = Color.rgb(0xF9, 0xDE, 0xDC)
+        val OnLightContainer: Int = Color.rgb(0x41, 0x0E, 0x0B)
+        val Dark: Int = Color.rgb(0xFF, 0xB4, 0xAB)
+        val OnDark: Int = Color.rgb(0x69, 0x00, 0x05)
+        val DarkContainer: Int = Color.rgb(0x93, 0x00, 0x0A)
+        val OnDarkContainer: Int = Color.rgb(0xFF, 0xDA, 0xD6)
+    }
+
+    val ScrimColor: Int = Color.BLACK
+
+    /** M3 scrim opacity over content. */
+    const val ScrimAlpha: Float = 0.32f
+
+    /** An M3 state layer: [on] blended over [base] at [alpha] (pressed = 12%). */
+    fun stateLayer(base: Int, on: Int, alpha: Float): Int = Color.rgb(
+        (Color.red(base) * (1f - alpha) + Color.red(on) * alpha).roundToInt(),
+        (Color.green(base) * (1f - alpha) + Color.green(on) * alpha).roundToInt(),
+        (Color.blue(base) * (1f - alpha) + Color.blue(on) * alpha).roundToInt(),
+    )
+
+    object StateLayer {
+        const val Hover: Float = 0.08f
+        const val Pressed: Float = 0.12f
     }
 
     // ------------------------------------------------------- semantic roles
 
     class Palette(
-        val background: Int,
-        val card: Int,
-        /** Card surface gradient stops: cardTop is the highlight edge, cardBottom the shade. */
-        val cardTop: Int,
-        val cardBottom: Int,
-        val border: Int,
-        val textPrimary: Int,
-        val textMuted: Int,
-        val accent: Int,
-        val accentPressed: Int,
-        /** Accent used as text on background/card (the fill green is too light for text in light mode). */
-        val accentText: Int,
-        /** Text drawn on an accent fill: slate 950, never white (2.28:1). */
-        val onAccent: Int,
         val primary: Int,
-        val primaryPressed: Int,
         val onPrimary: Int,
-        val danger: Int,
-        /** Danger used as text; the fill red fails 4.5:1 as text on the dark background. */
-        val dangerText: Int,
-        val onDanger: Int,
-        val track: Int,
+        /** Primary with the onPrimary state layer at pressed opacity, for pressed fills. */
+        val primaryPressed: Int,
+        val primaryContainer: Int,
+        val onPrimaryContainer: Int,
+        val secondaryContainer: Int,
+        val onSecondaryContainer: Int,
+        val surface: Int,
+        val surfaceContainerLow: Int,
+        val surfaceContainer: Int,
+        val surfaceContainerHigh: Int,
+        val onSurface: Int,
+        val onSurfaceVariant: Int,
+        val outline: Int,
+        val outlineVariant: Int,
+        val error: Int,
+        val onError: Int,
+        val errorContainer: Int,
+        val onErrorContainer: Int,
+        val scrim: Int,
+    ) {
+        // Aliases kept for surfaces styled before the M3 rebuild; the
+        // VPN service's notification reads only these two.
+        val accent: Int get() = primary
+        val danger: Int get() = error
+    }
+
+    private fun paletteOf(
+        primary: Int, onPrimary: Int, primaryContainer: Int, onPrimaryContainer: Int,
+        secondaryContainer: Int, onSecondaryContainer: Int,
+        surface: Int, surfaceContainerLow: Int, surfaceContainer: Int, surfaceContainerHigh: Int,
+        onSurface: Int, onSurfaceVariant: Int, outline: Int, outlineVariant: Int,
+        dark: Boolean,
+    ): Palette = Palette(
+        primary = primary,
+        onPrimary = onPrimary,
+        primaryPressed = stateLayer(primary, onPrimary, StateLayer.Pressed),
+        primaryContainer = primaryContainer,
+        onPrimaryContainer = onPrimaryContainer,
+        secondaryContainer = secondaryContainer,
+        onSecondaryContainer = onSecondaryContainer,
+        surface = surface,
+        surfaceContainerLow = surfaceContainerLow,
+        surfaceContainer = surfaceContainer,
+        surfaceContainerHigh = surfaceContainerHigh,
+        onSurface = onSurface,
+        onSurfaceVariant = onSurfaceVariant,
+        outline = outline,
+        outlineVariant = outlineVariant,
+        error = if (dark) M3Error.Dark else M3Error.Light,
+        onError = if (dark) M3Error.OnDark else M3Error.OnLight,
+        errorContainer = if (dark) M3Error.DarkContainer else M3Error.LightContainer,
+        onErrorContainer = if (dark) M3Error.OnDarkContainer else M3Error.OnLightContainer,
+        scrim = ScrimColor,
     )
 
+    /** The seed scheme (API < 31, or dynamic resolution failed). M3 tone assignments. */
     fun palette(dark: Boolean): Palette = if (dark) {
-        Palette(
-            background = Primitive.Slate950,
-            card = Primitive.Slate900Card,
-            cardTop = Primitive.CardTopDark,
-            cardBottom = Primitive.CardBottomDark,
-            border = Color.argb(20, 255, 255, 255), // rgba(255,255,255,0.08)
-            textPrimary = Primitive.Slate100,
-            textMuted = Primitive.MutedAnchor,
-            accent = Primitive.Green,
-            accentPressed = Primitive.GreenPressed,
-            accentText = Primitive.Green,
-            onAccent = Primitive.Slate950,
-            primary = Primitive.Primary,
-            primaryPressed = Primitive.PrimaryPressed,
-            onPrimary = Primitive.White,
-            danger = Primitive.Red,
-            dangerText = Primitive.Red400,
-            onDanger = Primitive.White,
-            track = Primitive.Slate800,
+        paletteOf(
+            primary = Seed.P80, onPrimary = Seed.P20,
+            primaryContainer = Seed.P30, onPrimaryContainer = Seed.P90,
+            secondaryContainer = Seed.S30, onSecondaryContainer = Seed.S90,
+            surface = Seed.N6, surfaceContainerLow = Seed.N10,
+            surfaceContainer = Seed.N12, surfaceContainerHigh = Seed.N17,
+            onSurface = Seed.N90, onSurfaceVariant = Seed.NV80,
+            outline = Seed.NV60, outlineVariant = Seed.NV30,
+            dark = true,
         )
     } else {
-        Palette(
-            // The same slate family on a soft off-white, never pure white.
-            background = Primitive.Slate100,
-            card = Primitive.White,
-            cardTop = Primitive.White,
-            cardBottom = Primitive.Slate50,
-            border = Primitive.Slate200,
-            textPrimary = Primitive.Slate950,
-            textMuted = Primitive.Slate600,
-            accent = Primitive.Green,
-            accentPressed = Primitive.GreenPressed,
-            accentText = Primitive.Green700,
-            onAccent = Primitive.Slate950,
-            primary = Primitive.Primary,
-            primaryPressed = Primitive.PrimaryPressed,
-            onPrimary = Primitive.White,
-            danger = Primitive.Red,
-            dangerText = Primitive.Red700,
-            onDanger = Primitive.White,
-            track = Primitive.Slate200,
+        paletteOf(
+            primary = Seed.P40, onPrimary = Seed.P100,
+            primaryContainer = Seed.P90, onPrimaryContainer = Seed.P10,
+            secondaryContainer = Seed.S90, onSecondaryContainer = Seed.S10,
+            surface = Seed.N98, surfaceContainerLow = Seed.N96,
+            surfaceContainer = Seed.N94, surfaceContainerHigh = Seed.N92,
+            onSurface = Seed.N10, onSurfaceVariant = Seed.NV30,
+            outline = Seed.NV50, outlineVariant = Seed.NV80,
+            dark = false,
         )
+    }
+
+    /**
+     * Material You: on API 31+ the roles resolve from the platform
+     * dynamic color palettes (the suffix is the tone, see the header);
+     * anything older or unresolved falls back to the seed scheme.
+     */
+    fun palette(context: Context, dark: Boolean): Palette {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val dynamic = runCatching { dynamicPalette(context, dark) }.getOrNull()
+            if (dynamic != null) return dynamic
+        }
+        return palette(dark)
+    }
+
+    private fun dynamicPalette(context: Context, dark: Boolean): Palette {
+        fun c(resId: Int): Int = context.getColor(resId)
+        return if (dark) {
+            paletteOf(
+                primary = c(android.R.color.system_accent1_200), // tone 80
+                onPrimary = c(android.R.color.system_accent1_800), // tone 20
+                primaryContainer = c(android.R.color.system_accent1_700), // tone 30
+                onPrimaryContainer = c(android.R.color.system_accent1_100), // tone 90
+                secondaryContainer = c(android.R.color.system_accent2_700), // tone 30
+                onSecondaryContainer = c(android.R.color.system_accent2_100), // tone 90
+                surface = c(android.R.color.system_neutral1_900), // tone 10 (spec 6)
+                surfaceContainerLow = c(android.R.color.system_neutral1_900), // tone 10
+                surfaceContainer = c(android.R.color.system_neutral1_800), // tone 20 (spec 12)
+                surfaceContainerHigh = c(android.R.color.system_neutral1_800), // tone 20 (spec 17)
+                onSurface = c(android.R.color.system_neutral1_100), // tone 90
+                onSurfaceVariant = c(android.R.color.system_neutral2_200), // tone 80
+                outline = c(android.R.color.system_neutral2_400), // tone 60
+                outlineVariant = c(android.R.color.system_neutral2_700), // tone 30
+                dark = true,
+            )
+        } else {
+            paletteOf(
+                primary = c(android.R.color.system_accent1_600), // tone 40
+                onPrimary = c(android.R.color.system_accent1_0), // tone 100
+                primaryContainer = c(android.R.color.system_accent1_100), // tone 90
+                onPrimaryContainer = c(android.R.color.system_accent1_900), // tone 10
+                secondaryContainer = c(android.R.color.system_accent2_100), // tone 90
+                onSecondaryContainer = c(android.R.color.system_accent2_900), // tone 10
+                surface = c(android.R.color.system_neutral1_10), // tone 99 (spec 98)
+                surfaceContainerLow = c(android.R.color.system_neutral1_50), // tone 95 (spec 96)
+                surfaceContainer = c(android.R.color.system_neutral1_50), // tone 95 (spec 94)
+                surfaceContainerHigh = c(android.R.color.system_neutral1_100), // tone 90 (spec 92)
+                onSurface = c(android.R.color.system_neutral1_900), // tone 10
+                onSurfaceVariant = c(android.R.color.system_neutral2_700), // tone 30
+                outline = c(android.R.color.system_neutral2_500), // tone 50
+                outlineVariant = c(android.R.color.system_neutral2_200), // tone 80
+                dark = false,
+            )
+        }
     }
 
     // ----------------------------------------------------- component specs
 
-    /** The single 8dp spacing scale: padding, card gaps and sheet insets use only these. */
+    /** The 8dp spacing scale: padding, gaps and insets use only these. */
     object Space {
         const val S1 = 8
         const val S2 = 16
@@ -140,50 +259,68 @@ object DesignTokens {
         const val S4 = 32
     }
 
+    /** M3 shape scale: cards large, sheet tops extra-large, buttons full round, chips small. */
     object Radius {
-        const val Card = 20
-        const val SheetTop = 24
-        const val Chip = 12
+        const val Card = 16
+        const val SheetTop = 28
+        const val Chip = 8
+        const val Full = 999
     }
 
-    /** Type scale (platform sans; Inter is the reference face). Nothing below 12sp. */
+    /** M3 type scale (platform sans). Nothing below 12sp. */
     object Type {
-        const val Wordmark = 36f
-        const val WordmarkSpacing = 0.08f
-        const val KeyLabel = 20f
-        const val SheetTitle = 18f
-        const val Status = 17f
-        const val Body = 16f
-        const val Detail = 13f
-        const val Label = 12f
-        const val Small = 12f
+        const val Wordmark = 32f // headlineLarge
+        const val WordmarkSpacing = 0f
+        const val KeyLabel = 22f // titleLarge
+        const val SheetTitle = 22f // titleLarge
+        const val Status = 16f // bodyLarge
+        const val Body = 16f // bodyLarge
+        const val Detail = 14f // bodyMedium
+        const val Label = 12f // labelMedium
+        const val Small = 12f // labelMedium
     }
 
     object Component {
-        const val MinTouchDp = 44
+        const val MinTouchDp = 48
         const val CardPaddingDp = 16
         const val SheetPaddingDp = 24
         const val TransitionMs = 250L
-        // Hero key (elevation pass): a circular key, its state ring and
-        // the ambient glow behind its section.
+        // Hero key: a circular key, its state ring and the ambient glow.
         const val KeyDiameterDp = 160
         const val KeyHaloDp = 12
         const val KeyRingStrokeDp = 3
         const val GlowSizeDp = 340
         const val GlowFadeMs = 400L
-        // Card depth: soft elevation under the gradient surface.
-        const val CardElevationDp = 3
-        // Cleanness ring in the card: arc sweeps to the percent.
-        const val CleanRingDiameterDp = 56
-        const val CleanRingStrokeDp = 5
-        const val RingSweepMs = 500L
-        // Sheets rise over a fading scrim on this one duration.
-        const val SheetRiseMs = 280L
+        // M3 filled cards are tonal: no elevation shadow.
+        const val CardElevationDp = 0
+        // The Bettbox-style gradient bar (status rectangle + score card).
+        const val BarHeightDp = 10
+        const val BarMarkerDp = 16
+        // Sheets: the M3 drag handle and its (generous) grab zone.
+        const val HandleWidthDp = 32
+        const val HandleHeightDp = 4
+        const val DragZoneDp = 48
+    }
+
+    /** M3 motion: emphasized easings and the sheet durations. */
+    object Motion {
+        const val SheetEnterMs = 350L
+        const val SheetExitMs = 300L
+        const val SpringBackMs = 300L
+
+        /** Emphasized: the standard M3 curve for large transitions. */
+        fun emphasized(): Interpolator = PathInterpolator(0.2f, 0.0f, 0.0f, 1.0f)
+
+        /** Emphasized decelerate: entrances and spring-backs land softly. */
+        fun emphasizedDecelerate(): Interpolator = PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
+
+        /** Emphasized accelerate: exits leave quickly. */
+        fun emphasizedAccelerate(): Interpolator = PathInterpolator(0.3f, 0.0f, 0.8f, 0.15f)
     }
 
     /** Readable text color on an arbitrary fill (the risk chip sits on Bettbox's data colors). */
     fun readableOn(fill: Int): Int {
         val luminance = 0.2126 * Color.red(fill) + 0.7152 * Color.green(fill) + 0.0722 * Color.blue(fill)
-        return if (luminance > 150) Primitive.Slate950 else Primitive.White
+        return if (luminance > 150) Seed.N10 else Color.WHITE
     }
 }
