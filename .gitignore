@@ -1,0 +1,8 @@
+*.iml
+.gradle/
+build/
+app/build/
+app/libs/libv2ray.aar
+app/src/main/jniLibs/
+local.properties
+*.keystore
