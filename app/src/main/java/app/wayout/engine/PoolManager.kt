@@ -364,7 +364,7 @@ class PoolManager(
                 }
             }
             if (poolFull) {
-                callbacks.onEvent("Pool full: $AWAKE_TARGET awake, $ASLEEP_TARGET asleep", StepKind.POOL, StepTone.GOOD)
+                callbacks.onEvent("Pool full · ${AWAKE_TARGET + ASLEEP_TARGET} ready", StepKind.POOL, StepTone.GOOD)
                 return
             }
             if (wave.isEmpty()) {
@@ -638,7 +638,7 @@ class PoolManager(
         }
         if (delay > 0 && !isStopped()) {
             callbacks.onEvent(
-                "Testing configs · ${verifiedCount()} of ${AWAKE_TARGET + ASLEEP_TARGET} verified",
+                "Testing · ${verifiedCount()} of ${AWAKE_TARGET + ASLEEP_TARGET}",
                 StepKind.TEST, StepTone.NEUTRAL,
             )
         }
@@ -928,7 +928,7 @@ class PoolManager(
         )
         callbacks.onAwakeSetChanged()
         callbacks.onActiveChanged(synchronized(lock) { active })
-        if (wasActive) callbacks.onEvent("Exit stopped answering, switching", StepKind.CHAIN, StepTone.BAD)
+        if (wasActive) callbacks.onEvent("Exit down, switching", StepKind.CHAIN, StepTone.BAD)
         // A death drops the pool below its standing target; the top-up
         // resumes on its own instead of waiting for the next connect.
         if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
@@ -969,7 +969,7 @@ class PoolManager(
         callbacks.onAwakeSetChanged()
         if (wasActive) {
             callbacks.onActiveChanged(synchronized(lock) { active })
-            callbacks.onEvent("Exit route blocked, switching", StepKind.CHAIN, StepTone.BAD)
+            callbacks.onEvent("Exit blocked, switching", StepKind.CHAIN, StepTone.BAD)
         }
         if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
     }
@@ -1154,7 +1154,7 @@ class PoolManager(
             LivingLog.log("POOL", "recheck passed", mapOf("name" to slot.candidate.name, "delayMs" to delay.toString(), "state" to slot.state.name))
         }
         if (tookOver) {
-            callbacks.onEvent("Switched to a faster exit", StepKind.POOL, StepTone.GOOD)
+            callbacks.onEvent("Faster exit active", StepKind.POOL, StepTone.GOOD)
         } else if (promoted) {
             callbacks.onEvent("A reserve exit is back", StepKind.POOL, StepTone.GOOD)
         }

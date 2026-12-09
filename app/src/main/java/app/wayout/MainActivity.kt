@@ -273,7 +273,7 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.2f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            minHeight = dp(36)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
             // The status line is a pill: a tinted rounded surface with
             // comfortable padding, one calm object. It is also the tap
             // target for the session steps sheet, and the ripple plus
@@ -290,7 +290,7 @@ class MainActivity : Activity() {
         addPressScale(statusView)
         statusRow.addView(
             statusView,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            LinearLayout.LayoutParams(0, dp(DesignTokens.Component.MinTouchDp), 1f),
         )
         // Next exit: an M3 tonal button, secondaryContainer fill,
         // onSecondaryContainer text, full-round shape, sized to the
@@ -301,7 +301,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             isAllCaps = false
             setTextColor(palette.onSecondaryContainer)
-            minHeight = dp(36)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
             minWidth = 0
             setPadding(dp(space.S3), 0, dp(space.S3), 0)
             background = RippleDrawable(
@@ -325,7 +325,7 @@ class MainActivity : Activity() {
             nextExitButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(DesignTokens.Component.MinTouchDp),
             ).apply { marginStart = dp(space.S2) },
         )
         keyColumn.addView(
@@ -333,7 +333,12 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(0, dp(space.S1), 0, 0) },
+                // One rhythm for the whole top stack (user ruling,
+                // 2026-12-10): the gap between the wordmark and the
+                // key is S4, so S4 also separates the key from the
+                // status row, the status row from the status card,
+                // and the card from the traffic widgets.
+            ).apply { setMargins(0, dp(space.S4), 0, 0) },
         )
         // The notification permission note (issue 2): shown only while
         // connecting or connected with the permission denied, because
@@ -450,7 +455,7 @@ class MainActivity : Activity() {
         root.addView(
             statusCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(space.S3), 0, 0)
+                setMargins(0, dp(space.S4), 0, 0)
             },
         )
 
@@ -477,8 +482,10 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurface)
             setPadding(0, dp(2), 0, 0)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            // Receive and send on their own lines (user ruling,
+            // 2026-12-10): one combined line ellipsized the up number
+            // away behind the dots.
+            maxLines = 2
             runCatching { fontFeatureSettings = "tnum" }
         }
         speedCard.addView(speedValueView)
@@ -493,8 +500,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurface)
             setPadding(0, dp(2), 0, 0)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            maxLines = 2
             runCatching { fontFeatureSettings = "tnum" }
         }
         totalCard.addView(totalValueView)
@@ -511,7 +517,7 @@ class MainActivity : Activity() {
         root.addView(
             trafficRow,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(space.S3), 0, 0)
+                setMargins(0, dp(space.S4), 0, 0)
             },
         )
 
@@ -962,9 +968,9 @@ class MainActivity : Activity() {
         // state where the notification carries these numbers.
         if (::trafficRow.isInitialized) {
             trafficRow.visibility = if (connected) View.VISIBLE else View.GONE
-            if (connected) {
-                speedValueView.text = Engine.trafficSpeeds
-                totalValueView.text = Engine.trafficTotals
+            if (connected && Engine.trafficDownRate.isNotEmpty()) {
+                speedValueView.text = "${Engine.trafficDownRate}\n${Engine.trafficUpRate}"
+                totalValueView.text = "${Engine.trafficDownTotal}\n${Engine.trafficUpTotal}"
             }
         }
         // The notification note lives only while connecting or
@@ -1713,6 +1719,16 @@ class MainActivity : Activity() {
     private fun showCleannessSheet() {
         val session = SheetSession()
         val sheet = session.sheet
+        // This sheet's rectangles run wider than the other sheets'
+        // (user ruling, 2026-12-10): the sheet's float margin plus
+        // the shared sheet padding plus each card's own padding
+        // squeezed the cards to about 70% of the screen width. The
+        // sheet padding drops to S1 here, and sheetCard narrows its
+        // own side padding to match; the other sheets keep theirs.
+        sheet.setPadding(
+            dp(DesignTokens.Space.S1), 0,
+            dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2),
+        )
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         if (Engine.phase != Engine.Phase.CONNECTED) {
@@ -1794,7 +1810,13 @@ class MainActivity : Activity() {
         setTextColor(palette.onSurface)
     }
 
-    private fun sheetCard(): LinearLayout = filledCard()
+    private fun sheetCard(): LinearLayout = filledCard().apply {
+        // Narrower side padding than the main screen's cards, so the
+        // cleanness sheet's rectangles use the sheet's width (see
+        // showCleannessSheet). Vertical padding stays the card token.
+        val pad = DesignTokens.Component.CardPaddingDp
+        setPadding(dp(DesignTokens.Space.S1), dp(pad), dp(DesignTokens.Space.S1), dp(pad))
+    }
 
     private fun withTopMargin(view: View, marginDp: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {

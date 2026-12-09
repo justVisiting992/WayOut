@@ -395,12 +395,18 @@ class WayOutVpnService : VpnService() {
         }
         val (dl, dlUnit) = formatRate(downBps)
         val (ul, ulUnit) = formatRate(upBps)
-        val speeds = ltrIsolate("↓ $dl $dlUnit • ↑ $ul $ulUnit")
-        val totals = ltrIsolate("↓ ${formatBytes(sessionDownBytes)} • ↑ ${formatBytes(sessionUpBytes)}")
+        val downRate = "↓ $dl $dlUnit"
+        val upRate = "↑ $ul $ulUnit"
+        val downTotal = "↓ ${formatBytes(sessionDownBytes)}"
+        val upTotal = "↑ ${formatBytes(sessionUpBytes)}"
+        val speeds = ltrIsolate("$downRate • $upRate")
+        val totals = ltrIsolate("$downTotal • $upTotal")
         // The main screen's traffic widgets show exactly these
-        // numbers: publish the formatted lines for it to read.
-        Engine.trafficSpeeds = speeds
-        Engine.trafficTotals = totals
+        // numbers: publish the formatted components for it to read.
+        Engine.trafficDownRate = ltrIsolate(downRate)
+        Engine.trafficUpRate = ltrIsolate(upRate)
+        Engine.trafficDownTotal = ltrIsolate(downTotal)
+        Engine.trafficUpTotal = ltrIsolate(upTotal)
         return speeds to totals
     }
 

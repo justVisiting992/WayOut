@@ -64,18 +64,25 @@ object Engine {
         private set
 
     /**
-     * The notification's own traffic lines, published by the VPN
+     * The notification's own traffic numbers, published by the VPN
      * service's stats poll, the sole consumer of the core's traffic
      * counters (they reset as they are read, so no second reader may
-     * exist). The main screen's speed and total widgets render these
-     * exact strings, so the two surfaces can never disagree. Blank
-     * until the first poll of a connected session.
+     * exist): the formatted down and up rates and the session's down
+     * and up totals. The main screen's speed and total widgets render
+     * these exact components, two lines each, so the two surfaces can
+     * never disagree. Blank until the first poll of a session.
      */
     @Volatile
-    var trafficSpeeds: String = ""
+    var trafficDownRate: String = ""
 
     @Volatile
-    var trafficTotals: String = ""
+    var trafficUpRate: String = ""
+
+    @Volatile
+    var trafficDownTotal: String = ""
+
+    @Volatile
+    var trafficUpTotal: String = ""
 
     /** Bettbox cleanness of the current exit: percent is 100 minus the fraud score, -1 while unscored. */
     @Volatile
@@ -399,7 +406,7 @@ object Engine {
 
     /** A finished wave run hands the line back: its progress caption family clears to the resting status. */
     private fun endTestingCaption() {
-        if (narration?.startsWith("Testing configs") == true) {
+        if (narration?.startsWith("Testing") == true) {
             narration = null
             fireStateListener()
         }
@@ -490,7 +497,7 @@ object Engine {
         if (networkWaiting) {
             // The selection is already applied (setCountry ran first);
             // only the pool work waits for the network to return.
-            narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+            narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
             return
         }
         val gen = sessionGen.get()
@@ -500,7 +507,7 @@ object Engine {
             "country retarget started",
             mapOf("from" to exitCountry.ifEmpty { "unproven" }, "to" to code, "actualExit" to exitCountry),
         )
-        narrate("Looking for a ${Countries.nameOf(code)} exit in the pool", StepKind.POOL)
+        narrate("Seeking $code exit", StepKind.POOL)
         // Branch 1: the pool already holds a proven exit for the country.
         var members = currentPool.countryMembers(code)
         if (members.isNotEmpty()) {
@@ -510,7 +517,7 @@ object Engine {
                 mapOf("country" to code, "found" to members.size.toString()),
             )
             if (currentPool.switchToCountry(code) != null) {
-                narrate("Country switched to ${Countries.nameOf(code)}", StepKind.POOL, StepTone.GOOD)
+                narrate("Country switched", StepKind.POOL, StepTone.GOOD)
                 if (sessionAlive(gen)) ensureTopUp()
                 return
             }
@@ -531,7 +538,7 @@ object Engine {
             }
             if (flagged.isNotEmpty()) {
                 LivingLog.log("POOL", "country retarget wave", mapOf("country" to code, "candidates" to flagged.size.toString()))
-                narrate("Testing ${Countries.nameOf(code)} configs", StepKind.TEST)
+                narrate("Testing ${Countries.nameOf(code)}", StepKind.TEST)
                 // A wave like the pool's own (the adaptive probe design):
                 // the baseline-scaled deadline, no synthesized failures,
                 // and an early cancel once one fast result has landed.
@@ -602,7 +609,7 @@ object Engine {
                 mapOf("country" to code, "found" to members.size.toString()),
             )
             if (currentPool.switchToCountry(code) != null) {
-                narrate("Country switched to ${Countries.nameOf(code)}", StepKind.POOL, StepTone.GOOD)
+                narrate("Country switched", StepKind.POOL, StepTone.GOOD)
                 if (sessionAlive(gen)) ensureTopUp()
                 return
             }
@@ -616,7 +623,7 @@ object Engine {
             "country retarget: no proven exit for the country, keeping the current exit, priority fallback",
             mapOf("country" to code, "actualExit" to exitCountry),
         )
-        narrate("No ${Countries.nameOf(code)} exit found, keeping the current exit", StepKind.POOL, StepTone.WARN)
+        narrate("No $code exit found", StepKind.POOL, StepTone.WARN)
         if (sessionAlive(gen)) ensureTopUp()
     }
 
@@ -644,8 +651,8 @@ object Engine {
         Thread({
             try {
                 narrate(
-                    "Testing configs · ${currentPool.verifiedCount()} of " +
-                        "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET} verified",
+                    "Testing · ${currentPool.verifiedCount()} of " +
+                        "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET}",
                     StepKind.TEST,
                 )
                 if (sessionAlive(gen)) currentPool.topUp { !sessionAlive(gen) || networkWaiting }
@@ -691,11 +698,11 @@ object Engine {
         Thread({
             try {
                 if (!sessionAlive(gen)) return@Thread
-                narrate("Switching to another exit", StepKind.CHAIN)
+                narrate("Switching exit", StepKind.CHAIN)
                 userSwitchAtMs = System.currentTimeMillis()
                 val outcome = currentPool.rotateActive()
                 if (outcome !is PoolManager.RotateOutcome.Rotated) {
-                    endNarration("Switching to another exit")
+                    endNarration("Switching exit")
                 }
                 if (sessionAlive(gen)) ensureTopUp()
             } finally {
@@ -817,7 +824,7 @@ object Engine {
         LivingLog.log("NET", "network wait started", mapOf("phase" to phase.name))
         pool?.let { if (!it.entryFrozen) it.openEntryEvent(0) }
         AetherSupervisor.stop()
-        narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+        narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
     }
 
     /** Parks the calling engine thread until the network returns or the session ends. */
@@ -861,12 +868,12 @@ object Engine {
                 if (phase == Phase.CONNECTED && currentPool != null) {
                     if (Diagnose.entryAnswers()) {
                         currentPool.onEntryRecovered()
-                        narrate("Network back, entry recovered", StepKind.NET, StepTone.GOOD)
+                        narrate("Network back", StepKind.NET, StepTone.GOOD)
                         reverifyActiveOnce(currentPool, gen)
                         ensureTopUp()
                     } else {
                         if (!currentPool.entryFrozen) currentPool.openEntryEvent(0)
-                        narrate("Entry problem, exits unharmed", StepKind.WARN)
+                        narrate("Entry issue, exits safe", StepKind.WARN)
                     }
                 } else if (phase == Phase.ENTRY || phase == Phase.LIST ||
                     phase == Phase.TESTING || phase == Phase.PROVING
@@ -1051,7 +1058,7 @@ object Engine {
             proofAttempt++
             val timeoutMs = proofTimeouts[minOf(proofAttempt - 1, proofTimeouts.lastIndex)]
             narrate(
-                if (proofAttempt == 1) "Proving exit" else "Proving exit · attempt $proofAttempt",
+                if (proofAttempt == 1) "Proving exit" else "Proving exit again",
                 StepKind.PROOF,
             )
             if (proofAttempt > 1) {
@@ -1090,8 +1097,8 @@ object Engine {
             try {
                 if (currentPool.verifiedCount() < PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET) {
                     narrate(
-                        "Testing configs · ${currentPool.verifiedCount()} of " +
-                            "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET} verified",
+                        "Testing · ${currentPool.verifiedCount()} of " +
+                            "${PoolManager.AWAKE_TARGET + PoolManager.ASLEEP_TARGET}",
                         StepKind.TEST,
                     )
                 }
@@ -1343,10 +1350,10 @@ object Engine {
             mapOf("delayMs" to verdict.delayMs.toString()),
         )
         when (verdict.layer) {
-            Diagnose.Layer.NETWORK_DOWN -> narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+            Diagnose.Layer.NETWORK_DOWN -> narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
             Diagnose.Layer.ENTRY_DOWN -> {
                 entryWasDown = true
-                narrate("Entry problem, exits unharmed", StepKind.WARN)
+                narrate("Entry issue, exits safe", StepKind.WARN)
             }
             Diagnose.Layer.CHAIN_DOWN, Diagnose.Layer.EXIT_DOWN ->
                 currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
@@ -1460,7 +1467,7 @@ object Engine {
                 if (!sessionAlive(gen)) return@Thread
                 if (!greeting && !probeEntry()) {
                     LivingLog.log("NET", "entry did not answer after network change, verdicts frozen")
-                    narrate("Entry problem, exits unharmed", StepKind.WARN)
+                    narrate("Entry issue, exits safe", StepKind.WARN)
                     return@Thread
                 }
                 reverifyActiveOnce(currentPool, gen)
@@ -1544,12 +1551,12 @@ object Engine {
         // A landed proof also closes a user switch whose new exit is
         // the same IP as the old one: sibling configs in the list share
         // exit servers, so no "New exit active" caption fires, and
-        // without this the line sat on "Switching to another exit"
+        // without this the line sat on "Switching exit"
         // forever while the tunnel worked (device log 2026-12-10
         // 00:17:38, Vision 03 to Vision 08, both exiting
         // 47.253.226.114). endNarration only fires while that caption
         // is still the current one, so this is a no-op everywhere else.
-        endNarration("Switching to another exit")
+        endNarration("Switching exit")
         if (proof.warp == "on") {
             LivingLog.log("CHAIN", "warning: trace reports warp on, traffic may not be leaving through the config")
         }
@@ -1617,11 +1624,11 @@ object Engine {
         pendingCleanProof = null
         val gen = sessionGen.get()
         Thread({
-            narrate("Checking exit cleanness", StepKind.CLEAN)
+            narrate("Checking cleanness", StepKind.CLEAN)
             val result = Cleanness.resultFor(context, ip, CoreManager.SOCKS_PORT, force = true)
             if (result == null) {
                 LivingLog.log("CLEAN", "on-demand check failed, exit stays unscored", mapOf("ip" to ip))
-                endNarration("Checking exit cleanness")
+                endNarration("Checking cleanness")
                 return@Thread
             }
             if (sessionAlive(gen) && ip == exitIp) applyCleanResult(result, ip, exitCountry)
@@ -1630,11 +1637,11 @@ object Engine {
 
     /** Bettbox cleanness for the proven exit, plus the D6 country agreement between the trace and the cleanness page. */
     private fun scoreExit(context: Context, proof: CoreManager.ExitProof) {
-        narrate("Checking exit cleanness", StepKind.CLEAN)
+        narrate("Checking cleanness", StepKind.CLEAN)
         val result = Cleanness.resultFor(context, proof.ip, CoreManager.SOCKS_PORT) ?: run {
             LivingLog.log("CLEAN", "exit unscored, will retry later", mapOf("ip" to proof.ip))
             if (proof.ip == exitIp) pendingCleanProof = proof
-            endNarration("Checking exit cleanness")
+            endNarration("Checking cleanness")
             return
         }
         applyCleanResult(result, proof.ip, proof.country)
@@ -1724,9 +1731,9 @@ object Engine {
                     ?: run {
                         LivingLog.log("CHAIN", "exit re-proof failed", mapOf("reason" to reason))
                         endNarration(
-                            "Exit stopped answering, switching",
-                            "Exit route blocked, switching",
-                            "Switching to another exit",
+                            "Exit down, switching",
+                            "Exit blocked, switching",
+                            "Switching exit",
                         )
                     }
             } finally {
@@ -1831,8 +1838,8 @@ object Engine {
             // plain words; per-config verdicts (chain, exit) steer the
             // pool silently, as before.
             when (verdict.layer) {
-                Diagnose.Layer.NETWORK_DOWN -> narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
-                Diagnose.Layer.ENTRY_DOWN -> narrate("Entry problem, exits unharmed", StepKind.WARN)
+                Diagnose.Layer.NETWORK_DOWN -> narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
+                Diagnose.Layer.ENTRY_DOWN -> narrate("Entry issue, exits safe", StepKind.WARN)
                 else -> {}
             }
             return verdict
