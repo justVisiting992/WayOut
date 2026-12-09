@@ -9,7 +9,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repo uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch (it initializes a SHA-1 repo). Check out by hand instead.
+      - name: Checkout
+        run: |
+          git init -b main --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
