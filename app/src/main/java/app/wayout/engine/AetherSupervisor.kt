@@ -27,6 +27,19 @@ import java.util.concurrent.TimeUnit
 object AetherSupervisor {
     const val PORT = 10819
 
+    /**
+     * One (SNI, fingerprint) attempt's budget before the rotation moves
+     * on. Healthy networks in the session logs established in 7 to 50 s;
+     * 120 s leaves a slow hunt more than twice the worst of those, while
+     * a refused shape is not left hunting for the five minutes the
+     * 2026-12-10 01:36 log showed. The data-plane drop evidence below
+     * usually ends a refused attempt long before the budget does.
+     */
+    private const val ATTEMPT_BUDGET_MS = 120_000L
+
+    /** Data-plane drop reports in one attempt that end it early for the rotation. */
+    private const val DROP_ROTATE_THRESHOLD = 2
+
     private val SNIS = listOf(
         "www.chatgpt.com",
         "chatgpt.com",
@@ -157,71 +170,160 @@ object AetherSupervisor {
             return false
         }
         val workDir = File(context.filesDir, "aether").apply { mkdirs() }
-        for (sni in SNIS) {
-            if (cancelRequested) {
-                LivingLog.log("ENTRY", "aether start cancelled")
-                return false
-            }
-            LivingLog.log("ENTRY", "starting aether", mapOf("sni" to sni, "port" to PORT.toString()))
-            val attemptStartedAt = System.currentTimeMillis()
-            val proc = spawn(context, binary, workDir, sni) ?: continue
-            process = proc
-            // PattNG's warm-up rule, copied as it is: the wait for the
-            // listener runs in bounded rounds repeated for as long as
-            // the core is running, and nothing ever kills a live core
-            // for being slow. A hunt on a hostile network takes minutes
-            // (the 2026-12-10 01:13 log: 40 s walking remembered
-            // gateways, then a scan finding candidates one by one), and
-            // a deadline that discards it only buys the same hunt again
-            // from zero. The wait ends when the greeting answers, when
-            // the process dies, or when a stop cancels it; rotation to
-            // the next SNI happens only between such full attempts.
-            if (awaitGreeting(proc, PORT)) {
-                runningSni = sni
+        // The attempt space is (SNI, fingerprint): a network can refuse
+        // either one. The fingerprint rotation is the part PattNG leaves
+        // to its user (a per-profile pick, chrome by default) and the
+        // user's standing order for WayOut is that the system rotates
+        // and learns instead: the winner on this network, read from the
+        // learned store, goes first, and a validated tunnel writes the
+        // winner back. An attempt ends early only on evidence: the
+        // process died, the core itself reported its data plane being
+        // dropped twice (the IR-MCI signature: control answers, traffic
+        // does not), or the attempt budget ran out. Nothing here
+        // declares the entry failed until every combination has had
+        // its attempt.
+        val learned = networkKey?.let { learnedFor(workDir, it) }
+        val fingerprints = AetherFingerprint.ROTATION.toMutableList()
+        learned?.first?.let { winner ->
+            fingerprints.remove(winner)
+            fingerprints.add(0, winner)
+        }
+        val snis = SNIS.toMutableList()
+        learned?.second?.let { winner ->
+            if (snis.remove(winner)) snis.add(0, winner)
+        }
+        for (sni in snis) {
+            for (fingerprint in fingerprints) {
+                if (cancelRequested) {
+                    LivingLog.log("ENTRY", "aether start cancelled")
+                    return false
+                }
                 LivingLog.log(
                     "ENTRY",
-                    "aether tunnel up",
+                    "starting aether",
+                    mapOf("sni" to sni, "fingerprint" to fingerprint.type, "port" to PORT.toString()),
+                )
+                val attemptStartedAt = System.currentTimeMillis()
+                val proc = spawn(context, binary, workDir, sni, fingerprint) ?: continue
+                process = proc
+                val end = awaitGreeting(proc, PORT)
+                if (end == AttemptEnd.GREETING) {
+                    runningSni = sni
+                    runningFingerprint = fingerprint
+                    networkKey?.let { saveLearned(workDir, it, fingerprint, sni) }
+                    LivingLog.log(
+                        "ENTRY",
+                        "aether tunnel up",
+                        mapOf(
+                            "sni" to sni,
+                            "fingerprint" to fingerprint.type,
+                            "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
+                            "totalMs" to (System.currentTimeMillis() - startStartedAt).toString(),
+                            "gateway" to (lastGatewayHost ?: "unknown"),
+                        ),
+                    )
+                    return true
+                }
+                LivingLog.log(
+                    "ENTRY",
+                    "aether attempt ended, rotating",
                     mapOf(
                         "sni" to sni,
+                        "fingerprint" to fingerprint.type,
                         "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
-                        "totalMs" to (System.currentTimeMillis() - startStartedAt).toString(),
-                        "gateway" to (lastGatewayHost ?: "unknown"),
+                        "outcome" to end.name.lowercase(),
                     ),
                 )
-                return true
+                stopProcess()
+                if (end == AttemptEnd.CANCELLED) {
+                    LivingLog.log("ENTRY", "aether start cancelled")
+                    return false
+                }
+                runCatching { stageListener?.invoke("Trying a different fingerprint") }
             }
-            LivingLog.log(
-                "ENTRY",
-                "aether did not answer greeting, rotating sni",
-                mapOf(
-                    "sni" to sni,
-                    "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
-                    "outcome" to "no greeting",
-                ),
-            )
-            stopProcess()
         }
-        LivingLog.log("ENTRY", "aether failed on every sni")
+        LivingLog.log("ENTRY", "aether failed on every sni and fingerprint")
         return false
     }
 
-    private fun spawn(context: Context, binary: File, workDir: File, sni: String): Process? {
+    /** How one greeting wait ended; every value but GREETING rotates to the next attempt. */
+    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED }
+
+    // ------------------------------------------------------------ per-network learning
+
+    /**
+     * The current network's key, set by the engine before a start (a
+     * cellular operator name, a Wi-Fi name, or a bare transport word
+     * when nothing finer is readable). The learned store is keyed by
+     * it, so each network keeps the fingerprint and SNI that passed
+     * on it, and only there.
+     */
+    @Volatile
+    var networkKey: String? = null
+
+    /** The fingerprint the running tunnel was established with. */
+    @Volatile
+    var runningFingerprint: AetherFingerprint? = null
+        private set
+
+    private fun learnedFile(workDir: File) = File(workDir, "aether-networks.json")
+
+    /** The learned (fingerprint, SNI) for [key], or null when this network has no winner yet. */
+    private fun learnedFor(workDir: File, key: String): Pair<AetherFingerprint, String?>? {
+        val file = learnedFile(workDir)
+        if (!file.exists()) return null
+        return runCatching {
+            val root = org.json.JSONObject(file.readText())
+            val entry = root.optJSONObject(key) ?: return null
+            val fingerprint = AetherFingerprint.fromString(entry.optString("fingerprint")) ?: return null
+            fingerprint to entry.optString("sni").takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    /** Records [fingerprint] and [sni] as the winners on the network named [key]. */
+    private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String) {
+        runCatching {
+            val file = learnedFile(workDir)
+            val root = if (file.exists()) org.json.JSONObject(file.readText()) else org.json.JSONObject()
+            root.put(
+                key,
+                org.json.JSONObject()
+                    .put("fingerprint", fingerprint.type)
+                    .put("sni", sni)
+                    .put("learnedAtMs", System.currentTimeMillis()),
+            )
+            file.writeText(root.toString())
+            LivingLog.log("ENTRY", "learned network winner", mapOf("network" to key, "fingerprint" to fingerprint.type, "sni" to sni))
+        }
+    }
+
+    private fun spawn(context: Context, binary: File, workDir: File, sni: String, fingerprint: AetherFingerprint): Process? {
         return try {
             val builder = ProcessBuilder(
-                binary.absolutePath,
-                "--protocol", "masque",
-                "--h2",
-                "--scan", "balanced",
-                "--bind", "127.0.0.1:$PORT",
-                "--masque-sni", sni,
-                // PattNG's MASQUE-over-HTTP/2 profile flag: the
-                // ClientHello of the MASQUE handshake (and of the WARP
-                // API calls) goes out fragmented instead of whole.
-                // WayOut's session is always that combination, so the
-                // flag is unconditional here.
-                "--fragment",
-                "--quick-reconnect",
-                "--log-level", "info",
+                buildList {
+                    add(binary.absolutePath)
+                    addAll(
+                        listOf(
+                            "--protocol", "masque",
+                            "--h2",
+                            "--scan", "balanced",
+                            "--bind", "127.0.0.1:$PORT",
+                            "--masque-sni", sni,
+                            // PattNG's MASQUE-over-HTTP/2 profile flag: the
+                            // ClientHello of the MASQUE handshake (and of the WARP
+                            // API calls) goes out fragmented instead of whole.
+                            // WayOut's session is always that combination, so the
+                            // flag is unconditional here.
+                            "--fragment",
+                        ),
+                    )
+                    // The attempt's ClientHello shape: PattNG's
+                    // fingerprint arguments, in its MASQUE section,
+                    // shaping the MASQUE handshakes and the WARP API
+                    // calls alike.
+                    addAll(fingerprint.arguments)
+                    addAll(listOf("--quick-reconnect", "--log-level", "info"))
+                },
             )
             builder.directory(workDir)
             builder.redirectErrorStream(true)
@@ -234,10 +336,15 @@ object AetherSupervisor {
             env["WAYOUT_AETHER_OWNER"] = android.os.Process.myPid().toString()
             val proc = builder.start()
             lastStage = null
+            attemptDataPlaneDrops = 0
             Thread({
                 runCatching {
                     proc.inputStream.bufferedReader().forEachLine { line ->
                         gatewayReg.find(line)?.let { lastGatewayHost = it.groupValues[1] }
+                        // The core's own verdict that this ClientHello's
+                        // traffic is being dropped while its control
+                        // plane answers: the rotation's early evidence.
+                        if (line.contains("data-plane validation timed out")) attemptDataPlaneDrops++
                         LivingLog.log("ENTRY", "aether: $line")
                         val stage = stageOf(line)
                         if (stage != null && stage != lastStage) {
@@ -254,21 +361,37 @@ object AetherSupervisor {
         }
     }
 
+    /** Data-plane drop reports the running attempt has printed; the output reader counts them. */
+    @Volatile
+    private var attemptDataPlaneDrops = 0
+
     /**
      * PattNG's readiness rule: hold one probe connection and wait for the
      * greeting on that same connection. A listener bound before its tunnel
      * is up accepts into its backlog and says nothing, so reconnecting in a
-     * loop would only queue dead probes. There is no deadline: the wait
-     * runs while the process lives and no stop has been requested, the
-     * way PattNG repeats its 30 s warm-up rounds for as long as its core
-     * is running.
+     * loop would only queue dead probes.
+     *
+     * The wait itself has no failure deadline, the way PattNG repeats its
+     * 30 s warm-up rounds for as long as its core runs. It ends early only
+     * for the rotation: when the core has twice reported this hello's data
+     * plane being dropped (DROPPED), or when the attempt budget runs out
+     * (BUDGET), the caller rotates to the next fingerprint instead of
+     * letting one refused shape hunt forever, which is what a network
+     * that filters by ClientHello otherwise gets (the 2026-12-10 01:36
+     * log: five minutes inside one process, every gateway dropping the
+     * same hello's traffic). The budget is a rotation trigger, never a
+     * failure verdict: the start fails only when every SNI and
+     * fingerprint combination has had its attempt.
      */
-    private fun awaitGreeting(proc: Process, port: Int): Boolean {
+    private fun awaitGreeting(proc: Process, port: Int): AttemptEnd {
+        val attemptStartedAt = System.currentTimeMillis()
         var socket: Socket? = null
         try {
             while (true) {
-                if (cancelRequested) return false
-                if (!proc.isAlive) return false
+                if (cancelRequested) return AttemptEnd.CANCELLED
+                if (!proc.isAlive) return AttemptEnd.DIED
+                if (attemptDataPlaneDrops >= DROP_ROTATE_THRESHOLD) return AttemptEnd.DROPPED
+                if (System.currentTimeMillis() - attemptStartedAt > ATTEMPT_BUDGET_MS) return AttemptEnd.BUDGET
                 if (socket == null) {
                     socket = Socket()
                     try {
@@ -287,8 +410,8 @@ object AetherSupervisor {
                     val first = socket.getInputStream().read()
                     if (first == 0x05) {
                         val second = socket.getInputStream().read()
-                        if (second == 0x00) return true
-                        return false
+                        if (second == 0x00) return AttemptEnd.GREETING
+                        return AttemptEnd.DIED
                     }
                     if (first < 0) {
                         runCatching { socket.close() }
@@ -302,11 +425,10 @@ object AetherSupervisor {
                     // loop notice the dead process; never throw out of here.
                     runCatching { socket?.close() }
                     socket = null
-                    if (!proc.isAlive) return false
+                    if (!proc.isAlive) return AttemptEnd.DIED
                     Thread.sleep(300)
                 }
             }
-            return false
         } finally {
             runCatching { socket?.close() }
         }
@@ -371,6 +493,7 @@ object AetherSupervisor {
         val proc = process ?: return
         process = null
         runningSni = null
+        runningFingerprint = null
         try {
             proc.destroy()
             if (!proc.waitFor(2, TimeUnit.SECONDS)) {
@@ -383,7 +506,18 @@ object AetherSupervisor {
         LivingLog.log("ENTRY", "aether stopped")
     }
 
-    /** Kill aether processes left behind by an earlier app process (PattNG's reapStale, reduced to our own marker). */
+    /**
+     * Kill aether processes left behind by an earlier app process
+     * (PattNG's reapStale, widened after the 2026-12-10 01:36 log).
+     * This runs at the top of a start, right after the tracked process
+     * was stopped, so no living process can be ours: any process whose
+     * command line is this app's own aether binary is an orphan of an
+     * earlier run, whatever marker it carries. One such orphan held
+     * the listener port that night and the first fresh spawn died on
+     * "Address already in use" in 79 ms. The binary path lives under
+     * this app's private native library directory, so no other app's
+     * process can match it.
+     */
     private fun reapStale(context: Context) {
         val binary = File(context.applicationInfo.nativeLibraryDir, "libaether.so").absolutePath
         val myPid = android.os.Process.myPid().toString()
@@ -394,9 +528,6 @@ object AetherSupervisor {
             try {
                 val cmdline = File(entry, "cmdline").readText()
                 if (!cmdline.contains(binary)) continue
-                val environ = File(entry, "environ").readText()
-                if (!environ.contains("WAYOUT_AETHER_OWNER")) continue
-                if (environ.contains("WAYOUT_AETHER_OWNER=$myPid")) continue
                 android.os.Process.killProcess(entry.name.toInt())
                 LivingLog.log("ENTRY", "reaped stale aether", mapOf("pid" to entry.name))
             } catch (e: Exception) {

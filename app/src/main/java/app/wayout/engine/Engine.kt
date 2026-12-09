@@ -857,6 +857,7 @@ object Engine {
                 if (stopped) return@Thread
                 if (phase == Phase.CONNECTED) {
                     val context = appContext ?: return@Thread
+                    noteNetworkKey(context)
                     AetherSupervisor.ensureStarted(context)
                 }
                 val waitedMs = if (waitingSinceMs > 0) System.currentTimeMillis() - waitingSinceMs else 0L
@@ -956,6 +957,7 @@ object Engine {
         AetherSupervisor.stageListener = { stage ->
             if (phase == Phase.ENTRY) narrate(stage, StepKind.ENTRY)
         }
+        noteNetworkKey(context)
         if (!AetherSupervisor.start(context)) {
             if (!sessionAlive(gen)) return AttemptOutcome.FAILED
             // A start that died because the network is gone is not an
@@ -1428,11 +1430,40 @@ object Engine {
         val context = appContext ?: return false
         if (!AetherSupervisor.isRunning()) {
             LivingLog.log("ENTRY", "aether process is dead, restarting it")
+            noteNetworkKey(context)
             if (AetherSupervisor.ensureStarted(context)) {
                 return Diagnose.entryAnswers()
             }
         }
         return false
+    }
+
+    /**
+     * Names the current network for the supervisor's learned store: the
+     * cellular operator (IR-MCI, Irancell) on mobile data, the Wi-Fi
+     * name when the system lets us read it, else the bare transport.
+     * The supervisor keeps one winning fingerprint and SNI per name,
+     * which is the per-network learning the entry rotation runs on.
+     */
+    private fun noteNetworkKey(context: Context) {
+        AetherSupervisor.networkKey = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            when {
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> {
+                    val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
+                    val operator = tm.networkOperatorName?.trim().orEmpty()
+                    if (operator.isNotEmpty()) "cell:$operator" else "cell"
+                }
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> {
+                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+                    @Suppress("DEPRECATION")
+                    val ssid = wm.connectionInfo?.ssid?.trim()?.trim('"').orEmpty()
+                    if (ssid.isNotEmpty() && ssid != "<unknown ssid>") "wifi:$ssid" else "wifi"
+                }
+                else -> "other"
+            }
+        }.getOrNull() ?: "other"
     }
 
     /**
@@ -1482,6 +1513,7 @@ object Engine {
                 }
                 val context = appContext ?: return@Thread
                 LivingLog.log("NET", "network changed, restarting entry on the new network")
+                noteNetworkKey(context)
                 if (AetherSupervisor.start(context) && sessionAlive(gen)) {
                     currentPool.onEntryRecovered()
                     reverifyActiveOnce(currentPool, gen)
