@@ -480,6 +480,7 @@ object Engine {
             return
         }
         val gen = sessionGen.get()
+        userSwitchAtMs = System.currentTimeMillis()
         LivingLog.log(
             "POOL",
             "country retarget started",
@@ -644,6 +645,15 @@ object Engine {
     private val nextExitInFlight = AtomicBoolean(false)
 
     /**
+     * When the user last asked for a switch (next exit or country
+     * retarget). The awake-set callback rebuilds the serving core for
+     * a switch inside this window, and only then: automatic pool
+     * changes never rebuild it.
+     */
+    @Volatile
+    private var userSwitchAtMs = 0L
+
+    /**
      * The user's Next exit (the notification action and the main-screen
      * button): rotate the serving config inside the current awake set,
      * which already holds only configs proven for the selected country (or
@@ -668,6 +678,7 @@ object Engine {
             try {
                 if (!sessionAlive(gen)) return@Thread
                 narrate("Switching to another exit", StepKind.CHAIN)
+                userSwitchAtMs = System.currentTimeMillis()
                 val outcome = currentPool.rotateActive()
                 if (outcome !is PoolManager.RotateOutcome.Rotated) {
                     endNarration("Switching to another exit")
@@ -1125,6 +1136,8 @@ object Engine {
      */
     private fun startHeartbeat(context: Context, gen: Int) {
         if (!heartbeatRunning.compareAndSet(false, true)) return
+        heartbeatFailures = 0
+        entryWasDown = false
         val thread = Thread({ heartbeatLoop(context, gen) }, "wayout-heartbeat")
         heartbeatThread = thread
         thread.start()
@@ -1132,9 +1145,6 @@ object Engine {
 
     private fun heartbeatLoop(context: Context, gen: Int) {
         var beat = 0
-        var lastGreeting: Boolean? = null
-        var lastCounterTotal = -1L
-        var counterWasMoving: Boolean? = null
         try {
             while (sessionAlive(gen) && phase == Phase.CONNECTED) {
                 val beatStart = System.currentTimeMillis()
@@ -1153,11 +1163,7 @@ object Engine {
                 beat++
                 beatInProgress.set(true)
                 try {
-                    beatOnce(context, gen, beat, lastGreeting, lastCounterTotal, counterWasMoving)
-                    // beatOnce returns the flip state it observed; read it back.
-                    lastGreeting = lastBeatGreeting
-                    lastCounterTotal = lastBeatCounterTotal
-                    counterWasMoving = lastBeatCounterMoving
+                    beatOnce(context, gen)
                 } catch (e: Exception) {
                     LivingLog.log("APP", "heartbeat beat error", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
                 } finally {
@@ -1215,14 +1221,20 @@ object Engine {
                     lastSessionSummaryMs = System.currentTimeMillis()
                     logSessionSummary("periodic")
                 }
-                val elapsed = System.currentTimeMillis() - beatStart
-                val rest = HEARTBEAT_PERIOD_MS - elapsed
-                if (rest > 0) {
+                // The rest of the period passes in short ticks that
+                // only refresh the listeners (the notification's speed
+                // poll and the panel): the probe itself stays faint,
+                // the displays stay live.
+                var remaining = HEARTBEAT_PERIOD_MS - (System.currentTimeMillis() - beatStart)
+                while (remaining > 0 && sessionAlive(gen) && phase == Phase.CONNECTED && !networkWaiting) {
+                    val slice = minOf(LISTENER_TICK_MS, remaining)
                     try {
-                        Thread.sleep(rest)
+                        Thread.sleep(slice)
                     } catch (e: InterruptedException) {
                         return
                     }
+                    remaining -= slice
+                    fireStateListener()
                 }
             }
         } finally {
@@ -1230,166 +1242,106 @@ object Engine {
         }
     }
 
-    // The last beat's observations, carried between beats by the loop.
-    @Volatile
-    private var lastBeatGreeting: Boolean? = null
-
+    // The last beat's TUN counter total, read by the summary's rate math.
     @Volatile
     private var lastBeatCounterTotal = -1L
 
+    /** Consecutive failed chain probes; the second earns one diagnosis run. */
     @Volatile
-    private var lastBeatCounterMoving: Boolean? = null
+    private var heartbeatFailures = 0
 
-    private fun beatOnce(
-        context: Context,
-        gen: Int,
-        beat: Int,
-        prevGreeting: Boolean?,
-        prevCounterTotal: Long,
-        prevCounterMoving: Boolean?,
-    ) {
+    /** An entry-down verdict is open: the next passing beat re-proves the exit once. */
+    @Volatile
+    private var entryWasDown = false
+
+    /**
+     * The heartbeat, corrected to its intended shape (the user's
+     * ruling, 2026-12-10): once a config is chosen and serving, this is
+     * all that runs. One small fetch through the whole serving chain
+     * every [HEARTBEAT_PERIOD_MS]: it answers whether the connection
+     * is up, and nothing else happens on a pass. A single failure is
+     * only counted. The second failure in a row earns one run of the
+     * diagnosis ladder, which names the part of the chain at fault
+     * (network, entry, chain, exit), and each verdict has exactly one
+     * bounded consequence, none of which stops or restarts the serving
+     * core:
+     *
+     * - network down: the outage waiting state owns it (the platform
+     *   watcher confirms and resumes); the heartbeat just narrates it.
+     * - entry down: nothing structural. Aether reconnects on its own,
+     *   PattNG's way; when the chain answers again, the exit is
+     *   re-proved once.
+     * - chain or exit down: the pool's own failure path retires the
+     *   active config in its bookkeeping (with its confirmation
+     *   retest); the running core's balancer has already moved new
+     *   flows to the other members, and the re-proof that follows the
+     *   pool's rotation reports the exit actually serving.
+     *
+     * Gone from the beat: the entry greeting watch and its event
+     * machinery, the TUN stall verdicts, the per-beat measurement of
+     * the active config through the test instance, the degraded-beat
+     * early sweeps, and the 60 s sweep lane with its asleep rechecks.
+     * Pool testing continues where it belongs: at connect, and in the
+     * background top-up the pool's own callbacks trigger, advisory
+     * only, never with authority over the serving core.
+     */
+    private fun beatOnce(context: Context, gen: Int) {
         val currentPool = pool ?: return
-        // (1) Entry liveness: process alive, plus the greeting on a held
-        // connection. A dead process is restarted once, off this thread,
-        // by the existing dead-process case in probeEntry.
-        val alive = AetherSupervisor.isRunning()
-        val greeting = alive && AetherSupervisor.probeGreeting(BEAT_GREETING_MS)
-        lastBeatGreeting = greeting
-        if (prevGreeting != null && prevGreeting != greeting) {
-            LivingLog.log(
-                "ENTRY",
-                "entry greeting flipped",
-                mapOf("greeting" to greeting.toString(), "processAlive" to alive.toString()),
-            )
-        }
-        if (!alive && entryRestartInFlight.compareAndSet(false, true)) {
-            Thread({
-                try {
-                    if (sessionAlive(gen)) probeEntry()
-                } finally {
-                    entryRestartInFlight.set(false)
-                }
-            }, "wayout-entry-restart").start()
-        }
-        if (!greeting) {
-            // The entry does not answer: blame freezes here, probing does
-            // not. Beats keep measuring; their failures charge this event.
-            if (!currentPool.entryFrozen) {
-                currentPool.openEntryEvent(0)
-                LivingLog.log("NET", "heartbeat opened an entry event: the greeting does not answer")
-                narrate("Entry problem, exits unharmed", StepKind.WARN)
-            }
-        } else if (currentPool.entryFrozen) {
-            // Recovery is noticed promptly because probing never stopped:
-            // one full entry check (greeting plus a real fetch through
-            // Aether alone) on its own thread, so a slow fetch eats no
-            // beats; then the event closes and the active config is
-            // re-verified exactly once.
-            if (entryVerifyInFlight.compareAndSet(false, true)) {
+        // The TUN counter total still feeds the summary's packet rate.
+        // No stall verdict is taken from it: at idle the counters
+        // legitimately rest, and the chain probe below is the traffic
+        // proof that matters.
+        lastBeatCounterTotal = tunPacketTotal()
+        // A dead Aether process cannot reconnect itself: it is
+        // restarted once, off this thread. The one piece of the old
+        // beat's entry watch that stays.
+        if (!AetherSupervisor.isRunning()) {
+            if (entryRestartInFlight.compareAndSet(false, true)) {
                 Thread({
                     try {
-                        if (sessionAlive(gen) && Diagnose.entryAnswers()) {
-                            currentPool.onEntryRecovered()
-                            narrate("Entry recovered", StepKind.NET, StepTone.GOOD)
-                            reverifyActiveOnce(currentPool, gen)
-                            // The event is closed: anything the freeze
-                            // held below the pool's target resumes now.
-                            ensureTopUp()
-                        }
+                        if (sessionAlive(gen)) probeEntry()
                     } finally {
-                        entryVerifyInFlight.set(false)
+                        entryRestartInFlight.set(false)
                     }
-                }, "wayout-entry-verify").start()
+                }, "wayout-entry-restart").start()
+            }
+            return
+        }
+        val delay = CoreManager.measureServingDelay()
+        if (delay > 0) {
+            heartbeatFailures = 0
+            pingMs = delay
+            synchronized(beatStatsLock) { beatDelayWindow.add(delay) }
+            if (entryWasDown) {
+                entryWasDown = false
+                refreshExitProof("entry recovered")
+            }
+            if (exitProven && scoredForIp != exitIp) scorePendingClean()
+            return
+        }
+        heartbeatFailures++
+        if (heartbeatFailures < 2) return
+        heartbeatFailures = 0
+        val verdict = Diagnose.diagnose(currentPool.activeSlot()?.candidate)
+        LivingLog.log(
+            "NET",
+            "heartbeat diagnosis: ${verdict.layer}",
+            mapOf("delayMs" to verdict.delayMs.toString()),
+        )
+        when (verdict.layer) {
+            Diagnose.Layer.NETWORK_DOWN -> narrate("Network is down, waiting", StepKind.NET, StepTone.WARN)
+            Diagnose.Layer.ENTRY_DOWN -> {
+                entryWasDown = true
+                narrate("Entry problem, exits unharmed", StepKind.WARN)
+            }
+            Diagnose.Layer.CHAIN_DOWN, Diagnose.Layer.EXIT_DOWN ->
+                currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
+            Diagnose.Layer.HEALTHY -> {
+                // The ladder found the chain answering (its own exit
+                // measurement just passed): the beat's failure was one
+                // fetch's bad moment. Nothing is acted on.
             }
         }
-        // (2) TUN counters: read and record the delta. A flip between
-        // moving and stalled is a change worth one log line; the total is
-        // -1 when the counters are unreadable (the Hev bridge), and then
-        // no stall verdict is recorded either way.
-        val total = tunPacketTotal()
-        lastBeatCounterTotal = total
-        if (total >= 0 && prevCounterTotal >= 0) {
-            val moving = total > prevCounterTotal
-            lastBeatCounterMoving = moving
-            if (prevCounterMoving != null && prevCounterMoving != moving) {
-                LivingLog.log(
-                    "TUN",
-                    if (moving) "tun counters moving again" else "tun counters stalled",
-                    mapOf("packets" to total.toString()),
-                )
-            }
-        } else {
-            lastBeatCounterMoving = prevCounterMoving
-        }
-        // (3) The active config, measured through the library,
-        // single-flight: a slow network may hold a probe past a beat, and
-        // that beat then records no result for the config.
-        dispatchActiveMeasure(context, gen, currentPool)
-        // (4) Every 30th beat: the 60 s sweep on its own thread, so a long
-        // sweep never eats beats.
-        if (beat % SWEEP_EVERY_BEATS == 0) {
-            dispatchSweep(context, gen, currentPool)
-        }
-    }
-
-    private fun dispatchActiveMeasure(context: Context, gen: Int, currentPool: PoolManager) {
-        if (!activeMeasureInFlight.compareAndSet(false, true)) return
-        Thread({
-            try {
-                val slot = currentPool.activeSlot() ?: return@Thread
-                val delay = CoreManager.measureOne(slot.candidate, lane = "beat")
-                if (!sessionAlive(gen)) return@Thread
-                if (delay > 0) {
-                    val degraded = currentPool.onActiveBeatPass(slot, delay)
-                    pingMs = delay
-                    synchronized(beatStatsLock) {
-                        beatDelayWindow.add(delay)
-                        if (degraded) degradedBeatsInWindow++
-                    }
-                    // A degraded beat is a pass, never a death step: it
-                    // only asks for one early challenger sweep, which the
-                    // normal takeover rule judges.
-                    if (degraded) dispatchSweep(context, gen, currentPool)
-                } else {
-                    currentPool.onActiveBeatFailure { !sessionAlive(gen) || networkWaiting }
-                }
-            } finally {
-                activeMeasureInFlight.set(false)
-            }
-        }, "wayout-beat-measure").start()
-    }
-
-    /** The 60 s work: due asleep rechecks on the ladder, the awake sweep, and the deferred cleanness fetch. */
-    private fun dispatchSweep(context: Context, gen: Int, currentPool: PoolManager) {
-        if (!sweepInFlight.compareAndSet(false, true)) return
-        Thread({
-            try {
-                if (!sessionAlive(gen)) return@Thread
-                currentPool.runRechecks { !sessionAlive(gen) || networkWaiting }
-                if (!sessionAlive(gen)) return@Thread
-                val active = currentPool.activeSlot()
-                val others = currentPool.awakeSlots().filter { it !== active }
-                if (others.isNotEmpty()) {
-                    CoreManager.measureBatch(
-                        others.map { it.candidate },
-                        shouldStop = { !sessionAlive(gen) || networkWaiting },
-                        lane = "sweep",
-                    ) { candidate, delay ->
-                        val slot = currentPool.slotOf(candidate) ?: return@measureBatch
-                        currentPool.onAwakeSweepResult(slot, delay) { !sessionAlive(gen) || networkWaiting }
-                    }
-                }
-                if (sessionAlive(gen)) scorePendingClean()
-                // Backstop for the standing pool target: deaths and
-                // recheck expiries call their own triggers, and this
-                // once-a-sweep check catches anything they missed, so
-                // the pool cannot sit below 5 awake / 20 asleep while
-                // connected without waves resuming on their own.
-                if (sessionAlive(gen)) ensureTopUp()
-            } finally {
-                sweepInFlight.set(false)
-            }
-        }, "wayout-sweep").start()
     }
 
     /**
@@ -1786,6 +1738,40 @@ object Engine {
         override fun onAwakeSetChanged() {
             val currentPool = pool ?: return
             if (phase != Phase.CONNECTED && phase != Phase.PROVING) return
+            // PattNG's rule, and the fix for the restart churn: the
+            // serving core is never restarted because the pool's
+            // membership changed on its own. The running config's
+            // balancer and observatory steer traffic among its members;
+            // a member the pool retires simply stops being chosen, and
+            // a failover the pool declares is served by the members the
+            // config already holds. A rebuild happens only when the
+            // user asked for a switch (next exit, country retarget:
+            // PattNG restarts for a profile switch too, and the switch
+            // is the user's own act), or when the config cannot serve
+            // the pool's active config at all, which means the traffic
+            // it would interrupt is already broken.
+            val now = System.currentTimeMillis()
+            val userAsked = now - userSwitchAtMs < USER_SWITCH_WINDOW_MS
+            if (userAsked) userSwitchAtMs = 0L
+            val members = CoreManager.servingMembers()
+            val active = currentPool.activeSlot()?.candidate
+            val activeServed = active != null && members.any { it.name == active.name }
+            val aliveNames = currentPool.awakeSet().map { it.name }.toMutableSet()
+            active?.let { aliveNames.add(it.name) }
+            val anyAlive = members.any { it.name in aliveNames }
+            if (!userAsked && activeServed && anyAlive) {
+                LivingLog.log(
+                    "CHAIN",
+                    "awake set changed, serving core left running",
+                    mapOf("awake" to currentPool.awakeSet().joinToString(", ") { it.name }),
+                )
+                return
+            }
+            LivingLog.log(
+                "CHAIN",
+                if (userAsked) "serving rebuilt for a user switch" else "serving config cannot serve the active config, rebuilding",
+                mapOf("awake" to currentPool.awakeSet().joinToString(", ") { it.name }),
+            )
             CoreManager.startServing(currentPool.awakeSet())
         }
 
@@ -2060,13 +2046,13 @@ object Engine {
     private const val NETWORK_CHANGE_GUARD_MS = 10_000L
     private const val ESTABLISHMENT_GUARD_MS = 10_000L
     private const val LIST_STALE_MS = 24L * 60 * 60 * 1000
-    private const val HEARTBEAT_PERIOD_MS = 2_000L
-    private const val BEAT_GREETING_MS = 2_500L
-    private const val SWEEP_EVERY_BEATS = 30
-    private const val SUMMARY_EVERY_BEATS = 20
+    private const val HEARTBEAT_PERIOD_MS = 10_000L
+    private const val LISTENER_TICK_MS = 2_000L
+    private const val SUMMARY_EVERY_BEATS = 6
     private const val WATCHDOG_PERIOD_MS = 5_000L
-    private const val WATCHDOG_STALE_MS = 20_000L
+    private const val WATCHDOG_STALE_MS = 45_000L
     private const val SESSION_SUMMARY_PERIOD_MS = 600_000L
+    private const val USER_SWITCH_WINDOW_MS = 30_000L
 
     /** How long a lost network must stay lost before the outage waiting state engages. */
     private const val OUTAGE_CONFIRM_MS = 3_000L

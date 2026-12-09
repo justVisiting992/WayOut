@@ -93,6 +93,13 @@ object CoreManager {
     @Volatile
     private var controller: CoreController? = null
 
+    /** The candidates the running serving config holds, set at startLoop. */
+    @Volatile
+    private var servingMembers: List<ProxyCandidate> = emptyList()
+
+    /** The members of the currently running serving config, empty when stopped. */
+    fun servingMembers(): List<ProxyCandidate> = servingMembers
+
     private val batchCounter = AtomicLong(0)
 
     /**
@@ -425,7 +432,11 @@ object CoreManager {
     /**
      * Starts (or restarts) the serving instance with the awake set behind
      * the leastLoad balancer. The TUN bridge targets the SOCKS port, not
-     * the controller, so a restart on a pool change keeps the same port.
+     * the controller, so a restart keeps the same port. Restarts are for
+     * the user's own actions (connect, next exit, retarget) and for the
+     * one recovery where the running config holds no living member;
+     * pool membership changes alone never restart this instance (the
+     * Engine's awake-set callback holds that rule).
      */
     fun startServing(awake: List<ProxyCandidate>): Boolean {
         stopServing()
@@ -441,6 +452,7 @@ object CoreManager {
         return try {
             ctrl.startLoop(config, 0)
             controller = ctrl
+            servingMembers = awake
             LivingLog.log(
                 "CHAIN",
                 "serving started",
@@ -459,6 +471,7 @@ object CoreManager {
     fun stopServing() {
         val ctrl = controller ?: return
         controller = null
+        servingMembers = emptyList()
         runCatching { ctrl.stopLoop() }
         LivingLog.log("CHAIN", "serving stopped")
     }

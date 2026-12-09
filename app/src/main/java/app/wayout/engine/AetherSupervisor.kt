@@ -163,6 +163,12 @@ object AetherSupervisor {
                 "--scan", "balanced",
                 "--bind", "127.0.0.1:$PORT",
                 "--masque-sni", sni,
+                // PattNG's MASQUE-over-HTTP/2 profile flag: the
+                // ClientHello of the MASQUE handshake (and of the WARP
+                // API calls) goes out fragmented instead of whole.
+                // WayOut's session is always that combination, so the
+                // flag is unconditional here.
+                "--fragment",
                 "--quick-reconnect",
                 "--log-level", "info",
             )
