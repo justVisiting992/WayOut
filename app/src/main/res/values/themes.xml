@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window itself carries the app's surface color, declared in
+         the theme the way the reference clients declare theirs: the
+         status bar area and every frame before the content paints show
+         the same background as the body, in both modes, instead of the
+         platform default. The activity also sets the exact palette
+         surface as the window background at startup, which covers the
+         dynamic-color tones a static resource cannot name exactly. -->
+    <style name="Theme.WayOut" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/wayout_window_bg</item>
+        <item name="android:statusBarColor">@color/wayout_window_bg</item>
+        <item name="android:navigationBarColor">@color/wayout_window_bg</item>
+    </style>
+</resources>

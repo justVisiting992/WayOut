@@ -581,10 +581,15 @@ object CoreManager {
      * The serving config: one local SOCKS inbound, the awake pool's
      * outbounds behind the fork's leastLoad balancer with the observatory
      * feeding it (plan D5, the shape of the earlier proven builder), the
-     * Aether outbound every member dials through, and nothing else. No
-     * direct outbound exists and there is no DNS section, so traffic that
-     * cannot use the chain does not leave the phone and names resolve at
-     * the exit. No outbound carries a target strategy anywhere (rule R1).
+     * Aether outbound every member dials through, and the stats and
+     * policy blocks that switch the core's outbound traffic counters on.
+     * Those two blocks are PattNG's: its CoreConfigManager injects the
+     * same pair into every config it runs, and without them the core
+     * records no counters at all, so the notification speeds would read
+     * zero forever. No direct outbound exists and there is no DNS
+     * section, so traffic that cannot use the chain does not leave the
+     * phone and names resolve at the exit. No outbound carries a target
+     * strategy anywhere (rule R1).
      */
     private fun servingConfig(awake: List<ProxyCandidate>): String? {
         val outbounds = buildJsonArray {
@@ -599,6 +604,19 @@ object CoreManager {
         }
         val json = buildJsonObject {
             put("log", buildJsonObject { put("loglevel", "warning") })
+            put("stats", buildJsonObject { })
+            put(
+                "policy",
+                buildJsonObject {
+                    put(
+                        "system",
+                        buildJsonObject {
+                            put("statsOutboundUplink", true)
+                            put("statsOutboundDownlink", true)
+                        },
+                    )
+                },
+            )
             put(
                 "inbounds",
                 buildJsonArray {

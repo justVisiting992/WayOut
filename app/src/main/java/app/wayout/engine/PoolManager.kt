@@ -11,9 +11,10 @@ import app.wayout.proxy.ProxyProtocol
  * result carries a +20000 penalty, death takes 2 consecutive failures with
  * one confirmation retest after 5 s, a dead or benched config rechecks on
  * the 10 min to 6 h ladder, and a challenger takes an awake slot only by
- * the stable-mode takeover rule (challenger + max(30 ms, incumbent) must
- * beat the incumbent, threshold 0 against a cached incumbent, 30 s minimum
- * stay). In-core selection among the awake set is the core's leastLoad
+ * the stable-mode takeover rule (challenger + max(30 ms, 0.2 x incumbent)
+ * must beat the incumbent: the switch threshold from Hiddify's urltest
+ * source, tolerance 30 ms and ratio 0.2; threshold 0 against a cached
+ * incumbent, 30 s minimum stay). In-core selection among the awake set is the core's leastLoad
  * balancer; this class owns lifecycle and test order only.
  *
  * Fault discipline: a chain failure never demotes a config until the entry
@@ -103,11 +104,24 @@ class PoolManager(
          */
         val recentDelays = ArrayDeque<Long>()
 
-        /** Hiddify's Rank: failed or untested is 65535, a cached result carries +20000. */
-        fun effectiveDelay(): Long = when {
-            delayMs <= 0 -> FAILED_DELAY
-            cached && delayMs < CACHED_PENALTY -> delayMs + CACHED_PENALTY
-            else -> delayMs
+        /**
+         * Hiddify's Rank: failed or untested is 65535, a cached result
+         * carries +20000. The ranked value itself is the median of the
+         * slot's own recent measurements once at least
+         * [DEGRADED_MIN_SAMPLES] exist (the same history and minimum
+         * the degraded-beat check already trusts), so ranking and
+         * takeover judge a config's typical behavior across its last
+         * [HISTORY_WINDOW] tests, not the single fastest fetch that
+         * admitted it. Below that minimum the latest delay stands.
+         */
+        fun effectiveDelay(): Long {
+            if (delayMs <= 0) return FAILED_DELAY
+            val base = if (recentDelays.size >= DEGRADED_MIN_SAMPLES) {
+                CoreManager.medianOf(recentDelays)
+            } else {
+                delayMs
+            }
+            return if (cached && base < CACHED_PENALTY) base + CACHED_PENALTY else base
         }
     }
 
@@ -117,6 +131,7 @@ class PoolManager(
         const val FAILED_DELAY = 65535L
         const val CACHED_PENALTY = 20000L
         const val TAKEOVER_TOLERANCE_MS = 30L
+        const val TAKEOVER_RATIO = 0.2
         const val MIN_STAY_MS = 30_000L
         const val CONFIRM_RETEST_DELAY_MS = 5_000L
         const val CLUSTER_WINDOW_MS = 15_000L
@@ -1241,17 +1256,21 @@ class PoolManager(
     }
 
     /**
-     * Hiddify's stable-mode takeover: the challenger takes the slowest
-     * awake slot only if challenger + max(30 ms, incumbent) beats the
-     * incumbent (threshold 0 when the incumbent's result is cached), and
-     * only after the 30 s minimum stay since the last takeover.
+     * Hiddify's stable-mode takeover, its urltest switch rule verbatim:
+     * the challenger takes the slowest awake slot only if challenger +
+     * max(30 ms, 0.2 x incumbent) beats the incumbent (threshold 0 when
+     * the incumbent's result is cached), and only after the 30 s
+     * minimum stay since the last takeover.
      */
     private fun considerTakeoverLocked(challenger: Slot): Boolean {
         val now = System.currentTimeMillis()
         if (now - lastTakeoverMs < MIN_STAY_MS) return false
         val awake = slots.filter { it.state == State.AWAKE && it !== active }
         val incumbent = awake.maxByOrNull { it.effectiveDelay() } ?: return false
-        val threshold = if (incumbent.cached) 0L else maxOf(TAKEOVER_TOLERANCE_MS, incumbent.effectiveDelay())
+        val threshold = if (incumbent.cached) 0L else maxOf(
+            TAKEOVER_TOLERANCE_MS,
+            (incumbent.effectiveDelay() * TAKEOVER_RATIO).toLong(),
+        )
         val challengerDelay = challenger.effectiveDelay()
         val wins = challengerDelay + threshold < incumbent.effectiveDelay()
         LivingLog.log(

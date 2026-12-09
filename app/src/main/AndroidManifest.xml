@@ -9,6 +9,7 @@
 
     <application
         android:label="WayOut"
+        android:theme="@style/Theme.WayOut"
         android:extractNativeLibs="true"
         android:usesCleartextTraffic="false">
         <activity

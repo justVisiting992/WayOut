@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window background: the app's light surface (the seed tone;
+         on API 31+ the values-v31 variant names the system tone the
+         palette itself uses). -->
+    <color name="wayout_window_bg">#F2FCF3</color>
+</resources>

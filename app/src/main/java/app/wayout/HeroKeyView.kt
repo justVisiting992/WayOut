@@ -9,6 +9,8 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
+import android.util.TypedValue
 import android.view.View
 import android.view.animation.LinearInterpolator
 import kotlin.math.cos
@@ -84,6 +86,26 @@ class HeroKeyView(context: Context) : View(context) {
     private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
+    }
+
+    // The state word (Connect, Connecting, Disconnect) drawn inside the
+    // disc under the glyph, in the glyph's own color, so the key carries
+    // its whole meaning in one place.
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            DesignTokens.Type.KeyLabel,
+            resources.displayMetrics,
+        )
+    }
+    private var labelText: String = ""
+
+    fun setLabel(text: String) {
+        if (text == labelText) return
+        labelText = text
+        invalidate()
     }
 
     private var shaderKey: Long = Long.MIN_VALUE
@@ -281,15 +303,21 @@ class HeroKeyView(context: Context) : View(context) {
         }
 
         // The power glyph, drawn: an arc open at the top and a vertical
-        // stem. Never an emoji.
+        // stem. Never an emoji. It rides above center so the glyph and
+        // the state word under it read as one centered group.
         val stroke = dp(3.5f)
         glyphPaint.color = glyphColor
         glyphPaint.strokeWidth = stroke
         val gr = dp(29f)
         val r = gr - stroke / 2f
-        val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+        val glyphCy = cy - dp(15f)
+        val oval = RectF(cx - r, glyphCy - r, cx + r, glyphCy + r)
         canvas.drawArc(oval, -38f, 256f, false, glyphPaint)
-        canvas.drawLine(cx, cy - r - stroke * 0.4f, cx, cy + r * 0.15f, glyphPaint)
+        canvas.drawLine(cx, glyphCy - r - stroke * 0.4f, cx, glyphCy + r * 0.15f, glyphPaint)
+        if (labelText.isNotEmpty()) {
+            labelPaint.color = glyphColor
+            canvas.drawText(labelText, cx, glyphCy + gr + dp(22f), labelPaint)
+        }
 
         canvas.restore()
     }

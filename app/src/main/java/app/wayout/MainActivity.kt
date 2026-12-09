@@ -14,6 +14,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
@@ -35,6 +36,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.text.TextUtils
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.FileProvider
@@ -81,7 +83,7 @@ class MainActivity : Activity() {
     private lateinit var palette: DesignTokens.Palette
     private var darkMode: Boolean = false
     private lateinit var heroKey: HeroKeyView
-    private lateinit var keyLabel: TextView
+    private lateinit var statusRow: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var notifNote: TextView
     // The connected state's rings around the key: the calm breathing
@@ -108,6 +110,14 @@ class MainActivity : Activity() {
     private lateinit var levelView: TextView
     private lateinit var gaugeBar: GradientBar
     private lateinit var nextExitButton: Button
+    // The open Session steps sheet, while it is open: its list, its
+    // scroll view, and the steps already rendered, so refresh() can
+    // append new steps live and keep the list pinned to the newest.
+    private var historySession: SheetSession? = null
+    private var historyList: LinearLayout? = null
+    private var historyScroll: ScrollView? = null
+    private var historyRendered: List<NarrationStep> = emptyList()
+    private val historyTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private lateinit var countryValueView: TextView
     private val handler = Handler(Looper.getMainLooper())
 
@@ -137,9 +147,12 @@ class MainActivity : Activity() {
         palette = DesignTokens.palette(this, dark)
         val space = DesignTokens.Space
 
-        // One uniform background for the whole app: the system bars
-        // take the surface color itself, so the wordmark sits directly
-        // on the app background with no darker strip above it.
+        // One uniform background for the whole app: the window
+        // background itself is the surface (the theme names it too,
+        // for the frames before this runs), so the system bar area,
+        // which shows the window background on current Android, can
+        // never read as a darker strip above the wordmark.
+        window.setBackgroundDrawable(ColorDrawable(palette.surface))
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = palette.surface
         window.navigationBarColor = palette.surface
@@ -226,39 +239,35 @@ class MainActivity : Activity() {
             heroKey,
             LinearLayout.LayoutParams(keySize, keySize).apply { gravity = Gravity.CENTER_HORIZONTAL },
         )
-        keyLabel = TextView(this).apply {
-            text = "Connect"
-            textSize = DesignTokens.Type.KeyLabel
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextColor(palette.onSurface)
-            setOnClickListener { toggle() }
+        // The status row under the key: the narration pill takes the
+        // row's width, and the Next exit button rides at its right side
+        // (the same rotation the notification's Next exit action runs).
+        // Both share one height so the row reads as one object. The row
+        // is gone while Off, with the pill; inside the row the button
+        // keeps its own rule (enabled only while connected, dimmed
+        // otherwise).
+        statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        keyColumn.addView(
-            keyLabel,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(space.S2), 0, 0)
-            },
-        )
-        // The live status line under the key label: a running caption
-        // of the engine's current action (Engine.displayStatus), the
-        // Aether stage while the entry rises, wave progress, proofs,
-        // failovers, cleanness, entry events. Gone only while Off,
-        // where the key label alone speaks.
+        // The live status line: a running caption of the engine's
+        // current action (Engine.displayStatus), the Aether stage while
+        // the entry rises, wave progress, proofs, failovers, cleanness,
+        // entry events. One line in the row; a long caption ellipsizes
+        // instead of pushing the button off the row.
         statusView = TextView(this).apply {
             textSize = DesignTokens.Type.Detail
-            gravity = Gravity.CENTER
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.2f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minHeight = dp(36)
             // The status line is a pill: a tinted rounded surface with
             // comfortable padding, one calm object. It is also the tap
             // target for the session steps sheet, and the ripple plus
             // press scale make that visible.
-            setPadding(dp(space.S2), dp(6), dp(space.S2), dp(6))
+            setPadding(dp(space.S3), dp(6), dp(space.S3), dp(6))
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Full),
@@ -268,15 +277,52 @@ class MainActivity : Activity() {
             setOnClickListener { showHistorySheet() }
         }
         addPressScale(statusView)
-        keyColumn.addView(
+        statusRow.addView(
             statusView,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        // Next exit: an M3 tonal button, secondaryContainer fill,
+        // onSecondaryContainer text, full-round shape, sized to the
+        // status pill so the row is one height throughout.
+        nextExitButton = Button(this).apply {
+            text = "Next exit"
+            textSize = DesignTokens.Type.Detail
+            typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
+            setTextColor(palette.onSecondaryContainer)
+            minHeight = dp(36)
+            minWidth = 0
+            setPadding(dp(space.S3), 0, dp(space.S3), 0)
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
+                rounded(palette.secondaryContainer, DesignTokens.Radius.Full),
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+            contentDescription = "Next exit. Switch to another tested exit."
+            setOnClickListener { Engine.nextExit() }
+            // The skip-next line icon, tinted to the label color.
+            val nextIcon = getDrawable(R.drawable.ic_next)?.mutate()?.apply {
+                setTint(palette.onSecondaryContainer)
+            }
+            if (nextIcon != null) {
+                setCompoundDrawablesWithIntrinsicBounds(nextIcon, null, null, null)
+                compoundDrawablePadding = dp(4)
+            }
+        }
+        addPressScale(nextExitButton)
+        statusRow.addView(
+            nextExitButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(space.S1), 0, 0)
-            },
+            ).apply { marginStart = dp(space.S2) },
+        )
+        keyColumn.addView(
+            statusRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, dp(space.S1), 0, 0) },
         )
         // The notification permission note (issue 2): shown only while
         // connecting or connected with the permission denied, because
@@ -394,45 +440,6 @@ class MainActivity : Activity() {
             statusCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(0, dp(space.S3), 0, 0)
-            },
-        )
-
-        // Next exit pill, directly beneath the rectangle: the same
-        // rotation the notification's Next exit action runs
-        // (Engine.nextExit). An M3 tonal button: secondaryContainer
-        // fill, onSecondaryContainer text, full-round shape. In every
-        // state but Connected it stays visible but disabled at reduced
-        // alpha (chosen over hiding it, so the layout never jumps).
-        nextExitButton = Button(this).apply {
-            text = "Next exit"
-            textSize = DesignTokens.Type.Detail
-            typeface = Typeface.DEFAULT_BOLD
-            isAllCaps = false
-            setTextColor(palette.onSecondaryContainer)
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
-            setPadding(dp(space.S2), dp(space.S1), dp(space.S2), dp(space.S1))
-            background = RippleDrawable(
-                ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
-                rounded(palette.secondaryContainer, DesignTokens.Radius.Full),
-                rounded(Color.WHITE, DesignTokens.Radius.Full),
-            )
-            contentDescription = "Next exit. Switch to another tested exit."
-            setOnClickListener { Engine.nextExit() }
-            // The skip-next line icon, tinted to the label color.
-            val nextIcon = getDrawable(R.drawable.ic_next)?.mutate()?.apply {
-                setTint(palette.onSecondaryContainer)
-            }
-            if (nextIcon != null) {
-                setCompoundDrawablesWithIntrinsicBounds(nextIcon, null, null, null)
-                compoundDrawablePadding = dp(4)
-            }
-        }
-        addPressScale(nextExitButton)
-        root.addView(
-            nextExitButton,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(space.S2), 0, 0)
             },
         )
 
@@ -878,13 +885,14 @@ class MainActivity : Activity() {
         // The status line narrates the engine's current action at all
         // times; it is hidden only while Off.
         statusView.text = Engine.displayStatus
-        statusView.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
+        statusRow.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
         // The notification note lives only while connecting or
         // connected with the permission denied (issue 2).
         if (::notifNote.isInitialized) {
             notifNote.visibility =
                 if ((connecting || connected) && !notificationsGranted()) View.VISIBLE else View.GONE
         }
+        updateOpenHistorySheet()
         updateRings()
         // The hero key is the M3 primary filled control in every state;
         // the state reads from the ring, the halo and the glow: a
@@ -893,7 +901,7 @@ class MainActivity : Activity() {
         // outlineVariant hairline while off.
         when {
             connected -> {
-                keyLabel.text = "Disconnect"
+                heroKey.setLabel("Disconnect")
                 heroKey.contentDescription = "Disconnect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
@@ -902,7 +910,7 @@ class MainActivity : Activity() {
                 setGlow(palette.connectedGreen, animate = true)
             }
             connecting -> {
-                keyLabel.text = "Connecting"
+                heroKey.setLabel("Connecting")
                 heroKey.contentDescription = "Connecting. Tap to cancel."
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
@@ -912,7 +920,7 @@ class MainActivity : Activity() {
                 setGlow(palette.primary, animate = true)
             }
             failed -> {
-                keyLabel.text = "Connect"
+                heroKey.setLabel("Connect")
                 heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
@@ -921,7 +929,7 @@ class MainActivity : Activity() {
                 setGlow(palette.error, animate = true)
             }
             else -> {
-                keyLabel.text = "Connect"
+                heroKey.setLabel("Connect")
                 heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
@@ -1093,6 +1101,8 @@ class MainActivity : Activity() {
         private val dialog: Dialog
         private val scrim: View
         val sheet: LinearLayout
+        /** Fires once when dismissal begins, from every dismissal path. */
+        var onDismissed: (() -> Unit)? = null
         private val sheetHeightPx: Int =
             (resources.displayMetrics.heightPixels * heightFraction).toInt()
         /** The card's bottom margin: the exit travel clears height plus margin. */
@@ -1279,6 +1289,7 @@ class MainActivity : Activity() {
         private fun dismiss(velocityY: Float) {
             if (dismissing || !dialog.isShowing) return
             dismissing = true
+            onDismissed?.invoke()
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 dialog.dismiss()
                 return
@@ -1491,24 +1502,65 @@ class MainActivity : Activity() {
      * action are a separate thing and do not change.
      */
     private fun showHistorySheet() {
-        val session = SheetSession()
+        // The country sheet's height (the user's ruling): the two
+        // selection-shaped sheets match.
+        val session = SheetSession(0.55f)
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Session steps"))
-        val steps = Engine.narrationHistory
-        if (steps.isEmpty()) {
-            content.addView(TextView(this).apply {
-                text = "Nothing yet this session."
-                textSize = DesignTokens.Type.Body
-                setTextColor(palette.onSurfaceVariant)
-                setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
-            })
-        } else {
-            val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
-            for (step in steps) {
-                content.addView(stepRow(step, timeFormat))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(list)
+        historySession = session
+        historyList = list
+        historyRendered = emptyList()
+        historyScroll = finishSheet(session, content)
+        session.onDismissed = {
+            if (historySession === session) {
+                historySession = null
+                historyList = null
+                historyScroll = null
+                historyRendered = emptyList()
             }
         }
-        finishSheet(session, content)
+        updateOpenHistorySheet()
+        historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /**
+     * While the Session steps sheet is open, keeps it live: steps the
+     * narration recorded since the last render are appended (a full
+     * rebuild only when the bounded history window slid past the
+     * rendered prefix), and the list stays pinned to the newest entry.
+     * Called from refresh(), the same cadence that updates the pill.
+     */
+    private fun updateOpenHistorySheet() {
+        val list = historyList ?: return
+        if (historySession == null) return
+        val steps = Engine.narrationHistory
+        if (steps == historyRendered) return
+        val appendOnly = steps.size > historyRendered.size &&
+            steps.subList(0, historyRendered.size) == historyRendered
+        if (appendOnly) {
+            // The empty-state line is the list's only child when
+            // nothing had happened yet; it goes before the first row.
+            if (historyRendered.isEmpty()) list.removeAllViews()
+            for (i in historyRendered.size until steps.size) {
+                list.addView(stepRow(steps[i], historyTimeFormat))
+            }
+        } else {
+            list.removeAllViews()
+            if (steps.isEmpty()) {
+                list.addView(TextView(this).apply {
+                    text = "Nothing yet this session."
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
+                })
+            } else {
+                for (step in steps) list.addView(stepRow(step, historyTimeFormat))
+            }
+        }
+        historyRendered = steps
+        historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun stepRow(step: NarrationStep, timeFormat: SimpleDateFormat): View {
@@ -1647,10 +1699,11 @@ class MainActivity : Activity() {
         finishSheet(session, content)
     }
 
-    private fun finishSheet(session: SheetSession, content: LinearLayout) {
+    private fun finishSheet(session: SheetSession, content: LinearLayout): ScrollView {
         val scroll = ScrollView(this).apply { addView(content) }
         session.sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         session.show()
+        return scroll
     }
 
     private fun sheetTitle(text: String): TextView = TextView(this).apply {
