@@ -63,6 +63,20 @@ object Engine {
     var pingMs: Long = -1
         private set
 
+    /**
+     * The notification's own traffic lines, published by the VPN
+     * service's stats poll, the sole consumer of the core's traffic
+     * counters (they reset as they are read, so no second reader may
+     * exist). The main screen's speed and total widgets render these
+     * exact strings, so the two surfaces can never disagree. Blank
+     * until the first poll of a connected session.
+     */
+    @Volatile
+    var trafficSpeeds: String = ""
+
+    @Volatile
+    var trafficTotals: String = ""
+
     /** Bettbox cleanness of the current exit: percent is 100 minus the fraud score, -1 while unscored. */
     @Volatile
     var cleanPercent: Int = -1
@@ -1527,6 +1541,15 @@ object Engine {
         if (deathStamp > 0 || (ipChanged && phase == Phase.CONNECTED)) {
             narrate("New exit active", StepKind.CHAIN, StepTone.GOOD)
         }
+        // A landed proof also closes a user switch whose new exit is
+        // the same IP as the old one: sibling configs in the list share
+        // exit servers, so no "New exit active" caption fires, and
+        // without this the line sat on "Switching to another exit"
+        // forever while the tunnel worked (device log 2026-12-10
+        // 00:17:38, Vision 03 to Vision 08, both exiting
+        // 47.253.226.114). endNarration only fires while that caption
+        // is still the current one, so this is a no-op everywhere else.
+        endNarration("Switching to another exit")
         if (proof.warp == "on") {
             LivingLog.log("CHAIN", "warning: trace reports warp on, traffic may not be leaving through the config")
         }

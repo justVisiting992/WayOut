@@ -110,6 +110,11 @@ class MainActivity : Activity() {
     private lateinit var levelView: TextView
     private lateinit var gaugeBar: GradientBar
     private lateinit var nextExitButton: Button
+    // The two traffic widgets under the status card: current speed
+    // and session total, rendering the notification's own lines.
+    private lateinit var trafficRow: LinearLayout
+    private lateinit var speedValueView: TextView
+    private lateinit var totalValueView: TextView
     // The open Session steps sheet, while it is open: its list, its
     // scroll view, and the steps already rendered, so refresh() can
     // append new steps live and keep the list pinned to the newest.
@@ -163,7 +168,13 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(space.S3), dp(space.S4), dp(space.S3), dp(space.S3))
+            // The top group (wordmark, key, status card) starts 10% of
+            // the screen height down (user ruling, 2026-12-10: the
+            // wordmark sat stuck to the status bar). The weighted
+            // spacer further down absorbs the shift, so the Share log
+            // row and the country card stay pinned to the bottom.
+            val topInset = (resources.displayMetrics.heightPixels * 0.10f).toInt()
+            setPadding(dp(space.S3), topInset, dp(space.S3), dp(space.S3))
             setBackgroundColor(palette.surface)
             // The ambient glow overflows its section on purpose.
             clipChildren = false
@@ -438,6 +449,67 @@ class MainActivity : Activity() {
         statusCard.setOnClickListener { showCleannessSheet() }
         root.addView(
             statusCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, dp(space.S3), 0, 0)
+            },
+        )
+
+        // Two traffic widgets under the status card (user request,
+        // 2026-12-10): current speed and total traffic, side by side,
+        // in the same filled card style. They render the exact lines
+        // the notification shows: the service's stats poll publishes
+        // them on Engine and this screen only reads them, because the
+        // core's counters reset as they are read and a second reader
+        // would steal the notification's deltas. Visible only while
+        // connected, the one state where those numbers exist.
+        trafficRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        val speedCard = filledCard()
+        speedCard.addView(TextView(this).apply {
+            text = "SPEED"
+            textSize = DesignTokens.Type.Label
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.onSurfaceVariant)
+        })
+        speedValueView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(2), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            runCatching { fontFeatureSettings = "tnum" }
+        }
+        speedCard.addView(speedValueView)
+        val totalCard = filledCard()
+        totalCard.addView(TextView(this).apply {
+            text = "TOTAL TRAFFIC"
+            textSize = DesignTokens.Type.Label
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.onSurfaceVariant)
+        })
+        totalValueView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(2), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            runCatching { fontFeatureSettings = "tnum" }
+        }
+        totalCard.addView(totalValueView)
+        trafficRow.addView(
+            speedCard,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        trafficRow.addView(
+            totalCard,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(space.S2), 0, 0, 0)
+            },
+        )
+        root.addView(
+            trafficRow,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(0, dp(space.S3), 0, 0)
             },
@@ -886,6 +958,15 @@ class MainActivity : Activity() {
         // times; it is hidden only while Off.
         statusView.text = Engine.displayStatus
         statusRow.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
+        // The traffic widgets live only while connected, the one
+        // state where the notification carries these numbers.
+        if (::trafficRow.isInitialized) {
+            trafficRow.visibility = if (connected) View.VISIBLE else View.GONE
+            if (connected) {
+                speedValueView.text = Engine.trafficSpeeds
+                totalValueView.text = Engine.trafficTotals
+            }
+        }
         // The notification note lives only while connecting or
         // connected with the permission denied (issue 2).
         if (::notifNote.isInitialized) {

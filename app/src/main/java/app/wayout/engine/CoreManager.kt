@@ -278,18 +278,27 @@ object CoreManager {
                     },
                 )
             }
-            for (worker in workers) {
-                val remaining = deadline - System.currentTimeMillis()
-                if (remaining <= 0) break
-                try {
-                    worker.get(remaining, TimeUnit.MILLISECONDS)
-                } catch (e: TimeoutException) {
-                    break
-                } catch (e: Exception) {
+            // Wait for the workers, polling the stop request: a stop
+            // cuts the wait short and cancels the batch natively at
+            // once (the same PattNG cancel shape the deadline path
+            // below uses), instead of draining every in-flight
+            // measurement first. First Light depends on this: the
+            // first verified config must serve immediately, not after
+            // the rest of its wave finishes measuring.
+            var stopCut = false
+            while (workers.any { !it.isDone }) {
+                if (shouldStop()) {
+                    stopCut = true
                     break
                 }
+                if (System.currentTimeMillis() >= deadline) break
+                Thread.sleep(25)
             }
-            val deadlineHit = System.currentTimeMillis() >= deadline && !shouldStop()
+            if (stopCut) {
+                runCatching { Libv2ray.cancelOutboundDelays(batch) }
+                workers.forEach { runCatching { it.get(BATCH_CANCEL_GRACE_MS, TimeUnit.MILLISECONDS) } }
+            }
+            val deadlineHit = !stopCut && System.currentTimeMillis() >= deadline && !shouldStop()
             if (deadlineHit) {
                 // PattNG's cancel shape: job cancel on our side, and a
                 // native cancelOutboundDelays for this batch, because a

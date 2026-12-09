@@ -140,6 +140,16 @@ class PoolManager(
         const val WAVE_SLACK = 8
         const val ENTRY_RECOVERY_POLL_MS = 5_000L
 
+        // The background fill's manners (user ruling, 2026-12-10):
+        // the moment the first verified config serves, the user is
+        // online, and the remaining fill toward 25 rides beside his
+        // traffic. It must not disturb it: small waves and a rest
+        // between them, instead of the connect burst's full-size
+        // back-to-back waves. The pool still reaches 25, over
+        // minutes rather than seconds.
+        const val GENTLE_WAVE_MAX = 6
+        const val GENTLE_REST_MS = 5_000L
+
         /** Per-config delay history kept for the degraded-beat median. */
         const val HISTORY_WINDOW = 16
 
@@ -350,7 +360,7 @@ class PoolManager(
                     poolFull = true
                     emptyList()
                 } else {
-                    takeWaveLocked()
+                    takeWaveLocked(GENTLE_WAVE_MAX)
                 }
             }
             if (poolFull) {
@@ -366,6 +376,12 @@ class PoolManager(
                 purpose = "fill",
                 quotaFast = (AWAKE_TARGET + ASLEEP_TARGET - verifiedCount()).coerceAtLeast(0),
             )
+            // The gentle fill's rest between waves, in short slices
+            // so a stop or an outage still lands promptly.
+            val restUntil = System.currentTimeMillis() + GENTLE_REST_MS
+            while (!isStopped() && System.currentTimeMillis() < restUntil) {
+                Thread.sleep(200)
+            }
         }
     }
 
@@ -406,17 +422,25 @@ class PoolManager(
         val accepting = java.util.concurrent.atomic.AtomicBoolean(true)
         val fastPasses = java.util.concurrent.atomic.AtomicInteger(0)
         val startedAt = System.currentTimeMillis()
+        val batchStop = {
+            shouldStop() ||
+                (fastAtStart != null && fastPasses.get() >= quotaFast)
+        }
         CoreManager.measureBatch(
             wave.map { it.candidate },
-            shouldStop = {
-                shouldStop() ||
-                    (fastAtStart != null && fastPasses.get() >= quotaFast)
-            },
+            shouldStop = batchStop,
             deadlineMs = deadlineMs,
             deadlineFailsUnreported = false,
             lane = "wave",
         ) { candidate, delay ->
             if (!accepting.get()) return@measureBatch
+            // A failure delivered after the batch's stop fired is a
+            // cancel artifact, not a verdict: the native cancel makes
+            // in-flight measurements return -1. It leaves the slot
+            // unmeasured, and the requeue below returns it to the
+            // queue untouched. A pass is always real, and always
+            // counts, even in the stop's drain.
+            if (delay <= 0 && batchStop()) return@measureBatch
             val slot = slotOf(candidate) ?: return@measureBatch
             delivered.add(slot)
             if (delay > 0 && fastAtStart != null && delay <= fastAtStart) fastPasses.incrementAndGet()
@@ -517,14 +541,14 @@ class PoolManager(
         }
     }
 
-    private fun takeWaveLocked(): List<Slot> {
+    private fun takeWaveLocked(maxWave: Int = Int.MAX_VALUE): List<Slot> {
         val remaining = (AWAKE_TARGET + ASLEEP_TARGET) - verifiedCountLocked()
         if (remaining <= 0) return emptyList()
         val wave = ArrayList<Slot>()
         // A wave asks for a little more than the open quota, because some
         // candidates in it will fail; the batch is cancelled by the caller
         // the moment First Light lands.
-        val want = minOf(queue.size, remaining + WAVE_SLACK)
+        val want = minOf(queue.size, remaining + WAVE_SLACK, maxWave)
         // Under a selected country the wave hunts that country first:
         // its name-flagged candidates jump the queue (they still have to
         // verify, and they count as members of the country only once
@@ -995,7 +1019,15 @@ class PoolManager(
                 return RotateOutcome.TooFewAwake(awake.size)
             }
             from = current
-            to = awake.first { it !== current }
+            // A switch the user can see: prefer the first awake config
+            // whose proven exit IP differs from the current one's.
+            // Sibling configs often share one exit server, and rotating
+            // onto the same exit reads as a switch that did nothing.
+            // Falls back to the first other awake config when every
+            // awake config shares the exit or none has a proven exit.
+            to = awake.firstOrNull {
+                it !== current && it.exitIp.isNotEmpty() && it.exitIp != current.exitIp
+            } ?: awake.first { it !== current }
             current.state = State.ASLEEP
             asleepHead = current
             active = to
