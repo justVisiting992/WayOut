@@ -154,6 +154,7 @@ class HeroKeyView(context: Context) : View(context) {
         colorAnimator?.cancel()
         colorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = DesignTokens.Component.TransitionMs
+            interpolator = DesignTokens.Motion.emphasized()
             addUpdateListener { animator ->
                 val f = animator.animatedValue as Float
                 this@HeroKeyView.fill = evaluator.evaluate(f, fromFill, fill) as Int

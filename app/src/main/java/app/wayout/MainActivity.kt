@@ -211,7 +211,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        headerRow.addView(
+        val titleColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleColumn.addView(
             TextView(this).apply {
                 text = "WayOut"
                 textSize = DesignTokens.Type.Wordmark
@@ -221,6 +222,16 @@ class MainActivity : Activity() {
                 setTextColor(palette.onSurface)
                 setLineSpacing(0f, 1.15f)
             },
+        )
+        titleColumn.addView(TextView(this).apply {
+            text = "SEAMLESS CONNECTION"
+            textSize = DesignTokens.Type.Label
+            letterSpacing = 0.18f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(2), 0, 0)
+        })
+        headerRow.addView(
+            titleColumn,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         val settingsButton = ImageView(this).apply {
@@ -231,8 +242,8 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
-                null,
-                rounded(Color.WHITE, DesignTokens.Radius.Full),
+                rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
+                rounded(Color.WHITE, DesignTokens.Radius.Chip + 4),
             )
             setOnClickListener { showSettingsPanel() }
         }
@@ -336,7 +347,7 @@ class MainActivity : Activity() {
             setPadding(dp(space.S3), dp(6), dp(space.S3), dp(6))
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
-                rounded(palette.surfaceContainer, DesignTokens.Radius.Full),
+                rounded(palette.surfaceContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
             contentDescription = "Status. Tap for this session's steps."
@@ -361,7 +372,7 @@ class MainActivity : Activity() {
             setPadding(dp(space.S3), 0, dp(space.S3), 0)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
-                rounded(palette.secondaryContainer, DesignTokens.Radius.Full),
+                rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
             contentDescription = "Next exit. Switch to another tested exit."
@@ -767,7 +778,8 @@ class MainActivity : Activity() {
         dotAnimator?.cancel()
         liveDot.alpha = 0.25f
         dotAnimator = ObjectAnimator.ofFloat(liveDot, View.ALPHA, 0.25f, 1f).apply {
-            duration = 350
+            duration = DesignTokens.Motion.ExpandMs
+            interpolator = DesignTokens.Motion.emphasizedDecelerate()
             start()
         }
     }
@@ -783,9 +795,9 @@ class MainActivity : Activity() {
             if (ValueAnimator.areAnimatorsEnabled()) {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN ->
-                        v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).start()
+                        v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(DesignTokens.Motion.PressMs).setInterpolator(DesignTokens.Motion.emphasized()).start()
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(150).start()
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(DesignTokens.Motion.PressReleaseMs).setInterpolator(DesignTokens.Motion.emphasizedDecelerate()).start()
                 }
             }
             false
@@ -1712,6 +1724,11 @@ class MainActivity : Activity() {
             )
             panel = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
+                // The panel owns every touch that lands on it. Without
+                // this, a touch on a non-clickable area falls through
+                // to the scrim and dismisses: sweeping across the
+                // settings closed it, against the user's ruling.
+                setOnTouchListener { _, _ -> true }
                 val pad = DesignTokens.Component.SheetPaddingDp
                 setPadding(dp(pad), 0, dp(pad), dp(pad))
                 background = GradientDrawable().apply {
@@ -1972,7 +1989,7 @@ class MainActivity : Activity() {
             }
             swapping = true
             old.animate().alpha(0f)
-                .setDuration(120)
+                .setDuration(DesignTokens.Motion.FadeMs)
                 .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
                 .withEndAction {
                     panel.removeView(old)
@@ -1980,7 +1997,7 @@ class MainActivity : Activity() {
                     next.alpha = 0f
                     panel.addView(next)
                     next.animate().alpha(1f)
-                        .setDuration(150)
+                        .setDuration(DesignTokens.Motion.PressReleaseMs)
                         .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
                         .withEndAction { swapping = false }
                         .start()
@@ -2258,6 +2275,67 @@ class MainActivity : Activity() {
         // keeps the panel short; tapping the open one closes it.
         val sectionBodies = ArrayList<LinearLayout>()
         val sectionChevrons = ArrayList<TextView>()
+        // Expand and collapse animate the body's real height on the
+        // M3 emphasized curve, content fading with it. A fade pop
+        // with a layout jump is what made sections feel raw.
+        fun animateSectionHeight(body: LinearLayout, open: Boolean) {
+            body.animate().cancel()
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                body.visibility = if (open) View.VISIBLE else View.GONE
+                body.layoutParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
+                body.alpha = 1f
+                return
+            }
+            if (open) {
+                body.visibility = View.VISIBLE
+                body.measure(
+                    View.MeasureSpec.makeMeasureSpec(content.width, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                )
+                val target = body.measuredHeight
+                body.layoutParams.height = 0
+                body.alpha = 0f
+                ValueAnimator.ofInt(0, target).apply {
+                    duration = DesignTokens.Motion.ExpandMs
+                    interpolator = DesignTokens.Motion.emphasized()
+                    addUpdateListener { animator ->
+                        body.layoutParams.height = animator.animatedValue as Int
+                        body.alpha = animator.animatedFraction
+                        body.requestLayout()
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            body.layoutParams.height =
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            body.alpha = 1f
+                            body.requestLayout()
+                        }
+                    })
+                    start()
+                }
+            } else {
+                val from = body.height
+                ValueAnimator.ofInt(from, 0).apply {
+                    duration = DesignTokens.Motion.CollapseMs
+                    interpolator = DesignTokens.Motion.emphasized()
+                    addUpdateListener { animator ->
+                        body.layoutParams.height = animator.animatedValue as Int
+                        body.alpha = 1f - animator.animatedFraction
+                        body.requestLayout()
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            body.visibility = View.GONE
+                            body.layoutParams.height =
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            body.alpha = 1f
+                            body.requestLayout()
+                        }
+                    })
+                    start()
+                }
+            }
+        }
         fun section(title: String, explanation: String): LinearLayout {
             val body = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -2283,15 +2361,20 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     val opening = body.visibility != View.VISIBLE
                     for ((index, other) in sectionBodies.withIndex()) {
-                        other.visibility = View.GONE
-                        sectionChevrons[index].rotation = 0f
+                        if (other !== body && other.visibility == View.VISIBLE) {
+                            animateSectionHeight(other, open = false)
+                            sectionChevrons[index].animate().rotation(0f)
+                                .setDuration(DesignTokens.Motion.CollapseMs)
+                                .setInterpolator(DesignTokens.Motion.emphasized()).start()
+                        }
                     }
-                    if (opening) {
-                        body.alpha = 0f
-                        body.visibility = View.VISIBLE
-                        body.animate().alpha(1f).setDuration(180).start()
-                        chevron.animate().rotation(180f).setDuration(180).start()
-                    }
+                    animateSectionHeight(body, open = opening)
+                    chevron.animate().rotation(if (opening) 180f else 0f)
+                        .setDuration(
+                            if (opening) DesignTokens.Motion.ExpandMs
+                            else DesignTokens.Motion.CollapseMs,
+                        )
+                        .setInterpolator(DesignTokens.Motion.emphasized()).start()
                 }
             }
             addPressScale(header)

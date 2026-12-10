@@ -396,6 +396,14 @@ object DesignTokens {
 
     /** M3 motion: emphasized easings and the sheet durations. */
     object Motion {
+        // M3 duration ladder (50ms steps): micro feedback short,
+        // small components medium-low, panels medium. Exits run
+        // about half their entrance. No raw ms in view code.
+        const val PressMs = 100L
+        const val PressReleaseMs = 200L
+        const val FadeMs = 150L
+        const val ExpandMs = 300L
+        const val CollapseMs = 250L
         const val SheetEnterMs = 350L
         const val SheetExitMs = 300L
         const val SpringBackMs = 300L
