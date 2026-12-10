@@ -88,6 +88,10 @@ import kotlin.math.roundToLong
  */
 class MainActivity : Activity() {
     private lateinit var palette: DesignTokens.Palette
+    // Rajdhani, Asha's display font: headings, labels, metrics.
+    // Body prose stays platform sans for legibility.
+    private val rajdhaniBold: Typeface by lazy { resources.getFont(R.font.rajdhani_bold) }
+    private val rajdhaniSemiBold: Typeface by lazy { resources.getFont(R.font.rajdhani_semibold) }
     private var darkMode: Boolean = false
     private lateinit var heroKey: HeroKeyView
     private lateinit var statusRow: LinearLayout
@@ -216,7 +220,7 @@ class MainActivity : Activity() {
             TextView(this).apply {
                 text = "WayOut"
                 textSize = DesignTokens.Type.Wordmark
-                typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                typeface = rajdhaniBold
                 letterSpacing = DesignTokens.Type.WordmarkSpacing
                 gravity = Gravity.START
                 setTextColor(palette.onSurface)
@@ -364,7 +368,7 @@ class MainActivity : Activity() {
         nextExitButton = Button(this).apply {
             text = "Next exit"
             textSize = DesignTokens.Type.Detail
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onSecondaryContainer)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
@@ -456,7 +460,7 @@ class MainActivity : Activity() {
         statusCard.contentDescription = "Connection status. Tap for full IP information."
         line1View = TextView(this).apply {
             textSize = DesignTokens.Type.Status
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.2f)
             runCatching { fontFeatureSettings = "tnum" }
@@ -496,7 +500,7 @@ class MainActivity : Activity() {
         }
         percentView = TextView(this).apply {
             textSize = DesignTokens.Type.Detail
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             runCatching { fontFeatureSettings = "tnum" }
         }
@@ -541,7 +545,7 @@ class MainActivity : Activity() {
         speedCard.addView(TextView(this).apply {
             text = "SPEED"
             textSize = DesignTokens.Type.Label
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
         })
         speedValueView = TextView(this).apply {
@@ -559,7 +563,7 @@ class MainActivity : Activity() {
         totalCard.addView(TextView(this).apply {
             text = "TOTAL TRAFFIC"
             textSize = DesignTokens.Type.Label
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
         })
         totalValueView = TextView(this).apply {
@@ -632,7 +636,7 @@ class MainActivity : Activity() {
         countryTexts.addView(TextView(this).apply {
             text = "EXIT COUNTRY"
             textSize = DesignTokens.Type.Label
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
         })
         countryValueView = TextView(this).apply {
@@ -2172,7 +2176,7 @@ class MainActivity : Activity() {
                     row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                     val check = TextView(this@MainActivity).apply {
                         textSize = 17f
-                        typeface = Typeface.DEFAULT_BOLD
+                        typeface = rajdhaniBold
                         setTextColor(palette.primary)
                     }
                     fun markCheck() {
@@ -2382,7 +2386,7 @@ class MainActivity : Activity() {
                 TextView(this).apply {
                     text = title
                     textSize = DesignTokens.Type.Body
-                    typeface = Typeface.DEFAULT_BOLD
+                    typeface = rajdhaniBold
                     setTextColor(palette.onSurface)
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
@@ -2529,7 +2533,7 @@ class MainActivity : Activity() {
         routingBody.addView(TextView(this).apply {
             text = "ROUTING DATA"
             textSize = DesignTokens.Type.Label
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
         })
@@ -2694,7 +2698,7 @@ class MainActivity : Activity() {
         sheet.addView(TextView(this).apply {
             text = "Exit country"
             textSize = DesignTokens.Type.SheetTitle
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         sheet.addView(TextView(this).apply {
@@ -2749,7 +2753,7 @@ class MainActivity : Activity() {
             row.addView(TextView(this).apply {
                 text = "✓"
                 textSize = 17f
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = rajdhaniBold
                 setTextColor(palette.primary)
             })
         }
@@ -2993,7 +2997,7 @@ class MainActivity : Activity() {
     private fun sheetTitle(text: String): TextView = TextView(this).apply {
         this.text = text
         textSize = DesignTokens.Type.SheetTitle
-        typeface = Typeface.DEFAULT_BOLD
+        typeface = rajdhaniBold
         setTextColor(palette.onSurface)
     }
 
@@ -3015,13 +3019,13 @@ class MainActivity : Activity() {
         card.addView(TextView(this).apply {
             text = "IP ADDRESS"
             textSize = DesignTokens.Type.Label
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
         })
         card.addView(TextView(this).apply {
             text = ip
             textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
@@ -3050,7 +3054,7 @@ class MainActivity : Activity() {
         number.addView(TextView(this).apply {
             text = safety.toString()
             textSize = 40f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(scoreColor)
             runCatching { fontFeatureSettings = "tnum" }
         })
@@ -3071,7 +3075,7 @@ class MainActivity : Activity() {
                 Cleanness.Level.VERY_HIGH -> "Very high risk"
             }
             textSize = DesignTokens.Type.Small
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(DesignTokens.readableOn(scoreColor))
             setPadding(dp(DesignTokens.Space.S1), dp(5), dp(DesignTokens.Space.S1), dp(5))
             background = rounded(scoreColor, DesignTokens.Radius.Chip)
@@ -3133,7 +3137,7 @@ class MainActivity : Activity() {
             card.addView(TextView(this).apply {
                 text = title
                 textSize = DesignTokens.Type.Label
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = rajdhaniBold
                 setTextColor(palette.onSurfaceVariant)
                 setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
             })
@@ -3147,7 +3151,7 @@ class MainActivity : Activity() {
                 for (check in checks) {
                     when (check.hit) {
                         true -> flow.addView(chip("! ${check.name}", hitColor, filled = false).apply {
-                            typeface = Typeface.DEFAULT_BOLD
+                            typeface = rajdhaniBold
                         })
                         false -> flow.addView(chip("○ ${check.name}", palette.onSurfaceVariant, filled = false))
                         null -> flow.addView(chip("? ${check.name}", palette.onSurfaceVariant, filled = false))
@@ -3164,7 +3168,7 @@ class MainActivity : Activity() {
         textSize = DesignTokens.Type.Small
         setPadding(dp(DesignTokens.Space.S1), dp(6), dp(DesignTokens.Space.S1), dp(6))
         if (filled) {
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = rajdhaniBold
             setTextColor(DesignTokens.readableOn(color))
             background = rounded(color, DesignTokens.Radius.Chip)
         } else {
