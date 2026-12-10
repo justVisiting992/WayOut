@@ -43,9 +43,33 @@ object OutboundBuilder {
             } ?: return null
         return buildJsonObject {
             for ((key, value) in outbound) {
-                if (key == "tag") put("tag", tag) else put(key, value)
+                when (key) {
+                    "tag" -> put("tag", tag)
+                    // PattNG's ensureSockopt: dialerProxy lives inside
+                    // streamSettings.sockopt, never at the outbound's
+                    // top level. A top-level sockopt is an unknown field
+                    // the core ignores, so the config server would be
+                    // dialed directly, outside the Aether tunnel.
+                    "streamSettings" -> put(
+                        "streamSettings",
+                        buildJsonObject {
+                            for ((streamKey, streamValue) in (value as JsonObject)) {
+                                if (streamKey != "sockopt") put(streamKey, streamValue)
+                            }
+                            put("sockopt", buildJsonObject { put("dialerProxy", aetherTag) })
+                        },
+                    )
+                    else -> put(key, value)
+                }
             }
-            put("sockopt", buildJsonObject { put("dialerProxy", aetherTag) })
+            if ("streamSettings" !in outbound) {
+                put(
+                    "streamSettings",
+                    buildJsonObject {
+                        put("sockopt", buildJsonObject { put("dialerProxy", aetherTag) })
+                    },
+                )
+            }
         }
     }
 
