@@ -491,11 +491,12 @@ object CoreManager {
         return try {
             ctrl.startLoop(config, 0)
             controller = ctrl
-            servingMembers = awake
+            servingMembers = listOf(awake.first())
             LivingLog.log(
                 "CHAIN",
                 "serving started",
                 mapOf(
+                    "serving" to awake.first().name,
                     "awake" to awake.joinToString(", ") { it.name },
                     "socks" to SOCKS_PORT.toString(),
                 ),
@@ -678,14 +679,19 @@ object CoreManager {
      * traffic that cannot use the chain does not leave the phone.
      */
     private fun servingConfig(awake: List<ProxyCandidate>, routingActive: Boolean): String? {
+        // One serving outbound: the active config, first in the awake
+        // set's serving order. PattNG serves one profile, never a
+        // balanced set. Balancing all five awake configs let the core
+        // route app traffic through a slow or dead spare while the
+        // screen proved the active exit (2026-12-10 log: app
+        // connections out proxy-2, EXIT_DOWN on a spare, no traffic
+        // while Connected). The spares stay pool-side; a failover or
+        // user switch rebuilds serving onto the new active. The
+        // balancer and observatory blocks below stay, with this one
+        // member, so DNS and catch-all rules keep their shape.
+        val active = awake.firstOrNull() ?: return null
         val outbounds = buildJsonArray {
-            var index = 0
-            for (candidate in awake) {
-                val outbound = OutboundBuilder.buildOutbound(candidate, tag = "proxy-$index") ?: continue
-                add(outbound)
-                index++
-            }
-            if (index == 0) return null
+            add(OutboundBuilder.buildOutbound(active, tag = "proxy-0") ?: return null)
             add(aetherOutbound())
             add(DnsConfig.dnsOutbound())
             if (routingActive) {

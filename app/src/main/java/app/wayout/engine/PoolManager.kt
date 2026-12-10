@@ -1074,8 +1074,12 @@ class PoolManager(
             fromKey = currentKey
             toKey = dataCenterKey(context, to!!)
             usedDataCenters.add(toKey)
-            current.state = State.ASLEEP
-            asleepHead = current
+            // The previous active stays awake as a spare. Demoting it
+            // to asleep drained the awake set by one on every press
+            // (5 to 1 in four presses, 2026-12-10 log) until Next
+            // exit had nothing left to switch to, while the pool sat
+            // full at 25 and never refilled. A switch changes which
+            // awake config serves, never how many are awake.
             active = to
         }
         val f = from!!

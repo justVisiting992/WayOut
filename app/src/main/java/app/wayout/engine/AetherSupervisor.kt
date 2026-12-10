@@ -141,7 +141,11 @@ object AetherSupervisor {
     var lastGatewayHost: String? = null
         private set
 
-    private val gatewayReg = Regex("""selected MASQUE gateway ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:\d+)""")
+    // Both lines name the serving gateway: a fresh scan selects it,
+    // a remembered-gateway reuse only says which edge it is using.
+    // Capturing the first alone left the endpoint unknown on every
+    // cached connect, so nothing was ever saved to pin.
+    private val gatewayReg = Regex("""(?:selected MASQUE gateway|using cloudflare edge) ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:\d+)""")
 
     /** The full endpoint (host:port) of the gateway last selected, PattNG's scanner capture. */
     @Volatile
