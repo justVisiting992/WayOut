@@ -22,7 +22,7 @@ object HevBridge {
 
     fun isRunning(): Boolean = running && runCatching { TProxyService.TProxyIsRunning() }.getOrDefault(false)
 
-    fun start(context: Context, fd: Int, socksPort: Int, mtu: Int, ipv4: String): Boolean {
+    fun start(context: Context, fd: Int, socksPort: Int, mtu: Int, ipv4: String, ipv6: String): Boolean {
         if (running) return false
         stopping?.let { previous ->
             val onMain = Looper.myLooper() == Looper.getMainLooper()
@@ -34,7 +34,7 @@ object HevBridge {
             stopping = null
         }
         return try {
-            val yaml = buildYaml(socksPort, mtu, ipv4)
+            val yaml = buildYaml(socksPort, mtu, ipv4, ipv6)
             val file = File(context.filesDir, "hev-tunnel.yaml").apply { writeText(yaml) }
             val ok = TProxyService.TProxyStartService(file.absolutePath, fd)
             running = ok
@@ -66,10 +66,11 @@ object HevBridge {
     fun stats(): LongArray? = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
 
     /** ZedSecure's generated YAML shape: tunnel, socks5, and the misc levers it pins. */
-    private fun buildYaml(socksPort: Int, mtu: Int, ipv4: String): String = buildString {
+    private fun buildYaml(socksPort: Int, mtu: Int, ipv4: String, ipv6: String): String = buildString {
         appendLine("tunnel:")
         appendLine("  mtu: $mtu")
         appendLine("  ipv4: $ipv4")
+        appendLine("  ipv6: '$ipv6'")
         appendLine("socks5:")
         appendLine("  port: $socksPort")
         appendLine("  address: 127.0.0.1")

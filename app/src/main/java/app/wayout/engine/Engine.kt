@@ -481,6 +481,21 @@ object Engine {
         LivingLog.log("APP", if (enabled) "routing turned on" else "routing turned off")
     }
 
+    /**
+     * Bypass LAN (PattNG's routingRulesetsBypassLan, on by default by
+     * user ruling): the TUN routes only public address space, so
+     * local network traffic never enters the tunnel. Read when the
+     * VPN Builder is configured; changes land on the next connection.
+     */
+    fun bypassLan(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BYPASS_LAN, true)
+
+    fun setBypassLan(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_BYPASS_LAN, enabled).apply()
+        LivingLog.log("APP", if (enabled) "bypass lan turned on" else "bypass lan turned off")
+    }
+
     /** The saved geo data source (a GeoAssets source id); the Iran source is the default. */
     fun geoSource(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -976,6 +991,7 @@ object Engine {
         stopped = false
         val gen = sessionGen.incrementAndGet()
         appContext = context.applicationContext
+        Diagnose.context = context.applicationContext
         LivingLog.init(context)
         loadSelection(context)
         // A new session starts its counters from zero (item 11).
@@ -1453,7 +1469,19 @@ object Engine {
             Diagnose.Layer.NETWORK_DOWN -> narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
             Diagnose.Layer.ENTRY_DOWN -> {
                 entryWasDown = true
-                narrate("Entry issue, exits safe", StepKind.WARN)
+                narrate("Entry issue, recovering", StepKind.WARN)
+                // Two failed beats plus the ladder already gave
+                // Aether's internal reconnect its grace. Respawn
+                // fresh instead of watching failed rescans grind.
+                if (entryRestartInFlight.compareAndSet(false, true)) {
+                    Thread({
+                        try {
+                            if (sessionAlive(gen)) probeEntry()
+                        } finally {
+                            entryRestartInFlight.set(false)
+                        }
+                    }, "wayout-entry-recovery").start()
+                }
             }
             Diagnose.Layer.CHAIN_DOWN, Diagnose.Layer.EXIT_DOWN ->
                 currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
@@ -1526,12 +1554,19 @@ object Engine {
         LivingLog.log("ENTRY", "entry probe", mapOf("answers" to ok.toString()))
         if (ok) return true
         val context = appContext ?: return false
+        noteNetworkKey(context)
         if (!AetherSupervisor.isRunning()) {
             LivingLog.log("ENTRY", "aether process is dead, restarting it")
-            noteNetworkKey(context)
             if (AetherSupervisor.ensureStarted(context)) {
                 return Diagnose.entryAnswers()
             }
+            return false
+        }
+        // Alive process, dead tunnel: respawn fresh, dead SNI last,
+        // no pinned endpoint. Watching the internal reconnect grind
+        // through failed rescans cost 105 seconds of zero traffic.
+        if (AetherSupervisor.recover(context)) {
+            return Diagnose.entryAnswers()
         }
         return false
     }
@@ -2269,6 +2304,7 @@ object Engine {
     private const val PREFS = "wayout_prefs"
     private const val KEY_COUNTRY = "country"
     private const val KEY_ROUTING_ENABLED = "routing_enabled"
+    private const val KEY_BYPASS_LAN = "bypass_lan"
     private const val KEY_GEO_SOURCE = "geo_source"
     private const val KEY_GEO_UPDATED_AT = "geo_updated_at"
     private const val KEY_PER_APP_ENABLED = "per_app_enabled"

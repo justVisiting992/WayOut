@@ -185,7 +185,26 @@ object AetherSupervisor {
         }
     }
 
-    private fun startBody(context: Context): Boolean {
+    /**
+     * Mid-session entry recovery: the process lives but its tunnel
+     * died and its internal reconnect is grinding through failed
+     * rescans (2026-12-11 log: 105 seconds of it). PattNG's user
+     * rescans by hand here; WayOut has no hand, so the supervisor
+     * respawns fresh: no pinned endpoint, the dead one is not named
+     * again, and the SNI rotation starts after the one that just
+     * died. The learned fingerprint still leads.
+     */
+    fun recover(context: Context): Boolean {
+        lifecycleLock.lock()
+        try {
+            LivingLog.log("ENTRY", "entry recovery respawn", mapOf("deadSni" to (runningSni ?: "unknown")))
+            return startBody(context, recovery = true)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    private fun startBody(context: Context, recovery: Boolean = false): Boolean {
         val startStartedAt = System.currentTimeMillis()
         stopProcess()
         cancelRequested = false
@@ -218,13 +237,19 @@ object AetherSupervisor {
         learned?.second?.let { winner ->
             if (snis.remove(winner)) snis.add(0, winner)
         }
+        if (recovery) {
+            // The SNI that just died goes to the back of the line.
+            runningSni?.let { dead ->
+                if (snis.remove(dead)) snis.add(dead)
+            }
+        }
         // PattNG's profile endpoint: the gateway this network last
         // served through, named with --peer on the first attempt so
         // the core connects straight to it with no scan. Only the
         // first attempt pins; a pin that does not greet inside its
         // budget falls through to the endpoint-less scan below, and
         // the gateway that scan selects is saved in its place.
-        var pinnedGateway = learned?.third
+        var pinnedGateway = if (recovery) null else learned?.third
         for (sni in snis) {
             for (fingerprint in fingerprints) {
               // A pinned attempt that fails retries this same winning

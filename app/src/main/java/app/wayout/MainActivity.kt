@@ -1258,7 +1258,9 @@ class MainActivity : Activity() {
 
     private fun paintConnectGauge() {
         val percent = connectShown.toInt().coerceIn(0, 100)
-        line2View.text = "$percent%"
+        // The percent lives beside the bar on line 3 alone. Line 2
+        // carried it too and the card showed it twice (2026-12-11).
+        line2View.text = ""
         line3Row.alpha = 1f
         percentView.text = "$percent%"
         percentView.setTextColor(palette.primary)
@@ -1987,6 +1989,7 @@ class MainActivity : Activity() {
         // the panel opens. Every control below mutates these and only
         // these; the header's tick is the single write back.
         var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
+        var stagedBypassLan = Engine.bypassLan(this@MainActivity)
         var stagedGeoSource = Engine.geoSource(this@MainActivity)
         var stagedPerAppEnabled = Engine.perAppEnabled(this@MainActivity)
         var stagedPerAppBypass = Engine.perAppBypass(this@MainActivity)
@@ -2224,6 +2227,7 @@ class MainActivity : Activity() {
         )
         val saveButton = panelIconButton(R.drawable.ic_check, "Save settings") {
             Engine.setRoutingEnabled(this@MainActivity, stagedRoutingEnabled)
+            Engine.setBypassLan(this@MainActivity, stagedBypassLan)
             Engine.setGeoSource(this@MainActivity, stagedGeoSource)
             Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
             Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
@@ -2238,6 +2242,82 @@ class MainActivity : Activity() {
             ).apply { marginStart = dp(DesignTokens.Space.S1) },
         )
         content.addView(headerRow)
+
+        // Openable sections, the HWA settings shape: a tappable
+        // header with a chevron, a short explanation first inside,
+        // then the section's controls. One section open at a time
+        // keeps the panel short; tapping the open one closes it.
+        val sectionBodies = ArrayList<LinearLayout>()
+        val sectionChevrons = ArrayList<TextView>()
+        fun section(title: String, explanation: String): LinearLayout {
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            val chevron = TextView(this).apply {
+                text = "\u2304"
+                textSize = 20f
+                setTextColor(palette.onSurfaceVariant)
+            }
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                setOnClickListener {
+                    val opening = body.visibility != View.VISIBLE
+                    for ((index, other) in sectionBodies.withIndex()) {
+                        other.visibility = View.GONE
+                        sectionChevrons[index].rotation = 0f
+                    }
+                    if (opening) {
+                        body.alpha = 0f
+                        body.visibility = View.VISIBLE
+                        body.animate().alpha(1f).setDuration(180).start()
+                        chevron.animate().rotation(180f).setDuration(180).start()
+                    }
+                }
+            }
+            addPressScale(header)
+            header.addView(
+                TextView(this).apply {
+                    text = title
+                    textSize = DesignTokens.Type.Body
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(palette.onSurface)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            header.addView(chevron)
+            content.addView(header)
+            body.addView(TextView(this).apply {
+                text = explanation
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurfaceVariant)
+                setLineSpacing(0f, 1.25f)
+                setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
+            })
+            content.addView(body)
+            sectionBodies.add(body)
+            sectionChevrons.add(chevron)
+            return body
+        }
+        val routingBody = section(
+            "Routing",
+            "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection.",
+        )
+        val bypassLanBody = section(
+            "Bypass LAN",
+            "Devices on your local network, like your router or printer, stay reachable directly and never enter the tunnel.",
+        )
+        val splitBody = section(
+            "Split tunneling",
+            "Choose which apps use WayOut. Changes apply on the next connection.",
+        )
 
         // The routing row: label and switch on one line.
         val routingRow = LinearLayout(this).apply {
@@ -2268,18 +2348,11 @@ class MainActivity : Activity() {
             }
         }
         routingRow.addView(routingSwitch)
-        content.addView(routingRow, withTopMargin(routingRow, DesignTokens.Space.S2))
-        content.addView(TextView(this).apply {
-            text = "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection."
-            textSize = DesignTokens.Type.Detail
-            setTextColor(palette.onSurfaceVariant)
-            setLineSpacing(0f, 1.25f)
-            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
-        })
+        routingBody.addView(routingRow)
 
         // The routing data source rows, the country rows' shape with a
         // radio mark for the staged source.
-        content.addView(TextView(this).apply {
+        routingBody.addView(TextView(this).apply {
             text = "ROUTING DATA"
             textSize = DesignTokens.Type.Label
             typeface = Typeface.DEFAULT_BOLD
@@ -2326,7 +2399,7 @@ class MainActivity : Activity() {
             val mark = TextView(this).apply { textSize = 15f }
             indicators.add(mark)
             row.addView(mark)
-            content.addView(row)
+            routingBody.addView(row)
         }
         markSources()
 
@@ -2362,24 +2435,17 @@ class MainActivity : Activity() {
                 }
             }
         }
-        content.addView(
+        routingBody.addView(
             updateButton,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(DesignTokens.Component.MinTouchDp + 4)).apply {
                 setMargins(0, dp(DesignTokens.Space.S2), 0, 0)
             },
         )
-        content.addView(status)
+        routingBody.addView(status)
 
         // The split tunneling section: PattNG's per-app system. Its
         // preferences are read when the VPN Builder is configured, so
         // changes land on the next connection, as the note says.
-        content.addView(TextView(this).apply {
-            text = "SPLIT TUNNELING"
-            textSize = DesignTokens.Type.Label
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
-        })
         val bypassNote = TextView(this).apply {
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
@@ -2405,9 +2471,9 @@ class MainActivity : Activity() {
             bypassSwitch.isEnabled = isChecked
         }
         bypassSwitch.isEnabled = stagedPerAppEnabled
-        content.addView(switchRow("Split tunneling", splitSwitch))
-        content.addView(switchRow("Bypass mode", bypassSwitch))
-        content.addView(bypassNote)
+        splitBody.addView(switchRow("Split tunneling", splitSwitch))
+        splitBody.addView(switchRow("Bypass mode", bypassSwitch))
+        splitBody.addView(bypassNote)
         val appsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2429,9 +2495,13 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         appsRow.addView(appsStateView)
-        content.addView(appsRow, withTopMargin(appsRow, DesignTokens.Space.S1))
-        content.addView(TextView(this).apply {
-            text = "Changes apply on the next connection."
+        splitBody.addView(appsRow, withTopMargin(appsRow, DesignTokens.Space.S1))
+        val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
+            stagedBypassLan = isChecked
+        }
+        bypassLanBody.addView(switchRow("Bypass LAN", bypassLanSwitch))
+        bypassLanBody.addView(TextView(this).apply {
+            text = "On by default. Applies on the next connection."
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1), 0, 0)

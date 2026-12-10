@@ -1,5 +1,8 @@
 package app.wayout.engine
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import app.wayout.proxy.ProxyCandidate
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -11,9 +14,12 @@ import java.net.Socket
  * own sockets travel outside the TUN (the package is disallowed from it),
  * which is what makes the lower layers honest out-of-the-loop probes.
  *
- * L0 raw network: direct TCP connects, no proxy, no tunnel, to 1.1.1.1:443
- * and to the MASQUE gateway address Aether itself last selected. All fail
- * is NETWORK_DOWN.
+ * L0 raw network: the platform's own word. An underlying non-VPN
+ * network with internet capability exists, or it does not. Dialing
+ * fixed addresses lied: direct 1.1.1.1 is blocked on the networks
+ * this app exists for, so L0 declared NETWORK_DOWN on a live network
+ * whose entry had died (2026-12-11 log). No underlying network is
+ * NETWORK_DOWN; anything else is the entry's fault to prove.
  * L1 entry: PattNG's held-connection greeting on Aether's SOCKS, then one
  * tiny fetch through Aether alone. L0 up and L1 down is ENTRY_DOWN.
  * L2 chain (per config): a SOCKS5 CONNECT through Aether to the config's
@@ -36,21 +42,22 @@ object Diagnose {
 
     // Aether's own per-probe budget in the device log is 6 s; no app-level
     // timeout is shorter than the proven thresholds around it (item 8c).
-    private const val L0_TIMEOUT_MS = 6_000
     private const val L1_GREETING_MS = 10_000L
     private const val L1_FETCH_MS = 15_000
     private const val L2_TIMEOUT_MS = 8_000
 
+    /** Set by the Engine at session start; L0 reads the platform through it. */
+    @Volatile
+    var context: Context? = null
+
     /** The full ladder. With no candidate it stops after L1: an entry-level verdict. */
     fun diagnose(candidate: ProxyCandidate?): Verdict {
         val started = System.currentTimeMillis()
-        val targets = l0Targets()
-        val l0 = targets.any { (host, port) -> directConnect(host, port) }
-        if (!l0) {
+        if (networkDown()) {
             return verdict(
                 Layer.NETWORK_DOWN, "l0",
-                targets.joinToString(", ") { "${it.first}:${it.second}" },
-                "all direct connects failed", started,
+                "platform",
+                "no underlying network with internet capability", started,
             )
         }
         if (!entryAnswers()) {
@@ -76,14 +83,21 @@ object Diagnose {
     }
 
     /**
-     * L0 alone, unlogged: true when every direct connect fails, which
-     * is the raw network being gone. The Engine's outage watcher uses
-     * it to confirm a platform network loss before the app goes quiet:
-     * the platform callback alone flickers on VPN rebinds, the direct
-     * connects do not lie. The app's sockets bypass the TUN, so this
-     * tests the physical network even while connected.
+     * L0 alone, unlogged: true when no underlying non-VPN network
+     * carries internet capability, which is the raw network being
+     * gone. Without a context it answers false: an unproven network
+     * verdict must never freeze the pool or quiet the app.
      */
-    fun networkDown(): Boolean = l0Targets().none { (host, port) -> directConnect(host, port) }
+    fun networkDown(): Boolean {
+        val ctx = context ?: return false
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return cm.allNetworks.none { network ->
+            val caps = cm.getNetworkCapabilities(network) ?: return@none false
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }
 
     /** L1 alone, unlogged: the recovery polls' entry test (greeting, then one real fetch through Aether alone). */
     fun entryAnswers(): Boolean =
@@ -102,20 +116,6 @@ object Diagnose {
             ) + CoreManager.baselineFields(),
         )
         return Verdict(layer, delayMs)
-    }
-
-    private fun l0Targets(): List<Pair<String, Int>> {
-        val targets = ArrayList<Pair<String, Int>>()
-        targets.add("1.1.1.1" to 443)
-        AetherSupervisor.lastGatewayHost?.let { targets.add(it to 443) }
-        return targets
-    }
-
-    private fun directConnect(host: String, port: Int): Boolean = try {
-        Socket().use { it.connect(InetSocketAddress(host, port), L0_TIMEOUT_MS) }
-        true
-    } catch (e: Exception) {
-        false
     }
 
     /** One SOCKS5 CONNECT through Aether to the candidate's server; granted is pass, anything else is fail. */

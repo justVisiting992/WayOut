@@ -143,7 +143,7 @@ class WayOutVpnService : VpnService() {
         val tun = descriptor ?: return
         LivingLog.log("TUN", "zeptun carried nothing, switching to hev")
         runCatching { Zeptun.nativeStop() }
-        if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS)) {
+        if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6)) {
             bridgeIsHev = true
             LivingLog.log("TUN", "hev bridge up after zeptun carried nothing")
         } else {
@@ -154,12 +154,34 @@ class WayOutVpnService : VpnService() {
     }
 
     private fun raiseTun(): Boolean {
+        val bypassLan = Engine.bypassLan(this)
         val builder = Builder()
             .setSession("WayOut")
             .setMtu(TUN_MTU)
             .addAddress(TUN_ADDRESS, 30)
-            .addRoute("0.0.0.0", 0)
+            // IPv6 captured too, PattNG's Builder shape: address /126.
+            // Without it, apps on a working-IPv6 network (MCI) leave
+            // beside the tunnel from the phone's own Iranian IPv6
+            // address, and region checks see Iran. Aether is our own
+            // package, disallowed from the VPN, so its MASQUE entry
+            // keeps the direct IPv6 road untouched.
+            .addAddress(TUN_IPV6, 126)
             .addDnsServer("1.1.1.1")
+        if (bypassLan) {
+            // PattNG's bypass-LAN routes verbatim: public IPv4 space
+            // only, so private and local addresses never enter the
+            // tunnel, and 2000::/3 for IPv6, the global unicast
+            // space, leaving link-local and unique-local outside.
+            for (cidr in ROUTED_IP_LIST) {
+                val parts = cidr.split('/')
+                builder.addRoute(parts[0], parts[1].toInt())
+            }
+            builder.addRoute("2000::", 3)
+        } else {
+            builder.addRoute("0.0.0.0", 0)
+            builder.addRoute("::", 0)
+        }
+        LivingLog.log("TUN", "bypass lan state", mapOf("enabled" to bypassLan.toString()))
         val splitTunneling = configurePerAppProxy(builder)
         descriptor = builder.establish()
         val tun = descriptor
@@ -182,7 +204,7 @@ class WayOutVpnService : VpnService() {
             appendLine("[tun]")
             appendLine("fd = ${tun.fd}")
             appendLine("mtu = $TUN_MTU")
-            appendLine("address = [\"$TUN_ADDRESS/30\"]")
+            appendLine("address = [\"$TUN_ADDRESS/30\", \"$TUN_IPV6/126\"]")
             appendLine()
             appendLine("[stack]")
             appendLine("tcp_idle_timeout_ms = 300000")
@@ -203,7 +225,7 @@ class WayOutVpnService : VpnService() {
         val rc = Zeptun.nativeStart(this, tun.fd, toml)
         if (rc != 0) {
             LivingLog.log("TUN", "zeptun refused to start, falling back to hev", mapOf("rc" to rc.toString()))
-            if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS)) {
+            if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6)) {
                 bridgeIsHev = true
                 return true
             }
@@ -559,5 +581,22 @@ class WayOutVpnService : VpnService() {
         private const val REQ_NEXT_EXIT = 2
         private const val TUN_MTU = 1500
         private const val TUN_ADDRESS = "172.19.0.1"
+        // PattNG's fc00:: pattern for the TUN's IPv6 client address.
+        private const val TUN_IPV6 = "fc00::172:19:0:1"
+
+        // PattNG's AppConfig.ROUTED_IP_LIST verbatim: the public
+        // IPv4 space with every private and reserved block carved
+        // out, routed into the TUN when bypass LAN is on.
+        private val ROUTED_IP_LIST = listOf(
+            "0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8", "12.0.0.0/6",
+            "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/3",
+            "160.0.0.0/5", "168.0.0.0/6", "172.0.0.0/12", "172.32.0.0/11",
+            "172.64.0.0/10", "172.128.0.0/9", "173.0.0.0/8", "174.0.0.0/7",
+            "176.0.0.0/4", "192.0.0.0/9", "192.128.0.0/11", "192.160.0.0/13",
+            "192.169.0.0/16", "192.170.0.0/15", "192.172.0.0/14",
+            "192.176.0.0/12", "192.192.0.0/10", "193.0.0.0/8",
+            "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5", "208.0.0.0/4",
+            "240.0.0.0/4",
+        )
     }
 }
