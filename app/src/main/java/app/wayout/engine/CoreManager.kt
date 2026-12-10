@@ -37,6 +37,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object CoreManager {
     const val SOCKS_PORT = 11080
+    private const val ACCESS_LOG = "xray-access.log"
+    private const val ERROR_LOG = "xray-error.log"
     private const val PROBE_URL = "https://cp.cloudflare.com/generate_204"
     private const val TRACE_HOST = "www.cloudflare.com"
     private const val TRACE_PATH = "/cdn-cgi/trace"
@@ -480,6 +482,12 @@ object CoreManager {
                 return 0
             }
         })
+        // Each serving run starts with clean core logs, so the tails
+        // read at stop belong to this run alone.
+        coreEnvDir?.let { dir ->
+            runCatching { File(dir, ACCESS_LOG).writeText("") }
+            runCatching { File(dir, ERROR_LOG).writeText("") }
+        }
         return try {
             ctrl.startLoop(config, 0)
             controller = ctrl
@@ -505,6 +513,23 @@ object CoreManager {
         servingMembers = emptyList()
         runCatching { ctrl.stopLoop() }
         LivingLog.log("CHAIN", "serving stopped")
+        // The core's own record of this run, tailed into the living
+        // log: access lines name each connection's destination and
+        // outbound, error lines carry the dial failures. Bounded to
+        // the last lines so the export stays small.
+        coreEnvDir?.let { dir ->
+            tailIntoLog(File(dir, ACCESS_LOG), "core access tail")
+            tailIntoLog(File(dir, ERROR_LOG), "core error tail")
+        }
+    }
+
+    private fun tailIntoLog(file: File, message: String) {
+        val lines = runCatching {
+            if (!file.isFile) return
+            file.readLines().filter { it.isNotBlank() }.takeLast(30)
+        }.getOrNull() ?: return
+        if (lines.isEmpty()) return
+        LivingLog.log("CHAIN", message, mapOf("lines" to lines.joinToString("\n")))
     }
 
     fun isServing(): Boolean = controller?.let { runCatching { it.isRunning } }?.getOrDefault(false) ?: false
@@ -669,7 +694,25 @@ object CoreManager {
             }
         }
         val json = buildJsonObject {
-            put("log", buildJsonObject { put("loglevel", "warning") })
+            put(
+                "log",
+                buildJsonObject {
+                    // The core's own access and error logs, the standard
+                    // Xray log config, written into the core environment
+                    // directory and tailed into the living log when
+                    // serving stops: every app connection the core
+                    // accepted or rejected, with the outbound it took
+                    // and the dial error when it failed. Without this
+                    // the living log can prove the exit and still say
+                    // nothing about app traffic. Info level, PattNG's
+                    // loglevel setting at the value that records dials.
+                    put("loglevel", "info")
+                    coreEnvDir?.let { dir ->
+                        put("access", File(dir, ACCESS_LOG).absolutePath)
+                        put("error", File(dir, ERROR_LOG).absolutePath)
+                    }
+                },
+            )
             put("stats", buildJsonObject { })
             put(
                 "policy",

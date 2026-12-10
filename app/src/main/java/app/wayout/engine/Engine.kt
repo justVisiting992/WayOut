@@ -2008,24 +2008,53 @@ object Engine {
 
     // ------------------------------------------------------------------ tun
 
-    /** Zeptun's own counters, ZedSecure's indices and carrying verdict, read at the proof moment the plan fixes. */
+    /**
+     * Zeptun's own counters and ZedSecure's carrying verdict, read at the
+     * proof moment the plan fixes. The indices are Zeptun v1.1.3's
+     * ZeptunStats field order after version and workers, which is what
+     * nativeCounter indexes (its JNI bridge and Android wiki): 0
+     * rx_packets, 2 tx_packets, 12 tcp_active, 13 tcp_opened, 14
+     * tcp_closed, 15 tcp_reset, 16 tcp_retransmits, 17
+     * tcp_connect_failed, 19 udp_active, 20 udp_opened, 28
+     * upstream_rx_bytes, 29 upstream_tx_bytes. ZedSecure reads 15 and 19
+     * for opened and failed; in the v1.1.3 layout WayOut bundles those
+     * slots are tcp_reset and udp_active, so its indices are not copied.
+     */
     fun zeptunCarrying(): Boolean {
         val rx = counter(0)
         val tx = counter(2)
-        val opened = counter(15)
-        val failed = counter(19)
-        LivingLog.log(
-            "TUN",
-            "zeptun counters",
-            mapOf("rx" to rx.toString(), "tx" to tx.toString(), "tcpOpened" to opened.toString(), "tcpFailed" to failed.toString()),
-        )
+        val opened = counter(13)
+        val failed = counter(17)
+        logZeptunCounters()
         if (rx <= 0) return true
         if (tx > 0) return true
         return opened > 0 && failed < opened
     }
 
+    /** One living-log line with the bridge counters that say whether app traffic really crossed. */
+    fun logZeptunCounters() {
+        LivingLog.log(
+            "TUN",
+            "zeptun counters",
+            mapOf(
+                "rx" to counter(0).toString(),
+                "tx" to counter(2).toString(),
+                "tcpActive" to counter(12).toString(),
+                "tcpOpened" to counter(13).toString(),
+                "tcpClosed" to counter(14).toString(),
+                "tcpReset" to counter(15).toString(),
+                "tcpRetransmits" to counter(16).toString(),
+                "tcpFailed" to counter(17).toString(),
+                "udpActive" to counter(19).toString(),
+                "udpOpened" to counter(20).toString(),
+                "upstreamRxBytes" to counter(28).toString(),
+                "upstreamTxBytes" to counter(29).toString(),
+            ),
+        )
+    }
+
     fun zeptunStatsLine(): String =
-        "rx=${counter(0)} tx=${counter(2)} tcp=${counter(15)} failed=${counter(19)}"
+        "rx=${counter(0)} tx=${counter(2)} tcp=${counter(13)} failed=${counter(17)}"
 
     /**
      * Total TUN packets (Zeptun's rx + tx counters), for the heartbeat's
@@ -2059,6 +2088,9 @@ object Engine {
         waitingSinceMs = 0L
         watcherNetworks.clear()
         AetherSupervisor.stageListener = null
+        // The bridge's final counters, while they are still this
+        // session's own: whether app TCP really opened and crossed.
+        if (counter(0) >= 0) logZeptunCounters()
         runCatching { Zeptun.nativeStop() }
         runCatching { HevBridge.stop() }
         CoreManager.stopServing()
