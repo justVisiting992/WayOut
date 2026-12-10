@@ -490,6 +490,27 @@ object Engine {
     fun bypassLan(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BYPASS_LAN, true)
 
+    /** The saved theme mode id (DesignTokens.ThemeMode); system is the default. */
+    fun appThemeId(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_APP_THEME, "system") ?: "system"
+
+    /** Pure black dark: true-black canvas and cards, hairline borders. */
+    fun pureBlack(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PURE_BLACK, false)
+
+    fun setPureBlack(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PURE_BLACK, enabled).apply()
+        LivingLog.log("APP", if (enabled) "pure black turned on" else "pure black turned off")
+    }
+
+    fun setAppThemeId(context: Context, id: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_APP_THEME, id).apply()
+        LivingLog.log("APP", "theme set to $id")
+    }
+
     fun setBypassLan(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_BYPASS_LAN, enabled).apply()
@@ -2289,6 +2310,8 @@ object Engine {
     private const val KEY_COUNTRY = "country"
     private const val KEY_ROUTING_ENABLED = "routing_enabled"
     private const val KEY_BYPASS_LAN = "bypass_lan"
+    private const val KEY_APP_THEME = "app_theme"
+    private const val KEY_PURE_BLACK = "pure_black"
     private const val KEY_GEO_SOURCE = "geo_source"
     private const val KEY_GEO_UPDATED_AT = "geo_updated_at"
     private const val KEY_PER_APP_ENABLED = "per_app_enabled"

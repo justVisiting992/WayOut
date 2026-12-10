@@ -155,6 +155,8 @@ object DesignTokens {
         surface: Int, surfaceContainerLow: Int, surfaceContainer: Int, surfaceContainerHigh: Int,
         onSurface: Int, onSurfaceVariant: Int, outline: Int, outlineVariant: Int,
         dark: Boolean,
+        error: Int? = null,
+        connectedGreen: Int? = null,
     ): Palette = Palette(
         primary = primary,
         onPrimary = onPrimary,
@@ -171,7 +173,7 @@ object DesignTokens {
         onSurfaceVariant = onSurfaceVariant,
         outline = outline,
         outlineVariant = outlineVariant,
-        error = if (dark) M3Error.Dark else M3Error.Light,
+        error = error ?: if (dark) M3Error.Dark else M3Error.Light,
         onError = if (dark) M3Error.OnDark else M3Error.OnLight,
         errorContainer = if (dark) M3Error.DarkContainer else M3Error.LightContainer,
         onErrorContainer = if (dark) M3Error.OnDarkContainer else M3Error.OnLightContainer,
@@ -179,7 +181,7 @@ object DesignTokens {
         // Dark: the seed's tone-80 green, luminous on the tone-6
         // surface. Light: a mid green that keeps its contrast on the
         // tone-98 surface.
-        connectedGreen = if (dark) Seed.P80 else Color.rgb(0x16, 0xA3, 0x4A),
+        connectedGreen = connectedGreen ?: if (dark) Seed.P80 else Color.rgb(0x16, 0xA3, 0x4A),
     )
 
     /** The seed scheme (API < 31, or dynamic resolution failed). M3 tone assignments. */
@@ -206,6 +208,84 @@ object DesignTokens {
             dark = false,
         )
     }
+
+
+    // ------------------------------------------------ Asha-class themes
+    // Adapted from Asha Scanner's token system (ui/theme/Color.kt in
+    // ashanews9776-eng/asha_scanner): deep navy canvas, one saturated
+    // emerald accent used scarcely, hairline borders, four text grays.
+    // Three themes ship: Obsidian dark, Daylight light, AMOLED true
+    // black. System follows the phone between Obsidian and Daylight.
+
+    enum class ThemeMode(val id: String, val displayName: String) {
+        SYSTEM("system", "System"),
+        LIGHT("light", "Light"),
+        DARK("dark", "Dark"),
+    }
+
+    fun themeModeById(id: String?): ThemeMode =
+        ThemeMode.entries.firstOrNull { it.id == id } ?: ThemeMode.SYSTEM
+
+    /** True when [mode] resolves dark under the phone's current mode. */
+    fun themeIsDark(mode: ThemeMode, systemDark: Boolean): Boolean = when (mode) {
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+        ThemeMode.SYSTEM -> systemDark
+    }
+
+    /** Swatch triple for the settings rows: canvas, card, accent. */
+    fun themeSwatch(mode: ThemeMode, pureBlack: Boolean, systemDark: Boolean): Triple<Int, Int, Int> {
+        val dark = themeIsDark(mode, systemDark)
+        return when {
+            !dark -> Triple(0xFFF3F6FA.toInt(), 0xFFFFFFFF.toInt(), 0xFF059669.toInt())
+            pureBlack -> Triple(0xFF000000.toInt(), 0xFF000000.toInt(), 0xFF00FFA6.toInt())
+            else -> Triple(0xFF0B0F17.toInt(), 0xFF131926.toInt(), 0xFF10E59B.toInt())
+        }
+    }
+
+    fun themedPalette(mode: ThemeMode, pureBlack: Boolean, systemDark: Boolean): Palette =
+        if (!themeIsDark(mode, systemDark)) daylightPalette()
+        else if (pureBlack) amoledPalette()
+        else obsidianPalette()
+
+    private fun obsidianPalette(): Palette = paletteOf(
+        primary = 0xFF10E59B.toInt(), onPrimary = 0xFF04140D.toInt(),
+        primaryContainer = stateLayer(0xFF131926.toInt(), 0xFF10E59B.toInt(), 0.12f),
+        onPrimaryContainer = 0xFF10E59B.toInt(),
+        secondaryContainer = 0xFF1B2436.toInt(), onSecondaryContainer = 0xFFF1F5F9.toInt(),
+        surface = 0xFF0B0F17.toInt(), surfaceContainerLow = 0xFF0F141F.toInt(),
+        surfaceContainer = 0xFF131926.toInt(), surfaceContainerHigh = 0xFF1B2436.toInt(),
+        onSurface = 0xFFF1F5F9.toInt(), onSurfaceVariant = 0xFF94A3B8.toInt(),
+        outline = 0xFF475569.toInt(), outlineVariant = 0xFF253247.toInt(),
+        dark = true, error = 0xFFF43F5E.toInt(), connectedGreen = 0xFF10E59B.toInt(),
+    )
+
+    private fun daylightPalette(): Palette = paletteOf(
+        primary = 0xFF059669.toInt(), onPrimary = 0xFFFFFFFF.toInt(),
+        primaryContainer = stateLayer(0xFFFFFFFF.toInt(), 0xFF059669.toInt(), 0.12f),
+        onPrimaryContainer = 0xFF047857.toInt(),
+        secondaryContainer = 0xFFE9EFF6.toInt(), onSecondaryContainer = 0xFF0F172A.toInt(),
+        surface = 0xFFF3F6FA.toInt(), surfaceContainerLow = 0xFFFFFFFF.toInt(),
+        surfaceContainer = 0xFFFFFFFF.toInt(), surfaceContainerHigh = 0xFFE9EFF6.toInt(),
+        onSurface = 0xFF0F172A.toInt(), onSurfaceVariant = 0xFF475569.toInt(),
+        outline = 0xFF94A3B8.toInt(), outlineVariant = 0xFFD5E0EC.toInt(),
+        dark = false, error = 0xFFDC2626.toInt(), connectedGreen = 0xFF059669.toInt(),
+    )
+
+    private fun amoledPalette(): Palette = paletteOf(
+        // True black canvas and cards; the hairline border alone
+        // separates a card from the void. Only raised chips lift
+        // off black, barely.
+        primary = 0xFF00FFA6.toInt(), onPrimary = 0xFF04140D.toInt(),
+        primaryContainer = stateLayer(0xFF000000.toInt(), 0xFF00FFA6.toInt(), 0.12f),
+        onPrimaryContainer = 0xFF00FFA6.toInt(),
+        secondaryContainer = 0xFF0B0F16.toInt(), onSecondaryContainer = 0xFFFFFFFF.toInt(),
+        surface = 0xFF000000.toInt(), surfaceContainerLow = 0xFF000000.toInt(),
+        surfaceContainer = 0xFF000000.toInt(), surfaceContainerHigh = 0xFF0B0F16.toInt(),
+        onSurface = 0xFFFFFFFF.toInt(), onSurfaceVariant = 0xFFB4C5D8.toInt(),
+        outline = 0xFF52667C.toInt(), outlineVariant = 0xFF1E2A3D.toInt(),
+        dark = true, error = 0xFFFF4D6D.toInt(), connectedGreen = 0xFF00FFA6.toInt(),
+    )
 
     /**
      * Material You: on API 31+ the roles resolve from the platform

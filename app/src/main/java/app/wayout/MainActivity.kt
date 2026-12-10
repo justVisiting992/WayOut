@@ -167,10 +167,12 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         LivingLog.init(this)
         Engine.loadSelection(this)
-        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
+        val themeMode = DesignTokens.themeModeById(Engine.appThemeId(this))
+        val dark = DesignTokens.themeIsDark(themeMode, systemDark)
         darkMode = dark
-        palette = DesignTokens.palette(this, dark)
+        palette = DesignTokens.themedPalette(themeMode, Engine.pureBlack(this), systemDark)
         val space = DesignTokens.Space
 
         // One uniform background for the whole app: the window
@@ -1990,6 +1992,8 @@ class MainActivity : Activity() {
         // these; the header's tick is the single write back.
         var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
         var stagedBypassLan = Engine.bypassLan(this@MainActivity)
+        var stagedTheme = DesignTokens.themeModeById(Engine.appThemeId(this@MainActivity))
+        var stagedPureBlack = Engine.pureBlack(this@MainActivity)
         var stagedGeoSource = Engine.geoSource(this@MainActivity)
         var stagedPerAppEnabled = Engine.perAppEnabled(this@MainActivity)
         var stagedPerAppBypass = Engine.perAppBypass(this@MainActivity)
@@ -2232,7 +2236,12 @@ class MainActivity : Activity() {
             Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
             Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
             Engine.setPerAppSet(this@MainActivity, stagedPerAppSet.toSet())
+            val themeChanged = stagedTheme.id != Engine.appThemeId(this@MainActivity) ||
+                stagedPureBlack != Engine.pureBlack(this@MainActivity)
+            Engine.setAppThemeId(this@MainActivity, stagedTheme.id)
+            Engine.setPureBlack(this@MainActivity, stagedPureBlack)
             session.dismiss()
+            if (themeChanged) recreate()
         }
         headerRow.addView(
             saveButton,
@@ -2253,17 +2262,20 @@ class MainActivity : Activity() {
             val body = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 visibility = View.GONE
+                setPadding(dp(DesignTokens.Space.S2), 0, dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S2))
             }
             val chevron = TextView(this).apply {
                 text = "\u2304"
-                textSize = 20f
+                textSize = 18f
+                gravity = Gravity.CENTER
                 setTextColor(palette.onSurfaceVariant)
+                background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
             }
             val header = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+                minimumHeight = dp(56)
+                setPadding(dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1))
                 val states = StateListDrawable()
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
@@ -2292,20 +2304,98 @@ class MainActivity : Activity() {
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
-            header.addView(chevron)
-            content.addView(header)
+            header.addView(chevron, LinearLayout.LayoutParams(dp(32), dp(32)))
             body.addView(TextView(this).apply {
                 text = explanation
                 textSize = DesignTokens.Type.Detail
                 setTextColor(palette.onSurfaceVariant)
                 setLineSpacing(0f, 1.25f)
-                setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
+                setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
             })
-            content.addView(body)
+            // Each section is its own card: filled surface, hairline
+            // border, large radius. Asha's card shape.
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(
+                    palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
+                )
+            }
+            card.addView(header)
+            card.addView(body)
+            content.addView(card, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(DesignTokens.Space.S1) })
             sectionBodies.add(body)
             sectionChevrons.add(chevron)
             return body
         }
+        val appearanceBody = section(
+            "Appearance",
+            "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline.",
+        )
+        val themeMarks = ArrayList<TextView>()
+        fun markThemes() {
+            for ((index, mode) in DesignTokens.ThemeMode.entries.withIndex()) {
+                val mark = themeMarks[index]
+                if (mode == stagedTheme) {
+                    mark.text = "\u25cf"
+                    mark.setTextColor(palette.primary)
+                } else {
+                    mark.text = "\u25cb"
+                    mark.setTextColor(palette.onSurfaceVariant)
+                }
+            }
+        }
+        val systemDarkNow = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        for (mode in DesignTokens.ThemeMode.entries) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                setOnClickListener {
+                    stagedTheme = mode
+                    markThemes()
+                }
+            }
+            addPressScale(row)
+            val swatch = DesignTokens.themeSwatch(mode, stagedPureBlack, systemDarkNow)
+            for (dotColor in listOf(swatch.first, swatch.second, swatch.third)) {
+                row.addView(View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(dotColor)
+                        setStroke(dp(1), palette.outlineVariant)
+                    }
+                }, LinearLayout.LayoutParams(dp(14), dp(14)).apply {
+                    marginEnd = dp(DesignTokens.Space.S1 / 2)
+                })
+            }
+            row.addView(
+                TextView(this).apply {
+                    text = mode.displayName
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                    setPadding(dp(DesignTokens.Space.S1), 0, 0, 0)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val mark = TextView(this).apply { textSize = 15f }
+            themeMarks.add(mark)
+            row.addView(mark)
+            appearanceBody.addView(row)
+        }
+        markThemes()
+        val pureBlackSwitch = paletteSwitch(stagedPureBlack) { isChecked ->
+            stagedPureBlack = isChecked
+        }
+        appearanceBody.addView(switchRow("Pure black", pureBlackSwitch))
         val routingBody = section(
             "Routing",
             "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection.",
