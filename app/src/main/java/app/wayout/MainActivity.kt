@@ -116,6 +116,12 @@ class MainActivity : Activity() {
     private lateinit var percentView: TextView
     private lateinit var levelView: TextView
     private lateinit var gaugeBar: GradientBar
+    // The connecting percent as displayed: it tweens to each phase
+    // floor, then creeps toward the phase ceiling so the gauge never
+    // sits still through a long entry hunt.
+    private var connectShown: Float = 0f
+    private var connectAnimator: ValueAnimator? = null
+    private var connectTarget: Float = -1f
     private lateinit var nextExitButton: Button
     // The two traffic widgets under the status card: current speed
     // and session total, rendering the notification's own lines.
@@ -940,26 +946,19 @@ class MainActivity : Activity() {
      * Widths are applied on layout and on every setValue, so the bar is
      * correct at any width.
      */
-    private inner class GradientBar(colors: IntArray) {
+    private inner class GradientBar(private val colors: IntArray) {
         val root: FrameLayout = FrameLayout(this@MainActivity)
         private val fillClip: FrameLayout = FrameLayout(this@MainActivity).apply { clipChildren = true }
         private val fillView: View = View(this@MainActivity)
+        private val track: View = View(this@MainActivity)
         private val marker: View = View(this@MainActivity)
         private var fraction: Float = 0f
         private var markerColor: Int = Color.TRANSPARENT
 
         init {
             val h = dp(DesignTokens.Component.BarHeightDp)
-            val track = View(this@MainActivity).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
-                    cornerRadius = dp(5).toFloat()
-                }
-                alpha = 0.22f
-            }
+            applyGradient()
             root.addView(track, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h))
-            fillView.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
-                cornerRadius = dp(5).toFloat()
-            }
             fillClip.addView(fillView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h))
             root.addView(fillClip, FrameLayout.LayoutParams(0, h))
             root.addView(
@@ -973,9 +972,49 @@ class MainActivity : Activity() {
         }
 
         fun setValue(fraction: Float, markerColor: Int) {
+            applyGradient()
             this.fraction = fraction.coerceIn(0f, 1f)
             this.markerColor = markerColor
             applyFraction()
+        }
+
+        /**
+         * The connecting face of the bar: a plain percent indicator in
+         * one glowing theme color over a quiet track. No red to green
+         * gradient here, that scale belongs to the cleanness score
+         * alone. The glow is the fill's own shadow in the same color.
+         */
+        fun setProgress(fraction: Float, color: Int, trackColor: Int) {
+            track.background = GradientDrawable().apply {
+                cornerRadius = dp(5).toFloat()
+                setColor(trackColor)
+            }
+            track.alpha = 1f
+            fillView.background = GradientDrawable().apply {
+                cornerRadius = dp(5).toFloat()
+                setColor(color)
+            }
+            fillClip.elevation = dp(6).toFloat()
+            fillClip.outlineAmbientShadowColor = color
+            fillClip.outlineSpotShadowColor = color
+            marker.elevation = dp(6).toFloat()
+            marker.outlineAmbientShadowColor = color
+            marker.outlineSpotShadowColor = color
+            this.fraction = fraction.coerceIn(0f, 1f)
+            this.markerColor = color
+            applyFraction()
+        }
+
+        private fun applyGradient() {
+            track.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+                cornerRadius = dp(5).toFloat()
+            }
+            track.alpha = 0.22f
+            fillView.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+                cornerRadius = dp(5).toFloat()
+            }
+            fillClip.elevation = 0f
+            marker.elevation = 0f
         }
 
         private fun applyFraction() {
@@ -1127,8 +1166,7 @@ class MainActivity : Activity() {
                 val selected = Countries.of(Engine.selectedCountryCode)
                 line1View.text = if (selected != null) "${selected.flag} ${selected.name}" else "Automatic"
                 line1View.setTextColor(palette.onSurface)
-                line2View.text = "${Engine.connectPercent}%"
-                dimGauge()
+                renderConnectGauge()
             }
             failed -> {
                 stopPingTween()
@@ -1172,8 +1210,72 @@ class MainActivity : Activity() {
     private fun composeLine2(): String =
         if (pingShown > 0) "${Engine.exitIp} · $pingShown ms" else Engine.exitIp
 
+    /**
+     * Line 2 and 3 while connecting: the connect percent, and the
+     * gauge as its indicator, filled in the theme's primary with its
+     * glow. The displayed percent tweens up to the phase floor the
+     * moment a phase lands, then creeps toward that phase's ceiling
+     * over a long decelerating run, so a minute-long entry hunt still
+     * moves. It never passes the ceiling and never goes backward:
+     * the next phase's floor takes over from wherever the creep got.
+     */
+    private fun renderConnectGauge() {
+        val floor = Engine.connectPercent.toFloat()
+        val ceiling = when (Engine.phase) {
+            Engine.Phase.ENTRY -> 29f
+            Engine.Phase.LIST -> 44f
+            Engine.Phase.TESTING -> 84f
+            Engine.Phase.PROVING -> 99f
+            else -> floor
+        }
+        if (connectShown < floor) connectShown = floor
+        val target = maxOf(floor, ceiling)
+        if (target != connectTarget) {
+            connectTarget = target
+            connectAnimator?.cancel()
+            val from = connectShown
+            if (from >= target || !ValueAnimator.areAnimatorsEnabled()) {
+                connectShown = target
+                connectAnimator = null
+            } else {
+                // The creep: the wider the remaining range, the longer
+                // the run, easing out so it slows as it nears the
+                // ceiling instead of arriving and sitting still.
+                val durationMs = ((target - from) * 4000f).toLong().coerceIn(600L, 120_000L)
+                connectAnimator = ValueAnimator.ofFloat(from, target).apply {
+                    duration = durationMs
+                    interpolator = DecelerateInterpolator(1.6f)
+                    addUpdateListener { animator ->
+                        connectShown = animator.animatedValue as Float
+                        paintConnectGauge()
+                    }
+                    start()
+                }
+            }
+        }
+        paintConnectGauge()
+    }
+
+    private fun paintConnectGauge() {
+        val percent = connectShown.toInt().coerceIn(0, 100)
+        line2View.text = "$percent%"
+        line3Row.alpha = 1f
+        percentView.text = "$percent%"
+        percentView.setTextColor(palette.primary)
+        levelView.text = ""
+        gaugeBar.setProgress(connectShown / 100f, palette.primary, palette.surfaceContainerHigh)
+    }
+
+    private fun stopConnectGauge() {
+        connectAnimator?.cancel()
+        connectAnimator = null
+        connectTarget = -1f
+        connectShown = 0f
+    }
+
     /** Line 3 while connected: the cleanness percent, its level word, and the bar. */
     private fun renderGauge() {
+        stopConnectGauge()
         val percent = Engine.cleanPercent
         line3Row.alpha = 1f
         if (percent >= 0) {
@@ -1197,6 +1299,7 @@ class MainActivity : Activity() {
 
     /** Line 3 dormant: no numbers, the bar an empty dimmed track. */
     private fun dimGauge() {
+        stopConnectGauge()
         line3Row.alpha = 0.45f
         percentView.text = ""
         levelView.text = ""

@@ -38,6 +38,22 @@ object AetherSupervisor {
      */
     private const val ATTEMPT_BUDGET_MS = 120_000L
 
+    /**
+     * The pinned-endpoint attempt's budget. PattNG's session command
+     * names the profile endpoint with --peer and the core connects
+     * straight to it, no scan: that is its 2 to 3 second reconnect.
+     * WayOut keeps the endpoint the same way, per network, from the
+     * core's own selected-gateway line, exactly as PattNG's scanner
+     * saves it into the profile. The one seam adaptation: PattNG's
+     * user rescans by hand when the endpoint dies, WayOut has no hand
+     * in the loop, so a pinned attempt that has not greeted inside
+     * this budget is killed and respawned endpoint-less, the scan
+     * PattNG's scanner runs, and the gateway it selects becomes the
+     * remembered endpoint. A live endpoint greets in seconds; 20 s
+     * leaves validation its full room and still bounds a corpse.
+     */
+    private const val PINNED_BUDGET_MS = 20_000L
+
     /** Data-plane drop reports in one attempt that end it early for the rotation. */
     private const val DROP_ROTATE_THRESHOLD = 2
 
@@ -125,7 +141,12 @@ object AetherSupervisor {
     var lastGatewayHost: String? = null
         private set
 
-    private val gatewayReg = Regex("""selected MASQUE gateway ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):\d+""")
+    private val gatewayReg = Regex("""selected MASQUE gateway ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:\d+)""")
+
+    /** The full endpoint (host:port) of the gateway last selected, PattNG's scanner capture. */
+    @Volatile
+    var lastGatewayEndpoint: String? = null
+        private set
 
     fun isRunning(): Boolean = process?.isAlive == true
 
@@ -193,25 +214,44 @@ object AetherSupervisor {
         learned?.second?.let { winner ->
             if (snis.remove(winner)) snis.add(0, winner)
         }
+        // PattNG's profile endpoint: the gateway this network last
+        // served through, named with --peer on the first attempt so
+        // the core connects straight to it with no scan. Only the
+        // first attempt pins; a pin that does not greet inside its
+        // budget falls through to the endpoint-less scan below, and
+        // the gateway that scan selects is saved in its place.
+        var pinnedGateway = learned?.third
         for (sni in snis) {
             for (fingerprint in fingerprints) {
+              // A pinned attempt that fails retries this same winning
+              // combination endpoint-less before any rotation: the
+              // endpoint died, not the fingerprint or the SNI.
+              var pinRetry = pinnedGateway != null
+              while (true) {
                 if (cancelRequested) {
                     LivingLog.log("ENTRY", "aether start cancelled")
                     return false
                 }
+                val peer = pinnedGateway
+                pinnedGateway = null
                 LivingLog.log(
                     "ENTRY",
                     "starting aether",
-                    mapOf("sni" to sni, "fingerprint" to fingerprint.type, "port" to PORT.toString()),
+                    mapOf(
+                        "sni" to sni,
+                        "fingerprint" to fingerprint.type,
+                        "port" to PORT.toString(),
+                        "peer" to (peer ?: "scan"),
+                    ),
                 )
                 val attemptStartedAt = System.currentTimeMillis()
-                val proc = spawn(context, binary, workDir, sni, fingerprint) ?: continue
+                val proc = spawn(context, binary, workDir, sni, fingerprint, peer) ?: break
                 process = proc
-                val end = awaitGreeting(proc, PORT)
+                val end = awaitGreeting(proc, PORT, if (peer != null) PINNED_BUDGET_MS else ATTEMPT_BUDGET_MS)
                 if (end == AttemptEnd.GREETING) {
                     runningSni = sni
                     runningFingerprint = fingerprint
-                    networkKey?.let { saveLearned(workDir, it, fingerprint, sni) }
+                    networkKey?.let { saveLearned(workDir, it, fingerprint, sni, lastGatewayEndpoint ?: peer) }
                     LivingLog.log(
                         "ENTRY",
                         "aether tunnel up",
@@ -240,7 +280,14 @@ object AetherSupervisor {
                     LivingLog.log("ENTRY", "aether start cancelled")
                     return false
                 }
+                if (peer != null && pinRetry) {
+                    pinRetry = false
+                    LivingLog.log("ENTRY", "pinned gateway did not greet, rescanning endpoint-less", mapOf("peer" to peer))
+                    continue
+                }
                 runCatching { stageListener?.invoke("Trying a different fingerprint") }
+                break
+              }
             }
         }
         LivingLog.log("ENTRY", "aether failed on every sni and fingerprint")
@@ -269,36 +316,43 @@ object AetherSupervisor {
 
     private fun learnedFile(workDir: File) = File(workDir, "aether-networks.json")
 
-    /** The learned (fingerprint, SNI) for [key], or null when this network has no winner yet. */
-    private fun learnedFor(workDir: File, key: String): Pair<AetherFingerprint, String?>? {
+    /** The learned (fingerprint, SNI, gateway endpoint) for [key], or null when this network has no winner yet. */
+    private fun learnedFor(workDir: File, key: String): Triple<AetherFingerprint, String?, String?>? {
         val file = learnedFile(workDir)
         if (!file.exists()) return null
         return runCatching {
             val root = org.json.JSONObject(file.readText())
             val entry = root.optJSONObject(key) ?: return null
             val fingerprint = AetherFingerprint.fromString(entry.optString("fingerprint")) ?: return null
-            fingerprint to entry.optString("sni").takeIf { it.isNotEmpty() }
+            Triple(
+                fingerprint,
+                entry.optString("sni").takeIf { it.isNotEmpty() },
+                entry.optString("gateway").takeIf { it.isNotEmpty() },
+            )
         }.getOrNull()
     }
 
-    /** Records [fingerprint] and [sni] as the winners on the network named [key]. */
-    private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String) {
+    /** Records [fingerprint], [sni] and the serving [gateway] endpoint as the winners on the network named [key]. */
+    private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String, gateway: String?) {
         runCatching {
             val file = learnedFile(workDir)
             val root = if (file.exists()) org.json.JSONObject(file.readText()) else org.json.JSONObject()
-            root.put(
-                key,
-                org.json.JSONObject()
-                    .put("fingerprint", fingerprint.type)
-                    .put("sni", sni)
-                    .put("learnedAtMs", System.currentTimeMillis()),
-            )
+            val entry = org.json.JSONObject()
+                .put("fingerprint", fingerprint.type)
+                .put("sni", sni)
+                .put("learnedAtMs", System.currentTimeMillis())
+            if (!gateway.isNullOrEmpty()) entry.put("gateway", gateway)
+            root.put(key, entry)
             file.writeText(root.toString())
-            LivingLog.log("ENTRY", "learned network winner", mapOf("network" to key, "fingerprint" to fingerprint.type, "sni" to sni))
+            LivingLog.log(
+                "ENTRY",
+                "learned network winner",
+                mapOf("network" to key, "fingerprint" to fingerprint.type, "sni" to sni, "gateway" to (gateway ?: "unknown")),
+            )
         }
     }
 
-    private fun spawn(context: Context, binary: File, workDir: File, sni: String, fingerprint: AetherFingerprint): Process? {
+    private fun spawn(context: Context, binary: File, workDir: File, sni: String, fingerprint: AetherFingerprint, peer: String? = null): Process? {
         return try {
             val builder = ProcessBuilder(
                 buildList {
@@ -339,6 +393,11 @@ object AetherSupervisor {
                     // shaping the MASQUE handshakes and the WARP API
                     // calls alike.
                     addAll(fingerprint.arguments)
+                    // PattNG's endpoint, in its buildArguments place:
+                    // after the fingerprint arguments, before
+                    // quick-reconnect. Named, the core skips the scan
+                    // and connects straight to the remembered gateway.
+                    if (peer != null) addAll(listOf("--peer", peer))
                     addAll(listOf("--quick-reconnect", "--log-level", "info"))
                 },
             )
@@ -357,7 +416,10 @@ object AetherSupervisor {
             Thread({
                 runCatching {
                     proc.inputStream.bufferedReader().forEachLine { line ->
-                        gatewayReg.find(line)?.let { lastGatewayHost = it.groupValues[1] }
+                        gatewayReg.find(line)?.let {
+                            lastGatewayEndpoint = it.groupValues[1]
+                            lastGatewayHost = it.groupValues[1].substringBefore(':')
+                        }
                         // The core's own verdict that this ClientHello's
                         // traffic is being dropped while its control
                         // plane answers: the rotation's early evidence.
@@ -400,7 +462,7 @@ object AetherSupervisor {
      * failure verdict: the start fails only when every SNI and
      * fingerprint combination has had its attempt.
      */
-    private fun awaitGreeting(proc: Process, port: Int): AttemptEnd {
+    private fun awaitGreeting(proc: Process, port: Int, budgetMs: Long = ATTEMPT_BUDGET_MS): AttemptEnd {
         val attemptStartedAt = System.currentTimeMillis()
         var socket: Socket? = null
         try {
@@ -408,7 +470,7 @@ object AetherSupervisor {
                 if (cancelRequested) return AttemptEnd.CANCELLED
                 if (!proc.isAlive) return AttemptEnd.DIED
                 if (attemptDataPlaneDrops >= DROP_ROTATE_THRESHOLD) return AttemptEnd.DROPPED
-                if (System.currentTimeMillis() - attemptStartedAt > ATTEMPT_BUDGET_MS) return AttemptEnd.BUDGET
+                if (System.currentTimeMillis() - attemptStartedAt > budgetMs) return AttemptEnd.BUDGET
                 if (socket == null) {
                     socket = Socket()
                     try {

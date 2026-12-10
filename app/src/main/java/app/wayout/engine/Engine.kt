@@ -1546,7 +1546,17 @@ object Engine {
     private fun noteNetworkKey(context: Context) {
         AetherSupervisor.networkKey = runCatching {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            // The underlying network, never the VPN itself: while the
+            // tunnel is up the active network is WayOut's own VPN,
+            // which carries neither cellular nor Wi-Fi transport and
+            // keyed every learned winner under "other".
+            val caps = cm.allNetworks
+                .mapNotNull { cm.getNetworkCapabilities(it) }
+                .firstOrNull {
+                    !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        (it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                } ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
             when {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> {
                     val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
