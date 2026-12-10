@@ -13,7 +13,8 @@ import java.util.concurrent.TimeUnit
  * arguments, readiness judged by a SOCKS greeting answer on one held
  * connection, and no app-level reconnect loop (Aether owns reconnect,
  * cooldown and reprovisioning). The MASQUE SNI is rotated through the
- * working list on start failure, www.chatgpt.com first.
+ * working list on start failure, chatgpt.com first (the author's
+ * standing instruction in his channel posts 223 and 249).
  *
  * Every start and stop is serialized on one fair lock, PattNG's
  * single-thread lifecycle executor reduced to our single process: a
@@ -41,8 +42,8 @@ object AetherSupervisor {
     private const val DROP_ROTATE_THRESHOLD = 2
 
     private val SNIS = listOf(
-        "www.chatgpt.com",
         "chatgpt.com",
+        "www.chatgpt.com",
         "chat.openai.com",
         "ws.chatgpt.com",
         "android.chat.openai.com",

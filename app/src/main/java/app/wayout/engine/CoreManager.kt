@@ -11,6 +11,7 @@ import kotlinx.serialization.json.put
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
+import java.io.File
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -90,6 +91,10 @@ object CoreManager {
 
     @Volatile
     private var inited = false
+
+    /** The directory initCoreEnv points the core at (the app's filesDir), kept so serving builds can check the geo files where the core will look for them. */
+    @Volatile
+    private var coreEnvDir: File? = null
 
     @Volatile
     private var controller: CoreController? = null
@@ -218,6 +223,7 @@ object CoreManager {
 
     fun init(context: Context) {
         if (inited) return
+        coreEnvDir = context.filesDir
         Seq.setContext(context.applicationContext)
         Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
         inited = true
@@ -450,7 +456,16 @@ object CoreManager {
      */
     fun startServing(awake: List<ProxyCandidate>, routingEnabled: Boolean): Boolean {
         stopServing()
-        val config = servingConfig(awake, routingEnabled) ?: return false
+        // Routing rides only when its geo files are really on disk in
+        // the core's environment directory: the core stats them while
+        // building the config and fails the whole start when one is
+        // missing. Enabled but incomplete data therefore builds the
+        // plain chain-only config instead, and says so once per build.
+        val routingActive = routingEnabled && GeoAssets.allPresent(coreEnvDir)
+        if (routingEnabled && !routingActive) {
+            LivingLog.log("CHAIN", "routing paused, geo data missing")
+        }
+        val config = servingConfig(awake, routingActive) ?: return false
         val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
             override fun startup(): Long = 0
             override fun shutdown(): Long = 0
@@ -612,16 +627,17 @@ object CoreManager {
      * zero forever. There is no DNS section, so names resolve at the
      * exit. No outbound carries a target strategy anywhere (rule R1).
      *
-     * With routing on, PattNG's Iran preset (RoutingRules) rides in
+     * With routing active, PattNG's Iran preset (RoutingRules) rides in
      * front of the catch-all rule and its two outbounds, direct and
      * block, join the outbounds after the Aether outbound: LAN and
      * Iranian traffic goes direct, ads and UDP 443 are blocked, and
-     * everything else still takes the chain. With routing off the
-     * config is exactly the chain-only shape above: no direct or block
-     * outbound exists, so traffic that cannot use the chain does not
-     * leave the phone.
+     * everything else still takes the chain. Routing is active only
+     * when the preference is on and the geo files are present (see
+     * startServing); otherwise the config is exactly the chain-only
+     * shape above: no direct or block outbound exists, so traffic
+     * that cannot use the chain does not leave the phone.
      */
-    private fun servingConfig(awake: List<ProxyCandidate>, routingEnabled: Boolean): String? {
+    private fun servingConfig(awake: List<ProxyCandidate>, routingActive: Boolean): String? {
         val outbounds = buildJsonArray {
             var index = 0
             for (candidate in awake) {
@@ -631,7 +647,7 @@ object CoreManager {
             }
             if (index == 0) return null
             add(aetherOutbound())
-            if (routingEnabled) {
+            if (routingActive) {
                 add(RoutingRules.directOutbound())
                 add(RoutingRules.blockOutbound())
             }
@@ -704,7 +720,7 @@ object CoreManager {
                     put(
                         "rules",
                         buildJsonArray {
-                            if (routingEnabled) {
+                            if (routingActive) {
                                 for (rule in RoutingRules.buildRules()) add(rule)
                             }
                             add(

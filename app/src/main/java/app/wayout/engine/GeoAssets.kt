@@ -13,16 +13,21 @@ import javax.net.ssl.HttpsURLConnection
  * and the small file always comes from Loyalsoldier/geoip whatever
  * source is picked.
  *
- * The files land in filesDir, the directory initCoreEnv points the
- * core at, so a refreshed file is what the core reads on its next
- * start. The AAR already bundles working data, so an update only ever
- * refreshes it: every file downloads to a temp name first and the set
- * is renamed over the live files only when all three arrived whole;
- * any failure keeps the files already there.
+ * The files must be real files in filesDir, the directory initCoreEnv
+ * points the core at. The library does not extract its bundled copies
+ * there, and the core's geodata loader stats the files before reading,
+ * so routing cannot start until these files exist on disk. A settings
+ * update replaces the set directly; the connect-time ensure downloads
+ * only the missing files, through the Aether entry. Every download
+ * lands in a temp file first and is renamed into place only when it
+ * arrived whole, so a failed download never removes or replaces a
+ * good file already there.
  */
 object GeoAssets {
 
     data class Source(val id: String, val displayName: String)
+
+    data class EnsureResult(val fetched: List<String>, val allPresent: Boolean)
 
     val SOURCES: List<Source> = listOf(
         Source("FDeghy/Iran-v2ray-rules", "Iran (FDeghy)"),
@@ -35,6 +40,62 @@ object GeoAssets {
     private const val SMALL_FILE = "geoip-only-cn-private.dat"
     private const val SMALL_FILE_URL =
         "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat"
+    private const val ENTRY_DOWNLOAD_TIMEOUT_MS = 120_000
+
+    val FILE_NAMES: List<String> = listOf("geosite.dat", "geoip.dat", SMALL_FILE)
+
+    /** True when all three geo files exist in [dir] and are non-empty. */
+    fun allPresent(dir: File?): Boolean =
+        dir != null && FILE_NAMES.all { name -> isPresent(File(dir, name)) }
+
+    private fun isPresent(file: File): Boolean = file.isFile && file.length() > 0L
+
+    /** The one place the three download URLs are built, shared by the update and the ensure. */
+    private fun downloadsFor(source: String): List<Pair<String, String>> = listOf(
+        FILE_NAMES[0] to "https://github.com/$source/releases/latest/download/${FILE_NAMES[0]}",
+        FILE_NAMES[1] to "https://github.com/$source/releases/latest/download/${FILE_NAMES[1]}",
+        FILE_NAMES[2] to SMALL_FILE_URL,
+    )
+
+    /**
+     * Makes sure the three geo files are present in filesDir, for the
+     * connect flow. Missing or empty files are downloaded through the
+     * running Aether entry (this runs after the entry is up and before
+     * any serving build), each to a temp file that is renamed into
+     * place only when complete. Files already present and non-empty
+     * are never touched. Synchronous: the caller runs it on its worker
+     * thread. The result names the files fetched and whether all three
+     * are present at the end.
+     */
+    fun ensure(context: Context): EnsureResult {
+        val appContext = context.applicationContext
+        val dir = appContext.filesDir
+        val fetched = ArrayList<String>()
+        for ((name, url) in downloadsFor(Engine.geoSource(appContext))) {
+            val target = File(dir, name)
+            if (isPresent(target)) continue
+            val temp = File(dir, "$name.download")
+            temp.delete()
+            val downloaded = SocksHttp.download(AetherSupervisor.PORT, url, temp, ENTRY_DOWNLOAD_TIMEOUT_MS) &&
+                isPresent(temp)
+            if (!downloaded) {
+                temp.delete()
+                continue
+            }
+            // The target here is missing or empty, never a good file:
+            // clearing an empty placeholder lets the rename land.
+            if (target.exists() && !target.delete()) {
+                temp.delete()
+                continue
+            }
+            if (temp.renameTo(target)) {
+                fetched.add(name)
+            } else {
+                temp.delete()
+            }
+        }
+        return EnsureResult(fetched, allPresent(dir))
+    }
 
     /**
      * Downloads the three files for the saved source on a background
@@ -47,14 +108,10 @@ object GeoAssets {
         Thread({
             val source = Engine.geoSource(appContext)
             val dir = appContext.filesDir
-            val downloads = listOf(
-                "geosite.dat" to "https://github.com/$source/releases/latest/download/geosite.dat",
-                "geoip.dat" to "https://github.com/$source/releases/latest/download/geoip.dat",
-                SMALL_FILE to SMALL_FILE_URL,
-            )
+            val downloads = downloadsFor(source)
             var ok = true
             for ((name, url) in downloads) {
-                if (!download(url, File(dir, "$name.download"))) {
+                if (!downloadDirect(url, File(dir, "$name.download"))) {
                     ok = false
                     break
                 }
@@ -81,7 +138,7 @@ object GeoAssets {
     }
 
     /** One file, whole: HTTP 200 and a non-empty body, streamed to [dest]. False on any failure. */
-    private fun download(url: String, dest: File): Boolean {
+    private fun downloadDirect(url: String, dest: File): Boolean {
         var connection: HttpsURLConnection? = null
         return try {
             connection = (URL(url).openConnection() as HttpsURLConnection).apply {

@@ -1562,7 +1562,10 @@ class MainActivity : Activity() {
      * dialog the framework cannot cancel), but the card sits centered
      * and enters with a fade, a slight scale up from 0.96 and a short
      * rise; every dismissal (scrim tap, back press, programmatic)
-     * reverses the same animation. No handle, no drag.
+     * reverses the same animation. No handle, no drag, no swipe: the
+     * panel can never be swept away. A scrim tap is routed through
+     * the same dismissal as the back press, which for the settings
+     * panel means discard (see showSettingsPanel).
      */
     @Suppress("DEPRECATION")
     private inner class CenterPanelSession {
@@ -1585,8 +1588,9 @@ class MainActivity : Activity() {
             scrim = View(this@MainActivity).apply {
                 setBackgroundColor(palette.scrim)
                 alpha = 0f
-                // The whole non-panel area dismisses on touch, as the
-                // sheets' scrim does.
+                // The whole non-panel area is a back hit on touch:
+                // it takes the panel's one dismissal path, exactly
+                // like the back press, never a save.
                 setOnTouchListener { _, event ->
                     if (event.actionMasked == MotionEvent.ACTION_DOWN) dismiss()
                     true
@@ -1659,9 +1663,14 @@ class MainActivity : Activity() {
             )
             dialog = Dialog(this@MainActivity)
             dialog.setContentView(root)
-            // Not framework-cancelable: back reaches the animated exit
-            // through our own handler, never an instant dismiss.
+            // Not framework-cancelable, and no framework
+            // cancel-on-touch-outside either: back reaches the
+            // animated exit through our own handler, and an outside
+            // tap lands on our scrim above, which takes the same
+            // dismissal path. Nothing leaves instantly or by a route
+            // the panel does not own.
             dialog.setCancelable(false)
+            dialog.setCanceledOnTouchOutside(false)
             dialog.setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                     dismiss()
@@ -1761,6 +1770,29 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------- settings panel
 
+    /**
+     * One icon button for the settings panel's header, in the header
+     * gear's sizing language: a 24dp icon with 12dp of padding inside
+     * a 48dp touch target, a ripple, and the press scale. The caller
+     * gives it the 48dp layout size.
+     */
+    private fun panelIconButton(iconRes: Int, description: String, onClick: () -> Unit): ImageView {
+        val button = ImageView(this).apply {
+            setImageResource(iconRes)
+            setColorFilter(palette.onSurface)
+            contentDescription = description
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                null,
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+            setOnClickListener { onClick() }
+        }
+        addPressScale(button)
+        return button
+    }
+
     /** A settings switch in the palette's M3 colors: primary track and onPrimary thumb on, container track and outline thumb off. */
     private fun paletteSwitch(checked: Boolean, onChange: (Boolean) -> Unit): Switch = Switch(this).apply {
         isChecked = checked
@@ -1795,16 +1827,23 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The settings panel: routing, then split tunneling. Every control
-     * saves the moment it changes. The routing switch and source are
-     * read at the next serving config build, so they land on the next
-     * connect (or the next user switch rebuild); the update button
-     * refreshes the geo data files themselves, which the core reads on
-     * its next start. The split tunneling preferences are read when the
-     * VPN Builder is configured, so they land on the next connection.
+     * The settings panel: routing, then split tunneling. Nothing here
+     * saves as it changes: the panel stages the saved values in local
+     * state when it opens, every control (the app picker included)
+     * mutates only the staged state, and the header's tick writes all
+     * of it to the preferences store at once and closes. The header's
+     * X, the phone's back button, and a tap on the scrim all close
+     * without writing, so the saved settings stand untouched. The one
+     * exception is the routing data update button, an immediate action
+     * that downloads files rather than a setting value. Once saved,
+     * the routing values are read at the next serving config build and
+     * the split tunneling values when the VPN Builder is configured,
+     * so both land on the next connection.
      *
      * The panel's content swaps between the settings view and the app
-     * list view with a short fade, the panel itself staying put.
+     * list view with a short fade, the panel itself staying put. The
+     * picker's back row returns to the settings view keeping the
+     * staged selection; it does not save it.
      */
     private fun showSettingsPanel() {
         val session = CenterPanelSession()
@@ -1841,6 +1880,14 @@ class MainActivity : Activity() {
                 }
                 .start()
         }
+        // The staged settings: copies of the saved values, taken as
+        // the panel opens. Every control below mutates these and only
+        // these; the header's tick is the single write back.
+        var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
+        var stagedGeoSource = Engine.geoSource(this@MainActivity)
+        var stagedPerAppEnabled = Engine.perAppEnabled(this@MainActivity)
+        var stagedPerAppBypass = Engine.perAppBypass(this@MainActivity)
+        val stagedPerAppSet = Engine.perAppSet(this@MainActivity).toMutableSet()
         // The installed app list, loaded once per panel on a background
         // thread and cached here for the panel's lifetime.
         var cachedApps: List<AppEntry>? = null
@@ -1851,7 +1898,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
         }
         fun updateAppsState() {
-            val count = Engine.perAppSet(this@MainActivity).size
+            val count = stagedPerAppSet.size
             appsStateView.text = if (count == 0) "No apps selected" else "$count selected"
         }
         updateAppsState()
@@ -1862,7 +1909,8 @@ class MainActivity : Activity() {
          * first, then non-system before system, then the collator on
          * the app name). WayOut's own package is never listed: its
          * traffic must never enter its own VPN. Tapping a row toggles
-         * the app in the saved set at once.
+         * the app in the staged set only; the tick in the settings
+         * header is what saves it.
          */
         fun buildAppListView(): LinearLayout {
             val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
@@ -1935,7 +1983,10 @@ class MainActivity : Activity() {
             fun populate(entries: List<AppEntry>) {
                 rowsBox.removeAllViews()
                 rowEntries.clear()
-                val selected = Engine.perAppSet(this@MainActivity).toMutableSet()
+                // The panel's staged set itself, shared with the
+                // settings view: toggles here are the same staged
+                // selection the Apps row counts and the tick saves.
+                val selected = stagedPerAppSet
                 val collator = java.text.Collator.getInstance()
                 val sorted = entries.sortedWith { a, b ->
                     val selA = if (a.packageName in selected) 0 else 1
@@ -2004,7 +2055,6 @@ class MainActivity : Activity() {
                     row.addView(check)
                     row.setOnClickListener {
                         if (entry.packageName in selected) selected.remove(entry.packageName) else selected.add(entry.packageName)
-                        Engine.setPerAppSet(this@MainActivity, selected)
                         markCheck()
                         updateAppsState()
                     }
@@ -2046,7 +2096,45 @@ class MainActivity : Activity() {
             return root
         }
 
-        content.addView(sheetTitle("Settings"))
+        // The header row: the title, then the only two ways out that
+        // the panel's own chrome offers. X discards the staged values
+        // (it takes the plain dismissal path, like back and the
+        // scrim); the tick writes every staged value to the store at
+        // once, then closes the same way.
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(
+            sheetTitle("Settings"),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val discardButton = panelIconButton(R.drawable.ic_close, "Discard changes and close") {
+            session.dismiss()
+        }
+        headerRow.addView(
+            discardButton,
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ),
+        )
+        val saveButton = panelIconButton(R.drawable.ic_check, "Save settings") {
+            Engine.setRoutingEnabled(this@MainActivity, stagedRoutingEnabled)
+            Engine.setGeoSource(this@MainActivity, stagedGeoSource)
+            Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
+            Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
+            Engine.setPerAppSet(this@MainActivity, stagedPerAppSet.toSet())
+            session.dismiss()
+        }
+        headerRow.addView(
+            saveButton,
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ).apply { marginStart = dp(DesignTokens.Space.S1) },
+        )
+        content.addView(headerRow)
 
         // The routing row: label and switch on one line.
         val routingRow = LinearLayout(this).apply {
@@ -2063,7 +2151,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         val routingSwitch = Switch(this).apply {
-            isChecked = Engine.routingEnabled(this@MainActivity)
+            isChecked = stagedRoutingEnabled
             thumbTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(palette.onPrimary, palette.outline),
@@ -2073,7 +2161,7 @@ class MainActivity : Activity() {
                 intArrayOf(palette.primary, palette.surfaceContainerHigh),
             )
             setOnCheckedChangeListener { _, isChecked ->
-                Engine.setRoutingEnabled(this@MainActivity, isChecked)
+                stagedRoutingEnabled = isChecked
             }
         }
         routingRow.addView(routingSwitch)
@@ -2087,7 +2175,7 @@ class MainActivity : Activity() {
         })
 
         // The routing data source rows, the country rows' shape with a
-        // radio mark for the saved source.
+        // radio mark for the staged source.
         content.addView(TextView(this).apply {
             text = "ROUTING DATA"
             textSize = DesignTokens.Type.Label
@@ -2097,10 +2185,9 @@ class MainActivity : Activity() {
         })
         val indicators = ArrayList<TextView>()
         fun markSources() {
-            val saved = Engine.geoSource(this@MainActivity)
             for ((index, source) in GeoAssets.SOURCES.withIndex()) {
                 val mark = indicators[index]
-                if (source.id == saved) {
+                if (source.id == stagedGeoSource) {
                     mark.text = "●"
                     mark.setTextColor(palette.primary)
                 } else {
@@ -2120,7 +2207,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 setOnClickListener {
-                    Engine.setGeoSource(this@MainActivity, source.id)
+                    stagedGeoSource = source.id
                     markSources()
                 }
             }
@@ -2197,7 +2284,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
         }
         fun markBypassNote() {
-            bypassNote.text = if (Engine.perAppBypass(this@MainActivity)) {
+            bypassNote.text = if (stagedPerAppBypass) {
                 "Selected apps skip WayOut and use your network directly."
             } else {
                 "Only selected apps use WayOut. Others use your network directly."
@@ -2206,15 +2293,15 @@ class MainActivity : Activity() {
         markBypassNote()
         // The bypass switch's change also refreshes the explanation
         // under it, which follows the mode.
-        val bypassSwitch = paletteSwitch(Engine.perAppBypass(this)) { isChecked ->
-            Engine.setPerAppBypass(this@MainActivity, isChecked)
+        val bypassSwitch = paletteSwitch(stagedPerAppBypass) { isChecked ->
+            stagedPerAppBypass = isChecked
             markBypassNote()
         }
-        val splitSwitch = paletteSwitch(Engine.perAppEnabled(this)) { isChecked ->
-            Engine.setPerAppEnabled(this@MainActivity, isChecked)
+        val splitSwitch = paletteSwitch(stagedPerAppEnabled) { isChecked ->
+            stagedPerAppEnabled = isChecked
             bypassSwitch.isEnabled = isChecked
         }
-        bypassSwitch.isEnabled = Engine.perAppEnabled(this)
+        bypassSwitch.isEnabled = stagedPerAppEnabled
         content.addView(switchRow("Split tunneling", splitSwitch))
         content.addView(switchRow("Bypass mode", bypassSwitch))
         content.addView(bypassNote)
@@ -2348,7 +2435,16 @@ class MainActivity : Activity() {
         val session = SheetSession(0.55f)
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Session steps"))
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            // Bottom reserve for the last row: the sheet's own bottom
+            // padding plus its corner radius, so the newest entry and
+            // its icon can sit fully above the sheet's bottom edge.
+            // The list is inside the scroll view's child, so the
+            // auto-scroll to the bottom (fullScroll) lands on this
+            // padded end and the last row ends fully in view.
+            setPadding(0, 0, 0, dp(DesignTokens.Space.S2 + DesignTokens.Radius.SheetTop))
+        }
         content.addView(list)
         historySession = session
         historyList = list

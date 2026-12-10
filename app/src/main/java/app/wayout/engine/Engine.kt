@@ -1081,6 +1081,31 @@ object Engine {
             return AttemptOutcome.FAILED
         }
         if (!sessionAlive(gen)) return AttemptOutcome.FAILED
+        // The geo data ensure, on this same worker thread, so it has
+        // finished or failed before any serving build can happen: the
+        // routing rules name files the core stats in filesDir while
+        // building its config, and the library never extracts its
+        // bundled copies there. The downloads ride the Aether entry
+        // that is already up. Routing off skips the ensure entirely;
+        // CoreManager still checks the files at every serving build
+        // and pauses routing when any are missing.
+        if (routingEnabled(context)) {
+            val geo = GeoAssets.ensure(context)
+            when {
+                !geo.allPresent -> LivingLog.log(
+                    "APP",
+                    "geo data ensure failed",
+                    mapOf("fetched" to geo.fetched.joinToString(", ")),
+                )
+                geo.fetched.isNotEmpty() -> LivingLog.log(
+                    "APP",
+                    "geo data fetched",
+                    mapOf("fetched" to geo.fetched.joinToString(", ")),
+                )
+                else -> LivingLog.log("APP", "geo data ready")
+            }
+            if (!sessionAlive(gen)) return AttemptOutcome.FAILED
+        }
         setPhase(Phase.TESTING, "Testing configs")
         val rankedAll = PriorityRanker.rank(candidates)
         val selected = selectedCountryCode
