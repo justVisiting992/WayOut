@@ -1469,19 +1469,10 @@ object Engine {
             Diagnose.Layer.NETWORK_DOWN -> narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
             Diagnose.Layer.ENTRY_DOWN -> {
                 entryWasDown = true
-                narrate("Entry issue, recovering", StepKind.WARN)
-                // Two failed beats plus the ladder already gave
-                // Aether's internal reconnect its grace. Respawn
-                // fresh instead of watching failed rescans grind.
-                if (entryRestartInFlight.compareAndSet(false, true)) {
-                    Thread({
-                        try {
-                            if (sessionAlive(gen)) probeEntry()
-                        } finally {
-                            entryRestartInFlight.set(false)
-                        }
-                    }, "wayout-entry-recovery").start()
-                }
+                // PattNG exactly: the session core stays up and
+                // Aether reconnects itself to the pinned endpoint
+                // with the same recipe. No respawn, no rotation.
+                narrate("Entry issue, exits safe", StepKind.WARN)
             }
             Diagnose.Layer.CHAIN_DOWN, Diagnose.Layer.EXIT_DOWN ->
                 currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
@@ -1554,19 +1545,12 @@ object Engine {
         LivingLog.log("ENTRY", "entry probe", mapOf("answers" to ok.toString()))
         if (ok) return true
         val context = appContext ?: return false
-        noteNetworkKey(context)
         if (!AetherSupervisor.isRunning()) {
             LivingLog.log("ENTRY", "aether process is dead, restarting it")
+            noteNetworkKey(context)
             if (AetherSupervisor.ensureStarted(context)) {
                 return Diagnose.entryAnswers()
             }
-            return false
-        }
-        // Alive process, dead tunnel: respawn fresh, dead SNI last,
-        // no pinned endpoint. Watching the internal reconnect grind
-        // through failed rescans cost 105 seconds of zero traffic.
-        if (AetherSupervisor.recover(context)) {
-            return Diagnose.entryAnswers()
         }
         return false
     }
