@@ -302,19 +302,35 @@ object AetherSupervisor {
             val builder = ProcessBuilder(
                 buildList {
                     add(binary.absolutePath)
+                    // The command is PattNG's own session command for
+                    // this profile shape, in its buildArguments order:
+                    // bind, protocol, scan, ip, masque-sni, h2, the
+                    // fingerprint arguments, quick-reconnect, log level.
+                    // Two parts of it are load-bearing and were missing
+                    // or wrong here until 2026-12-10:
+                    //
+                    // --ip both: PattNG always passes the profile's IP
+                    // version; without it the core scans IPv4 only. On
+                    // IR-MCI the IPv4 road to Cloudflare is filtered:
+                    // the 09:28 log walks eight remembered gateways at
+                    // 5 s each, none answers, then scans ip=ipv4 for
+                    // 80 s and finds nothing, while PattNG on the same
+                    // network, passing both, connects at once over the
+                    // family that answers.
+                    //
+                    // No --fragment: the user's working PattNG profile
+                    // leaves fragmentation off, so its command sends
+                    // the ClientHello whole. WayOut passed the flag
+                    // unconditionally from build abe304d5 on a judgment
+                    // call; that call is reversed, the profile rules.
                     addAll(
                         listOf(
-                            "--protocol", "masque",
-                            "--h2",
-                            "--scan", "balanced",
                             "--bind", "127.0.0.1:$PORT",
+                            "--protocol", "masque",
+                            "--scan", "balanced",
+                            "--ip", "both",
                             "--masque-sni", sni,
-                            // PattNG's MASQUE-over-HTTP/2 profile flag: the
-                            // ClientHello of the MASQUE handshake (and of the WARP
-                            // API calls) goes out fragmented instead of whole.
-                            // WayOut's session is always that combination, so the
-                            // flag is unconditional here.
-                            "--fragment",
+                            "--h2",
                         ),
                     )
                     // The attempt's ClientHello shape: PattNG's
