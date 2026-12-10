@@ -2310,10 +2310,11 @@ class MainActivity : Activity() {
             "Routing",
             "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection.",
         )
-        val bypassLanBody = section(
-            "Bypass LAN",
-            "Devices on your local network, like your router or printer, stay reachable directly and never enter the tunnel.",
-        )
+        // Bypass LAN is a single-line option, not a section.
+        val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
+            stagedBypassLan = isChecked
+        }
+        content.addView(switchRow("Bypass LAN", bypassLanSwitch))
         val splitBody = section(
             "Split tunneling",
             "Choose which apps use WayOut. Changes apply on the next connection.",
@@ -2496,16 +2497,6 @@ class MainActivity : Activity() {
         )
         appsRow.addView(appsStateView)
         splitBody.addView(appsRow, withTopMargin(appsRow, DesignTokens.Space.S1))
-        val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
-            stagedBypassLan = isChecked
-        }
-        bypassLanBody.addView(switchRow("Bypass LAN", bypassLanSwitch))
-        bypassLanBody.addView(TextView(this).apply {
-            text = "On by default. Applies on the next connection."
-            textSize = DesignTokens.Type.Detail
-            setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
-        })
         session.show()
     }
 
