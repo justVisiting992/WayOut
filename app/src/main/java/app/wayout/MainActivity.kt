@@ -9,12 +9,14 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
@@ -24,6 +26,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -33,15 +37,18 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.text.TextUtils
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import androidx.core.content.FileProvider
 import app.wayout.engine.Cleanness
 import app.wayout.engine.Engine
+import app.wayout.engine.GeoAssets
 import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.StepKind
@@ -126,6 +133,14 @@ class MainActivity : Activity() {
     private lateinit var countryValueView: TextView
     private val handler = Handler(Looper.getMainLooper())
 
+    /** One row of the split tunneling app list: an installed app the user can pick, loaded off the UI thread. */
+    private data class AppEntry(
+        val packageName: String,
+        val label: String,
+        val icon: Drawable?,
+        val system: Boolean,
+    )
+
     // The latency shown on line 2; it tweens to each new heartbeat
     // measurement instead of snapping.
     private var pingShown: Long = -1
@@ -180,16 +195,48 @@ class MainActivity : Activity() {
             clipChildren = false
         }
 
-        // Header: the wordmark (M3 headlineLarge, light, no tracking).
-        root.addView(TextView(this).apply {
-            text = "WayOut"
-            textSize = DesignTokens.Type.Wordmark
-            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            letterSpacing = DesignTokens.Type.WordmarkSpacing
-            gravity = Gravity.CENTER
-            setTextColor(palette.onSurface)
-            setLineSpacing(0f, 1.15f)
-        })
+        // Header: the wordmark (M3 headlineLarge, light, no tracking)
+        // at the left, the settings button at the right (user ruling,
+        // 2026-12-10). The wordmark keeps its typeface, size and color;
+        // it just stops being centered.
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(
+            TextView(this).apply {
+                text = "WayOut"
+                textSize = DesignTokens.Type.Wordmark
+                typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                letterSpacing = DesignTokens.Type.WordmarkSpacing
+                gravity = Gravity.START
+                setTextColor(palette.onSurface)
+                setLineSpacing(0f, 1.15f)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val settingsButton = ImageView(this).apply {
+            setImageResource(R.drawable.ic_settings)
+            setColorFilter(palette.onSurface)
+            contentDescription = "Settings"
+            // A 48dp touch target around the 24dp gear.
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                null,
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+            setOnClickListener { showSettingsPanel() }
+        }
+        addPressScale(settingsButton)
+        headerRow.addView(
+            settingsButton,
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ),
+        )
+        root.addView(headerRow)
 
         // The hero key section: two stacked glow washes (cross-faded on
         // state changes) behind a column holding the circular key and
@@ -268,7 +315,7 @@ class MainActivity : Activity() {
         // instead of pushing the button off the row.
         statusView = TextView(this).apply {
             textSize = DesignTokens.Type.Detail
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.2f)
             maxLines = 1
@@ -1504,6 +1551,713 @@ class MainActivity : Activity() {
                 }
             }
             return true
+        }
+    }
+
+    /**
+     * A centered panel session: the sheets' sibling that does not rise
+     * from the bottom (user ruling, 2026-12-10, for Settings). Same
+     * chrome as a SheetSession (own scrim view, a surfaceContainerLow
+     * card at the sheet radius with the lit top edge, a full-screen
+     * dialog the framework cannot cancel), but the card sits centered
+     * and enters with a fade, a slight scale up from 0.96 and a short
+     * rise; every dismissal (scrim tap, back press, programmatic)
+     * reverses the same animation. No handle, no drag.
+     */
+    @Suppress("DEPRECATION")
+    private inner class CenterPanelSession {
+        private val dialog: Dialog
+        private val scrim: View
+        val panel: LinearLayout
+        /** Fires once when dismissal begins, from every dismissal path. */
+        var onDismissed: (() -> Unit)? = null
+        private var dismissing = false
+        private var panelAnimator: ValueAnimator? = null
+        private var animGen = 0
+        private var shownFraction = 0f
+        private val risePx: Float = dp(8).toFloat()
+
+        /** True once dismissal has begun; late callbacks check it before touching the panel's views. */
+        val isDismissed: Boolean get() = dismissing
+
+        init {
+            val root = FrameLayout(this@MainActivity)
+            scrim = View(this@MainActivity).apply {
+                setBackgroundColor(palette.scrim)
+                alpha = 0f
+                // The whole non-panel area dismisses on touch, as the
+                // sheets' scrim does.
+                setOnTouchListener { _, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) dismiss()
+                    true
+                }
+            }
+            root.addView(
+                scrim,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            panel = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                val pad = DesignTokens.Component.SheetPaddingDp
+                setPadding(dp(pad), 0, dp(pad), dp(pad))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(DesignTokens.Radius.SheetTop).toFloat()
+                    setColor(palette.surfaceContainerLow)
+                }
+                elevation = dp(8).toFloat()
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(
+                            0, 0, view.width, view.height,
+                            dp(DesignTokens.Radius.SheetTop).toFloat(),
+                        )
+                    }
+                }
+                clipToOutline = true
+                // Parked faded and slightly small and low until show()
+                // animates it in.
+                alpha = 0f
+                scaleX = 0.96f
+                scaleY = 0.96f
+                translationY = risePx
+            }
+            root.addView(
+                panel,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.CENTER
+                    // The sheets' side margin: 5% of the screen width
+                    // on each side.
+                    val side = (resources.displayMetrics.widthPixels * 0.05f).toInt()
+                    leftMargin = side
+                    rightMargin = side
+                },
+            )
+            // The soft top highlight edge, the sheets' lit surface line.
+            panel.addView(
+                View(this@MainActivity).apply {
+                    setBackgroundColor(
+                        if (darkMode) Color.argb(51, 255, 255, 255) else Color.argb(120, 255, 255, 255),
+                    )
+                },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    leftMargin = dp(DesignTokens.Radius.SheetTop)
+                    rightMargin = dp(DesignTokens.Radius.SheetTop)
+                    topMargin = dp(1)
+                },
+            )
+            // The top spacing a sheet's drag zone would have given.
+            panel.addView(
+                View(this@MainActivity),
+                LinearLayout.LayoutParams(1, dp(DesignTokens.Space.S3)),
+            )
+            dialog = Dialog(this@MainActivity)
+            dialog.setContentView(root)
+            // Not framework-cancelable: back reaches the animated exit
+            // through our own handler, never an instant dismiss.
+            dialog.setCancelable(false)
+            dialog.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    dismiss()
+                    true
+                } else {
+                    false
+                }
+            }
+            dialog.window?.apply {
+                setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                )
+                setBackgroundDrawableResource(android.R.color.transparent)
+                // The scrim is ours; the window adds no dim of its own.
+                setDimAmount(0f)
+                addFlags(
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
+                )
+                statusBarColor = Color.TRANSPARENT
+                navigationBarColor = Color.TRANSPARENT
+                decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            }
+        }
+
+        fun show() {
+            dialog.show()
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                applyFraction(1f)
+                return
+            }
+            animatePanel(
+                1f,
+                DesignTokens.Motion.SheetEnterMs,
+                DesignTokens.Motion.emphasizedDecelerate(),
+                onEnd = null,
+            )
+        }
+
+        /** The one and only way the panel leaves. Safe to call twice. */
+        fun dismiss() {
+            if (dismissing || !dialog.isShowing) return
+            dismissing = true
+            onDismissed?.invoke()
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                dialog.dismiss()
+                return
+            }
+            animatePanel(
+                0f,
+                DesignTokens.Motion.SheetExitMs,
+                DesignTokens.Motion.emphasizedAccelerate(),
+                onEnd = { dialog.dismiss() },
+            )
+        }
+
+        /** One animation fraction drives the scrim, the fade, the scale and the rise together. */
+        private fun applyFraction(t: Float) {
+            shownFraction = t
+            scrim.alpha = DesignTokens.ScrimAlpha * t
+            panel.alpha = t
+            panel.scaleX = 0.96f + 0.04f * t
+            panel.scaleY = 0.96f + 0.04f * t
+            panel.translationY = risePx * (1f - t)
+        }
+
+        private fun animatePanel(
+            toFraction: Float,
+            durationMs: Long,
+            interpolator: Interpolator,
+            onEnd: (() -> Unit)?,
+        ) {
+            val gen = ++animGen
+            panelAnimator?.cancel()
+            val from = shownFraction
+            // The duration scales to the distance, the way the sheet's
+            // exit scales to its remaining travel.
+            val scaled = (durationMs * kotlin.math.abs(toFraction - from)).toLong()
+                .coerceIn(80L, durationMs)
+            panelAnimator = ValueAnimator.ofFloat(from, toFraction).apply {
+                duration = scaled
+                this.interpolator = interpolator
+                addUpdateListener { animator -> applyFraction(animator.animatedValue as Float) }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (gen == animGen) onEnd?.invoke()
+                    }
+                })
+                start()
+            }
+        }
+    }
+
+    // ------------------------------------------------------- settings panel
+
+    /** A settings switch in the palette's M3 colors: primary track and onPrimary thumb on, container track and outline thumb off. */
+    private fun paletteSwitch(checked: Boolean, onChange: (Boolean) -> Unit): Switch = Switch(this).apply {
+        isChecked = checked
+        thumbTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(palette.onPrimary, palette.outline),
+        )
+        trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(palette.primary, palette.surfaceContainerHigh),
+        )
+        setOnCheckedChangeListener { _, isChecked -> onChange(isChecked) }
+    }
+
+    /** One settings row: a label taking the row's width, a switch at its right. The routing row's shape. */
+    private fun switchRow(label: String, switch: Switch): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+        }
+        row.addView(
+            TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        row.addView(switch)
+        return row
+    }
+
+    /**
+     * The settings panel: routing, then split tunneling. Every control
+     * saves the moment it changes. The routing switch and source are
+     * read at the next serving config build, so they land on the next
+     * connect (or the next user switch rebuild); the update button
+     * refreshes the geo data files themselves, which the core reads on
+     * its next start. The split tunneling preferences are read when the
+     * VPN Builder is configured, so they land on the next connection.
+     *
+     * The panel's content swaps between the settings view and the app
+     * list view with a short fade, the panel itself staying put.
+     */
+    private fun showSettingsPanel() {
+        val session = CenterPanelSession()
+        val panel = session.panel
+        // The swappable content box: the chrome (highlight, top spacer)
+        // is the panel's own; everything below it is one of two views.
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(content)
+        var currentContent: View = content
+        var swapping = false
+        fun swapContent(next: View) {
+            if (next === currentContent || swapping) return
+            val old = currentContent
+            currentContent = next
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                panel.removeView(old)
+                panel.addView(next)
+                return
+            }
+            swapping = true
+            old.animate().alpha(0f)
+                .setDuration(120)
+                .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
+                .withEndAction {
+                    panel.removeView(old)
+                    old.alpha = 1f
+                    next.alpha = 0f
+                    panel.addView(next)
+                    next.animate().alpha(1f)
+                        .setDuration(150)
+                        .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
+                        .withEndAction { swapping = false }
+                        .start()
+                }
+                .start()
+        }
+        // The installed app list, loaded once per panel on a background
+        // thread and cached here for the panel's lifetime.
+        var cachedApps: List<AppEntry>? = null
+        // The Apps row's state line, created now and placed by the
+        // split tunneling section below; the app list keeps it current.
+        val appsStateView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+        }
+        fun updateAppsState() {
+            val count = Engine.perAppSet(this@MainActivity).size
+            appsStateView.text = if (count == 0) "No apps selected" else "$count selected"
+        }
+        updateAppsState()
+
+        /**
+         * The app list view: a back row to the settings view, a search
+         * field, and the installed apps in PattNG's order (selected
+         * first, then non-system before system, then the collator on
+         * the app name). WayOut's own package is never listed: its
+         * traffic must never enter its own VPN. Tapping a row toggles
+         * the app in the saved set at once.
+         */
+        fun buildAppListView(): LinearLayout {
+            val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            val backRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                setOnClickListener {
+                    updateAppsState()
+                    swapContent(content)
+                }
+            }
+            addPressScale(backRow)
+            val backIcon = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_back)
+                setColorFilter(palette.onSurface)
+            }
+            backRow.addView(backIcon, LinearLayout.LayoutParams(dp(24), dp(24)))
+            backRow.addView(TextView(this@MainActivity).apply {
+                text = "Settings"
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+                setPadding(dp(DesignTokens.Space.S1), 0, 0, 0)
+            })
+            root.addView(backRow)
+            val rowsBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            val rowEntries = ArrayList<Pair<LinearLayout, AppEntry>>()
+            val search = EditText(this@MainActivity).apply {
+                hint = "Search apps"
+                textSize = DesignTokens.Type.Detail
+                setSingleLine(true)
+                setTextColor(palette.onSurface)
+                setHintTextColor(palette.onSurfaceVariant)
+                background = rounded(palette.surfaceContainer, DesignTokens.Radius.Chip, palette.outlineVariant)
+                setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        val query = s?.toString().orEmpty()
+                        for ((row, entry) in rowEntries) {
+                            row.visibility = if (
+                                query.isEmpty() ||
+                                entry.label.contains(query, ignoreCase = true) ||
+                                entry.packageName.contains(query, ignoreCase = true)
+                            ) View.VISIBLE else View.GONE
+                        }
+                    }
+                })
+            }
+            root.addView(
+                search,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(0, dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1))
+                },
+            )
+            val scroll = ScrollView(this@MainActivity).apply { addView(rowsBox) }
+            root.addView(
+                scroll,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    (resources.displayMetrics.heightPixels * 0.45f).toInt(),
+                ),
+            )
+            fun populate(entries: List<AppEntry>) {
+                rowsBox.removeAllViews()
+                rowEntries.clear()
+                val selected = Engine.perAppSet(this@MainActivity).toMutableSet()
+                val collator = java.text.Collator.getInstance()
+                val sorted = entries.sortedWith { a, b ->
+                    val selA = if (a.packageName in selected) 0 else 1
+                    val selB = if (b.packageName in selected) 0 else 1
+                    if (selA != selB) {
+                        selA - selB
+                    } else {
+                        val sysA = if (a.system) 1 else 0
+                        val sysB = if (b.system) 1 else 0
+                        if (sysA != sysB) sysA - sysB else collator.compare(a.label, b.label)
+                    }
+                }
+                for (entry in sorted) {
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                        setPadding(dp(DesignTokens.Space.S1), dp(10), dp(DesignTokens.Space.S1), dp(10))
+                        val states = StateListDrawable()
+                        states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                        states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                        background = states
+                    }
+                    addPressScale(row)
+                    val iconView = ImageView(this@MainActivity).apply {
+                        setImageDrawable(entry.icon)
+                        outlineProvider = object : android.view.ViewOutlineProvider() {
+                            override fun getOutline(view: View, outline: android.graphics.Outline) {
+                                outline.setRoundRect(
+                                    0, 0, view.width, view.height,
+                                    dp(DesignTokens.Radius.Chip).toFloat(),
+                                )
+                            }
+                        }
+                        clipToOutline = true
+                    }
+                    row.addView(iconView, LinearLayout.LayoutParams(dp(40), dp(40)))
+                    val texts = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(DesignTokens.Space.S2), 0, 0, 0)
+                    }
+                    texts.addView(TextView(this@MainActivity).apply {
+                        text = entry.label
+                        textSize = DesignTokens.Type.Body
+                        setTextColor(palette.onSurface)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    texts.addView(TextView(this@MainActivity).apply {
+                        text = entry.packageName
+                        textSize = DesignTokens.Type.Small
+                        setTextColor(palette.onSurfaceVariant)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    val check = TextView(this@MainActivity).apply {
+                        textSize = 17f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(palette.primary)
+                    }
+                    fun markCheck() {
+                        check.text = if (entry.packageName in selected) "✓" else ""
+                    }
+                    markCheck()
+                    row.addView(check)
+                    row.setOnClickListener {
+                        if (entry.packageName in selected) selected.remove(entry.packageName) else selected.add(entry.packageName)
+                        Engine.setPerAppSet(this@MainActivity, selected)
+                        markCheck()
+                        updateAppsState()
+                    }
+                    rowsBox.addView(row)
+                    rowEntries.add(row to entry)
+                }
+            }
+            val cached = cachedApps
+            if (cached != null) {
+                populate(cached)
+            } else {
+                rowsBox.addView(TextView(this@MainActivity).apply {
+                    text = "Loading apps"
+                    textSize = DesignTokens.Type.Detail
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
+                })
+                Thread({
+                    val pm = packageManager
+                    val own = packageName
+                    val loaded = ArrayList<AppEntry>()
+                    for (info in pm.getInstalledApplications(0)) {
+                        if (info.packageName == own) continue
+                        loaded.add(
+                            AppEntry(
+                                packageName = info.packageName,
+                                label = pm.getApplicationLabel(info).toString(),
+                                icon = runCatching { pm.getApplicationIcon(info) }.getOrNull(),
+                                system = info.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                            ),
+                        )
+                    }
+                    cachedApps = loaded
+                    runOnUiThread {
+                        if (!session.isDismissed && currentContent === root) populate(loaded)
+                    }
+                }, "wayout-app-list").start()
+            }
+            return root
+        }
+
+        content.addView(sheetTitle("Settings"))
+
+        // The routing row: label and switch on one line.
+        val routingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+        }
+        routingRow.addView(
+            TextView(this).apply {
+                text = "Routing"
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val routingSwitch = Switch(this).apply {
+            isChecked = Engine.routingEnabled(this@MainActivity)
+            thumbTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(palette.onPrimary, palette.outline),
+            )
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(palette.primary, palette.surfaceContainerHigh),
+            )
+            setOnCheckedChangeListener { _, isChecked ->
+                Engine.setRoutingEnabled(this@MainActivity, isChecked)
+            }
+        }
+        routingRow.addView(routingSwitch)
+        content.addView(routingRow, withTopMargin(routingRow, DesignTokens.Space.S2))
+        content.addView(TextView(this).apply {
+            text = "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection."
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
+        })
+
+        // The routing data source rows, the country rows' shape with a
+        // radio mark for the saved source.
+        content.addView(TextView(this).apply {
+            text = "ROUTING DATA"
+            textSize = DesignTokens.Type.Label
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
+        })
+        val indicators = ArrayList<TextView>()
+        fun markSources() {
+            val saved = Engine.geoSource(this@MainActivity)
+            for ((index, source) in GeoAssets.SOURCES.withIndex()) {
+                val mark = indicators[index]
+                if (source.id == saved) {
+                    mark.text = "●"
+                    mark.setTextColor(palette.primary)
+                } else {
+                    mark.text = "○"
+                    mark.setTextColor(palette.onSurfaceVariant)
+                }
+            }
+        }
+        for (source in GeoAssets.SOURCES) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                setOnClickListener {
+                    Engine.setGeoSource(this@MainActivity, source.id)
+                    markSources()
+                }
+            }
+            addPressScale(row)
+            row.addView(
+                TextView(this).apply {
+                    text = source.displayName
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val mark = TextView(this).apply { textSize = 15f }
+            indicators.add(mark)
+            row.addView(mark)
+            content.addView(row)
+        }
+        markSources()
+
+        // The update button and its status line.
+        val status = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+        }
+        status.text = geoStatusLine(failed = false)
+        var updating = false
+        val updateButton = Button(this).apply {
+            text = "Update routing data"
+            textSize = DesignTokens.Type.Body
+            isAllCaps = false
+            setTextColor(palette.onPrimary)
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+            states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+            background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
+            setOnClickListener {
+                if (updating) return@setOnClickListener
+                updating = true
+                isEnabled = false
+                status.text = "Updating..."
+                GeoAssets.update(this@MainActivity) { ok ->
+                    runOnUiThread {
+                        if (session.isDismissed) return@runOnUiThread
+                        updating = false
+                        isEnabled = true
+                        status.text = geoStatusLine(failed = !ok)
+                    }
+                }
+            }
+        }
+        content.addView(
+            updateButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(DesignTokens.Component.MinTouchDp + 4)).apply {
+                setMargins(0, dp(DesignTokens.Space.S2), 0, 0)
+            },
+        )
+        content.addView(status)
+
+        // The split tunneling section: PattNG's per-app system. Its
+        // preferences are read when the VPN Builder is configured, so
+        // changes land on the next connection, as the note says.
+        content.addView(TextView(this).apply {
+            text = "SPLIT TUNNELING"
+            textSize = DesignTokens.Type.Label
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
+        })
+        val bypassNote = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
+        }
+        fun markBypassNote() {
+            bypassNote.text = if (Engine.perAppBypass(this@MainActivity)) {
+                "Selected apps skip WayOut and use your network directly."
+            } else {
+                "Only selected apps use WayOut. Others use your network directly."
+            }
+        }
+        markBypassNote()
+        // The bypass switch's change also refreshes the explanation
+        // under it, which follows the mode.
+        val bypassSwitch = paletteSwitch(Engine.perAppBypass(this)) { isChecked ->
+            Engine.setPerAppBypass(this@MainActivity, isChecked)
+            markBypassNote()
+        }
+        val splitSwitch = paletteSwitch(Engine.perAppEnabled(this)) { isChecked ->
+            Engine.setPerAppEnabled(this@MainActivity, isChecked)
+            bypassSwitch.isEnabled = isChecked
+        }
+        bypassSwitch.isEnabled = Engine.perAppEnabled(this)
+        content.addView(switchRow("Split tunneling", splitSwitch))
+        content.addView(switchRow("Bypass mode", bypassSwitch))
+        content.addView(bypassNote)
+        val appsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+            setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+            states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+            background = states
+            setOnClickListener { swapContent(buildAppListView()) }
+        }
+        addPressScale(appsRow)
+        appsRow.addView(
+            TextView(this).apply {
+                text = "Apps"
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        appsRow.addView(appsStateView)
+        content.addView(appsRow, withTopMargin(appsRow, DesignTokens.Space.S1))
+        content.addView(TextView(this).apply {
+            text = "Changes apply on the next connection."
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+        })
+        session.show()
+    }
+
+    /** The routing data status line: the built-in data, the last update's date, or the failure over either. */
+    private fun geoStatusLine(failed: Boolean): String {
+        val updatedAt = Engine.geoUpdatedAt(this)
+        val date = SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(updatedAt))
+        return when {
+            failed && updatedAt == 0L -> "Update failed. Built-in data still in use."
+            failed -> "Update failed. Last update $date."
+            updatedAt == 0L -> "Built-in data"
+            else -> "Updated $date"
         }
     }
 

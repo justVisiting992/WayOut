@@ -27,8 +27,9 @@ import java.util.concurrent.atomic.AtomicLong
  * through the library's own batch measurement with never-reused batch IDs
  * (rule R4), and a serving controller whose awake outbounds sit behind the
  * fork's own leastLoad balancer fed by the observatory (plan D5). The
- * serving config has no direct outbound and no DNS section, so the chain is
- * the only way out and names are resolved at the exit (rule R1).
+ * serving config has no DNS section, so names are resolved at the exit
+ * (rule R1); its one direct outbound is the routing preset's, present
+ * only when routing is on (see servingConfig).
  */
 object CoreManager {
     const val SOCKS_PORT = 11080
@@ -447,9 +448,9 @@ object CoreManager {
      * pool membership changes alone never restart this instance (the
      * Engine's awake-set callback holds that rule).
      */
-    fun startServing(awake: List<ProxyCandidate>): Boolean {
+    fun startServing(awake: List<ProxyCandidate>, routingEnabled: Boolean): Boolean {
         stopServing()
-        val config = servingConfig(awake) ?: return false
+        val config = servingConfig(awake, routingEnabled) ?: return false
         val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
             override fun startup(): Long = 0
             override fun shutdown(): Long = 0
@@ -608,12 +609,19 @@ object CoreManager {
      * Those two blocks are PattNG's: its CoreConfigManager injects the
      * same pair into every config it runs, and without them the core
      * records no counters at all, so the notification speeds would read
-     * zero forever. No direct outbound exists and there is no DNS
-     * section, so traffic that cannot use the chain does not leave the
-     * phone and names resolve at the exit. No outbound carries a target
-     * strategy anywhere (rule R1).
+     * zero forever. There is no DNS section, so names resolve at the
+     * exit. No outbound carries a target strategy anywhere (rule R1).
+     *
+     * With routing on, PattNG's Iran preset (RoutingRules) rides in
+     * front of the catch-all rule and its two outbounds, direct and
+     * block, join the outbounds after the Aether outbound: LAN and
+     * Iranian traffic goes direct, ads and UDP 443 are blocked, and
+     * everything else still takes the chain. With routing off the
+     * config is exactly the chain-only shape above: no direct or block
+     * outbound exists, so traffic that cannot use the chain does not
+     * leave the phone.
      */
-    private fun servingConfig(awake: List<ProxyCandidate>): String? {
+    private fun servingConfig(awake: List<ProxyCandidate>, routingEnabled: Boolean): String? {
         val outbounds = buildJsonArray {
             var index = 0
             for (candidate in awake) {
@@ -623,6 +631,10 @@ object CoreManager {
             }
             if (index == 0) return null
             add(aetherOutbound())
+            if (routingEnabled) {
+                add(RoutingRules.directOutbound())
+                add(RoutingRules.blockOutbound())
+            }
         }
         val json = buildJsonObject {
             put("log", buildJsonObject { put("loglevel", "warning") })
@@ -692,6 +704,9 @@ object CoreManager {
                     put(
                         "rules",
                         buildJsonArray {
+                            if (routingEnabled) {
+                                for (rule in RoutingRules.buildRules()) add(rule)
+                            }
                             add(
                                 buildJsonObject {
                                     put("type", "field")

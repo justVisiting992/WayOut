@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
@@ -159,7 +160,7 @@ class WayOutVpnService : VpnService() {
             .addAddress(TUN_ADDRESS, 30)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
-        runCatching { builder.addDisallowedApplication(packageName) }
+        configurePerAppProxy(builder)
         descriptor = builder.establish()
         val tun = descriptor
         if (tun == null) {
@@ -207,6 +208,50 @@ class WayOutVpnService : VpnService() {
             mapOf("version" to runCatching { Zeptun.nativeVersion() }.getOrDefault("?")),
         )
         return true
+    }
+
+    /**
+     * PattNG's per-app rules, applied once as the Builder is configured
+     * (its configurePerAppProxy). Split tunneling off, or on with an
+     * empty selection: only our own package is disallowed, exactly as
+     * before (the Aether subprocess shares our UID and cannot protect
+     * its own sockets). Bypass mode: the selected apps are disallowed
+     * alongside our own package, so they use the phone's network.
+     * General mode: only the selected apps are allowed, and our own
+     * package is removed from the set first, so it is never allowed.
+     * A selected package that no longer exists is skipped with a log
+     * line, never a crash. The preferences are saved in Settings and
+     * take effect on the next connection.
+     */
+    private fun configurePerAppProxy(builder: Builder) {
+        val selected = Engine.perAppSet(this)
+        if (!Engine.perAppEnabled(this) || selected.isEmpty()) {
+            runCatching { builder.addDisallowedApplication(packageName) }
+            return
+        }
+        if (Engine.perAppBypass(this)) {
+            for (pkg in selected) {
+                try {
+                    builder.addDisallowedApplication(pkg)
+                } catch (e: PackageManager.NameNotFoundException) {
+                    LivingLog.log("TUN", "split tunneling: app not found, skipped", mapOf("package" to pkg))
+                }
+            }
+            runCatching { builder.addDisallowedApplication(packageName) }
+            return
+        }
+        val allowed = selected - packageName
+        if (allowed.isEmpty()) {
+            runCatching { builder.addDisallowedApplication(packageName) }
+            return
+        }
+        for (pkg in allowed) {
+            try {
+                builder.addAllowedApplication(pkg)
+            } catch (e: PackageManager.NameNotFoundException) {
+                LivingLog.log("TUN", "split tunneling: app not found, skipped", mapOf("package" to pkg))
+            }
+        }
     }
 
     /** While connected, a default-network change takes the short recovery path in the engine (plan M5). */

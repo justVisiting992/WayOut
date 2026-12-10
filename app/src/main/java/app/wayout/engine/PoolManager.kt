@@ -79,7 +79,13 @@ class PoolManager(
 
     /** Points the pool's ordering and refills at a (new) selection, from the next ordering decision on. */
     fun setTargetCountry(code: String?) {
-        synchronized(lock) { targetCountry = code }
+        synchronized(lock) {
+            targetCountry = code
+            // A country change restarts the data center walk: the
+            // used set was walked under the old scope (and, in a
+            // chosen country, under keys that ignore the city).
+            usedDataCenters.clear()
+        }
     }
 
     enum class State { QUEUED, AWAKE, ASLEEP, BENCHED, DEAD }
@@ -185,6 +191,16 @@ class PoolManager(
      * slot clears it.
      */
     private var asleepHead: Slot? = null
+
+    /**
+     * The data centers this connection has already served from, by
+     * dataCenterKey: the walk memory behind user rotations. Guarded
+     * by the pool lock. It starts empty with the pool (a pool lives
+     * for one connection, so a disconnect resets it), clears on a
+     * country change, and clears when a rotation completes the cycle
+     * and opens a new one.
+     */
+    private val usedDataCenters = mutableSetOf<String>()
 
     private var lastTakeoverMs: Long = 0
     private var hy2Tested: Boolean = false
@@ -985,8 +1001,11 @@ class PoolManager(
      * A user-requested rotation (Next exit): the active config leaves the
      * serving set alive, with its verified state intact (no failure
      * counters, no death, no ladder step: the user just wants a different
-     * exit), and becomes the head of the asleep set; the next awake config
-     * in pool order becomes active. The serving rebuild and the new exit's
+     * exit), and becomes the head of the asleep set; the next active is
+     * the data center walk's pick (see the walk comment inside): an
+     * awake config from a data center this connection has not served
+     * from yet, in pool order, with a new cycle and the different-IP
+     * fallback once every data center in scope has served. The serving rebuild and the new exit's
      * proof run through the same callbacks a takeover uses:
      * onAwakeSetChanged rebuilds serving without the rotated-out config, so
      * the balancer cannot drift back to it, and onActiveChanged re-proves
@@ -999,10 +1018,13 @@ class PoolManager(
      * pool lock, so a rotation racing a death or a takeover resolves
      * through the same lock instead of assuming a stale active.
      */
-    fun rotateActive(): RotateOutcome {
+    fun rotateActive(context: Context?): RotateOutcome {
         val startedAt = System.currentTimeMillis()
         var from: Slot? = null
         var to: Slot? = null
+        var pickReason = ""
+        var fromKey = ""
+        var toKey = ""
         synchronized(lock) {
             val current = active
             val awake = orderedAwakeLocked()
@@ -1019,15 +1041,39 @@ class PoolManager(
                 return RotateOutcome.TooFewAwake(awake.size)
             }
             from = current
-            // A switch the user can see: prefer the first awake config
-            // whose proven exit IP differs from the current one's.
-            // Sibling configs often share one exit server, and rotating
-            // onto the same exit reads as a switch that did nothing.
-            // Falls back to the first other awake config when every
-            // awake config shares the exit or none has a proven exit.
-            to = awake.firstOrNull {
-                it !== current && it.exitIp.isNotEmpty() && it.exitIp != current.exitIp
-            } ?: awake.first { it !== current }
+            // The data center walk (user ruling, 2026-12-10): a user
+            // switch goes, in pool order, to an awake config in a data
+            // center this connection has not served from yet. The
+            // serving data center joins the used set first, so it goes
+            // to the end of the line, and the pick joins it too. Only
+            // when no awake spare sits in an unused data center does
+            // the walk open a new cycle: the set clears, the current
+            // data center re-seeds it (staying last in line), and the
+            // pick falls back to the first different exit IP, then to
+            // any other awake config, exactly as a switch did before
+            // the walk. Sibling configs often share one exit server,
+            // and two addresses in one data center read as a switch
+            // that did nothing; the walk is what keeps a string of
+            // Next exit presses moving through the pool's data
+            // centers instead of circling the first two.
+            val currentKey = dataCenterKey(context, current)
+            usedDataCenters.add(currentKey)
+            val fresh = awake.firstOrNull {
+                it !== current && it.exitIp.isNotEmpty() && dataCenterKey(context, it) !in usedDataCenters
+            }
+            to = if (fresh != null) {
+                fresh
+            } else {
+                usedDataCenters.clear()
+                usedDataCenters.add(currentKey)
+                awake.firstOrNull {
+                    it !== current && it.exitIp.isNotEmpty() && it.exitIp != current.exitIp
+                } ?: awake.first { it !== current }
+            }
+            pickReason = if (fresh != null) "different data center" else "cycle complete, repeat data center"
+            fromKey = currentKey
+            toKey = dataCenterKey(context, to!!)
+            usedDataCenters.add(toKey)
             current.state = State.ASLEEP
             asleepHead = current
             active = to
@@ -1040,7 +1086,10 @@ class PoolManager(
             mapOf(
                 "from" to f.candidate.name,
                 "to" to t.candidate.name,
-                "reason" to "user next exit",
+                "reason" to pickReason,
+                "fresh" to (pickReason == "different data center").toString(),
+                "fromCenter" to fromKey,
+                "toCenter" to toKey,
                 "country" to (targetCountry ?: "automatic"),
                 "durationMs" to (System.currentTimeMillis() - startedAt).toString(),
             ),
@@ -1048,6 +1097,28 @@ class PoolManager(
         callbacks.onAwakeSetChanged()
         callbacks.onActiveChanged(t)
         return RotateOutcome.Rotated(f, t)
+    }
+
+    /**
+     * A proven slot's data center key, from the cleanness record for
+     * its exit IP in the per-IP cache the country proof and the exit
+     * scoring fill. The provider (the record's organization, or its
+     * ASN) is the identity. The city joins the key only in Automatic:
+     * there the same provider in another city is another data center,
+     * while in a chosen country only a provider change is a new data
+     * center, so two exits of one provider in two cities of that
+     * country share a key. Without a usable record, the exit IP's /24
+     * prefix stands in: one /24 is one presumed data center.
+     */
+    private fun dataCenterKey(context: Context?, slot: Slot): String {
+        val ip = slot.exitIp
+        if (ip.isEmpty()) return ""
+        val record = context?.let { Cleanness.cached(it, ip) }
+        val org = record?.organization ?: record?.asn
+        if (org != null) {
+            return if (targetCountry == null) "$org|${record?.city.orEmpty()}" else org
+        }
+        return ip.substringBeforeLast('.', ip)
     }
 
     /** Promotes the best asleep config into a free awake slot, or tests fresh candidates until one verifies. */

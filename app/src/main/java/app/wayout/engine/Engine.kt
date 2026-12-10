@@ -465,6 +465,79 @@ object Engine {
         }, "wayout-country").start()
     }
 
+    // ------------------------------------------------------------- routing
+
+    /**
+     * The routing preference (PattNG's Iran preset, on by default): read
+     * at every serving config build, so a change lands on the next build
+     * (the next connect, user switch or retarget rebuild).
+     */
+    fun routingEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ROUTING_ENABLED, true)
+
+    fun setRoutingEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ROUTING_ENABLED, enabled).apply()
+        LivingLog.log("APP", if (enabled) "routing turned on" else "routing turned off")
+    }
+
+    /** The saved geo data source (a GeoAssets source id); the Iran source is the default. */
+    fun geoSource(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_GEO_SOURCE, GeoAssets.DEFAULT_SOURCE) ?: GeoAssets.DEFAULT_SOURCE
+
+    fun setGeoSource(context: Context, source: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_GEO_SOURCE, source).apply()
+        LivingLog.log("APP", "routing data source changed", mapOf("source" to source))
+    }
+
+    /** When the geo data was last refreshed by a download; 0 while the bundled data is in use. */
+    fun geoUpdatedAt(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_GEO_UPDATED_AT, 0L)
+
+    fun setGeoUpdatedAt(context: Context, atMs: Long) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_GEO_UPDATED_AT, atMs).apply()
+    }
+
+    // ------------------------------------------------------- split tunneling
+
+    /**
+     * Split tunneling (PattNG's per-app system, off by default): read
+     * when the VPN Builder is configured, so changes land on the next
+     * connection.
+     */
+    fun perAppEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PER_APP_ENABLED, false)
+
+    fun setPerAppEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PER_APP_ENABLED, enabled).apply()
+        LivingLog.log("APP", if (enabled) "split tunneling turned on" else "split tunneling turned off")
+    }
+
+    /** The selected package names; empty until the user picks apps. The returned set is the store's own: copy it before changing it. */
+    fun perAppSet(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_PER_APP_SET, emptySet()) ?: emptySet()
+
+    fun setPerAppSet(context: Context, packages: Set<String>) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putStringSet(KEY_PER_APP_SET, packages).apply()
+        LivingLog.log("APP", "split tunneling selection changed", mapOf("apps" to packages.size.toString()))
+    }
+
+    /** Bypass mode: true means the selected apps skip the tunnel; false means only the selected apps use it. */
+    fun perAppBypass(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PER_APP_BYPASS, false)
+
+    fun setPerAppBypass(context: Context, bypass: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PER_APP_BYPASS, bypass).apply()
+        LivingLog.log("APP", if (bypass) "split tunneling bypass mode on" else "split tunneling bypass mode off")
+    }
+
     /**
      * A connected-state country change. The entry is never touched in this
      * path: no AetherSupervisor start or stop, no SNI rotation, no tunnel
@@ -700,7 +773,7 @@ object Engine {
                 if (!sessionAlive(gen)) return@Thread
                 narrate("Switching exit", StepKind.CHAIN)
                 userSwitchAtMs = System.currentTimeMillis()
-                val outcome = currentPool.rotateActive()
+                val outcome = currentPool.rotateActive(appContext)
                 if (outcome !is PoolManager.RotateOutcome.Rotated) {
                     endNarration("Switching exit")
                 }
@@ -1035,7 +1108,7 @@ object Engine {
         }
         activeName = first.candidate.name
         pingMs = first.delayMs
-        if (!CoreManager.startServing(newPool.awakeSet())) {
+        if (!CoreManager.startServing(newPool.awakeSet(), routingEnabled(context))) {
             setPhase(Phase.FAILED, "Core failed")
             AetherSupervisor.stop()
             return AttemptOutcome.FAILED
@@ -1855,7 +1928,10 @@ object Engine {
                 if (userAsked) "serving rebuilt for a user switch" else "serving config cannot serve the active config, rebuilding",
                 mapOf("awake" to currentPool.awakeSet().joinToString(", ") { it.name }),
             )
-            CoreManager.startServing(currentPool.awakeSet())
+            CoreManager.startServing(
+                currentPool.awakeSet(),
+                appContext?.let { routingEnabled(it) } ?: true,
+            )
         }
 
         override fun onActiveChanged(slot: PoolManager.Slot?) {
@@ -2125,6 +2201,12 @@ object Engine {
 
     private const val PREFS = "wayout_prefs"
     private const val KEY_COUNTRY = "country"
+    private const val KEY_ROUTING_ENABLED = "routing_enabled"
+    private const val KEY_GEO_SOURCE = "geo_source"
+    private const val KEY_GEO_UPDATED_AT = "geo_updated_at"
+    private const val KEY_PER_APP_ENABLED = "per_app_enabled"
+    private const val KEY_PER_APP_SET = "per_app_set"
+    private const val KEY_PER_APP_BYPASS = "per_app_bypass"
     private const val TUNNEL_SETTLE_MS = 60_000L
     private const val NETWORK_CHANGE_GUARD_MS = 10_000L
     private const val ESTABLISHMENT_GUARD_MS = 10_000L
