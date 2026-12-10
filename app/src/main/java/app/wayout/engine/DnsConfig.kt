@@ -1,0 +1,182 @@
+package app.wayout.engine
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * PattNG's DNS mechanism, copied whole from its CoreConfigManager
+ * (configureDns and configureLocalDns) with its AppConfig defaults, and
+ * adapted only at WayOut's seams: the SOCKS inbound tag is "socks-in",
+ * the proxy balancer tag is "balance", and the only routing ruleset is
+ * the Iran preset in RoutingRules.
+ *
+ * The mechanism always rides in the serving config, independent of the
+ * routing toggle, exactly as PattNG's local DNS and fakeDNS defaults
+ * are independent of its routing rulesets:
+ *
+ * - A "dns" section whose first server is fakedns, scoped to the
+ *   preset's non-blocked domain rules when routing is active (an empty
+ *   domain list when it is not), then, only with routing active, a
+ *   domestic "localhost" server for those same domains, and finally
+ *   PattNG's remote DNS default, Google DNS over HTTPS. There is no
+ *   top-level "fakedns" block: the core's default fake IP pools apply,
+ *   which is PattNG's explicit choice.
+ * - A "dns-out" outbound (the core's DNS protocol outbound) that the
+ *   port-53 hijack rule feeds, so app DNS queries entering the TUN are
+ *   answered by the core resolver instead of riding the exit config as
+ *   raw UDP, which an exit server may not relay at all.
+ * - Routing rules at the top of the rule list: the port-53 hijack into
+ *   dns-out, the domestic resolver's own queries out the direct
+ *   outbound (routing active only, the only state where that outbound
+ *   exists), and the resolver module's upstream queries through the
+ *   proxy balancer, so remote resolution rides the chain.
+ *
+ * The hosts map is PattNG's hardcoded one, verbatim: it pins the
+ * well-known DNS provider hostnames to their addresses so resolving
+ * them never depends on a resolver that is not up yet.
+ */
+object DnsConfig {
+
+    /** PattNG's remote DNS default (AppConfig DNS_PROXY). */
+    private const val REMOTE_DNS = "https://8.8.8.8/dns-query"
+
+    /** PattNG's domestic DNS default: the single entry "localhost". */
+    private const val DOMESTIC_DNS = "localhost"
+
+    /**
+     * The "dns" section. Server construction order is PattNG's: the
+     * fakedns server first, the domestic server next when routing is
+     * active, the remote default last. The fakedns and domestic domain
+     * scopes are the preset's non-blocked domain rules, taken from
+     * RoutingRules as the single source; with routing off the fakedns
+     * scope is empty and there is no domestic server.
+     */
+    fun buildDnsSection(routingActive: Boolean): JsonObject = buildJsonObject {
+        val directDomains = if (routingActive) RoutingRules.directDomains() else emptyList()
+        put(
+            "servers",
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("address", "fakedns")
+                        put("domains", strings(directDomains))
+                    },
+                )
+                if (routingActive) {
+                    add(
+                        buildJsonObject {
+                            put("address", DOMESTIC_DNS)
+                            put("domains", strings(directDomains))
+                            put("skipFallback", true)
+                            put("finalQuery", true)
+                            put("tag", "domestic-dns")
+                        },
+                    )
+                }
+                add(JsonPrimitive(REMOTE_DNS))
+            },
+        )
+        put("hosts", hosts())
+        put("tag", "dns-module")
+        put("disableFallbackIfMatch", true)
+    }
+
+    /** The "dns-out" outbound the port-53 hijack rule names: the core's DNS protocol outbound at PattNG's user level. */
+    fun dnsOutbound(): JsonObject = buildJsonObject {
+        put("tag", "dns-out")
+        put("protocol", "dns")
+        put(
+            "settings",
+            buildJsonObject {
+                put("userLevel", 12)
+            },
+        )
+    }
+
+    /**
+     * The DNS routing rules, in the order they ride at the top of the
+     * serving rule list: the port-53 hijack into dns-out, the domestic
+     * resolver's queries out direct (routing active only), and the
+     * resolver module's upstream queries through the proxy balancer.
+     */
+    fun buildRules(routingActive: Boolean): JsonArray = buildJsonArray {
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("inboundTag", strings(listOf("socks-in")))
+                put("port", "53")
+                put("outboundTag", "dns-out")
+            },
+        )
+        if (routingActive) {
+            add(
+                buildJsonObject {
+                    put("type", "field")
+                    put("inboundTag", strings(listOf("domestic-dns")))
+                    put("outboundTag", "direct")
+                },
+            )
+        }
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("inboundTag", strings(listOf("dns-module")))
+                put("balancerTag", "balance")
+            },
+        )
+    }
+
+    /** PattNG's hardcoded hosts map, verbatim and in its order. */
+    private fun hosts(): JsonObject {
+        val ciscoUmbrella = listOf("208.67.220.220", "208.67.222.222", "2620:119:35::35", "2620:119:53::53")
+        val cloudflare1111 = listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001")
+        val tencent = listOf("1.12.12.12", "120.53.53.53")
+        return buildJsonObject {
+            put("domain:googleapis.cn", "googleapis.com")
+            put(
+                "dns.alidns.com",
+                strings(listOf("223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1")),
+            )
+            put("dns.sse.cisco.com", strings(ciscoUmbrella))
+            put("dns.umbrella.com", strings(ciscoUmbrella))
+            put("one.one.one.one", strings(cloudflare1111))
+            put("1dot1dot1dot1.cloudflare-dns.com", strings(cloudflare1111))
+            put(
+                "dns.cloudflare.com",
+                strings(listOf("162.159.61.8", "172.64.41.8", "2a06:98c1:52::8", "2803:f800:53::8")),
+            )
+            put(
+                "cloudflare-dns.com",
+                strings(
+                    listOf(
+                        "104.16.248.249",
+                        "104.16.249.249",
+                        "2606:4700::6810:f8f9",
+                        "2606:4700::6810:f9f9",
+                    ),
+                ),
+            )
+            put("engage.cloudflareclient.com", strings(listOf("162.159.192.1", "2606:4700:d0::a29f:c001")))
+            put("doh.pub", strings(tencent))
+            put("dot.pub", strings(tencent))
+            put(
+                "dns.google",
+                strings(listOf("8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844")),
+            )
+            put("dns.quad9.net", strings(listOf("9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9")))
+            put("dns.sb", strings(listOf("45.11.45.11", "185.222.222.222", "2a09::", "2a11::")))
+            put(
+                "common.dot.dns.yandex.net",
+                strings(listOf("77.88.8.8", "77.88.8.1", "2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff")),
+            )
+        }
+    }
+
+    private fun strings(values: List<String>): JsonArray = buildJsonArray {
+        for (value in values) add(JsonPrimitive(value))
+    }
+}

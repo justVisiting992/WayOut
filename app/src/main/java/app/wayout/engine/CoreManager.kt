@@ -28,9 +28,12 @@ import java.util.concurrent.atomic.AtomicLong
  * through the library's own batch measurement with never-reused batch IDs
  * (rule R4), and a serving controller whose awake outbounds sit behind the
  * fork's own leastLoad balancer fed by the observatory (plan D5). The
- * serving config has no DNS section, so names are resolved at the exit
- * (rule R1); its one direct outbound is the routing preset's, present
- * only when routing is on (see servingConfig).
+ * serving config carries PattNG's DNS mechanism whole (see DnsConfig):
+ * a dns section with fakedns first, a dns-out outbound behind a port-53
+ * hijack rule, and the resolver's upstream queries through the balancer,
+ * always, independent of the routing toggle. Its one direct outbound is
+ * the routing preset's, present only when routing is on (see
+ * servingConfig).
  */
 object CoreManager {
     const val SOCKS_PORT = 11080
@@ -460,10 +463,13 @@ object CoreManager {
         // the core's environment directory: the core stats them while
         // building the config and fails the whole start when one is
         // missing. Enabled but incomplete data therefore builds the
-        // plain chain-only config instead, and says so once per build.
+        // config without the preset instead, and says so once per build.
+        // The DNS mechanism rides either way (see DnsConfig).
         val routingActive = routingEnabled && GeoAssets.allPresent(coreEnvDir)
-        if (routingEnabled && !routingActive) {
-            LivingLog.log("CHAIN", "routing paused, geo data missing")
+        when {
+            routingActive -> LivingLog.log("CHAIN", "routing active")
+            routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing")
+            else -> LivingLog.log("CHAIN", "routing off")
         }
         val config = servingConfig(awake, routingActive) ?: return false
         val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -624,18 +630,27 @@ object CoreManager {
      * Those two blocks are PattNG's: its CoreConfigManager injects the
      * same pair into every config it runs, and without them the core
      * records no counters at all, so the notification speeds would read
-     * zero forever. There is no DNS section, so names resolve at the
-     * exit. No outbound carries a target strategy anywhere (rule R1).
+     * zero forever. No outbound carries a target strategy anywhere
+     * (rule R1).
      *
-     * With routing active, PattNG's Iran preset (RoutingRules) rides in
-     * front of the catch-all rule and its two outbounds, direct and
-     * block, join the outbounds after the Aether outbound: LAN and
-     * Iranian traffic goes direct, ads and UDP 443 are blocked, and
-     * everything else still takes the chain. Routing is active only
+     * PattNG's DNS mechanism (DnsConfig) always rides in this config,
+     * independent of the routing toggle: the dns section with fakedns
+     * first, the dns-out outbound after the Aether outbound, the DNS
+     * rules at the top of the rule list (the port-53 hijack, the
+     * domestic resolver's direct rule when routing is active, and the
+     * resolver module's upstream queries through the balancer), and
+     * "fakedns" in the inbound's sniffing destOverride. Without it, app
+     * DNS queries would fall through to the balancer and out the exit
+     * config as raw UDP, which an exit server may not relay at all.
+     *
+     * With routing active, PattNG's Iran preset (RoutingRules) rides
+     * behind the DNS rules and in front of the catch-all rule, and its
+     * two outbounds, direct and block, join the outbounds after dns-out:
+     * LAN and Iranian traffic goes direct, ads and UDP 443 are blocked,
+     * and everything else still takes the chain. Routing is active only
      * when the preference is on and the geo files are present (see
-     * startServing); otherwise the config is exactly the chain-only
-     * shape above: no direct or block outbound exists, so traffic
-     * that cannot use the chain does not leave the phone.
+     * startServing); otherwise no direct or block outbound exists, so
+     * traffic that cannot use the chain does not leave the phone.
      */
     private fun servingConfig(awake: List<ProxyCandidate>, routingActive: Boolean): String? {
         val outbounds = buildJsonArray {
@@ -647,6 +662,7 @@ object CoreManager {
             }
             if (index == 0) return null
             add(aetherOutbound())
+            add(DnsConfig.dnsOutbound())
             if (routingActive) {
                 add(RoutingRules.directOutbound())
                 add(RoutingRules.blockOutbound())
@@ -692,6 +708,8 @@ object CoreManager {
                                         buildJsonArray {
                                             add(JsonPrimitive("http"))
                                             add(JsonPrimitive("tls"))
+                                            add(JsonPrimitive("quic"))
+                                            add(JsonPrimitive("fakedns"))
                                         },
                                     )
                                 },
@@ -701,6 +719,7 @@ object CoreManager {
                 },
             )
             put("outbounds", outbounds)
+            put("dns", DnsConfig.buildDnsSection(routingActive))
             put(
                 "routing",
                 buildJsonObject {
@@ -720,6 +739,7 @@ object CoreManager {
                     put(
                         "rules",
                         buildJsonArray {
+                            for (rule in DnsConfig.buildRules(routingActive)) add(rule)
                             if (routingActive) {
                                 for (rule in RoutingRules.buildRules()) add(rule)
                             }

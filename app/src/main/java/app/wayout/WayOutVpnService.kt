@@ -160,13 +160,21 @@ class WayOutVpnService : VpnService() {
             .addAddress(TUN_ADDRESS, 30)
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
-        configurePerAppProxy(builder)
+        val splitTunneling = configurePerAppProxy(builder)
         descriptor = builder.establish()
         val tun = descriptor
         if (tun == null) {
             LivingLog.log("TUN", "establish returned null")
             return false
         }
+        LivingLog.log(
+            "TUN",
+            "split tunneling state",
+            buildMap {
+                put("mode", splitTunneling.first)
+                splitTunneling.second?.let { put("apps", it.toString()) }
+            },
+        )
         val toml = buildString {
             appendLine("preset = \"mobile\"")
             appendLine("log_level = \"warn\"")
@@ -222,12 +230,19 @@ class WayOutVpnService : VpnService() {
      * A selected package that no longer exists is skipped with a log
      * line, never a crash. The preferences are saved in Settings and
      * take effect on the next connection.
+     *
+     * Returns the effective state as applied to the Builder, as a mode
+     * ("off", "bypass" or "general") and, for the two active modes, the
+     * selected app count, so the caller can log it at TUN establish.
+     * The states that collapse to only our own package disallowed (off,
+     * an empty selection, or a selection holding nothing but our own
+     * package) all report "off", because that is what the Builder got.
      */
-    private fun configurePerAppProxy(builder: Builder) {
+    private fun configurePerAppProxy(builder: Builder): Pair<String, Int?> {
         val selected = Engine.perAppSet(this)
         if (!Engine.perAppEnabled(this) || selected.isEmpty()) {
             runCatching { builder.addDisallowedApplication(packageName) }
-            return
+            return "off" to null
         }
         if (Engine.perAppBypass(this)) {
             for (pkg in selected) {
@@ -238,12 +253,12 @@ class WayOutVpnService : VpnService() {
                 }
             }
             runCatching { builder.addDisallowedApplication(packageName) }
-            return
+            return "bypass" to selected.size
         }
         val allowed = selected - packageName
         if (allowed.isEmpty()) {
             runCatching { builder.addDisallowedApplication(packageName) }
-            return
+            return "off" to null
         }
         for (pkg in allowed) {
             try {
@@ -252,6 +267,7 @@ class WayOutVpnService : VpnService() {
                 LivingLog.log("TUN", "split tunneling: app not found, skipped", mapOf("package" to pkg))
             }
         }
+        return "general" to allowed.size
     }
 
     /** While connected, a default-network change takes the short recovery path in the engine (plan M5). */

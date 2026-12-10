@@ -67,6 +67,15 @@ object RoutingRules {
         }
     }
 
+    /**
+     * The preset's non-blocked domain rules, in preset order and
+     * distinct: the domain entries of every rule that goes direct.
+     * DnsConfig scopes its fakedns and domestic DNS servers to exactly
+     * these domains, taken from here so the strings live in one place.
+     */
+    fun directDomains(): List<String> =
+        PRESET.filter { it.outboundTag == "direct" }.flatMap { it.domain.orEmpty() }.distinct()
+
     /** The "direct" outbound the preset's direct rules name: a plain freedom outbound. */
     fun directOutbound(): JsonObject = buildJsonObject {
         put("tag", "direct")
