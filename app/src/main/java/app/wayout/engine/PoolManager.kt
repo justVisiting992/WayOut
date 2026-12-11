@@ -992,7 +992,7 @@ class PoolManager(
     }
 
     /**
-     * One 60 s sweep result for a non-active awake config. Passes reset
+     * One sweep result for a non-active awake config. Passes reset
      * its failure count; failures during an entry event are charged to the
      * event; two consecutive failures outside one run the same death path
      * as the active config's.
@@ -1693,7 +1693,7 @@ class PoolManager(
         // this sweep: while user packets flow, wait in short slices
         // and re-check, bounded by the sweep's total yield budget.
         // Budget spent under still-heavy traffic ends the sweep
-        // early; the 60 s rhythm retries in a quieter moment. First
+        // early; the next rhythm retries in a quieter moment. First
         // Light and the connect path never pass through here.
         fun gate(): Boolean {
             if (endedForTraffic) return false

@@ -879,15 +879,32 @@ object Engine {
 
     private val smartSweepInFlight = AtomicBoolean(false)
 
+    @Volatile
+    private var lastSweepStartedAtMs = 0L
+
+    @Volatile
+    private var lastIdleProbeAtMs = 0L
+
     /**
      * The smart probing sweep trigger: single-flight, off the heartbeat
      * thread, paused in the outage waiting state. Degraded beats and
-     * the 60 s observatory rhythm both land here; a sweep already
+     * the 10 minute Hiddify rhythm both land here; a sweep already
      * running absorbs the trigger instead of stacking measurements
      * beside live traffic.
      */
     private fun triggerSmartSweep(reason: String) {
         if (networkWaiting || phase != Phase.CONNECTED || stopped) return
+        // Degraded triggers are rate-limited to the same 10 minute
+        // cadence: at most one degraded sweep per interval.
+        if (reason == "degraded-beat" &&
+            System.currentTimeMillis() - lastSweepStartedAtMs < SWEEP_MIN_INTERVAL_MS
+        ) {
+            LivingLog.log(
+                "POOL", "smart sweep not started, degraded rate limit",
+                mapOf("reason" to reason),
+            )
+            return
+        }
         // A sweep starts only in a quiet moment: its measurements
         // share the one Aether tunnel with user traffic, so a busy
         // trigger is dropped whole and the next rhythm retries.
@@ -903,6 +920,7 @@ object Engine {
             LivingLog.log("POOL", "smart sweep trigger absorbed, sweep already running", mapOf("reason" to reason))
             return
         }
+        lastSweepStartedAtMs = System.currentTimeMillis()
         val gen = sessionGen.get()
         // Low priority, always: user packets and the heartbeat outrank
         // every sweep measurement, in the scheduler as in the design.
@@ -1500,7 +1518,7 @@ object Engine {
      * no config result, and measurements never stack. Two consecutive
      * failed beats for the active config run the death path at once, so
      * worst case from an exit dying to failover starting is about 4 s.
-     * Every 30th beat (60 s, the observatory's rhythm) carries the full
+     * Every 6th beat (60 s) carries the full
      * awake sweep, the due asleep rechecks and the deferred cleanness
      * fetch. All failures are attributed through the Diagnose ladder
      * (PoolManager's death paths and event discipline): a beat that fails
@@ -1597,12 +1615,12 @@ object Engine {
                     }
                     LivingLog.log("APP", "heartbeat summary", fields)
                     noteBaselineRange()
-                    // The observatory rhythm: every 60 s the pool
-                    // re-measures spares, challenges them, and runs
-                    // due ladder rechecks, so the queue keeps
-                    // adjusting to reality instead of freezing into
-                    // the connect-time five.
-                    triggerSmartSweep("periodic-60s")
+                }
+                // Hiddify cadence: its urlTestInterval defaults to
+                // 10 minutes, and WayOut probes share the one Aether
+                // tunnel, so the sweep rhythm is at least as rare.
+                if (beat % SWEEP_EVERY_BEATS == 0) {
+                    triggerSmartSweep("periodic-10m")
                 }
                 if (System.currentTimeMillis() - lastSessionSummaryMs >= SESSION_SUMMARY_PERIOD_MS) {
                     lastSessionSummaryMs = System.currentTimeMillis()
@@ -1708,7 +1726,7 @@ object Engine {
      *
      * The beat also feeds the smart probing system: every pass lands
      * in the active config's delay history, a degraded beat triggers
-     * one bounded challenger sweep, and the 60 s summary cadence runs
+     * one bounded challenger sweep, and the 10 minute cadence runs
      * the periodic sweep (awake spares, asleep and queued challengers,
      * ladder rechecks). Sweeps adjust pool membership through the
      * Hiddify takeover rule and never restart the serving core while
@@ -1770,6 +1788,12 @@ object Engine {
             }
             return
         }
+        // Idle probe sub-sampled to Hiddify rarity: at most one
+        // probe fetch per minute while idle. The 10 s beat tick
+        // still runs for counters and diagnosis timing.
+        val probeNowMs = System.currentTimeMillis()
+        if (probeNowMs - lastIdleProbeAtMs < IDLE_PROBE_MIN_INTERVAL_MS) return
+        lastIdleProbeAtMs = probeNowMs
         val delay = CoreManager.measureServingDelay()
         if (delay > 0) {
             heartbeatFailures = 0
@@ -2097,7 +2121,7 @@ object Engine {
             pendingCleanProof = proof
         }
         // The cleanness fetch waits for a settled tunnel (the heartbeat's
-        // first 60 s sweep) instead of joining the post-connect burst,
+        // first 10 minute sweep) instead of joining the post-connect burst,
         // unless the tunnel has long settled already.
         if (tunnelSettled()) scorePendingClean()
     }
@@ -2114,7 +2138,7 @@ object Engine {
 
     /**
      * Runs the deferred cleanness fetch for the current exit, if one is
-     * pending. Called by the heartbeat's 60 s sweep and by proofs landing
+     * pending. Called by the heartbeat sweep and by proofs landing
      * late. Two gates, both keeping the pending proof in place: the tunnel
      * must have settled (item 2's anti-crowding window), and on a metered
      * network the fetch waits for an unmetered one or the user's Check
@@ -2653,6 +2677,11 @@ object Engine {
     private const val TRAFFIC_BUSY_PPS = 10L
     private const val LISTENER_TICK_MS = 2_000L
     private const val SUMMARY_EVERY_BEATS = 6
+
+    /** Hiddify urlTestInterval default: 10 minutes, 60 beats. */
+    private const val SWEEP_EVERY_BEATS = 60
+    private const val SWEEP_MIN_INTERVAL_MS = 600_000L
+    private const val IDLE_PROBE_MIN_INTERVAL_MS = 60_000L
     private const val WATCHDOG_PERIOD_MS = 5_000L
     private const val WATCHDOG_STALE_MS = 45_000L
     private const val SESSION_SUMMARY_PERIOD_MS = 600_000L
