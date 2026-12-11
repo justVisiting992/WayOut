@@ -218,6 +218,44 @@ object AetherSupervisor {
     fun isRunning(): Boolean = process?.isAlive == true
 
     /**
+     * PattNG awaitListening copy: process alive is not readiness.
+     * Aether reconnects internally after a tunnel drop while its
+     * SOCKS listener is down (device log 2026-12-12: batch dialed
+     * a dead listener, 16 workers hung the full test budget, the
+     * rest were refused at the hung cap and counted tested).
+     * Poll the SOCKS greeting until it answers or the budget ends.
+     */
+    fun awaitListening(timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (isRunning()) {
+            if (answersSocks()) return true
+            if (SystemClock.elapsedRealtime() >= deadline) return false
+            try {
+                Thread.sleep(250)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return false
+    }
+
+    private fun answersSocks(): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress("127.0.0.1", PORT), 1_000)
+                socket.soTimeout = 1_000
+                socket.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+                socket.getOutputStream().flush()
+                val input = socket.getInputStream()
+                input.read() == 0x05 && input.read() == 0x00
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
      * A full start: any current process is stopped and Aether is
      * launched fresh. Serialized on the lifecycle lock; a caller that
      * arrives while another start or stop holds it queues behind that

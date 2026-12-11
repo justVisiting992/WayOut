@@ -610,6 +610,9 @@ object Engine {
     @Volatile
     private var tunUp = false
 
+    @Volatile
+    private var staleListRefreshPending = false
+
     private fun servingPhase(): Boolean =
         phase == Phase.CONNECTED || phase == Phase.PROVING
 
@@ -627,6 +630,14 @@ object Engine {
         // The keeper loop runs only while CONNECTED, so a
         // keeper started in PROVING has already exited; start
         // it on the transition itself.
+        startSpares(gen)
+    }
+
+    private fun markConnectedOnWatcherReply(gen: Int) {
+        if (!sessionAlive(gen) || !tunUp || phase != Phase.PROVING) return
+        connectedSinceMs = System.currentTimeMillis()
+        LivingLog.log("CHAIN", "connected on watcher real delay reply, exit ip proof still retrying")
+        setPhase(Phase.CONNECTED, "Connected")
         startSpares(gen)
     }
 
@@ -1331,6 +1342,25 @@ object Engine {
             noteStep("Bypass LAN on, local traffic direct", StepKind.NET)
         }
         markConnectedIfProven(gen)
+        if (staleListRefreshPending) {
+            staleListRefreshPending = false
+            thread(name = "wayout-list-refresh", isDaemon = true) {
+                // Background refresh for the next connect, well
+                // after the user is online; never in the
+                // connect path (device log 2026-12-12).
+                try {
+                    Thread.sleep(30_000)
+                } catch (e: InterruptedException) {
+                    return@thread
+                }
+                if (!sessionAlive(gen) || networkDown) return@thread
+                val body = fetchListBody()
+                if (body != null) {
+                    storeCache(context, body)
+                    LivingLog.log("LIST", "stale list refreshed in background for next connect")
+                }
+            }
+        }
         // Work owed from before TUN up lands now, in order:
         // a handover that folded into connect after the last
         // connect checkpoint reloads through the normal
@@ -1384,7 +1414,8 @@ object Engine {
         thread(name = "wayout-proof-retry", isDaemon = true) {
             try {
                 while (owns(gen, epoch) && activeCandidate?.raw == activeRaw &&
-                    phase == Phase.PROVING && !networkDown
+                    exitIp.isEmpty() &&
+                    (phase == Phase.PROVING || phase == Phase.CONNECTED) && !networkDown
                 ) {
                     // Global probe gate: proof fetch takes
                     // one permit or yields this round, and
@@ -1416,7 +1447,11 @@ object Engine {
                             "CHAIN", "exit proven after tun up",
                             mapOf("ip" to proof.ip, "loc" to proof.country),
                         )
-                        markConnectedIfProven(gen)
+                        if (phase == Phase.PROVING) {
+                            markConnectedIfProven(gen)
+                        } else {
+                            scoreCleanness(gen, proof.ip)
+                        }
                         narrateCountryMismatch(proof.country)
                         return@thread
                     }
@@ -2252,7 +2287,17 @@ object Engine {
      */
     private fun ensureEntryUp(gen: Int, context: Context): Boolean {
         if (!sessionAlive(gen)) return false
-        if (AetherSupervisor.isRunning() && !handoverDuringConnect) return true
+        if (AetherSupervisor.isRunning() && !handoverDuringConnect) {
+            // Process alive is not readiness: Aether reconnects
+            // internally with its SOCKS listener down, and a
+            // batch dialed into that gap hung 16 workers and
+            // burned the scan budget on refusals (device log
+            // 2026-12-12). PattNG awaitListening gate, 30 s
+            // warm-up round.
+            if (AetherSupervisor.awaitListening(30_000)) return true
+            if (!sessionAlive(gen) || networkDown) return false
+            LivingLog.log("ENTRY", "aether process alive but socks not listening, restarting entry")
+        }
         val handover = handoverDuringConnect
         handoverDuringConnect = false
         clearDeadMemory(if (handover) "handover during connect" else "entry restart")
@@ -2608,7 +2653,17 @@ object Engine {
                 lastSeenTxMs = now
                 lastExitProofMs = now
                 pingMs = delay
-                if (phase == Phase.PROVING && exitIp.isEmpty()) retryProof(gen)
+                if (phase == Phase.PROVING && exitIp.isEmpty()) {
+                    // PattNG proves a chain by measureDelay alone;
+                    // the trace fetch only names the exit IP. A
+                    // watcher reply through the serving chain is
+                    // proof the chain carries traffic, so the
+                    // session connects on it and the trace retry
+                    // keeps running for the IP display instead of
+                    // stranding PROVING (device log 2026-12-12).
+                    markConnectedOnWatcherReply(gen)
+                    retryProof(gen)
+                }
                 LivingLog.log("NET", "watcher ping reply", mapOf("delayMs" to delay.toString()))
                 if (connecting) {
                     connecting = false
@@ -4955,8 +5010,19 @@ object Engine {
             return cachedText
         }
         if (usable) {
-            LivingLog.log("LIST", "cached list stale, refreshing through tunnel", mapOf("ageMs" to ageMs.toString()))
-            narrate("Refreshing list", StepKind.LIST)
+            // Stale cache serves connect at once; the refresh
+            // runs in background after TUN up. Refreshing in
+            // the connect path stalled the entry for 32 s and
+            // killed the tunnel before testing even started
+            // (device log 2026-12-12). Named adaptation:
+            // PattNG subscription updates never block connect.
+            LivingLog.log(
+                "LIST", "cached list stale, using it now, refresh queued after connect",
+                mapOf("ageMs" to ageMs.toString()),
+            )
+            narrate("Reading cached list", StepKind.LIST)
+            staleListRefreshPending = true
+            return cachedText
         } else if (cache.exists()) {
             LivingLog.log("LIST", "on-device cache unusable, fetching")
         }

@@ -491,9 +491,23 @@ object CoreManager {
         // returns no reply and the late result is discarded.
         // The batch stays the caller's to cancel: cancelling a
         // shared batch here would kill sibling measurements.
-        if (!candidateMeasurePermits.tryAcquire()) {
+        // Queue for a permit instead of refusing: a refusal was
+        // counted as a tested candidate by the batch, burning
+        // the 48 budget on candidates never measured (device
+        // log 2026-12-12: 32 refusals in one batch). PattNG's
+        // limiter queues; the wait is bounded by its test
+        // budget, after which the candidate honestly fails.
+        val acquired = try {
+            candidateMeasurePermits.tryAcquire(
+                MEASURE_BUDGET_MS, java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!acquired) {
             LivingLog.log(
-                "CHAIN", "candidate measure refused, hung native workers at cap",
+                "CHAIN", "candidate measure permit wait exceeded PattNG test budget",
                 mapOf("name" to candidate.name),
             )
             return -1L
@@ -581,9 +595,33 @@ object CoreManager {
 
     /** A trace fetch through any local SOCKS port: the serving instance, or an OpenExit port for one candidate's chain. */
     fun fetchTrace(socksPort: Int, timeoutMs: Int): ExitProof? {
+        // Trace host fallback, named adaptation: PattNG proves a
+        // chain by measureDelay alone and never gates on a trace
+        // host. One trace host refusing through an exit (device
+        // log 2026-12-12: proof failed in 1.9 s while watcher
+        // measureDelay answered 400 to 630 ms) must not strand
+        // the session. Each host gets an equal share of the
+        // budget, and every failure reason is logged, never
+        // swallowed.
+        val hosts = listOf(TRACE_HOST, "cp.cloudflare.com", "one.one.one.one")
+        val perHostMs = maxOf(2_000, timeoutMs / hosts.size)
+        for (host in hosts) {
+            val proof = fetchTraceHost(socksPort, host, perHostMs)
+            if (proof != null) return proof
+        }
+        return null
+    }
+
+    private fun fetchTraceHost(socksPort: Int, host: String, timeoutMs: Int): ExitProof? {
         return try {
-            val response = SocksHttp.get(socksPort, TRACE_HOST, TRACE_PATH, timeoutMs)
-            if (response.status != 200) return null
+            val response = SocksHttp.get(socksPort, host, TRACE_PATH, timeoutMs)
+            if (response.status != 200) {
+                LivingLog.log(
+                    "CHAIN", "trace proof failed",
+                    mapOf("host" to host, "status" to response.status.toString()),
+                )
+                return null
+            }
             val fields = HashMap<String, String>()
             for (line in response.body.lines()) {
                 val eq = line.indexOf('=')
@@ -601,6 +639,10 @@ object CoreManager {
             val loc = fields["loc"]?.takeIf { it.length == 2 && it.all { c -> c.isLetter() } } ?: ""
             ExitProof(ip = ip, country = loc, warp = fields["warp"] ?: "?")
         } catch (e: Exception) {
+            LivingLog.log(
+                "CHAIN", "trace proof failed",
+                mapOf("host" to host, "error" to (e.message ?: e.javaClass.simpleName)),
+            )
             null
         }
     }

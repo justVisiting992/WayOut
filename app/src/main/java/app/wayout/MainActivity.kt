@@ -217,11 +217,14 @@ class MainActivity : Activity() {
             // 6 percent of the height down, breathing below the
             // status bar, neither stuck to the ceiling nor under
             // the old 10 percent dead band. Side padding from the
-            // width, a small bottom inset. The weighted spacer
-            // further down absorbs the free space, so the country
-            // card stays pinned to the bottom and always fully on
-            // screen.
-            setPadding(pctW(0.055f), pctH(0.06f), pctW(0.055f), pctH(0.02f))
+            // width. The bottom inset is the same 6 percent
+            // fraction (user order 2026-12-12): the country
+            // rectangle's distance from the bottom equals the
+            // wordmark's distance from the top, never stuck to
+            // the bottom edge. The weighted spacer further down
+            // absorbs the free space, so the country card stays
+            // at that bottom distance and always fully on screen.
+            setPadding(pctW(0.055f), pctH(0.06f), pctW(0.055f), pctH(0.06f))
             background = ambientBackground()
             // The ambient glow overflows its section on purpose.
             clipChildren = false
@@ -2123,7 +2126,34 @@ class MainActivity : Activity() {
         // The swappable content box: the chrome (highlight, top spacer)
         // is the panel's own; everything below it is one of two views.
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        panel.addView(content)
+        // Settings scroll inside the panel (user order
+        // 2026-12-12): opened sections make the menu longer
+        // than the screen, so the content scrolls up and down
+        // under a fixed header. The panel itself has no drag
+        // or swipe dismissal (CenterPanelSession), scrolling
+        // can never sweep it closed; only the tick, the X,
+        // the scrim and back leave, staged save unchanged.
+        // Height caps at 78 percent of the screen, fraction
+        // based like the rest of the layout.
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cap = (resources.displayMetrics.heightPixels * 0.78f).toInt()
+                val capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+        }
+        scroll.addView(
+            content,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        panel.addView(scroll)
         var currentContent: View = content
         var swapping = false
         fun swapContent(next: View) {
@@ -2131,8 +2161,9 @@ class MainActivity : Activity() {
             val old = currentContent
             currentContent = next
             if (!ValueAnimator.areAnimatorsEnabled()) {
-                panel.removeView(old)
-                panel.addView(next)
+                scroll.removeView(old)
+                scroll.addView(next)
+                scroll.scrollTo(0, 0)
                 return
             }
             swapping = true
@@ -2140,10 +2171,11 @@ class MainActivity : Activity() {
                 .setDuration(DesignTokens.Motion.FadeMs)
                 .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
                 .withEndAction {
-                    panel.removeView(old)
+                    scroll.removeView(old)
                     old.alpha = 1f
                     next.alpha = 0f
-                    panel.addView(next)
+                    scroll.addView(next)
+                    scroll.scrollTo(0, 0)
                     next.animate().alpha(1f)
                         .setDuration(DesignTokens.Motion.PressReleaseMs)
                         .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
@@ -2434,7 +2466,9 @@ class MainActivity : Activity() {
                 dp(DesignTokens.Component.MinTouchDp),
             ).apply { marginStart = dp(DesignTokens.Space.S1) },
         )
-        content.addView(headerRow)
+        // Fixed header above the scroll: title, X and tick
+        // never scroll away.
+        panel.addView(headerRow, panel.indexOfChild(scroll))
 
         // Openable sections, the HWA settings shape: a tappable
         // header with a chevron, a short explanation first inside,
