@@ -14,8 +14,8 @@ import app.wayout.proxy.ProxyProtocol
  * the stable-mode takeover rule (challenger + max(30 ms, 0.2 x incumbent)
  * must beat the incumbent: the switch threshold from Hiddify's urltest
  * source, tolerance 30 ms and ratio 0.2; threshold 0 against a cached
- * incumbent, 30 s minimum stay). In-core selection among the awake set is the core's leastLoad
- * balancer; this class owns lifecycle and test order only.
+ * incumbent, 30 s minimum stay). The serving core carries the one
+ * active outbound directly; this class owns lifecycle and test order.
  *
  * Fault discipline: a chain failure never demotes a config until the entry
  * has been probed, and 3 or more awake configs failing inside 15 s are
@@ -190,6 +190,7 @@ class PoolManager(
         // back-to-back waves. The pool still reaches 25, over
         // minutes rather than seconds.
         const val GENTLE_WAVE_MAX = 6
+        const val FIRST_LIGHT_WAVE_MAX = 12
         const val GENTLE_REST_MS = 5_000L
 
         /** Per-config delay history kept for the degraded-beat median. */
@@ -387,7 +388,13 @@ class PoolManager(
             if (entryFrozen && !awaitEntryRecovery(isStopped)) return null
             val wave = synchronized(lock) {
                 if (firstLight != null) return firstLight
-                takeWaveLocked()
+                // Opening wave capped and drawn shuffled from the
+                // ranked head window: an uncapped 33-wide wave lets
+                // the same fastest config win First Light every
+                // session. Twelve parallel measurements still land
+                // First Light without delay, and the loop waves
+                // again if none pass.
+                takeWaveLocked(FIRST_LIGHT_WAVE_MAX)
             }
             if (wave.isEmpty()) return synchronized(lock) { firstLight }
             runWave(wave, isStopped, purpose = "fill-first-light", shouldStop = { firstLight != null || isStopped() })

@@ -1663,8 +1663,8 @@ object Engine {
      *   re-proved once.
      * - chain or exit down: the pool's own failure path retires the
      *   active config in its bookkeeping (with its confirmation
-     *   retest); the running core's balancer has already moved new
-     *   flows to the other members, and the re-proof that follows the
+     *   retest); the pool rotates to a spare and serving rebuilds
+     *   onto it, and the re-proof that follows the
      *   pool's rotation reports the exit actually serving.
      *
      * The beat also feeds the smart probing system: every pass lands
@@ -2233,11 +2233,10 @@ object Engine {
             if (phase != Phase.CONNECTED && phase != Phase.PROVING) return
             // PattNG's rule, and the fix for the restart churn: the
             // serving core is never restarted because the pool's
-            // membership changed on its own. The running config's
-            // balancer and observatory steer traffic among its members;
-            // a member the pool retires simply stops being chosen, and
-            // a failover the pool declares is served by the members the
-            // config already holds. A rebuild happens only when the
+            // membership changed on its own. The running config
+            // carries the active outbound directly, so spare churn
+            // around it changes nothing on the wire. A rebuild
+            // happens only when the
             // user asked for a switch (next exit, country retarget:
             // PattNG restarts for a profile switch too, and the switch
             // is the user's own act), or when the config cannot serve

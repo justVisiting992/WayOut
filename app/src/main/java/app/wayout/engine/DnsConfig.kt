@@ -11,7 +11,7 @@ import kotlinx.serialization.json.put
  * PattNG's DNS mechanism, copied whole from its CoreConfigManager
  * (configureDns and configureLocalDns) with its AppConfig defaults, and
  * adapted only at WayOut's seams: the SOCKS inbound tag is "socks-in",
- * the proxy balancer tag is "balance", and the only routing ruleset is
+ * the serving outbound tag is "proxy-0", and the only routing ruleset is
  * the Iran preset in RoutingRules.
  *
  * The mechanism always rides in the serving config, independent of the
@@ -33,7 +33,7 @@ import kotlinx.serialization.json.put
  *   dns-out, the domestic resolver's own queries out the direct
  *   outbound (routing active only, the only state where that outbound
  *   exists), and the resolver module's upstream queries through the
- *   proxy balancer, so remote resolution rides the chain.
+ *   serving outbound, so remote resolution rides the chain.
  *
  * The hosts map is PattNG's hardcoded one, verbatim: it pins the
  * well-known DNS provider hostnames to their addresses so resolving
@@ -101,7 +101,7 @@ object DnsConfig {
      * The DNS routing rules, in the order they ride at the top of the
      * serving rule list: the port-53 hijack into dns-out, the domestic
      * resolver's queries out direct (routing active only), and the
-     * resolver module's upstream queries through the proxy balancer.
+     * resolver module's upstream queries through the serving outbound.
      */
     fun buildRules(routingActive: Boolean): JsonArray = buildJsonArray {
         add(
@@ -125,7 +125,7 @@ object DnsConfig {
             buildJsonObject {
                 put("type", "field")
                 put("inboundTag", strings(listOf("dns-module")))
-                put("balancerTag", "balance")
+                put("outboundTag", "proxy-0")
             },
         )
     }

@@ -26,11 +26,11 @@ import java.util.concurrent.atomic.AtomicLong
  * ZedSecure call it: Seq context first, initCoreEnv with an empty key (the
  * core generates a valid XUDP base key itself), candidate testing only
  * through the library's own batch measurement with never-reused batch IDs
- * (rule R4), and a serving controller whose awake outbounds sit behind the
- * fork's own leastLoad balancer fed by the observatory (plan D5). The
+ * (rule R4), and a serving controller carrying the one active outbound
+ * directly, PattNG's shape: no balancer, no observatory. The
  * serving config carries PattNG's DNS mechanism whole (see DnsConfig):
  * a dns section with fakedns first, a dns-out outbound behind a port-53
- * hijack rule, and the resolver's upstream queries through the balancer,
+ * hijack rule, and the resolver's upstream queries through the active exit,
  * always, independent of the routing toggle. Its one direct outbound is
  * the routing preset's, present only when routing is on (see
  * servingConfig).
@@ -451,8 +451,8 @@ object CoreManager {
     }
 
     /**
-     * Starts (or restarts) the serving instance with the awake set behind
-     * the leastLoad balancer. The TUN bridge targets the SOCKS port, not
+     * Starts (or restarts) the serving instance on the active config.
+     * The TUN bridge targets the SOCKS port, not
      * the controller, so a restart keeps the same port. Restarts are for
      * the user's own actions (connect, next exit, retarget) and for the
      * one recovery where the running config holds no living member;
@@ -535,7 +535,7 @@ object CoreManager {
 
     fun isServing(): Boolean = controller?.let { runCatching { it.isRunning } }?.getOrDefault(false) ?: false
 
-    /** The serving instance's own delay for the probe URL, through the balancer's current pick. -1 when it does not answer. */
+    /** The serving instance's own delay for the probe URL, through the active exit. -1 when it does not answer. */
     fun measureServingDelay(): Long {
         val ctrl = controller ?: return -1
         return runCatching { ctrl.measureDelay(PROBE_URL) }.getOrDefault(-1L)
@@ -648,9 +648,9 @@ object CoreManager {
     }
 
     /**
-     * The serving config: one local SOCKS inbound, the awake pool's
-     * outbounds behind the fork's leastLoad balancer with the observatory
-     * feeding it (plan D5, the shape of the earlier proven builder), the
+     * The serving config: one local SOCKS inbound, the active
+     * config's single outbound named directly (PattNG serves one
+     * profile, no balancer, no observatory), the
      * Aether outbound every member dials through, and the stats and
      * policy blocks that switch the core's outbound traffic counters on.
      * Those two blocks are PattNG's: its CoreConfigManager injects the
@@ -664,9 +664,9 @@ object CoreManager {
      * first, the dns-out outbound after the Aether outbound, the DNS
      * rules at the top of the rule list (the port-53 hijack, the
      * domestic resolver's direct rule when routing is active, and the
-     * resolver module's upstream queries through the balancer), and
+     * resolver module's upstream queries through the active exit), and
      * "fakedns" in the inbound's sniffing destOverride. Without it, app
-     * DNS queries would fall through to the balancer and out the exit
+     * DNS queries would fall through to the exit outbound and out the exit
      * config as raw UDP, which an exit server may not relay at all.
      *
      * With routing active, PattNG's Iran preset (RoutingRules) rides
@@ -686,9 +686,13 @@ object CoreManager {
         // screen proved the active exit (2026-12-10 log: app
         // connections out proxy-2, EXIT_DOWN on a spare, no traffic
         // while Connected). The spares stay pool-side; a failover or
-        // user switch rebuilds serving onto the new active. The
-        // balancer and observatory blocks below stay, with this one
-        // member, so DNS and catch-all rules keep their shape.
+        // user switch rebuilds serving onto the new active. No
+        // balancer and no observatory: PattNG serves one profile
+        // directly, and a single member behind leastLoad stalls all
+        // app traffic the moment the observatory marks it
+        // unqualified ("least load: no qualified outbound", user log
+        // 2026-12-11), while the heartbeat still answers. Catch-all
+        // and DNS-module rules name proxy-0 directly.
         val active = awake.firstOrNull() ?: return null
         val outbounds = buildJsonArray {
             add(OutboundBuilder.buildOutbound(active, tag = "proxy-0") ?: return null)
@@ -774,18 +778,6 @@ object CoreManager {
                 buildJsonObject {
                     put("domainStrategy", "AsIs")
                     put(
-                        "balancers",
-                        buildJsonArray {
-                            add(
-                                buildJsonObject {
-                                    put("tag", "balance")
-                                    put("selector", buildJsonArray { add(JsonPrimitive("proxy-")) })
-                                    put("strategy", buildJsonObject { put("type", "leastLoad") })
-                                },
-                            )
-                        },
-                    )
-                    put(
                         "rules",
                         buildJsonArray {
                             for (rule in DnsConfig.buildRules(routingActive)) add(rule)
@@ -799,20 +791,11 @@ object CoreManager {
                                         "inboundTag",
                                         buildJsonArray { add(JsonPrimitive("socks-in")) },
                                     )
-                                    put("balancerTag", "balance")
+                                    put("outboundTag", "proxy-0")
                                 },
                             )
                         },
                     )
-                },
-            )
-            put(
-                "observatory",
-                buildJsonObject {
-                    put("subjectSelector", buildJsonArray { add(JsonPrimitive("proxy-")) })
-                    put("probeURL", PROBE_URL)
-                    put("probeInterval", "60s")
-                    put("enableConcurrency", true)
                 },
             )
         }
