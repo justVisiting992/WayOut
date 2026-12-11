@@ -21,7 +21,8 @@ import javax.net.ssl.HttpsURLConnection
  * only the missing files, through the Aether entry. Every download
  * lands in a temp file first and is renamed into place only when it
  * arrived whole, so a failed download never removes or replaces a
- * good file already there.
+ * good file already there. The manual update tries the tunnel
+ * first and falls back to a direct download per file.
  */
 object GeoAssets {
 
@@ -110,11 +111,27 @@ object GeoAssets {
             val dir = appContext.filesDir
             val downloads = downloadsFor(source)
             var ok = true
+            val paths = ArrayList<String>()
             for ((name, url) in downloads) {
-                if (!downloadDirect(url, File(dir, "$name.download"))) {
+                // Tunnel first, direct behind it (user ruling,
+                // 2026-12-11): the manual update tries the Aether
+                // entry the connect-time ensure uses, and only a
+                // failed tunnel download falls back to direct.
+                val dest = File(dir, "$name.download")
+                dest.delete()
+                val viaTunnel = SocksHttp.download(
+                    AetherSupervisor.PORT, url, dest, ENTRY_DOWNLOAD_TIMEOUT_MS,
+                ) && isPresent(dest)
+                if (viaTunnel) {
+                    paths.add("$name:tunnel")
+                    continue
+                }
+                dest.delete()
+                if (!downloadDirect(url, dest)) {
                     ok = false
                     break
                 }
+                paths.add("$name:direct")
             }
             if (ok) {
                 for ((name, _) in downloads) {
@@ -129,7 +146,10 @@ object GeoAssets {
             }
             if (ok) {
                 Engine.setGeoUpdatedAt(appContext, System.currentTimeMillis())
-                LivingLog.log("APP", "routing data updated", mapOf("source" to source))
+                LivingLog.log(
+                    "APP", "routing data updated",
+                    mapOf("source" to source, "paths" to paths.joinToString(",")),
+                )
             } else {
                 LivingLog.log("APP", "routing data update failed", mapOf("source" to source))
             }

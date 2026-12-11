@@ -11,7 +11,6 @@ import app.wayout.proxy.ProxyCandidate
 import app.wayout.proxy.ProxyLink
 import dev.zeptun.Zeptun
 import java.io.File
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -421,6 +420,74 @@ object Engine {
         selectedCountryCode = prefs.getString(KEY_COUNTRY, null)
     }
 
+    /** The Saved exits selection code, carried where a country code rides. */
+    const val SAVED_CODE: String = PoolManager.SAVED_CODE
+
+    /** True while the serving config is starred. */
+    fun activeStarred(context: Context): Boolean {
+        val raw = pool?.activeSlot()?.candidate?.raw ?: return false
+        return SavedExits.isStarred(context, raw)
+    }
+
+    /** True while the serving config is the pinned exit. */
+    fun activePinned(context: Context): Boolean {
+        val raw = pool?.activeSlot()?.candidate?.raw ?: return false
+        return SavedExits.pinned(context) == raw
+    }
+
+    private fun pinnedServing(context: Context): Boolean = activePinned(context)
+
+    /**
+     * Stars or unstars the serving config. Only meaningful connected
+     * with a proven exit; returns the starred state after the toggle,
+     * or null when there is nothing to star.
+     */
+    fun toggleStarActive(context: Context): Boolean? {
+        if (phase != Phase.CONNECTED || exitIp.isEmpty()) return null
+        val slot = pool?.activeSlot() ?: return null
+        val starred = SavedExits.toggleStar(
+            context,
+            SavedExits.Saved(slot.candidate.raw, slot.candidate.name, exitIp, exitCountry),
+        )
+        pool?.setSavedRaws(SavedExits.raws(context))
+        LivingLog.log(
+            "POOL",
+            if (starred) "exit starred" else "exit unstarred",
+            mapOf("country" to exitCountry, "ip" to exitIp),
+        )
+        narrate(if (starred) "Exit saved" else "Exit removed from saved", StepKind.POOL)
+        return starred
+    }
+
+    /**
+     * Pins or unpins the serving config. While pinned, no automatic
+     * path moves serving away from it. Returns the pinned state
+     * after the toggle, or null when there is nothing to pin.
+     */
+    fun togglePinActive(context: Context): Boolean? {
+        if (phase != Phase.CONNECTED || exitIp.isEmpty()) return null
+        val slot = pool?.activeSlot() ?: return null
+        val raw = slot.candidate.raw
+        val nowPinned = SavedExits.pinned(context) != raw
+        SavedExits.setPinned(context, if (nowPinned) raw else null)
+        pool?.setPinned(if (nowPinned) raw else null)
+        LivingLog.log(
+            "POOL",
+            if (nowPinned) "exit pinned" else "exit unpinned",
+            mapOf("country" to exitCountry, "ip" to exitIp),
+        )
+        narrate(if (nowPinned) "Exit pinned" else "Exit unpinned", StepKind.POOL)
+        return nowPinned
+    }
+
+    /** Clears the pin because the user is moving serving themselves. */
+    private fun clearPin(context: Context, reason: String) {
+        if (SavedExits.pinned(context) == null) return
+        SavedExits.setPinned(context, null)
+        pool?.setPinned(null)
+        LivingLog.log("POOL", "pin cleared", mapOf("reason" to reason))
+    }
+
     private val retargetInFlight = AtomicBoolean(false)
 
     fun setCountry(context: Context, code: String?) {
@@ -436,10 +503,14 @@ object Engine {
             "country selection changed",
             mapOf("from" to (previous ?: "automatic"), "country" to (code ?: "automatic")),
         )
+        // A selection change is the user moving serving: it clears
+        // any pin before the retarget acts.
+        clearPin(context, "selection change")
         val currentPool = pool
         // The pool's targeting follows the selection at once, connected or
         // not: ordering and refills aim at the new selection from here on,
         // including while a retarget is still proving its switch.
+        currentPool?.setSavedRaws(SavedExits.raws(context))
         currentPool?.setTargetCountry(code)
         if (currentPool == null || phase != Phase.CONNECTED) return
         if (code == null) {
@@ -616,6 +687,10 @@ object Engine {
             "country retarget started",
             mapOf("from" to exitCountry.ifEmpty { "unproven" }, "to" to code, "actualExit" to exitCountry),
         )
+        if (code == SAVED_CODE) {
+            retargetSaved(context, currentPool, gen)
+            return
+        }
         narrate("Seeking $code exit", StepKind.POOL)
         // Branch 1: the pool already holds a proven exit for the country.
         var members = currentPool.countryMembers(code)
@@ -736,6 +811,68 @@ object Engine {
         if (sessionAlive(gen)) ensureTopUp()
     }
 
+    /**
+     * The Saved exits retarget: the pool becomes exactly the starred
+     * configs. A verified starred config switches serving at once;
+     * otherwise the queued starred candidates are tested through the
+     * entry and the first pass switches. No starred config working
+     * keeps the old exit serving, honestly narrated, and the pool
+     * targeting stays on Saved so refills only ever draw starred
+     * candidates.
+     */
+    private fun retargetSaved(context: Context, currentPool: PoolManager, gen: Int) {
+        narrate("Seeking saved exit", StepKind.POOL)
+        currentPool.setSavedRaws(SavedExits.raws(context))
+        if (currentPool.savedMembers().isNotEmpty()) {
+            LivingLog.log(
+                "POOL", "saved retarget: pool hit",
+                mapOf("found" to currentPool.savedMembers().size.toString()),
+            )
+            if (currentPool.switchToSaved() != null) {
+                narrate("Saved exit active", StepKind.POOL, StepTone.GOOD)
+                if (sessionAlive(gen)) ensureTopUp()
+                return
+            }
+        }
+        val queued = currentPool.queuedSavedSlots().take(16)
+        if (queued.isNotEmpty()) {
+            LivingLog.log(
+                "POOL", "saved retarget wave",
+                mapOf("candidates" to queued.size.toString()),
+            )
+            narrate("Testing saved exits", StepKind.TEST)
+            val fastPasses = java.util.concurrent.atomic.AtomicInteger(0)
+            CoreManager.measureBatch(
+                queued.map { it.candidate },
+                shouldStop = { !sessionAlive(gen) || networkWaiting || fastPasses.get() >= 1 },
+                deadlineMs = CoreManager.waveDeadlineMs(),
+                deadlineFailsUnreported = false,
+                lane = "wave",
+            ) { candidate, delay ->
+                val slot = currentPool.slotOf(candidate) ?: return@measureBatch
+                if (delay > 0) {
+                    fastPasses.incrementAndGet()
+                    currentPool.recordExternalPass(slot, delay)
+                } else {
+                    currentPool.recordExternalFailure(slot)
+                }
+            }
+            if (!sessionAlive(gen)) return
+            if (currentPool.switchToSaved() != null) {
+                narrate("Saved exit active", StepKind.POOL, StepTone.GOOD)
+                if (sessionAlive(gen)) ensureTopUp()
+                return
+            }
+        }
+        LivingLog.log(
+            "POOL",
+            "saved retarget: no starred exit working, keeping the current exit",
+            mapOf("actualExit" to exitCountry),
+        )
+        narrate("No saved exit working", StepKind.POOL, StepTone.WARN)
+        if (sessionAlive(gen)) ensureTopUp()
+    }
+
     // ------------------------------------------------- pool top-up, next exit
 
     private val topUpInFlight = AtomicBoolean(false)
@@ -807,6 +944,8 @@ object Engine {
         Thread({
             try {
                 if (!sessionAlive(gen)) return@Thread
+                // Next exit is the user moving serving: it unpins.
+                appContext?.let { clearPin(it, "next exit") }
                 narrate("Switching exit", StepKind.CHAIN)
                 userSwitchAtMs = System.currentTimeMillis()
                 val outcome = currentPool.rotateActive(appContext)
@@ -1146,20 +1285,43 @@ object Engine {
         setPhase(Phase.TESTING, "Testing configs")
         val rankedAll = PriorityRanker.rank(candidates)
         val selected = selectedCountryCode
-        val ordered = if (selected != null) {
-            val (flagged, rest) = rankedAll.partition {
-                ProxyLink.countryCodeOf(it.name).equals(selected, ignoreCase = true)
+        val ordered = when {
+            selected == SAVED_CODE -> {
+                // Saved exits: the pool is exactly the starred
+                // configs present in the list, nothing else.
+                val starred = SavedExits.raws(context)
+                val only = rankedAll.filter { it.raw in starred }
+                LivingLog.log(
+                    "POOL",
+                    "saved exits pool applied",
+                    mapOf("starred" to starred.size.toString(), "inList" to only.size.toString()),
+                )
+                only
             }
-            LivingLog.log(
-                "POOL",
-                "country prefilter applied",
-                mapOf("country" to selected, "flagged" to flagged.size.toString()),
-            )
-            flagged + rest
-        } else {
-            rankedAll
+            selected != null -> {
+                val (flagged, rest) = rankedAll.partition {
+                    ProxyLink.countryCodeOf(it.name).equals(selected, ignoreCase = true)
+                }
+                LivingLog.log(
+                    "POOL",
+                    "country prefilter applied",
+                    mapOf("country" to selected, "flagged" to flagged.size.toString()),
+                )
+                flagged + rest
+            }
+            else -> rankedAll
         }
-        val newPool = PoolManager(ordered, selected, poolCallbacks)
+        // A pinned exit still in the eligible set leads the pool, so
+        // the pin survives disconnect and reconnect.
+        val pinnedRaw = SavedExits.pinned(context)
+        val poolOrder = if (pinnedRaw != null && ordered.any { it.raw == pinnedRaw }) {
+            ordered.sortedByDescending { it.raw == pinnedRaw }
+        } else {
+            ordered
+        }
+        val newPool = PoolManager(poolOrder, selected, poolCallbacks)
+        newPool.setSavedRaws(SavedExits.raws(context))
+        newPool.setPinned(pinnedRaw)
         pool = newPool
         val first = newPool.fillUntilFirstLight { !sessionAlive(gen) || networkWaiting }
         if (first == null) {
@@ -1260,7 +1422,12 @@ object Engine {
                 if (slot.exitCountry.isEmpty()) currentPool.proveCountry(context, slot)
             }
             val selected = selectedCountryCode
-            if (selected != null && sessionAlive(gen) && !exitCountry.equals(selected, ignoreCase = true)) {
+            if (selected == SAVED_CODE && sessionAlive(gen)) {
+                val activeRaw = currentPool.activeSlot()?.candidate?.raw
+                if (activeRaw == null || activeRaw !in SavedExits.raws(context)) {
+                    retargetCountry(context, currentPool, selected)
+                }
+            } else if (selected != null && sessionAlive(gen) && !exitCountry.equals(selected, ignoreCase = true)) {
                 retargetCountry(context, currentPool, selected)
             }
         }, "wayout-fill").start()
@@ -1495,8 +1662,21 @@ object Engine {
                 // with the same recipe. No respawn, no rotation.
                 narrate("Entry issue, exits safe", StepKind.WARN)
             }
-            Diagnose.Layer.CHAIN_DOWN, Diagnose.Layer.EXIT_DOWN ->
-                currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
+            Diagnose.Layer.CHAIN_DOWN, Diagnose.Layer.EXIT_DOWN -> {
+                if (pinnedServing(context)) {
+                    // The pin holds serving through a flagged-down
+                    // verdict. Entry recovery above still runs, and
+                    // the next passing beat re-proves as usual.
+                    LivingLog.log(
+                        "NET",
+                        "heartbeat verdict held by pin, serving stays",
+                        mapOf("layer" to verdict.layer.name),
+                    )
+                    narrate("Pinned exit kept", StepKind.WARN)
+                } else {
+                    currentPool.onActiveFailure { !sessionAlive(gen) || networkWaiting }
+                }
+            }
             Diagnose.Layer.HEALTHY -> {
                 // The ladder found the chain answering (its own exit
                 // measurement just passed): the beat's failure was one
@@ -2212,7 +2392,13 @@ object Engine {
         return body
     }
 
-    /** The list body from the network: through the MASQUE tunnel first, direct behind it. No cache logic here. */
+    /**
+     * The list body from the network: through the MASQUE tunnel only.
+     * No direct fallback: if the tunnel is not working the app is not
+     * working, and a non-chained fetch must never happen (user ruling,
+     * 2026-12-11). A failed tunnel fetch returns null and the
+     * cache-first caller serves the cached list. No cache logic here.
+     */
     private fun fetchListBody(context: Context): String? {
         try {
             val response = SocksHttp.get(
@@ -2230,16 +2416,7 @@ object Engine {
         } catch (e: Exception) {
             LivingLog.log("LIST", "tunnel fetch failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
         }
-        try {
-            val text = URL("https://raw.githubusercontent.com/justVisiting992/xray-Config-Collector/main/mixed_iran.txt").readText()
-            if (text.contains("://")) {
-                sessionListBytes += text.length
-                LivingLog.log("LIST", "list fetched direct", mapOf("bytes" to text.length.toString()))
-                return text
-            }
-        } catch (e: Exception) {
-            LivingLog.log("LIST", "direct fetch failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
-        }
+        LivingLog.log("LIST", "tunnel fetch failed, no direct fallback, cache serves")
         return null
     }
 

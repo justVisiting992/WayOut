@@ -51,6 +51,7 @@ import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
 import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
+import app.wayout.engine.SavedExits
 import app.wayout.engine.StepKind
 import app.wayout.engine.StepTone
 import app.wayout.proxy.Countries
@@ -114,6 +115,8 @@ class MainActivity : Activity() {
     private var glowColorShown: Int = 0
     private var glowAnimator: ValueAnimator? = null
     private lateinit var statusCard: LinearLayout
+    private lateinit var starView: TextView
+    private lateinit var pinView: TextView
     private lateinit var line1View: TextView
     private lateinit var line2View: TextView
     private lateinit var line3Row: LinearLayout
@@ -465,7 +468,45 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.2f)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        statusCard.addView(line1View)
+        // Star and pin ride in front of the country name: tappable
+        // signs, full opacity when active, dimmed when not, hidden
+        // unless a proven exit is serving.
+        val line1Row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        starView = TextView(this).apply {
+            text = "\u2B50"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            minWidth = dp(DesignTokens.Component.MinTouchDp)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            contentDescription = "Save this exit"
+            visibility = View.GONE
+            setOnClickListener {
+                Engine.toggleStarActive(this@MainActivity)
+                refresh()
+            }
+        }
+        pinView = TextView(this).apply {
+            text = "\uD83D\uDCCC"
+            textSize = 17f
+            gravity = Gravity.CENTER
+            minWidth = dp(DesignTokens.Component.MinTouchDp)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            contentDescription = "Pin this exit"
+            visibility = View.GONE
+            setOnClickListener {
+                Engine.togglePinActive(this@MainActivity)
+                refresh()
+            }
+        }
+        addPressScale(starView)
+        addPressScale(pinView)
+        line1Row.addView(starView)
+        line1Row.addView(pinView)
+        line1Row.addView(line1View)
+        statusCard.addView(line1Row)
         // Line 2 rides in a row with the live dot: the dot sits beside
         // the latency and pulses once per heartbeat update while
         // connected, so the line reads as alive, not static text.
@@ -1144,11 +1185,13 @@ class MainActivity : Activity() {
             connecting -> {
                 heroKey.setLabel("Connecting")
                 heroKey.contentDescription = "Connecting. Tap to cancel."
+                // No progress ring around the key while connecting:
+                // the dedicated gauge carries the percent now. The
+                // ring stays steady, the glow breathes.
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.SWEEP, animate = true,
+                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
                 )
-                heroKey.setProgress(Engine.connectPercent)
                 setGlow(palette.primary, animate = true)
             }
             failed -> {
@@ -1171,8 +1214,16 @@ class MainActivity : Activity() {
             }
         }
         // The status rectangle, one state at a time.
+        if (!(connected && Engine.exitIp.isNotEmpty())) {
+            starView.visibility = View.GONE
+            pinView.visibility = View.GONE
+        }
         when {
             connected && Engine.exitIp.isNotEmpty() -> {
+                starView.visibility = View.VISIBLE
+                pinView.visibility = View.VISIBLE
+                starView.alpha = if (Engine.activeStarred(this)) 1f else 0.35f
+                pinView.alpha = if (Engine.activePinned(this)) 1f else 0.35f
                 line1View.text = "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
                 line1View.setTextColor(palette.onSurface)
                 // Line 2's latency follows the heartbeat: Engine.pingMs
@@ -1223,7 +1274,11 @@ class MainActivity : Activity() {
                 stopPingTween()
                 liveDot.visibility = View.GONE
                 val selected = Countries.of(Engine.selectedCountryCode)
-                line1View.text = if (selected != null) "${selected.flag} ${selected.name}" else "Automatic"
+                line1View.text = when {
+                    Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
+                    selected != null -> "${selected.flag} ${selected.name}"
+                    else -> "Automatic"
+                }
                 line1View.setTextColor(palette.onSurface)
                 renderConnectGauge()
             }
@@ -1251,10 +1306,10 @@ class MainActivity : Activity() {
         }
         // Country card.
         val selected = Countries.of(Engine.selectedCountryCode)
-        countryValueView.text = if (selected != null) {
-            "${selected.flag} ${selected.name}"
-        } else {
-            "Automatic · priority pool"
+        countryValueView.text = when {
+            Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
+            selected != null -> "${selected.flag} ${selected.name}"
+            else -> "Automatic \u00b7 priority pool"
         }
     }
 
@@ -2786,14 +2841,8 @@ class MainActivity : Activity() {
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
-        sheet.addView(TextView(this).apply {
-            text = "Only exits proven to be in the country are used. With none working, the priority pool serves instead."
-            textSize = DesignTokens.Type.Detail
-            setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
-            setLineSpacing(0f, 1.25f)
-        })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(savedExitsEntry(session))
         list.addView(countryRow(session, null, "Automatic", "Priority pool, North America and Europe first"))
         for (country in Countries.ALL) {
             list.addView(countryRow(session, country.code, "${country.flag}  ${country.name}", null))
@@ -2801,6 +2850,126 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(list) }
         sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         session.show()
+    }
+
+    /**
+     * Saved exits, above Automatic: an openable entry listing every
+     * starred exit with an X to remove it. Tapping the header's
+     * select area chooses Saved exits, so the pool becomes exactly
+     * the starred configs; the chevron opens and closes the list.
+     */
+    private fun savedExitsEntry(session: SheetSession): View {
+        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
+        }
+        fun renderBody() {
+            body.removeAllViews()
+            val saved = SavedExits.all(this)
+            if (saved.isEmpty()) {
+                body.addView(TextView(this).apply {
+                    text = "No saved exits yet. Tap the star on a connected exit to save it."
+                    textSize = DesignTokens.Type.Detail
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                })
+                return
+            }
+            for (entry in saved) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                }
+                val flag = Countries.flagOf(entry.country)
+                val countryName = if (entry.country.isNotEmpty()) Countries.nameOf(entry.country) else ""
+                row.addView(
+                    TextView(this).apply {
+                        text = listOf(flag, countryName, entry.exitIp)
+                            .filter { it.isNotEmpty() }.joinToString("  ")
+                        textSize = DesignTokens.Type.Body
+                        setTextColor(palette.onSurface)
+                    },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                row.addView(TextView(this).apply {
+                    text = "\u2715"
+                    textSize = 16f
+                    gravity = Gravity.CENTER
+                    minWidth = dp(DesignTokens.Component.MinTouchDp)
+                    minHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setTextColor(palette.onSurfaceVariant)
+                    contentDescription = "Remove from saved exits"
+                    setOnClickListener {
+                        SavedExits.remove(this@MainActivity, entry.raw)
+                        renderBody()
+                    }
+                })
+                body.addView(row)
+            }
+        }
+        val chevron = ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron)
+            setColorFilter(palette.onSurfaceVariant)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
+            contentDescription = "Show saved exits"
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+            setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+            states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+            background = states
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = "\u2B50  Saved exits"
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        })
+        texts.addView(TextView(this).apply {
+            text = "Only your starred exits serve"
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+        })
+        texts.setOnClickListener {
+            Engine.setCountry(this@MainActivity, Engine.SAVED_CODE)
+            session.dismiss()
+            refresh()
+        }
+        header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (Engine.selectedCountryCode == Engine.SAVED_CODE) {
+            header.addView(TextView(this).apply {
+                text = "\u2713"
+                textSize = 17f
+                typeface = rajdhaniBold
+                setTextColor(palette.primary)
+                setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+            })
+        }
+        chevron.setOnClickListener {
+            val opening = body.visibility != View.VISIBLE
+            if (opening) renderBody()
+            body.visibility = if (opening) View.VISIBLE else View.GONE
+            chevron.animate().rotation(if (opening) 180f else 0f)
+                .setDuration(
+                    if (opening) DesignTokens.Motion.ExpandMs
+                    else DesignTokens.Motion.CollapseMs,
+                )
+                .setInterpolator(DesignTokens.Motion.emphasized()).start()
+        }
+        header.addView(chevron, LinearLayout.LayoutParams(dp(32), dp(32)))
+        container.addView(header)
+        container.addView(body)
+        return container
     }
 
     private fun countryRow(session: SheetSession, code: String?, label: String, sub: String?): View {

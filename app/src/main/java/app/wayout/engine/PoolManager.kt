@@ -78,6 +78,40 @@ class PoolManager(
     private var targetCountry: String? = targetCountry
 
     /** Points the pool's ordering and refills at a (new) selection, from the next ordering decision on. */
+    /**
+     * The pinned exit's raw link, or null. While the pinned config is
+     * serving, no automatic path moves serving away from it: heartbeat
+     * failure, death handling, route benching and takeover all stop at
+     * the pin. Only the user moves it (Next exit, unpin, country
+     * change, disconnect), and those paths clear or bypass the pin in
+     * the engine before they act.
+     */
+    @Volatile
+    private var pinnedRaw: String? = null
+
+    fun setPinned(raw: String?) {
+        pinnedRaw = raw
+    }
+
+    private fun isPinned(slot: Slot): Boolean =
+        pinnedRaw != null && slot.candidate.raw == pinnedRaw
+
+    /**
+     * The starred exits' raw links, for the Saved exits selection.
+     * While targetCountry is the Saved code, only these candidates
+     * are eligible: waves, refill promotion, recheck promotion and
+     * rotation never reach outside the starred set.
+     */
+    @Volatile
+    private var savedRaws: Set<String> = emptySet()
+
+    fun setSavedRaws(raws: Set<String>) {
+        savedRaws = raws
+    }
+
+    private fun eligible(slot: Slot): Boolean =
+        targetCountry != SAVED_CODE || slot.candidate.raw in savedRaws
+
     fun setTargetCountry(code: String?) {
         synchronized(lock) {
             targetCountry = code
@@ -132,6 +166,8 @@ class PoolManager(
     }
 
     companion object {
+        /** The Saved exits selection code, carried where a country code rides. */
+        const val SAVED_CODE = "SAVED"
         const val AWAKE_TARGET = 5
         const val ASLEEP_TARGET = 20
         const val FAILED_DELAY = 65535L
@@ -571,6 +607,17 @@ class PoolManager(
         // their own chain proves the exit). Under Automatic the queue's
         // priority order stands exactly as ranked.
         val target = targetCountry
+        if (target == SAVED_CODE) {
+            // Saved exits: the pool is exactly the starred configs.
+            // Only their queued slots are ever waved.
+            val starred = queue.filter { eligible(it) }
+            for (slot in starred) {
+                if (wave.size >= want) break
+                queue.remove(slot)
+                wave.add(slot)
+            }
+            return wave
+        }
         if (target != null) {
             val flagged = queue.filter {
                 app.wayout.proxy.ProxyLink.countryCodeOf(it.candidate.name).equals(target, ignoreCase = true)
@@ -723,6 +770,10 @@ class PoolManager(
         // any config: the counters stay exactly where they were.
         if (entryFrozen) return
         val slot = synchronized(lock) { active } ?: return
+        if (isPinned(slot)) {
+            LivingLog.log("POOL", "active failure held by pin, serving stays")
+            return
+        }
         synchronized(lock) {
             slot.consecutiveFailures++
             LivingLog.log(
@@ -808,6 +859,10 @@ class PoolManager(
             return
         }
         val slot = synchronized(lock) { active } ?: return
+        if (isPinned(slot)) {
+            LivingLog.log("POOL", "heartbeat beat failure held by pin, serving stays")
+            return
+        }
         val failures = synchronized(lock) {
             slot.consecutiveFailures++
             LivingLog.log(
@@ -858,6 +913,10 @@ class PoolManager(
     }
 
     private fun handleDeath(slot: Slot, isStopped: () -> Boolean) {
+        if (isPinned(slot)) {
+            LivingLog.log("POOL", "death held by pin, serving stays")
+            return
+        }
         val now = System.currentTimeMillis()
         val cluster = synchronized(lock) {
             recentDeathTimes.addLast(now)
@@ -956,6 +1015,10 @@ class PoolManager(
      * replacement is promoted, and the route rechecks later on the ladder.
      */
     private fun benchRoute(slot: Slot) {
+        if (isPinned(slot)) {
+            LivingLog.log("POOL", "route bench held by pin, serving stays")
+            return
+        }
         var promoted: Slot? = null
         var wasActive = false
         synchronized(lock) {
@@ -1059,7 +1122,7 @@ class PoolManager(
             val currentKey = dataCenterKey(context, current)
             usedDataCenters.add(currentKey)
             val fresh = awake.firstOrNull {
-                it !== current && it.exitIp.isNotEmpty() && dataCenterKey(context, it) !in usedDataCenters
+                it !== current && eligible(it) && it.exitIp.isNotEmpty() && dataCenterKey(context, it) !in usedDataCenters
             }
             to = if (fresh != null) {
                 fresh
@@ -1067,8 +1130,9 @@ class PoolManager(
                 usedDataCenters.clear()
                 usedDataCenters.add(currentKey)
                 awake.firstOrNull {
-                    it !== current && it.exitIp.isNotEmpty() && it.exitIp != current.exitIp
-                } ?: awake.first { it !== current }
+                    it !== current && eligible(it) && it.exitIp.isNotEmpty() && it.exitIp != current.exitIp
+                } ?: awake.firstOrNull { it !== current && eligible(it) }
+                    ?: return RotateOutcome.TooFewAwake(awake.size)
             }
             pickReason = if (fresh != null) "different data center" else "cycle complete, repeat data center"
             fromKey = currentKey
@@ -1128,7 +1192,7 @@ class PoolManager(
     /** Promotes the best asleep config into a free awake slot, or tests fresh candidates until one verifies. */
     private fun refillOneLocked(): Slot? {
         if (slots.count { it.state == State.AWAKE } >= AWAKE_TARGET) return null
-        val asleep = slots.filter { it.state == State.ASLEEP }
+        val asleep = slots.filter { it.state == State.ASLEEP && eligible(it) }
         if (asleep.isNotEmpty()) {
             // The asleep set's head (a user-rotated config) is promoted
             // before the pool order is consulted; it left serving alive
@@ -1216,7 +1280,9 @@ class PoolManager(
             slot.verdictAtMs = System.currentTimeMillis()
             recordHistoryLocked(slot, delay)
             slot.recheckRound = 0
-            if (slots.count { it.state == State.AWAKE } < AWAKE_TARGET) {
+            if (!eligible(slot)) {
+                slot.state = State.ASLEEP
+            } else if (slots.count { it.state == State.AWAKE } < AWAKE_TARGET) {
                 slot.state = State.AWAKE
                 changed = true
                 promoted = true
@@ -1372,7 +1438,8 @@ class PoolManager(
     private fun considerTakeoverLocked(challenger: Slot): Boolean {
         val now = System.currentTimeMillis()
         if (now - lastTakeoverMs < MIN_STAY_MS) return false
-        val awake = slots.filter { it.state == State.AWAKE && it !== active }
+        if (!eligible(challenger)) return false
+        val awake = slots.filter { it.state == State.AWAKE && it !== active && !isPinned(it) }
         val incumbent = awake.maxByOrNull { it.effectiveDelay() } ?: return false
         val threshold = if (incumbent.cached) 0L else maxOf(
             TAKEOVER_TOLERANCE_MS,
@@ -1444,6 +1511,53 @@ class PoolManager(
         slots.filter {
             (it.state == State.AWAKE || it.state == State.ASLEEP) && it.exitCountry.equals(code, ignoreCase = true)
         }.sortedWith(poolOrder)
+    }
+
+    /** Verified starred slots, in pool order: the Saved exits membership. */
+    fun savedMembers(): List<Slot> = synchronized(lock) {
+        slots.filter {
+            (it.state == State.AWAKE || it.state == State.ASLEEP) && it.candidate.raw in savedRaws
+        }.sortedWith(poolOrder)
+    }
+
+    /** Untested starred candidates, in test order: the Saved exits fresh load. */
+    fun queuedSavedSlots(): List<Slot> = synchronized(lock) {
+        slots.filter { it.state == State.QUEUED && it.candidate.raw in savedRaws }
+    }
+
+    /**
+     * The Saved exits switch, switchToCountry's shape: the awake set
+     * is rebuilt around the verified starred configs, non-members
+     * demote to asleep, and the best member becomes active. Null when
+     * no starred config is verified yet, in which case nothing moved.
+     */
+    fun switchToSaved(): Slot? {
+        var newActive: Slot? = null
+        synchronized(lock) {
+            val members = slots.filter {
+                (it.state == State.AWAKE || it.state == State.ASLEEP) &&
+                    it.candidate.raw in savedRaws
+            }.sortedWith(poolOrder)
+            if (members.isEmpty()) return null
+            for (slot in slots) {
+                if (slot.state == State.AWAKE && slot !in members) slot.state = State.ASLEEP
+            }
+            for (member in members) {
+                if (slots.count { it.state == State.AWAKE } >= AWAKE_TARGET) break
+                member.state = State.AWAKE
+            }
+            newActive = members.firstOrNull { it.state == State.AWAKE } ?: members.first()
+            active = newActive
+        }
+        val result = newActive ?: return null
+        LivingLog.log(
+            "POOL",
+            "serving switched to saved exits",
+            counts() + mapOf("name" to result.candidate.name),
+        )
+        callbacks.onAwakeSetChanged()
+        callbacks.onActiveChanged(result)
+        return result
     }
 
     /**
@@ -1551,8 +1665,12 @@ class PoolManager(
      * one, a scored dirty one last), then Hiddify's effective delay.
      */
     private val poolOrder = Comparator<Slot> { a, b ->
-        val countryA = if (targetCountry != null && a.exitCountry.equals(targetCountry, ignoreCase = true)) 0 else 1
-        val countryB = if (targetCountry != null && b.exitCountry.equals(targetCountry, ignoreCase = true)) 0 else 1
+        val countryA = if (targetCountry == SAVED_CODE) {
+            if (a.candidate.raw in savedRaws) 0 else 1
+        } else if (targetCountry != null && a.exitCountry.equals(targetCountry, ignoreCase = true)) 0 else 1
+        val countryB = if (targetCountry == SAVED_CODE) {
+            if (b.candidate.raw in savedRaws) 0 else 1
+        } else if (targetCountry != null && b.exitCountry.equals(targetCountry, ignoreCase = true)) 0 else 1
         if (countryA != countryB) return@Comparator countryA - countryB
         val bandA = cleanBand(a)
         val bandB = cleanBand(b)
