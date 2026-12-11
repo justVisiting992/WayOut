@@ -1,6 +1,7 @@
 package app.wayout.engine
 
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -76,8 +77,73 @@ object AetherSupervisor {
      */
     private val lifecycleLock = java.util.concurrent.locks.ReentrantLock(true)
 
+    // Slice 3 generation-scoped cancel: every start() call takes
+    // a sequence number before it queues on the lifecycle lock.
+    // A stop cancels exactly the starts begun up to its call
+    // (cancelUpTo) and, once it holds the lock, kills the process
+    // only if no newer start has begun since. A stop aimed at an
+    // old session therefore can neither be erased by a new start
+    // resetting a flag, nor kill the new session's process when
+    // it finally acquires the lock. PattNG's ownership identity
+    // (ReloadOutcome.goesOn) with a sequence as the named
+    // adaptation, the same shape Engine's epochs use.
+    private val startSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val cancelUpTo = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
-    private var cancelRequested = false
+    private var currentStartSeq = 0
+
+    private fun cancelRequestedFor(seq: Int): Boolean = seq <= cancelUpTo.get()
+
+    /**
+     * Audit C1: entry death callback. Fired when the running
+     * process exits on its own (output stream ends, process dead,
+     * not an intentional stop). PattNG leaves Aether reconnect to
+     * Aether; a dead process cannot reconnect, so the engine
+     * restarts the entry. Named adaptation.
+     */
+    @Volatile
+    var deathListener: (() -> Unit)? = null
+    @Volatile
+    private var intentionalStop = false
+
+    /**
+     * Ownership gate for the death callback (slice 1): a process
+     * that dies inside a start, one rotation attempt of a start
+     * the supervisor itself owns, is not an entry death for the
+     * engine to recover. PattNG's claim rule copied in spirit:
+     * only the current owner acts (ReloadOutcome.goesOn, askedBy
+     * still current). Here the owner is the spawn generation:
+     * the callback fires only for the latest spawn, outside any
+     * start or rotation, and not after an intentional stop.
+     * Named adaptation: PattNG has no death callback at all,
+     * Aether reconnects itself there; a dead process cannot.
+     */
+    @Volatile
+    private var startInProgress = false
+    private val spawnGen = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * One spawn's own reader state. Gateway, data-plane drops and
+     * stage belong to the spawn that printed them, never to shared
+     * fields a stale reader can still write after its process was
+     * replaced: the reader checks its state is still the current
+     * spawn before applying a line, and drains the pipe either way
+     * so a dead reader can never block the core on a full pipe.
+     * The network key is captured at spawn, so a gateway is saved
+     * only for the network and spawn that selected it.
+     */
+    private class SpawnState(val gen: Int, val networkKey: String?) {
+        @Volatile var gatewayEndpoint: String? = null
+        @Volatile var dataPlaneDrops: Int = 0
+        @Volatile var stage: String? = null
+        @Volatile var interrupted: Boolean = false
+    }
+
+    @Volatile
+    private var currentSpawn: SpawnState? = null
+
+    private fun isCurrentSpawn(state: SpawnState, proc: Process): Boolean =
+        currentSpawn === state && state.gen == spawnGen.get() && process === proc
 
     @Volatile
     var runningSni: String? = null
@@ -94,9 +160,6 @@ object AetherSupervisor {
      */
     @Volatile
     var stageListener: ((String) -> Unit)? = null
-
-    @Volatile
-    private var lastStage: String? = null
 
     /**
      * Maps one Aether 2.4.0 output line to its stage text, or null when
@@ -161,35 +224,48 @@ object AetherSupervisor {
      * work instead of racing it.
      */
     fun start(context: Context): Boolean {
-        lifecycleLock.lock()
+        val seq = startSeq.incrementAndGet()
         try {
-            return startBody(context)
+            // A start queued behind another lifecycle operation
+            // must still answer its caller's shutdown: interrupt
+            // while waiting aborts this start before any spawn,
+            // flag restored. Stop, by contrast, locks
+            // uninterruptibly below, because cleanup must run.
+            lifecycleLock.lockInterruptibly()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            LivingLog.log("ENTRY", "aether start interrupted while queued")
+            return false
+        }
+        try {
+            if (cancelRequestedFor(seq)) {
+                LivingLog.log("ENTRY", "aether start cancelled before it began")
+                return false
+            }
+            currentStartSeq = seq
+            startInProgress = true
+            return startBody(context, seq)
         } finally {
+            startInProgress = false
             lifecycleLock.unlock()
         }
     }
 
-    /**
-     * Start only when no process is alive: the health check's and the
-     * outage resume's restart path. A live process is left exactly as
-     * it is, because restarting it would throw away its gateway hunt
-     * and make it walk its remembered gateways again from the top.
-     */
-    fun ensureStarted(context: Context): Boolean {
-        lifecycleLock.lock()
-        try {
-            if (isRunning()) return true
-            return startBody(context)
-        } finally {
-            lifecycleLock.unlock()
-        }
-    }
-
-    private fun startBody(context: Context): Boolean {
-        val startStartedAt = System.currentTimeMillis()
+    private fun startBody(context: Context, seq: Int): Boolean {
+        val startStartedAt = SystemClock.elapsedRealtime()
         stopProcess()
-        cancelRequested = false
+        intentionalStop = false
         reapStale(context)
+        // Slice 3 foreign-listener guard: readiness is a greeting
+        // on our port, so a listener already holding the port
+        // before we spawn, an orphan reap could not kill or a
+        // foreign process, would fake it while our process dies
+        // on bind. Prove the port free first; if it stays held,
+        // fail honestly instead of greeting a stranger.
+        if (!portFree()) {
+            LivingLog.log("ENTRY", "aether port held by a foreign listener, not spawning")
+            return false
+        }
         val binary = File(context.applicationInfo.nativeLibraryDir, "libaether.so")
         if (!binary.exists()) {
             LivingLog.log("ENTRY", "aether binary missing", mapOf("path" to binary.absolutePath))
@@ -208,7 +284,11 @@ object AetherSupervisor {
         // does not), or the attempt budget ran out. Nothing here
         // declares the entry failed until every combination has had
         // its attempt.
-        val learned = networkKey?.let { learnedFor(workDir, it) }
+        // One network key for the whole start: learned lookup,
+        // spawn capture and the winner save all name the same
+        // network, even if the engine's key moves mid-start.
+        val startNetworkKey = networkKey
+        val learned = startNetworkKey?.let { learnedFor(workDir, it) }
         val fingerprints = AetherFingerprint.ROTATION.toMutableList()
         learned?.first?.let { winner ->
             fingerprints.remove(winner)
@@ -232,7 +312,7 @@ object AetherSupervisor {
               // endpoint died, not the fingerprint or the SNI.
               var pinRetry = pinnedGateway != null
               while (true) {
-                if (cancelRequested) {
+                if (cancelRequestedFor(seq)) {
                     LivingLog.log("ENTRY", "aether start cancelled")
                     return false
                 }
@@ -248,23 +328,36 @@ object AetherSupervisor {
                         "peer" to (peer ?: "scan"),
                     ),
                 )
-                val attemptStartedAt = System.currentTimeMillis()
-                val proc = spawn(context, binary, workDir, sni, fingerprint, peer) ?: break
-                process = proc
-                val end = awaitGreeting(proc, PORT, if (peer != null) PINNED_BUDGET_MS else ATTEMPT_BUDGET_MS)
+                val attemptStartedAt = SystemClock.elapsedRealtime()
+                val spawned = spawn(context, binary, workDir, sni, fingerprint, peer, startNetworkKey) ?: break
+                val proc = spawned.first
+                val spawnState = spawned.second
+                val end = awaitGreeting(proc, spawnState, PORT, seq, if (peer != null) PINNED_BUDGET_MS else ATTEMPT_BUDGET_MS)
                 if (end == AttemptEnd.GREETING) {
                     runningSni = sni
                     runningFingerprint = fingerprint
-                    networkKey?.let { saveLearned(workDir, it, fingerprint, sni, lastGatewayEndpoint ?: peer) }
+                    // Saved only for the network this spawn ran on,
+                    // and only the gateway this spawn selected (or
+                    // the peer it was pinned to). If the network
+                    // moved during the start, nothing is learned
+                    // under either name from this tunnel.
+                    if (startNetworkKey != null && networkKey == startNetworkKey) {
+                        saveLearned(
+                            workDir, startNetworkKey, fingerprint, sni,
+                            spawnState.gatewayEndpoint ?: peer,
+                        )
+                    } else if (startNetworkKey != null) {
+                        LivingLog.log("ENTRY", "network changed during aether start, winner not saved")
+                    }
                     LivingLog.log(
                         "ENTRY",
                         "aether tunnel up",
                         mapOf(
                             "sni" to sni,
                             "fingerprint" to fingerprint.type,
-                            "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
-                            "totalMs" to (System.currentTimeMillis() - startStartedAt).toString(),
-                            "gateway" to (lastGatewayHost ?: "unknown"),
+                            "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
+                            "totalMs" to (SystemClock.elapsedRealtime() - startStartedAt).toString(),
+                            "gateway" to (spawnState.gatewayEndpoint?.substringBefore(':') ?: peer?.substringBefore(':') ?: "unknown"),
                         ),
                     )
                     return true
@@ -275,13 +368,16 @@ object AetherSupervisor {
                     mapOf(
                         "sni" to sni,
                         "fingerprint" to fingerprint.type,
-                        "attemptMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
+                        "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                         "outcome" to end.name.lowercase(),
                     ),
                 )
                 stopProcess()
                 if (end == AttemptEnd.CANCELLED) {
                     LivingLog.log("ENTRY", "aether start cancelled")
+                    // Cleanup is done; only now restore the
+                    // interrupt that ended the greeting wait.
+                    if (spawnState.interrupted) Thread.currentThread().interrupt()
                     return false
                 }
                 if (peer != null && pinRetry) {
@@ -324,14 +420,26 @@ object AetherSupervisor {
     private fun learnedFor(workDir: File, key: String): Triple<AetherFingerprint, String?, String?>? {
         val file = learnedFile(workDir)
         if (!file.exists()) return null
+        if (runCatching { org.json.JSONObject(file.readText()) }.isFailure) {
+            // Corrupt learned store (slice 3): back it up and
+            // start fresh, never fail every future save on it.
+            runCatching { file.copyTo(File(workDir, "aether-networks.json.corrupt"), overwrite = true) }
+            runCatching { file.delete() }
+            LivingLog.log("ENTRY", "learned network store corrupt, backed up and reset")
+            return null
+        }
         return runCatching {
             val root = org.json.JSONObject(file.readText())
             val entry = root.optJSONObject(key) ?: return null
             val fingerprint = AetherFingerprint.fromString(entry.optString("fingerprint")) ?: return null
             Triple(
                 fingerprint,
-                entry.optString("sni").takeIf { it.isNotEmpty() },
-                entry.optString("gateway").takeIf { it.isNotEmpty() },
+                entry.optString("sni").takeIf { it in SNIS },
+                entry.optString("gateway").takeIf { gateway ->
+                    // Only an endpoint shape this supervisor itself
+                    // captures may be pinned with --peer.
+                    gatewayReg.matchEntire("selected MASQUE gateway $gateway") != null
+                },
             )
         }.getOrNull()
     }
@@ -340,14 +448,32 @@ object AetherSupervisor {
     private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String, gateway: String?) {
         runCatching {
             val file = learnedFile(workDir)
-            val root = if (file.exists()) org.json.JSONObject(file.readText()) else org.json.JSONObject()
+            val root = if (file.exists()) {
+                runCatching { org.json.JSONObject(file.readText()) }.getOrElse {
+                    runCatching {
+                        file.copyTo(File(workDir, "aether-networks.json.corrupt"), overwrite = true)
+                    }
+                    LivingLog.log("ENTRY", "learned network store corrupt at save, backed up and reset")
+                    org.json.JSONObject()
+                }
+            } else {
+                org.json.JSONObject()
+            }
             val entry = org.json.JSONObject()
                 .put("fingerprint", fingerprint.type)
                 .put("sni", sni)
                 .put("learnedAtMs", System.currentTimeMillis())
             if (!gateway.isNullOrEmpty()) entry.put("gateway", gateway)
             root.put(key, entry)
-            file.writeText(root.toString())
+            // Atomic write (slice 3): temp file plus rename, so a
+            // kill mid-save can never tear the learned store.
+            val temp = File(workDir, "aether-networks.json.tmp")
+            temp.writeText(root.toString())
+            if (!temp.renameTo(file)) {
+                temp.delete()
+                LivingLog.log("ENTRY", "learned network save failed, previous store kept")
+                return@runCatching
+            }
             LivingLog.log(
                 "ENTRY",
                 "learned network winner",
@@ -356,7 +482,15 @@ object AetherSupervisor {
         }
     }
 
-    private fun spawn(context: Context, binary: File, workDir: File, sni: String, fingerprint: AetherFingerprint, peer: String? = null): Process? {
+    private fun spawn(
+        context: Context,
+        binary: File,
+        workDir: File,
+        sni: String,
+        fingerprint: AetherFingerprint,
+        peer: String? = null,
+        spawnNetworkKey: String? = null,
+    ): Pair<Process, SpawnState>? {
         return try {
             val builder = ProcessBuilder(
                 buildList {
@@ -415,38 +549,66 @@ object AetherSupervisor {
             env["TMPDIR"] = context.cacheDir.absolutePath
             env["WAYOUT_AETHER_OWNER"] = android.os.Process.myPid().toString()
             val proc = builder.start()
-            lastStage = null
-            attemptDataPlaneDrops = 0
+            val state = SpawnState(spawnGen.incrementAndGet(), spawnNetworkKey)
+            // Published before the reader starts, so its first
+            // lines already belong to the current spawn.
+            process = proc
+            currentSpawn = state
+            intentionalStop = false
             Thread({
+                // The reader drains to end of stream no matter
+                // what: a line handler failure, a stale spawn, a
+                // stopped session, none of them may stop the
+                // draining and leave the core blocked on a full
+                // pipe. Stale lines are read and discarded; only
+                // the current spawn's lines mutate state, log, or
+                // narrate a stage.
                 runCatching {
                     proc.inputStream.bufferedReader().forEachLine { line ->
-                        gatewayReg.find(line)?.let {
-                            lastGatewayEndpoint = it.groupValues[1]
-                            lastGatewayHost = it.groupValues[1].substringBefore(':')
-                        }
-                        // The core's own verdict that this ClientHello's
-                        // traffic is being dropped while its control
-                        // plane answers: the rotation's early evidence.
-                        if (line.contains("data-plane validation timed out")) attemptDataPlaneDrops++
-                        LivingLog.log("ENTRY", "aether: $line")
-                        val stage = stageOf(line)
-                        if (stage != null && stage != lastStage) {
-                            lastStage = stage
-                            runCatching { stageListener?.invoke(stage) }
+                        runCatching {
+                            if (!isCurrentSpawn(state, proc)) return@runCatching
+                            gatewayReg.find(line)?.let {
+                                state.gatewayEndpoint = it.groupValues[1]
+                                lastGatewayEndpoint = it.groupValues[1]
+                                lastGatewayHost = it.groupValues[1].substringBefore(':')
+                            }
+                            // The core's own verdict that this
+                            // ClientHello's traffic is being dropped
+                            // while its control plane answers: the
+                            // rotation's early evidence, counted on
+                            // this spawn alone.
+                            if (line.contains("data-plane validation timed out")) {
+                                state.dataPlaneDrops++
+                            }
+                            LivingLog.log("ENTRY", "aether: $line")
+                            val stage = stageOf(line)
+                            if (stage != null && stage != state.stage && isCurrentSpawn(state, proc)) {
+                                state.stage = stage
+                                runCatching { stageListener?.invoke(stage) }
+                            }
                         }
                     }
                 }
+                // Output ended: the entry died (C1) only when this
+                // spawn is still the latest, no start or rotation
+                // owns the lifecycle, no newer start has begun, and
+                // nobody stopped it. A death mid-recovery or
+                // mid-rotation is the start loop's own attempt
+                // ending, never a second recovery trigger.
+                if (isCurrentSpawn(state, proc) &&
+                    !startInProgress && !proc.isAlive && !intentionalStop &&
+                    startSeq.get() == currentStartSeq && !cancelRequestedFor(currentStartSeq)
+                ) {
+                    LivingLog.log("ENTRY", "aether process died on its own")
+                    runCatching { deathListener?.invoke() }
+                }
             }, "aether-output").apply { isDaemon = true }.start()
-            proc
+            proc to state
         } catch (e: Exception) {
             LivingLog.log("ENTRY", "aether spawn failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
             null
         }
     }
-
-    /** Data-plane drop reports the running attempt has printed; the output reader counts them. */
-    @Volatile
-    private var attemptDataPlaneDrops = 0
 
     /**
      * PattNG's readiness rule: hold one probe connection and wait for the
@@ -466,15 +628,17 @@ object AetherSupervisor {
      * failure verdict: the start fails only when every SNI and
      * fingerprint combination has had its attempt.
      */
-    private fun awaitGreeting(proc: Process, port: Int, budgetMs: Long = ATTEMPT_BUDGET_MS): AttemptEnd {
-        val attemptStartedAt = System.currentTimeMillis()
+    private fun awaitGreeting(proc: Process, state: SpawnState, port: Int, seq: Int, budgetMs: Long = ATTEMPT_BUDGET_MS): AttemptEnd {
+        // Monotonic deadline (slice 3): a wall-clock jump must
+        // not stretch or shrink an attempt budget.
+        val attemptStartedAt = SystemClock.elapsedRealtime()
         var socket: Socket? = null
         try {
             while (true) {
-                if (cancelRequested) return AttemptEnd.CANCELLED
+                if (cancelRequestedFor(seq)) return AttemptEnd.CANCELLED
                 if (!proc.isAlive) return AttemptEnd.DIED
-                if (attemptDataPlaneDrops >= DROP_ROTATE_THRESHOLD) return AttemptEnd.DROPPED
-                if (System.currentTimeMillis() - attemptStartedAt > budgetMs) return AttemptEnd.BUDGET
+                if (state.dataPlaneDrops >= DROP_ROTATE_THRESHOLD) return AttemptEnd.DROPPED
+                if (SystemClock.elapsedRealtime() - attemptStartedAt > budgetMs) return AttemptEnd.BUDGET
                 if (socket == null) {
                     socket = Socket()
                     try {
@@ -482,10 +646,13 @@ object AetherSupervisor {
                         socket.soTimeout = 3_000
                         socket.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
                         socket.getOutputStream().flush()
+                    } catch (e: InterruptedException) {
+                        state.interrupted = true
+                        return AttemptEnd.CANCELLED
                     } catch (e: Exception) {
                         runCatching { socket.close() }
                         socket = null
-                        Thread.sleep(500)
+                        if (!sleepOrInterrupt(state, 500)) return AttemptEnd.CANCELLED
                         continue
                     }
                 }
@@ -493,7 +660,15 @@ object AetherSupervisor {
                     val first = socket.getInputStream().read()
                     if (first == 0x05) {
                         val second = socket.getInputStream().read()
-                        if (second == 0x00) return AttemptEnd.GREETING
+                        if (second == 0x00) {
+                            // The greeting counts only from our
+                            // own still-living process (slice 3).
+                            return if (proc.isAlive && process === proc) {
+                                AttemptEnd.GREETING
+                            } else {
+                                AttemptEnd.DIED
+                            }
+                        }
                         return AttemptEnd.DIED
                     }
                     if (first < 0) {
@@ -509,7 +684,7 @@ object AetherSupervisor {
                     runCatching { socket?.close() }
                     socket = null
                     if (!proc.isAlive) return AttemptEnd.DIED
-                    Thread.sleep(300)
+                    if (!sleepOrInterrupt(state, 300)) return AttemptEnd.CANCELLED
                 }
             }
         } finally {
@@ -518,42 +693,19 @@ object AetherSupervisor {
     }
 
     /**
-     * A short entry probe on the already-running process, PattNG's rule
-     * again: one held connection, and the greeting answer on that same
-     * connection is the verdict. Used by health checks and network-change
-     * handling; never a reconnect loop.
+     * Sleeps, or records the interrupt on [state] and returns
+     * false. The flag itself is restored by the caller only after
+     * cleanup, so the shutdown signal ends the wait without
+     * aborting the kill that follows it.
      */
-    fun probeGreeting(timeoutMs: Long = 10_000): Boolean {
-        val proc = process ?: return false
-        if (!proc.isAlive) return false
-        var socket: Socket? = null
-        return try {
-            val deadline = System.currentTimeMillis() + timeoutMs
-            val held = Socket()
-            socket = held
-            held.connect(InetSocketAddress("127.0.0.1", PORT), 2_000)
-            held.soTimeout = 3_000
-            held.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
-            held.getOutputStream().flush()
-            while (System.currentTimeMillis() < deadline) {
-                if (!proc.isAlive) return false
-                try {
-                    val first = held.getInputStream().read()
-                    if (first == 0x05) {
-                        return held.getInputStream().read() == 0x00
-                    }
-                    if (first < 0) return false
-                } catch (e: java.net.SocketTimeoutException) {
-                    // Held by the listener until the tunnel answers; keep waiting on it.
-                }
-            }
+    private fun sleepOrInterrupt(state: SpawnState, ms: Long): Boolean =
+        try {
+            Thread.sleep(ms)
+            true
+        } catch (e: InterruptedException) {
+            state.interrupted = true
             false
-        } catch (e: Exception) {
-            false
-        } finally {
-            runCatching { socket?.close() }
         }
-    }
 
     /**
      * A user stop: cancel any start in progress, then kill the process.
@@ -562,31 +714,90 @@ object AetherSupervisor {
      * and frees the lock; the kill itself is serialized behind it.
      */
     fun stop() {
-        cancelRequested = true
+        // Cancel the starts begun up to now, and only those.
+        val target = startSeq.get()
+        cancelUpTo.accumulateAndGet(target) { a, b -> maxOf(a, b) }
         lifecycleLock.lock()
         try {
+            if (startSeq.get() != target) {
+                // A newer start began after this stop was asked
+                // for: it is a new session's entry, not this
+                // stop's to kill, and its death must not be
+                // muted either (slice 3).
+                LivingLog.log("ENTRY", "stale aether stop ignored, newer start owns the entry")
+                return
+            }
+            intentionalStop = true
             stopProcess()
         } finally {
             lifecycleLock.unlock()
         }
     }
 
-    /** Kill the process without touching the cancel flag, for start() cleanup and SNI rotation. */
+    /**
+     * True when nothing listens on the entry port. A bind probe
+     * with a short wait for a just-reaped orphan to release the
+     * port; the probe socket closes before the spawn binds.
+     */
+    private fun portFree(): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + 2_000L
+        while (true) {
+            val free = runCatching {
+                java.net.ServerSocket().use { probe ->
+                    probe.reuseAddress = true
+                    probe.bind(java.net.InetSocketAddress("127.0.0.1", PORT))
+                }
+                true
+            }.getOrDefault(false)
+            if (free) return true
+            if (SystemClock.elapsedRealtime() >= deadline) return false
+            try {
+                Thread.sleep(200)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+    }
+
+    /**
+     * Kill the process without touching the cancel flag, for
+     * start() cleanup and SNI rotation. An interrupt during the
+     * wait never aborts the kill: the wait continues to its
+     * deadline, forcibly if needed, and the flag is restored at
+     * the end.
+     */
     private fun stopProcess() {
+        intentionalStop = true
+        spawnGen.incrementAndGet()
+        currentSpawn = null
         val proc = process ?: return
         process = null
         runningSni = null
         runningFingerprint = null
-        try {
-            proc.destroy()
-            if (!proc.waitFor(2, TimeUnit.SECONDS)) {
-                proc.destroyForcibly()
-                proc.waitFor(2, TimeUnit.SECONDS)
-            }
-        } catch (e: Exception) {
-            runCatching { proc.destroyForcibly() }
+        var interrupted = false
+        proc.destroy()
+        if (!waitForExit(proc, 2_000L) { interrupted = true }) {
+            proc.destroyForcibly()
+            waitForExit(proc, 2_000L) { interrupted = true }
         }
+        if (interrupted) Thread.currentThread().interrupt()
         LivingLog.log("ENTRY", "aether stopped")
+    }
+
+    /** Waits up to [timeoutMs] for [proc] to exit, through interrupts. True when it exited. */
+    private fun waitForExit(proc: Process, timeoutMs: Long, onInterrupt: () -> Unit): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (proc.isAlive) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) return false
+            try {
+                if (proc.waitFor(remaining, TimeUnit.MILLISECONDS)) return true
+            } catch (e: InterruptedException) {
+                onInterrupt()
+            }
+        }
+        return true
     }
 
     /**
@@ -611,8 +822,30 @@ object AetherSupervisor {
             try {
                 val cmdline = File(entry, "cmdline").readText()
                 if (!cmdline.contains(binary)) continue
-                android.os.Process.killProcess(entry.name.toInt())
-                LivingLog.log("ENTRY", "reaped stale aether", mapOf("pid" to entry.name))
+                val pid = entry.name.toInt()
+                android.os.Process.killProcess(pid)
+                // Verify the orphan actually died (slice 3): a
+                // survivor still holds the port, and the
+                // foreign-listener guard after this reap is what
+                // then fails the start honestly.
+                val deadline = SystemClock.elapsedRealtime() + 2_000L
+                while (File("/proc/$pid").exists() &&
+                    SystemClock.elapsedRealtime() < deadline
+                ) {
+                    try {
+                        Thread.sleep(100)
+                    } catch (e: InterruptedException) {
+                        // The orphan is already signalled; restore
+                        // and let the port guard judge the result.
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                LivingLog.log(
+                    "ENTRY",
+                    if (File("/proc/$pid").exists()) "stale aether survived reap" else "reaped stale aether",
+                    mapOf("pid" to entry.name),
+                )
             } catch (e: Exception) {
                 // Not ours or already gone.
             }

@@ -45,19 +45,20 @@ object ProxyLink {
         return if (protocol == ProxyProtocol.VMESS) parseVmess(link, rest) else parseUriLink(link, protocol, rest)
     }
 
-    /** One candidate per identity: parameter variants of the same endpoint collapse to the first. */
-    fun parseList(body: String): List<ProxyCandidate> {
-        val byIdentity = LinkedHashMap<String, ProxyCandidate>()
-        for (candidate in parseAll(body)) byIdentity.putIfAbsent(candidate.identity, candidate)
-        return byIdentity.values.toList()
-    }
-
     /**
      * Every distinct link in the body, variants included: lines that share an identity
      * (same endpoint and credential) but differ in parameters such as the Reality short
      * ID or fingerprint are separate candidates, because one variant can connect where
      * another cannot. Only verbatim repeats of the same link collapse.
      */
+    // Junk guard (slice 3): a list body is a few hundred links.
+    // Lines and candidates are capped so a hostile or corrupt
+    // body cannot grow memory or the pool without bound; the cap
+    // is far above the Collector's published lists.
+    private const val MAX_CANDIDATES = 10_000
+    private const val MAX_LINE_CHARS = 8_192
+    private const val MAX_NAME_CHARS = 256
+
     fun parseAll(body: String): List<ProxyCandidate> {
         val text = body.trim()
         val lines =
@@ -69,8 +70,10 @@ object ProxyLink {
         val seenRaw = HashSet<String>()
         val parsed = ArrayList<ProxyCandidate>()
         for (line in lines) {
+            if (parsed.size >= MAX_CANDIDATES) break
             val trimmed = line.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            if (trimmed.length > MAX_LINE_CHARS) continue
             if (!seenRaw.add(trimmed)) continue
             val candidate = parse(trimmed) ?: continue
             parsed.add(candidate)
@@ -145,11 +148,16 @@ object ProxyLink {
         val hash = rest.indexOf('#')
         val payload = if (hash >= 0) rest.substring(0, hash) else rest
         val json = decodeBase64(payload.trim())?.decodeToString() ?: return null
-        val server = jsonField(json, "add")?.lowercase() ?: return null
-        val port = jsonField(json, "port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 443
+        // PattNG's VmessFmt rejects an empty add, port, id or net
+        // outright; a present but unreadable port is malformed,
+        // never silently replaced with 443.
+        val server = jsonField(json, "add")?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val port = jsonField(json, "port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        if (jsonField(json, "net").isNullOrEmpty()) return null
         val name = jsonField(json, "ps") ?: ""
-        val id = jsonField(json, "id") ?: ""
-        return candidate(raw, ProxyProtocol.VMESS, server to port, name, "vmess|$server|$port|$id")
+        val id = jsonField(json, "id")?.takeIf { it.isNotEmpty() } ?: return null
+        val aid = jsonField(json, "aid") ?: "0"
+        return candidate(raw, ProxyProtocol.VMESS, server to port, name, "vmess|$server|$port|$id|$aid")
     }
 
     private fun candidate(
@@ -165,7 +173,7 @@ object ProxyLink {
             protocol = protocol,
             server = server,
             port = port,
-            name = name,
+            name = name.take(MAX_NAME_CHARS),
             region = regionOf(name),
             serverIsIp = isIpLiteral(server),
             workersNative = server.endsWith(".workers.dev") || server.endsWith(".pages.dev"),
@@ -182,20 +190,28 @@ object ProxyLink {
             val close = text.indexOf(']')
             if (close < 0) return null
             val host = text.substring(1, close).lowercase()
-            val port =
-                if (close + 1 < text.length && text[close + 1] == ':') {
-                    text.substring(close + 2).toIntOrNull() ?: return null
-                } else {
-                    defaultPort
-                }
+            if (host.isEmpty()) return null
+            val rest = text.substring(close + 1)
+            val port = when {
+                rest.isEmpty() -> defaultPort
+                rest.startsWith(":") ->
+                    rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                else -> return null
+            }
             return host to port
         }
         val colon = text.lastIndexOf(':')
-        if (colon < 0) return text.lowercase() to defaultPort
+        if (colon < 0) {
+            // A bare IPv6 literal without brackets or port is
+            // ambiguous in a URI authority; the bracketed form is
+            // the link standard.
+            if (text.contains(':')) return null
+            return text.lowercase() to defaultPort
+        }
         val port = text.substring(colon + 1).toIntOrNull() ?: return null
         if (port !in 1..65535) return null
         val host = text.substring(0, colon).lowercase()
-        if (host.isEmpty()) return null
+        if (host.isEmpty() || host.contains(':')) return null
         return host to port
     }
 
@@ -284,38 +300,70 @@ object ProxyLink {
             "MD",
         )
 
-    /** Reads one flat field ("add", "port", "ps", "id") from a vmess JSON body, quoted or bare. */
+    /**
+     * Reads one flat field ("add", "port", "ps", "id") from a vmess
+     * JSON body, quoted or bare. The key must be followed by its
+     * colon, so a value that merely contains the key text is never
+     * mistaken for the field, and string escapes decode properly,
+     * unicode escapes included.
+     */
     internal fun jsonField(
         json: String,
         key: String,
     ): String? {
-        val keyAt = json.indexOf("\"$key\"")
-        if (keyAt < 0) return null
-        var i = json.indexOf(':', keyAt + key.length + 2)
-        if (i < 0) return null
-        i++
-        while (i < json.length && json[i].isWhitespace()) i++
-        if (i >= json.length) return null
-        if (json[i] == '"') {
-            val out = StringBuilder()
-            i++
-            while (i < json.length) {
-                val c = json[i]
-                if (c == '\\' && i + 1 < json.length) {
-                    out.append(json[i + 1])
-                    i += 2
-                } else if (c == '"') {
-                    return out.toString()
-                } else {
-                    out.append(c)
-                    i++
-                }
+        var searchFrom = 0
+        while (true) {
+            val keyAt = json.indexOf("\"$key\"", searchFrom)
+            if (keyAt < 0) return null
+            var i = keyAt + key.length + 2
+            while (i < json.length && json[i].isWhitespace()) i++
+            if (i >= json.length || json[i] != ':') {
+                searchFrom = keyAt + 1
+                continue
             }
-            return null
+            i++
+            while (i < json.length && json[i].isWhitespace()) i++
+            if (i >= json.length) return null
+            if (json[i] == '"') {
+                val out = StringBuilder()
+                i++
+                while (i < json.length) {
+                    val c = json[i]
+                    when {
+                        c == '\\' && i + 1 < json.length -> {
+                            when (val esc = json[i + 1]) {
+                                'n' -> out.append('\n')
+                                't' -> out.append('\t')
+                                'r' -> out.append('\r')
+                                'b' -> out.append('\b')
+                                'f' -> out.append('\u000C')
+                                'u' -> {
+                                    val hex = json.substring(i + 2, minOf(i + 6, json.length))
+                                    val code = hex.takeIf { it.length == 4 }?.toIntOrNull(16)
+                                    if (code != null) {
+                                        out.append(code.toChar())
+                                        i += 4
+                                    } else {
+                                        out.append('u')
+                                    }
+                                }
+                                else -> out.append(esc)
+                            }
+                            i += 2
+                        }
+                        c == '"' -> return out.toString()
+                        else -> {
+                            out.append(c)
+                            i++
+                        }
+                    }
+                }
+                return null
+            }
+            val start = i
+            while (i < json.length && (json[i].isDigit() || json[i] == '-')) i++
+            return if (i > start) json.substring(start, i) else null
         }
-        val start = i
-        while (i < json.length && (json[i].isDigit() || json[i] == '-')) i++
-        return if (i > start) json.substring(start, i) else null
     }
 
     internal fun decodeBase64(text: String): ByteArray? {

@@ -12,14 +12,6 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
-import java.util.concurrent.Callable
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Owns the Xray core through patterniha's library, the way PattNG and
@@ -28,69 +20,33 @@ import java.util.concurrent.atomic.AtomicLong
  * through the library's own batch measurement with never-reused batch IDs
  * (rule R4), and a serving controller carrying the one active outbound
  * directly, PattNG's shape: no balancer, no observatory. The
- * serving config carries PattNG's DNS mechanism whole (see DnsConfig):
- * a dns section with fakedns first, a dns-out outbound behind a port-53
- * hijack rule, and the resolver's upstream queries through the active exit,
- * always, independent of the routing toggle. Its one direct outbound is
+ * serving config carries PattNG's DNS mechanism (see DnsConfig):
+ * a dns section with fakedns first while routing is active, a dns-out
+ * outbound behind a port-53 hijack rule, and the resolver's upstream
+ * queries through the active exit. Routing off omits the fakedns
+ * server and its sniffing destOverride, PattNG's fakeDNS-off shape.
+ * Its one direct outbound is
  * the routing preset's, present only when routing is on (see
  * servingConfig).
  */
 object CoreManager {
     const val SOCKS_PORT = 11080
+    // Legacy access log name, deleted wherever found: the access
+    // log is off now (see servingConfig), so no file of that name
+    // may keep a previous build's destinations on disk.
     private const val ACCESS_LOG = "xray-access.log"
     private const val ERROR_LOG = "xray-error.log"
-    private const val PROBE_URL = "https://cp.cloudflare.com/generate_204"
+    // In-session bound for the core error log: past this size the
+    // oldest lines are trimmed on the traffic poll cadence, so a
+    // long session cannot grow the file without limit.
+    private const val ERROR_LOG_MAX_BYTES = 256L * 1024
+    private const val ERROR_LOG_KEEP_BYTES = 64L * 1024
     private const val TRACE_HOST = "www.cloudflare.com"
     private const val TRACE_PATH = "/cdn-cgi/trace"
 
-    // PattNG's measurement concurrency (plan D4).
-    private const val MEASURE_CONCURRENCY = 16
-
-    /**
-     * The adaptive baseline (user-approved probe design): speed is judged
-     * against the network the app is actually on, never against a fixed
-     * millisecond cap. The baseline is the median of the last
-     * [BASELINE_WINDOW] successful measurement delays across all pool
-     * probing; the fast threshold is twice the baseline and is used ONLY
-     * for wave early-exit decisions and ranking preference, never as a
-     * failure. A returned delay of any size is a liveness pass; only a -1
-     * from the library is a failure. Before the first baseline exists
-     * there is no fast threshold and waves run to the pre-baseline
-     * deadline; the baseline seeds itself from the first wave's successes.
-     */
-    private const val BASELINE_WINDOW = 32
-    private const val FAST_MULTIPLIER = 2L
-    private const val WAVE_DEADLINE_MULTIPLIER = 6L
-    private const val WAVE_DEADLINE_MIN_MS = 4_000L
-    private const val WAVE_DEADLINE_MAX_MS = 20_000L
-    private const val PRE_BASELINE_WAVE_DEADLINE_MS = 20_000L
-
-    /**
-     * The app-side wait bound for one measurement: PattNG's chained-test
-     * budget (AetherDelayTester TEST_BUDGET_MS, 12 s for the whole test).
-     * The native measurement's own ceilings are a 6 s TLS handshake and a
-     * 12 s HTTP client timeout per attempt, 2 attempts, minimum wins
-     * (dossier section 2.4); past the budget the app cancels the batch
-     * natively instead of waiting on a hanging outbound.
-     */
-    private const val MEASURE_ONE_DEADLINE_MS = 12_000L
-
-    /** How long a second caller waits on an in-flight measurement of the same outbound: the budget plus the native cancel grace (a cancelled batch's stalled measurements return within 3 s, dossier section 2.2). */
-    private const val SHARED_WAIT_MS = 15_000L
-
-    /**
-     * The default app-side wait bound for a batch that is not a wave (the
-     * awake sweep), PattNG's way: a deadline plus cancelOutboundDelays for
-     * that batch ID. Derivation: the largest batch is 33 candidates at
-     * concurrency 16, so 3 rounds; a round is bounded by the 12 s
-     * per-measurement budget; 3 rounds plus slack is 45 s. One hanging
-     * outbound never holds a batch hostage past it. Waves pass their own
-     * adaptive deadline instead (see waveDeadlineMs).
-     */
-    private const val BATCH_DEADLINE_MS = 45_000L
-
-    /** Grace for cancelled workers to report after a batch deadline, per the native cancel semantics above. */
-    private const val BATCH_CANCEL_GRACE_MS = 3_000L
+    // PattNG AppConfig delay test URLs, verbatim.
+    private const val DELAY_TEST_URL = "https://www.gstatic.com/generate_204"
+    private const val DELAY_TEST_URL2 = "https://www.google.com/generate_204"
 
     data class ExitProof(val ip: String, val country: String, val warp: String)
 
@@ -104,350 +60,28 @@ object CoreManager {
     @Volatile
     private var controller: CoreController? = null
 
-    /** The candidates the running serving config holds, set at startLoop. */
-    @Volatile
-    private var servingMembers: List<ProxyCandidate> = emptyList()
-
-    /** The members of the currently running serving config, empty when stopped. */
-    fun servingMembers(): List<ProxyCandidate> = servingMembers
-
-    private val batchCounter = AtomicLong(0)
-
     /**
-     * Per-outbound single-flight (item 10c): probing across DIFFERENT
-     * outbounds is parallel by design (native batch, PattNG concurrency
-     * 16), but the same outbound is never measured twice at once. Whoever
-     * arrives second, a heartbeat beat while a wave holds the outbound or
-     * a wave while a beat does, reads the in-flight measurement's result
-     * instead of launching a duplicate.
+     * The last config that started and stayed running, kept so a
+     * failed restart can roll back to the exit that was serving
+     * instead of leaving the TUN pointing at a dead SOCKS. Guarded
+     * by the CoreManager monitor (startServing and stopServing are
+     * synchronized).
      */
-    private val inFlight = ConcurrentHashMap<String, CompletableFuture<Long>>()
+    private var lastGoodConfig: String? = null
+    private var lastGoodName: String? = null
 
-    // The rolling baseline window (see the constants above): every
-    // successful measurement in the app feeds it, at the single point in
-    // measureOneInBatch. Guarded by baselineLock; the median is computed
-    // on demand over at most BASELINE_WINDOW samples.
-    private val baselineLock = Any()
-    private val baselineSamples = ArrayDeque<Long>()
-    private var lastLoggedBaselineMs: Long = -1
-
-    // Probe counters for the session summary (item 11): every native
-    // measurement is counted once, at the point it actually runs, under
-    // the lane of whoever launched it (a shared waiter never double
-    // counts, because only the owner reaches measureOneInBatch).
-    private val probeTotal = AtomicLong(0)
-    private val probeLanes = ConcurrentHashMap<String, AtomicLong>()
-
-    /** The current baseline: the median of the last [BASELINE_WINDOW] successful delays, or null before the first success. */
-    fun baselineMs(): Long? = synchronized(baselineLock) {
-        if (baselineSamples.isEmpty()) null else medianOf(baselineSamples)
-    }
-
-    /** Twice the baseline, or null before any baseline exists. A preference threshold only, never a failure line. */
-    fun fastThresholdMs(): Long? = baselineMs()?.let { it * FAST_MULTIPLIER }
-
-    /** A wave's hard deadline: 6x the baseline clamped to [4 s, 20 s]; 20 s before any baseline exists. */
-    fun waveDeadlineMs(): Long {
-        val baseline = baselineMs() ?: return PRE_BASELINE_WAVE_DEADLINE_MS
-        return (baseline * WAVE_DEADLINE_MULTIPLIER).coerceIn(WAVE_DEADLINE_MIN_MS, WAVE_DEADLINE_MAX_MS)
-    }
-
-    /** baselineMs and fastThresholdMs as log fields, "none" while no baseline exists. */
-    fun baselineFields(): Map<String, String> = mapOf(
-        "baselineMs" to (baselineMs()?.toString() ?: "none"),
-        "fastMs" to (fastThresholdMs()?.toString() ?: "none"),
-    )
-
-    /** The median of a set of delays (the mean of the two middle values on an even count). -1 on empty. */
-    fun medianOf(values: Collection<Long>): Long {
-        if (values.isEmpty()) return -1
-        val sorted = values.sorted()
-        val mid = sorted.size / 2
-        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2
-    }
-
-    /**
-     * Feeds one successful delay into the baseline window. A baseline
-     * change is logged only when the median moves by more than 10 percent
-     * (change-only discipline); the seeding of the very first baseline is
-     * logged once.
-     */
-    private fun recordBaselineSample(delay: Long) {
-        var seedLog: Long? = null
-        var moveLog: Pair<Long, Long>? = null
-        synchronized(baselineLock) {
-            baselineSamples.addLast(delay)
-            while (baselineSamples.size > BASELINE_WINDOW) baselineSamples.removeFirst()
-            val median = medianOf(baselineSamples)
-            val last = lastLoggedBaselineMs
-            when {
-                last <= 0 -> {
-                    lastLoggedBaselineMs = median
-                    seedLog = median
-                }
-                kotlin.math.abs(median - last) * 10 > last -> {
-                    moveLog = last to median
-                    lastLoggedBaselineMs = median
-                }
-            }
-        }
-        seedLog?.let {
-            LivingLog.log("TEST", "baseline seeded", mapOf("baselineMs" to it.toString(), "fastMs" to (it * FAST_MULTIPLIER).toString()))
-        }
-        moveLog?.let { (from, to) ->
-            LivingLog.log(
-                "TEST",
-                "baseline moved",
-                mapOf("fromMs" to from.toString(), "baselineMs" to to.toString(), "fastMs" to (to * FAST_MULTIPLIER).toString()),
-            )
-        }
-    }
-
-    private fun noteProbe(lane: String) {
-        probeTotal.incrementAndGet()
-        probeLanes.getOrPut(lane) { AtomicLong(0) }.incrementAndGet()
-    }
-
-    /** A snapshot of the probe counters: total plus one count per lane. Real in-memory counters, reset per session. */
-    fun probeStats(): Map<String, Long> {
-        val out = LinkedHashMap<String, Long>()
-        out["total"] = probeTotal.get()
-        for ((lane, count) in probeLanes) out[lane] = count.get()
-        return out
-    }
-
-    fun resetProbeStats() {
-        probeTotal.set(0)
-        probeLanes.clear()
-    }
-
-    /** Runs single measurements off the caller's thread so the app-side deadline can bound the wait; daemon threads, a cancelled native call frees its thread within the cancel grace. */
-    private val measureExecutor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "wayout-measure").apply { isDaemon = true }
-    }
-
+    @Synchronized
     fun init(context: Context) {
         if (inited) return
         coreEnvDir = context.filesDir
         Seq.setContext(context.applicationContext)
+        // A crash or a killed process can leave core logs behind;
+        // they hold dial errors with destinations, so they do not
+        // survive into the next process.
+        deleteCoreLogs(context.filesDir)
         Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
         inited = true
         LivingLog.log("CHAIN", "core ready", mapOf("version" to Libv2ray.checkVersionX()))
-    }
-
-    private fun newBatchId(): String =
-        "wayout-" + System.currentTimeMillis() + "-" + batchCounter.incrementAndGet()
-
-    /**
-     * Measures a wave of candidates through the live Aether tunnel with the
-     * library's batch call. Results stream to onResult as they land (delay
-     * in ms, -1 for a failed candidate), so First Light does not wait for
-     * the whole wave. When shouldStop reports the quotas are full, no new
-     * measurement starts and the batch is cancelled natively (plan D4).
-     * The wait is bounded the way PattNG bounds a batch: a deadline, then
-     * cancelOutboundDelays for this batch ID (never reused, rule R4).
-     * What a deadline does to still-unreported candidates is the caller's
-     * choice: deadlineFailsUnreported true delivers them as failures (the
-     * awake sweep's health checks, where an answer was owed); false leaves
-     * them unmeasured (waves: a candidate the app stopped waiting for has
-     * no verdict, and its owner returns it to the queue untouched). A
-     * shouldStop stop is always the second kind: unmeasured candidates
-     * stay unmeasured, not failed. Candidates already in flight when a
-     * stop lands deliver whatever the library returns for them, including
-     * the -1 a natively cancelled measurement returns, exactly as in
-     * PattNG.
-     */
-    fun measureBatch(
-        candidates: List<ProxyCandidate>,
-        shouldStop: () -> Boolean = { false },
-        deadlineMs: Long = BATCH_DEADLINE_MS,
-        deadlineFailsUnreported: Boolean = true,
-        lane: String = "wave",
-        onResult: (ProxyCandidate, Long) -> Unit,
-    ) {
-        if (candidates.isEmpty()) return
-        val batch = newBatchId()
-        val reported = ConcurrentHashMap.newKeySet<String>()
-        val deliver: (ProxyCandidate, Long) -> Unit = { candidate, delay ->
-            if (reported.add(candidate.raw)) onResult(candidate, delay)
-        }
-        val deadline = System.currentTimeMillis() + deadlineMs
-        val index = AtomicInteger(0)
-        val pool = Executors.newFixedThreadPool(minOf(MEASURE_CONCURRENCY, candidates.size))
-        try {
-            val workers = (0 until minOf(MEASURE_CONCURRENCY, candidates.size)).map {
-                pool.submit(
-                    Callable {
-                        while (true) {
-                            if (shouldStop()) break
-                            if (System.currentTimeMillis() >= deadline) break
-                            val next = index.getAndIncrement()
-                            if (next >= candidates.size) break
-                            val candidate = candidates[next]
-                            deliver(candidate, measureShared(batch, candidate, lane))
-                        }
-                        null
-                    },
-                )
-            }
-            // Wait for the workers, polling the stop request: a stop
-            // cuts the wait short and cancels the batch natively at
-            // once (the same PattNG cancel shape the deadline path
-            // below uses), instead of draining every in-flight
-            // measurement first. First Light depends on this: the
-            // first verified config must serve immediately, not after
-            // the rest of its wave finishes measuring.
-            var stopCut = false
-            while (workers.any { !it.isDone }) {
-                if (shouldStop()) {
-                    stopCut = true
-                    break
-                }
-                if (System.currentTimeMillis() >= deadline) break
-                Thread.sleep(25)
-            }
-            if (stopCut) {
-                runCatching { Libv2ray.cancelOutboundDelays(batch) }
-                workers.forEach { runCatching { it.get(BATCH_CANCEL_GRACE_MS, TimeUnit.MILLISECONDS) } }
-            }
-            val deadlineHit = !stopCut && System.currentTimeMillis() >= deadline && !shouldStop()
-            if (deadlineHit) {
-                // PattNG's cancel shape: job cancel on our side, and a
-                // native cancelOutboundDelays for this batch, because a
-                // measurement blocked inside JNI cannot hear the first.
-                runCatching { Libv2ray.cancelOutboundDelays(batch) }
-                workers.forEach { runCatching { it.get(BATCH_CANCEL_GRACE_MS, TimeUnit.MILLISECONDS) } }
-                val unreported = candidates.filter { it.raw !in reported }
-                if (unreported.isNotEmpty()) {
-                    if (deadlineFailsUnreported) {
-                        LivingLog.log(
-                            "TEST",
-                            "batch deadline reached, unreported candidates counted as failed",
-                            mapOf("batch" to batch, "unreported" to unreported.size.toString()),
-                        )
-                        unreported.forEach { deliver(it, -1L) }
-                    } else {
-                        LivingLog.log(
-                            "TEST",
-                            "batch deadline reached, unreported candidates left unmeasured",
-                            mapOf("batch" to batch, "unreported" to unreported.size.toString()),
-                        )
-                    }
-                }
-            }
-        } finally {
-            runCatching { Libv2ray.cancelOutboundDelays(batch) }
-            pool.shutdownNow()
-        }
-    }
-
-    /**
-     * A single-candidate measurement under its own fresh batch ID:
-     * heartbeat beats, retests, rechecks, re-verifications, the Diagnose
-     * ladder's L3. The wait is bounded at MEASURE_ONE_DEADLINE_MS on a
-     * worker thread; past it the batch is cancelled natively and the
-     * measurement counts as failed.
-     */
-    fun measureOne(candidate: ProxyCandidate, lane: String = "single"): Long {
-        val batch = newBatchId()
-        return try {
-            val future = measureExecutor.submit(Callable { measureShared(batch, candidate, lane) })
-            try {
-                future.get(MEASURE_ONE_DEADLINE_MS, TimeUnit.MILLISECONDS)
-            } catch (e: TimeoutException) {
-                LivingLog.log(
-                    "TEST",
-                    "measurement deadline reached, batch cancelled",
-                    mapOf("name" to candidate.name, "endpoint" to endpoint(candidate), "batch" to batch),
-                )
-                -1L
-            } catch (e: Exception) {
-                -1L
-            }
-        } finally {
-            runCatching { Libv2ray.cancelOutboundDelays(batch) }
-        }
-    }
-
-    /**
-     * The per-outbound single-flight: the first caller measures (under its
-     * own batch ID), concurrent callers for the same outbound wait for and
-     * return that measurement's result. Different outbounds never wait on
-     * each other.
-     */
-    private fun measureShared(batch: String, candidate: ProxyCandidate, lane: String): Long {
-        val mine = CompletableFuture<Long>()
-        val existing = inFlight.putIfAbsent(candidate.raw, mine)
-        if (existing != null) {
-            return try {
-                existing.get(SHARED_WAIT_MS, TimeUnit.MILLISECONDS)
-            } catch (e: Exception) {
-                -1L
-            }
-        }
-        return try {
-            val delay = measureOneInBatch(batch, candidate, lane)
-            mine.complete(delay)
-            delay
-        } catch (e: Exception) {
-            mine.complete(-1L)
-            -1L
-        } finally {
-            inFlight.remove(candidate.raw, mine)
-        }
-    }
-
-    private fun measureOneInBatch(batch: String, candidate: ProxyCandidate, lane: String): Long {
-        val testConfig = testConfig(candidate) ?: run {
-            LivingLog.log(
-                "TEST",
-                "candidate cannot build, skipped",
-                mapOf("name" to candidate.name, "endpoint" to endpoint(candidate), "batch" to batch),
-            )
-            return -1L
-        }
-        noteProbe(lane)
-        val delay = try {
-            Libv2ray.measureOutboundDelayInBatch(batch, testConfig, PROBE_URL)
-        } catch (e: Exception) {
-            LivingLog.log(
-                "TEST",
-                "measurement error",
-                mapOf(
-                    "name" to candidate.name,
-                    "endpoint" to endpoint(candidate),
-                    "batch" to batch,
-                    "error" to (e.message ?: e.javaClass.simpleName),
-                ),
-            )
-            -1L
-        }
-        // The single verdict point for every measurement in the app
-        // (waves, beats, sweeps, rechecks, retests, the ladder's L3): a
-        // returned delay of ANY size is a liveness pass. It feeds the
-        // rolling baseline, the caller's per-config history and ranking;
-        // it is never compared against a fixed cap. Only the library's
-        // -1 is a failure.
-        if (delay > 0) {
-            recordBaselineSample(delay)
-            LivingLog.log(
-                "TEST",
-                "candidate verified",
-                mapOf(
-                    "name" to candidate.name,
-                    "endpoint" to endpoint(candidate),
-                    "batch" to batch,
-                    "delayMs" to delay.toString(),
-                ) + baselineFields(),
-            )
-        } else {
-            LivingLog.log(
-                "TEST",
-                "candidate failed",
-                mapOf("name" to candidate.name, "endpoint" to endpoint(candidate), "batch" to batch) + baselineFields(),
-            )
-        }
-        return delay
     }
 
     /**
@@ -461,38 +95,32 @@ object CoreManager {
      */
     @Synchronized
     fun startServing(awake: List<ProxyCandidate>, routingEnabled: Boolean): Boolean {
-        stopServing()
+        // Build first, stop after: a config that cannot build must
+        // never destroy the exit already serving (audit H2/H7).
         // Routing rides only when its geo files are really on disk in
         // the core's environment directory: the core stats them while
         // building the config and fails the whole start when one is
         // missing. Enabled but incomplete data therefore builds the
         // config without the preset instead, and says so once per build.
-        // The DNS mechanism rides either way (see DnsConfig).
-        val routingActive = routingEnabled && GeoAssets.allPresent(coreEnvDir)
+        // The DNS mechanism rides either way (see DnsConfig), with
+        // fakedns present only while routing is active.
+        val routingActive = routingEnabled && GeoAssets.allValid(coreEnvDir)
         when {
             routingActive -> LivingLog.log("CHAIN", "routing active")
-            routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing")
+            routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing or corrupt")
             else -> LivingLog.log("CHAIN", "routing off")
         }
         val config = servingConfig(awake, routingActive) ?: return false
-        val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
-            override fun startup(): Long = 0
-            override fun shutdown(): Long = 0
-            override fun onEmitStatus(l: Long, s: String?): Long {
-                if (!s.isNullOrBlank()) LivingLog.log("CHAIN", "core status: $s")
-                return 0
-            }
-        })
-        // Each serving run starts with clean core logs, so the tails
-        // read at stop belong to this run alone.
-        coreEnvDir?.let { dir ->
-            runCatching { File(dir, ACCESS_LOG).writeText("") }
-            runCatching { File(dir, ERROR_LOG).writeText("") }
-        }
-        return try {
-            ctrl.startLoop(config, 0)
-            controller = ctrl
-            servingMembers = listOf(awake.first())
+        val previousConfig = lastGoodConfig
+        val previousName = lastGoodName
+        stopServing()
+        // Each serving run starts with clean core logs, so the tail
+        // read at stop belongs to this run alone. Deleted, not
+        // truncated in place: nothing of the last run remains.
+        coreEnvDir?.let { dir -> deleteCoreLogs(dir) }
+        if (tryStart(config)) {
+            lastGoodConfig = config
+            lastGoodName = awake.first().name
             LivingLog.log(
                 "CHAIN",
                 "serving started",
@@ -502,45 +130,189 @@ object CoreManager {
                     "socks" to SOCKS_PORT.toString(),
                 ),
             )
-            true
-        } catch (e: Exception) {
-            LivingLog.log("CHAIN", "serving start failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
-            false
+            return true
+        }
+        // Slice 3: corrupt geo the framing check cannot see must
+        // not brick the connect. One retry with the routing preset
+        // off, named in the log; the session connects unrouted
+        // instead of not at all.
+        if (routingActive) {
+            LivingLog.log("CHAIN", "serving retry with routing off, geo data refused by core")
+            val retryConfig = servingConfig(awake, routingActive = false)
+            if (retryConfig != null && tryStart(retryConfig)) {
+                lastGoodConfig = retryConfig
+                lastGoodName = awake.first().name
+                LivingLog.log("CHAIN", "serving started routing-off after geo refusal")
+                return true
+            }
+            LivingLog.log("CHAIN", "serving routing-off retry failed")
+        }
+        // The new exit did not start. Where this manager controls
+        // the outcome, the previous exit is restored rather than
+        // destroyed: the old controller had to stop first (one
+        // SOCKS port, PattNG's single-controller shape), so the
+        // rollback restarts its exact config. A first start with
+        // nothing before it has nothing to roll back to.
+        if (previousConfig != null) {
+            LivingLog.log(
+                "CHAIN", "serving start failed, restoring previous exit",
+                mapOf("serving" to (previousName ?: "unknown")),
+            )
+            if (tryStart(previousConfig)) {
+                lastGoodConfig = previousConfig
+                lastGoodName = previousName
+                LivingLog.log("CHAIN", "previous exit restored")
+            } else {
+                lastGoodConfig = null
+                lastGoodName = null
+                LivingLog.log("CHAIN", "previous exit could not be restored")
+            }
+        }
+        return false
+    }
+
+    /**
+     * One controller start attempt with port-collision retry: a
+     * just-stopped core can hold the SOCKS port for a moment, so a
+     * failed start retries with a fresh controller a few times
+     * before it counts as refused. Every failed controller is
+     * stopped before it is dropped, never leaked, and a start that
+     * returns without the core running counts as failed, PattNG's
+     * isRunning check after startLoop (CoreServiceManager). An
+     * interrupt during the retry wait stops the retries, restores
+     * the flag, and still leaves no controller half-started.
+     */
+    private fun tryStart(config: String): Boolean {
+        var interrupted = false
+        try {
+            for (attempt in 1..3) {
+                val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
+                    override fun startup(): Long = 0
+                    override fun shutdown(): Long = 0
+                    override fun onEmitStatus(l: Long, s: String?): Long {
+                        if (!s.isNullOrBlank()) {
+                            LivingLog.log("CHAIN", "core status: " + LivingLog.redact(s.take(512)))
+                        }
+                        return 0
+                    }
+                })
+                var retryable = false
+                try {
+                    ctrl.startLoop(config, 0)
+                    if (runCatching { ctrl.isRunning }.getOrDefault(false)) {
+                        controller = ctrl
+                        return true
+                    }
+                    retryable = true
+                    LivingLog.log(
+                        "CHAIN", "serving start returned but core not running",
+                        mapOf("attempt" to attempt.toString()),
+                    )
+                } catch (e: Exception) {
+                    val message = (e.message ?: "").lowercase()
+                    retryable = "bind" in message || "address already in use" in message ||
+                        "port" in message
+                    LivingLog.log(
+                        "CHAIN", "serving start failed",
+                        mapOf(
+                            "attempt" to attempt.toString(),
+                            "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        ),
+                    )
+                }
+                // Failed controller cleanup: stopped, never leaked.
+                runCatching { ctrl.stopLoop() }
+                if (!retryable) return false
+                if (attempt < 3) {
+                    try {
+                        Thread.sleep(300L * attempt)
+                    } catch (e: InterruptedException) {
+                        interrupted = true
+                        return false
+                    }
+                }
+            }
+            return false
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
     @Synchronized
     fun stopServing() {
-        val ctrl = controller ?: return
+        val ctrl = controller ?: run {
+            lastGoodConfig = null
+            lastGoodName = null
+            return
+        }
         controller = null
-        servingMembers = emptyList()
+        lastGoodConfig = null
+        lastGoodName = null
         runCatching { ctrl.stopLoop() }
         LivingLog.log("CHAIN", "serving stopped")
         // The core's own record of this run, tailed into the living
-        // log: access lines name each connection's destination and
-        // outbound, error lines carry the dial failures. Bounded to
-        // the last lines so the export stays small.
+        // log with destinations redacted, bounded to the last
+        // lines so the export stays small. The files themselves
+        // are then deleted: plaintext dial errors do not outlive
+        // the session that made them.
         coreEnvDir?.let { dir ->
-            tailIntoLog(File(dir, ACCESS_LOG), "core access tail")
             tailIntoLog(File(dir, ERROR_LOG), "core error tail")
+            deleteCoreLogs(dir)
+        }
+    }
+
+    private fun deleteCoreLogs(dir: File) {
+        runCatching { File(dir, ACCESS_LOG).delete() }
+        runCatching { File(dir, ERROR_LOG).delete() }
+    }
+
+    /**
+     * The in-session bound, run on the traffic poll cadence (the
+     * one regular serving call): past the cap, the error log is
+     * trimmed in place to its newest lines. The core's log writer
+     * appends, so truncating under it keeps later lines landing at
+     * the new end; a line caught mid-trim can be lost, which an
+     * error log at warning level can afford. Named limit: the
+     * fork's writer source is not in the PattNG tree to verify
+     * the append flag line by line, so the tail reader also
+     * strips NUL padding if the writer ever seeks instead.
+     */
+    private fun trimErrorLogIfNeeded() {
+        val dir = coreEnvDir ?: return
+        val file = File(dir, ERROR_LOG)
+        runCatching {
+            if (!file.isFile || file.length() <= ERROR_LOG_MAX_BYTES) return
+            val len = file.length()
+            val tail = file.inputStream().use { input ->
+                input.skip(len - ERROR_LOG_KEEP_BYTES)
+                input.readBytes()
+            }
+            val text = tail.decodeToString().trimStart('\u0000')
+            val cut = text.indexOf('\n')
+            file.writeText(if (cut >= 0) text.substring(cut + 1) else text)
         }
     }
 
     private fun tailIntoLog(file: File, message: String) {
         val lines = runCatching {
             if (!file.isFile) return
-            file.readLines().filter { it.isNotBlank() }.takeLast(30)
+            // Bounded tail: last 64 KiB only, never the whole file
+            // under the CoreManager monitor (audit medium).
+            val len = file.length()
+            val skip = maxOf(0L, len - 65_536L)
+            file.inputStream().use { input ->
+                input.skip(skip)
+                input.readBytes().decodeToString()
+            }.replace("\u0000", "").lines().filter { it.isNotBlank() }.takeLast(20)
         }.getOrNull() ?: return
         if (lines.isEmpty()) return
-        LivingLog.log("CHAIN", message, mapOf("lines" to lines.joinToString("\n")))
-    }
-
-    fun isServing(): Boolean = controller?.let { runCatching { it.isRunning } }?.getOrDefault(false) ?: false
-
-    /** The serving instance's own delay for the probe URL, through the active exit. -1 when it does not answer. */
-    fun measureServingDelay(): Long {
-        val ctrl = controller ?: return -1
-        return runCatching { ctrl.measureDelay(PROBE_URL) }.getOrDefault(-1L)
+        // Destinations and addresses are redacted before the tail
+        // enters the living log at all, and each line is capped:
+        // the access log is the user's browsing destinations, and
+        // the export is shareable. Outbound tags and error kinds
+        // stay readable, which is what the tail is for.
+        val safe = lines.map { LivingLog.redact(it.take(512)) }
+        LivingLog.log("CHAIN", message, mapOf("lines" to safe.joinToString("\n")))
     }
 
     /**
@@ -559,6 +331,7 @@ object CoreManager {
      * speeds rather than inventing numbers.
      */
     fun servingTrafficDelta(): Pair<Long, Long>? {
+        trimErrorLogIfNeeded()
         val ctrl = controller ?: return null
         val raw = runCatching { ctrl.queryAllOutboundTrafficStats() }.getOrNull() ?: return null
         if (raw.isEmpty()) return 0L to 0L
@@ -580,6 +353,232 @@ object CoreManager {
         return if (entries == 0) null else down to up
     }
 
+    /**
+     * PattNG's real delay test for the running configuration, copied
+     * from CoreServiceManager.measureV2rayDelay: the serving
+     * controller's native measureDelay against the primary delay
+     * test URL, and on failure the fallback URL. The measurement
+     * dials through the serving outbound, so a chained config is
+     * measured behind the live Aether session, never beside it.
+     * Returns round-trip milliseconds, or -1 when both attempts
+     * fail or no serving controller runs.
+     */
+    // PattNG AetherDelayTester.TEST_BUDGET_MS, copied: the budget
+    // every profile probe gets. Adaptation, named: PattNG bounds
+    // its wait for the Aether listener by it; here it also bounds
+    // the blocking native measures, which Mullvad's async ping
+    // never needed. A measure that outlives the budget is
+    // reported as no reply and its late result discarded.
+    const val MEASURE_BUDGET_MS = 12_000L
+
+    /**
+     * Generation-scoped serving-measure guard (slice 2, item 5).
+     * The slot holds the one measure generation currently
+     * allowed to answer. A hung native measure keeps its worker
+     * thread, but on budget expiry or caller interrupt its
+     * generation is released by compare-and-set, so the next
+     * ping claims a fresh generation instead of returning no
+     * reply forever behind a poisoned in-flight flag. A late
+     * worker clears the slot only if its own generation still
+     * owns it, never a successor's.
+     */
+    private val measureSlot = java.util.concurrent.atomic.AtomicReference<Any?>(null)
+
+    /**
+     * Abandoned native worker caps (slice 2). Releasing the
+     * caller after PattNG's 12 s test budget must not let the
+     * next caller stack another native dial on a hung one
+     * without bound. Each native measure holds one permit
+     * until the native call itself returns, however long
+     * that takes; the caller join timeout never releases it.
+     * Candidate permits equal PattNG's real ping concurrency
+     * (16), so a checked batch is honest at 16 and spare
+     * fill at 2 inside the same cap. Serving permits are 2:
+     * the live ping plus one successor after a hung ping is
+     * abandoned, never a stack. A measure that cannot take a
+     * permit reports no reply at once instead of spawning.
+     * Named adaptation: PattNG's batch cancel is its bound;
+     * a native call that ignores cancel needs this cap, and
+     * its values are PattNG's own concurrency numbers.
+     */
+    private val candidateMeasurePermits = java.util.concurrent.Semaphore(16, true)
+    private val servingMeasurePermits = java.util.concurrent.Semaphore(2, true)
+
+    fun measureServingDelay(): Long {
+        val ctrl = controller ?: return -1L
+        if (!runCatching { ctrl.isRunning }.getOrDefault(false)) return -1L
+        if (!AetherSupervisor.isRunning()) return -1L
+        val generation = Any()
+        if (!measureSlot.compareAndSet(null, generation)) return -1L
+        if (!servingMeasurePermits.tryAcquire()) {
+            measureSlot.compareAndSet(generation, null)
+            LivingLog.log("CHAIN", "serving measure refused, hung native workers at cap")
+            return -1L
+        }
+        val result = java.util.concurrent.atomic.AtomicLong(-1L)
+        val worker = Thread({
+            try {
+                var time = -1L
+                try {
+                    time = ctrl.measureDelay(DELAY_TEST_URL)
+                } catch (e: Exception) {
+                    LivingLog.log("CHAIN", "delay measure failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                }
+                if (time == -1L) {
+                    try {
+                        time = ctrl.measureDelay(DELAY_TEST_URL2)
+                    } catch (e: Exception) {
+                        LivingLog.log("CHAIN", "delay measure fallback failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                    }
+                }
+                result.set(time)
+            } finally {
+                measureSlot.compareAndSet(generation, null)
+                servingMeasurePermits.release()
+            }
+        }, "wayout-measure")
+        worker.isDaemon = true
+        try {
+            worker.start()
+        } catch (e: Exception) {
+            measureSlot.compareAndSet(generation, null)
+            servingMeasurePermits.release()
+            return -1L
+        }
+        try {
+            worker.join(MEASURE_BUDGET_MS)
+        } catch (e: InterruptedException) {
+            // Watcher replacement interrupts the join: release
+            // this generation, restore the interrupt so the
+            // replaced watcher exits, report no reply. The
+            // worker's late result is discarded by generation.
+            measureSlot.compareAndSet(generation, null)
+            Thread.currentThread().interrupt()
+            return -1L
+        }
+        if (worker.isAlive) {
+            LivingLog.log("CHAIN", "delay measure exceeded PattNG test budget, no reply")
+            measureSlot.compareAndSet(generation, null)
+            return -1L
+        }
+        return result.get()
+    }
+
+    /**
+     * PattNG's real delay test for one candidate config, copied from
+     * RealPingWorkerService.startRealPing chained form: the
+     * speedtest configuration (CoreConfigManager
+     * .getV2rayConfig4Speedtest, postProcessForSpeedtest trimming:
+     * log warning, no inbounds, no routing rules, no dns, no stats,
+     * no policy, primary outbound only, mux and target strategy
+     * cleared by trimOutboundsForSpeedtest) measured behind the
+     * live Aether session through CoreNativeManager
+     * .measureOutboundDelay, which is the native batch measurement
+     * against the primary delay test URL. The candidate outbound
+     * dials the Aether SOCKS port, so its own server is reached
+     * only through the chain, never directly. Returns round-trip
+     * milliseconds, or -1 when the test fails or its batch was
+     * cancelled.
+     */
+    fun measureCandidateDelay(candidate: ProxyCandidate, batch: String): Long {
+        val config = speedtestConfig(candidate) ?: return -1L
+        // Timeout wrapper (slice 2, item 5), named adaptation:
+        // PattNG's batch cancel ends a measurement, but a native
+        // call that ignores cancel would wedge its caller, the
+        // spare keeper above all. The native call therefore
+        // runs on a daemon worker bounded by PattNG's test
+        // budget; on expiry or caller interrupt the caller
+        // returns no reply and the late result is discarded.
+        // The batch stays the caller's to cancel: cancelling a
+        // shared batch here would kill sibling measurements.
+        if (!candidateMeasurePermits.tryAcquire()) {
+            LivingLog.log(
+                "CHAIN", "candidate measure refused, hung native workers at cap",
+                mapOf("name" to candidate.name),
+            )
+            return -1L
+        }
+        val result = java.util.concurrent.atomic.AtomicLong(-1L)
+        val worker = Thread({
+            try {
+                result.set(
+                    try {
+                        Libv2ray.measureOutboundDelayInBatch(batch, config, DELAY_TEST_URL)
+                    } catch (e: Exception) {
+                        LivingLog.log("CHAIN", "candidate delay measure failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                        -1L
+                    },
+                )
+            } finally {
+                candidateMeasurePermits.release()
+            }
+        }, "wayout-candidate-measure")
+        worker.isDaemon = true
+        try {
+            worker.start()
+        } catch (e: Exception) {
+            candidateMeasurePermits.release()
+            return -1L
+        }
+        try {
+            worker.join(MEASURE_BUDGET_MS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return -1L
+        }
+        if (worker.isAlive) {
+            LivingLog.log(
+                "CHAIN", "candidate delay measure exceeded PattNG test budget, no reply",
+                mapOf("name" to candidate.name),
+            )
+            return -1L
+        }
+        return result.get()
+    }
+
+    /**
+     * PattNG CoreNativeManager.cancelOutboundDelays: ends the
+     * measurements of a batch at once, running ones return -1 and
+     * so do those that start later.
+     */
+    fun cancelCandidateDelays(batch: String) {
+        try {
+            Libv2ray.cancelOutboundDelays(batch)
+        } catch (e: Exception) {
+            LivingLog.log("CHAIN", "cancel candidate delays failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+        }
+    }
+
+    /**
+     * The speedtest configuration for one candidate: PattNG's
+     * postProcessForSpeedtest shape. Only the primary outbound,
+     * tagged proxy (PattNG TAG_PROXY), plus the Aether outbound it
+     * dials through. No target strategy anywhere; mux stays
+     * explicitly disabled as OutboundBuilder emits it for serving,
+     * where PattNG's trim clears it to absent. Both mean mux off.
+     */
+    private fun speedtestConfig(candidate: ProxyCandidate): String? {
+        val built = OutboundBuilder.buildOutboundChecked(candidate, tag = "proxy")
+        val outbound = built.outbound ?: run {
+            LivingLog.log(
+                "CHAIN", "candidate rejected, outbound not built",
+                mapOf("name" to candidate.name, "reason" to (built.rejectReason ?: "unknown")),
+            )
+            return null
+        }
+        val json = buildJsonObject {
+            put("log", buildJsonObject { put("loglevel", "warning") })
+            put(
+                "outbounds",
+                buildJsonArray {
+                    add(outbound)
+                    add(aetherOutbound())
+                },
+            )
+        }
+        return json.toString()
+    }
+
     /** A trace fetch through any local SOCKS port: the serving instance, or an OpenExit port for one candidate's chain. */
     fun fetchTrace(socksPort: Int, timeoutMs: Int): ExitProof? {
         return try {
@@ -591,62 +590,43 @@ object CoreManager {
                 if (eq > 0) fields[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
             }
             val ip = fields["ip"] ?: return null
-            ExitProof(ip = ip, country = fields["loc"] ?: "", warp = fields["warp"] ?: "?")
+            // The trace body is remote text: its ip field is proven
+            // a literal before it names the exit, feeds cleanness,
+            // or reaches the screen. A loc that is not a country
+            // code shape is dropped, not displayed.
+            if (!Cleanness.isValidIpLiteral(ip)) {
+                LivingLog.log("CHAIN", "trace proof refused, ip field is not an IP literal")
+                return null
+            }
+            val loc = fields["loc"]?.takeIf { it.length == 2 && it.all { c -> c.isLetter() } } ?: ""
+            ExitProof(ip = ip, country = loc, warp = fields["warp"] ?: "?")
         } catch (e: Exception) {
             null
         }
     }
 
     /**
-     * Proves one candidate's exit through its own chain, using the library's
-     * OpenExit on the shared test instance (the PattNG model): the candidate
-     * outbound and its Aether closure are injected, a local port carries the
-     * trace fetch, and the exit is closed again. Null when unproven.
+     * Entry-alone liveness with more than one witness (slice 2,
+     * item 6): the Cloudflare trace through the Aether SOCKS,
+     * then PattNG's two delay test URLs through the same SOCKS
+     * as plain HTTPS fetches. Entry is alive when any witness
+     * answers; dead only when every witness fails, so one
+     * blocked trace host cannot condemn a living entry. Each
+     * witness gets [timeoutMs]; witnesses run only until the
+     * first answer.
      */
-    fun proveViaOpenExit(candidate: ProxyCandidate): ExitProof? =
-        withOpenExit(candidate) { port -> fetchTrace(port, 20_000) }
-
-    /**
-     * Runs block with a local SOCKS port that exits through exactly this
-     * candidate's chain (OpenExit), and always closes the exit afterwards.
-     * Country admission uses it to run the trace and the cleanness fetch
-     * through the same chain while the port is open (plan D6).
-     */
-    fun <T> withOpenExit(candidate: ProxyCandidate, block: (Int) -> T?): T? {
-        val config = OutboundBuilder.buildExitConfig(candidate, AetherSupervisor.PORT) ?: return null
-        var opened = false
-        return try {
-            val port = Libv2ray.openExit(config.toString())
-            opened = true
-            if (port <= 0) null else block(port.toInt())
-        } catch (e: Exception) {
-            LivingLog.log(
-                "TEST",
-                "open exit failed",
-                mapOf("name" to candidate.name, "error" to (e.message ?: e.javaClass.simpleName)),
-            )
-            null
-        } finally {
-            if (opened) runCatching { Libv2ray.closeExit() }
+    fun entryAlive(timeoutMs: Int): Boolean {
+        if (fetchTrace(AetherSupervisor.PORT, timeoutMs) != null) return true
+        for ((host, path) in listOf(
+            "www.gstatic.com" to "/generate_204",
+            "www.google.com" to "/generate_204",
+        )) {
+            val answered = runCatching {
+                SocksHttp.get(AetherSupervisor.PORT, host, path, timeoutMs).status == 204
+            }.getOrDefault(false)
+            if (answered) return true
         }
-    }
-
-    fun endpoint(candidate: ProxyCandidate): String = "${candidate.server}:${candidate.port}/${candidate.protocol.name.lowercase()}"
-
-    /** PattNG's trimmed measurement shape: log plus outbounds only, the candidate first, the Aether outbound it dials through second. */
-    private fun testConfig(candidate: ProxyCandidate): String? {
-        val outbound = OutboundBuilder.buildOutbound(candidate, tag = "proxy") ?: return null
-        val json = buildJsonObject {
-            put("log", buildJsonObject { put("loglevel", "none") })
-            put(
-                "outbounds",
-                buildJsonArray {
-                    add(outbound)
-                    add(aetherOutbound())
-                },
-            )
-        }
-        return json.toString()
+        return false
     }
 
     /**
@@ -661,21 +641,34 @@ object CoreManager {
      * zero forever. No outbound carries a target strategy anywhere
      * (rule R1).
      *
-     * PattNG's DNS mechanism (DnsConfig) always rides in this config,
-     * independent of the routing toggle: the dns section with fakedns
-     * first, the dns-out outbound after the Aether outbound, the DNS
-     * rules at the top of the rule list (the port-53 hijack, the
-     * domestic resolver's direct rule when routing is active, and the
-     * resolver module's upstream queries through the active exit), and
-     * "fakedns" in the inbound's sniffing destOverride. Without it, app
+     * PattNG's DNS mechanism (DnsConfig) rides in this config: the
+     * dns section, the dns-out outbound after the Aether outbound,
+     * and the DNS rules at the top of the rule list (the port-53
+     * hijack, the domestic resolver's direct rule when routing is
+     * active, and the resolver module's upstream queries through the
+     * active exit). The fakedns server and the "fakedns" sniffing
+     * destOverride ride only while routing is active, PattNG's
+     * fakeDNS-off shape when it is not (DnsConfig class doc).
+     * Without the hijack, app
      * DNS queries would fall through to the exit outbound and out the exit
      * config as raw UDP, which an exit server may not relay at all.
+     *
+     * Named limit (slice 3): the SOCKS inbound is loopback
+     * no-auth, PattNG's shape, so any local app that knows the
+     * port (11080) can dial it directly and bypass per-app rules
+     * and routing, and the Aether SOCKS beside it (10819) has
+     * the same property and also bypasses the exit config,
+     * leaving from the entry alone. Neither leaves the device;
+     * closing them needs auth both bridges speak, which Hev's
+     * config does not offer. The settings UI and the README say
+     * the same beside the split and routing choices.
      *
      * With routing active, PattNG's Iran preset (RoutingRules) rides
      * behind the DNS rules and in front of the catch-all rule, and its
      * two outbounds, direct and block, join the outbounds after dns-out:
-     * LAN and Iranian traffic goes direct, ads and UDP 443 are blocked,
-     * and everything else still takes the chain. Routing is active only
+     * LAN and Iranian traffic and BitTorrent go direct, ads and
+     * UDP 443 are blocked, domestic names resolve direct, and
+     * the rest still takes the chain. Routing is active only
      * when the preference is on and the geo files are present (see
      * startServing); otherwise no direct or block outbound exists, so
      * traffic that cannot use the chain does not leave the phone.
@@ -696,8 +689,16 @@ object CoreManager {
         // 2026-12-11), while the heartbeat still answers. Catch-all
         // and DNS-module rules name proxy-0 directly.
         val active = awake.firstOrNull() ?: return null
+        val builtActive = OutboundBuilder.buildOutboundChecked(active, tag = "proxy-0")
+        val activeOutbound = builtActive.outbound ?: run {
+            LivingLog.log(
+                "CHAIN", "serving candidate rejected, outbound not built",
+                mapOf("name" to active.name, "reason" to (builtActive.rejectReason ?: "unknown")),
+            )
+            return null
+        }
         val outbounds = buildJsonArray {
-            add(OutboundBuilder.buildOutbound(active, tag = "proxy-0") ?: return null)
+            add(activeOutbound)
             add(aetherOutbound())
             add(DnsConfig.dnsOutbound())
             if (routingActive) {
@@ -709,18 +710,17 @@ object CoreManager {
             put(
                 "log",
                 buildJsonObject {
-                    // The core's own access and error logs, the standard
-                    // Xray log config, written into the core environment
-                    // directory and tailed into the living log when
-                    // serving stops: every app connection the core
-                    // accepted or rejected, with the outbound it took
-                    // and the dial error when it failed. Without this
-                    // the living log can prove the exit and still say
-                    // nothing about app traffic. Info level, PattNG's
-                    // loglevel setting at the value that records dials.
-                    put("loglevel", "info")
+                    // PattNG's loglevel default, warning, and no
+                    // access log at all: an access line per
+                    // connection is per-connection disk IO and a
+                    // plaintext record of every destination, so
+                    // destinations never reach disk. The error
+                    // log stays, bounded in session, tailed into
+                    // the living log redacted at stop, and deleted
+                    // at stop, at the next start and at init.
+                    put("loglevel", "warning")
+                    put("access", "none")
                     coreEnvDir?.let { dir ->
-                        put("access", File(dir, ACCESS_LOG).absolutePath)
                         put("error", File(dir, ERROR_LOG).absolutePath)
                     }
                 },
@@ -771,7 +771,10 @@ object CoreManager {
                                             add(JsonPrimitive("http"))
                                             add(JsonPrimitive("tls"))
                                             add(JsonPrimitive("quic"))
-                                            add(JsonPrimitive("fakedns"))
+                                            // Only with the fakedns server
+                                            // present, PattNG's pairing
+                                            // of the two under one flag.
+                                            if (routingActive) add(JsonPrimitive("fakedns"))
                                         },
                                     )
                                 },

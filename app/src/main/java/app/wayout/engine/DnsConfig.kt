@@ -14,17 +14,28 @@ import kotlinx.serialization.json.put
  * the serving outbound tag is "proxy-0", and the only routing ruleset is
  * the Iran preset in RoutingRules.
  *
- * The mechanism always rides in the serving config, independent of the
- * routing toggle, exactly as PattNG's local DNS and fakeDNS defaults
- * are independent of its routing rulesets:
+ * The DNS mechanism rides in the serving config in both routing
+ * states, with one named adaptation at the routing seam:
  *
- * - A "dns" section whose first server is fakedns, scoped to the
- *   preset's non-blocked domain rules when routing is active (an empty
- *   domain list when it is not), then, only with routing active, a
- *   domestic "localhost" server for those same domains, and finally
- *   PattNG's remote DNS default, Google DNS over HTTPS. There is no
- *   top-level "fakedns" block: the core's default fake IP pools apply,
- *   which is PattNG's explicit choice.
+ * - Routing active: a "dns" section whose first server is fakedns,
+ *   scoped to the preset's non-blocked domain rules, then a domestic
+ *   "localhost" server for those same domains, and finally PattNG's
+ *   remote DNS default, Google DNS over HTTPS. There is no top-level
+ *   "fakedns" block: the core's default fake IP pools apply, which
+ *   is PattNG's explicit choice (CoreConfigManager.configureLocalDns).
+ * - Routing off: the fakedns server is omitted entirely, and the
+ *   inbound sniffing drops "fakedns" with it (CoreManager). This
+ *   mirrors PattNG's own fakeDNS-off branch, verified in its source:
+ *   configureLocalDns adds the fakedns server only when
+ *   PREF_FAKE_DNS_ENABLED is on, and configureInbounds adds
+ *   "fakedns" to destOverride only under the same flag, so a config
+ *   with no fakedns server and no fakedns destOverride is a shape
+ *   the fork already runs. WayOut maps routing-off onto that off
+ *   branch because an unscoped fakedns server (empty domain list)
+ *   would answer every name with a fake IP while no routing rule
+ *   exists to carry the domestic names it exists for. Adaptation
+ *   named: PattNG's flag is a user setting defaulting on, WayOut's
+ *   is the routing toggle.
  * - A "dns-out" outbound (the core's DNS protocol outbound) that the
  *   port-53 hijack rule feeds, so app DNS queries entering the TUN are
  *   answered by the core resolver instead of riding the exit config as
@@ -49,23 +60,26 @@ object DnsConfig {
 
     /**
      * The "dns" section. Server construction order is PattNG's: the
-     * fakedns server first, the domestic server next when routing is
-     * active, the remote default last. The fakedns and domestic domain
-     * scopes are the preset's non-blocked domain rules, taken from
-     * RoutingRules as the single source; with routing off the fakedns
-     * scope is empty and there is no domestic server.
+     * fakedns server first, the domestic server next, the remote
+     * default last. The fakedns and domestic domain scopes are the
+     * preset's non-blocked domain rules, taken from RoutingRules as
+     * the single source. With routing off there is no fakedns server
+     * and no domestic server, only the remote default: PattNG's
+     * fakeDNS-off shape (see the class doc).
      */
     fun buildDnsSection(routingActive: Boolean): JsonObject = buildJsonObject {
         val directDomains = if (routingActive) RoutingRules.directDomains() else emptyList()
         put(
             "servers",
             buildJsonArray {
-                add(
-                    buildJsonObject {
-                        put("address", "fakedns")
-                        put("domains", strings(directDomains))
-                    },
-                )
+                if (routingActive) {
+                    add(
+                        buildJsonObject {
+                            put("address", "fakedns")
+                            put("domains", strings(directDomains))
+                        },
+                    )
+                }
                 if (routingActive) {
                     add(
                         buildJsonObject {

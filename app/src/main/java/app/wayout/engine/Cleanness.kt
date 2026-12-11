@@ -63,14 +63,43 @@ object Cleanness {
 
     private var cacheFile: File? = null
     private var cache: LinkedHashMap<String, Result>? = null
+    // Audit medium: cache map and file are lock-guarded; saves are
+    // atomic tmp-plus-rename so a torn JSON can never be read back.
+    private val cacheLock = Any()
 
-    private val fetchCounter = java.util.concurrent.atomic.AtomicLong(0)
-
-    /** Real network fetches performed (cache hits never count). The engine's session summary diffs this across a session. */
-    val fetchCount: Long get() = fetchCounter.get()
+    /**
+     * Strict IP literal check, shared with CoreManager's trace
+     * proof: the value must be an IPv4 dotted quad with in-range
+     * octets or an IPv6 literal. Anything else, a hostname, a path
+     * fragment, a trace field smuggling separators, is refused
+     * before it can reach a request path or the cache key space.
+     * Named adaptation: Bettbox trusts its caller; WayOut's value
+     * comes from a trace body, so it is proven here.
+     */
+    fun isValidIpLiteral(value: String): Boolean {
+        if (value.isEmpty() || value.length > 45) return false
+        if (value.contains(':')) {
+            if (value.any { it !in "0123456789abcdefABCDEF:." }) return false
+            return runCatching {
+                val address = java.net.InetAddress.getByName(value)
+                address is java.net.Inet6Address
+            }.getOrDefault(false)
+        }
+        val parts = value.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.length == 1 || part[0] != '0') &&
+                part.toInt() in 0..255
+        }
+    }
 
     /** Cache-first lookup; a fresh fetch happens only on a miss or with force. A failed fetch is never cached. */
     fun resultFor(context: Context, ip: String, socksPort: Int, force: Boolean = false): Result? {
+        if (!isValidIpLiteral(ip)) {
+            LivingLog.log("CLEAN", "cleanness refused, exit address is not an IP literal")
+            return null
+        }
         if (!force) {
             cached(context, ip)?.let {
                 LivingLog.log(
@@ -86,15 +115,15 @@ object Cleanness {
         return fetched
     }
 
-    fun cached(context: Context, ip: String): Result? {
+    fun cached(context: Context, ip: String): Result? = synchronized(cacheLock) {
         val all = loadCache(context)
         val hit = all[ip] ?: return null
         if (System.currentTimeMillis() - hit.fetchedAtMs > TTL_MS) {
             all.remove(ip)
             saveCache(context)
-            return null
+            return@synchronized null
         }
-        return hit
+        hit
     }
 
     /**
@@ -113,7 +142,6 @@ object Cleanness {
         while (fetched == null) {
             attempt++
             try {
-                fetchCounter.incrementAndGet()
                 fetched = SocksHttp.get(
                     socksPort, "scamalytics.com", "/ip/$ip",
                     READ_TIMEOUT_MS, userAgent = BROWSER_UA, connectTimeoutMs = CONNECT_TIMEOUT_MS,
@@ -287,45 +315,72 @@ object Cleanness {
         cacheFile = file
         val map = LinkedHashMap<String, Result>()
         if (file.exists()) {
-            runCatching {
-                val root = JSONObject(file.readText())
+            val root = runCatching { JSONObject(file.readText()) }.getOrNull()
+            if (root == null) {
+                // Corrupt cache: backed up under a fresh name and
+                // logged, never silently overwritten by the next
+                // save. The cache is a cache, so starting empty is
+                // safe once the original is preserved.
+                var backup = File(file.parentFile, "clean_cache.json.corrupt")
+                var suffix = 1
+                while (backup.exists()) {
+                    suffix++
+                    backup = File(file.parentFile, "clean_cache.json.corrupt-$suffix")
+                }
+                runCatching { file.copyTo(backup, overwrite = false) }
+                LivingLog.log("CLEAN", "cleanness cache corrupt, backed up", mapOf("backup" to backup.name))
+            } else {
+                // Per-entry parse: one torn entry skips itself, it
+                // does not discard every other cached score.
+                var skipped = 0
                 val keys = root.keys()
                 while (keys.hasNext()) {
                     val ip = keys.next()
-                    val entry = root.getJSONObject(ip)
-                    val checks = ArrayList<Check>()
-                    val checkArray = entry.optJSONArray("checks")
-                    if (checkArray != null) {
-                        for (i in 0 until checkArray.length()) {
-                            val c = checkArray.getJSONObject(i)
-                            checks.add(
-                                Check(
-                                    name = c.getString("n"),
-                                    group = c.getString("g"),
-                                    hit = when (c.optInt("h", -1)) {
-                                        1 -> true
-                                        0 -> false
-                                        else -> null
-                                    },
-                                ),
+                    val entry = root.optJSONObject(ip)
+                    val parsed = entry?.let { e ->
+                        runCatching {
+                            val checks = ArrayList<Check>()
+                            val checkArray = e.optJSONArray("checks")
+                            if (checkArray != null) {
+                                for (i in 0 until checkArray.length()) {
+                                    val c = checkArray.optJSONObject(i) ?: continue
+                                    checks.add(
+                                        Check(
+                                            name = c.optString("n"),
+                                            group = c.optString("g"),
+                                            hit = when (c.optInt("h", -1)) {
+                                                1 -> true
+                                                0 -> false
+                                                else -> null
+                                            },
+                                        ),
+                                    )
+                                }
+                            }
+                            Result(
+                                ip = ip,
+                                fraudScore = e.getInt("score").coerceIn(0, 100),
+                                level = Level.valueOf(e.getString("level")),
+                                countryCode = e.optString("country").ifEmpty { null },
+                                homeBroadband = e.optBoolean("home"),
+                                checks = checks,
+                                fetchedAtMs = e.getLong("at"),
+                                hostname = e.optString("hostname").ifEmpty { null },
+                                asn = e.optString("asn").ifEmpty { null },
+                                isp = e.optString("isp").ifEmpty { null },
+                                organization = e.optString("org").ifEmpty { null },
+                                countryName = e.optString("countryName").ifEmpty { null },
+                                region = e.optString("region").ifEmpty { null },
+                                city = e.optString("city").ifEmpty { null },
                             )
-                        }
+                        }.getOrNull()
                     }
-                    map[ip] = Result(
-                        ip = ip,
-                        fraudScore = entry.getInt("score"),
-                        level = Level.valueOf(entry.getString("level")),
-                        countryCode = entry.optString("country").ifEmpty { null },
-                        homeBroadband = entry.optBoolean("home"),
-                        checks = checks,
-                        fetchedAtMs = entry.getLong("at"),
-                        hostname = entry.optString("hostname").ifEmpty { null },
-                        asn = entry.optString("asn").ifEmpty { null },
-                        isp = entry.optString("isp").ifEmpty { null },
-                        organization = entry.optString("org").ifEmpty { null },
-                        countryName = entry.optString("countryName").ifEmpty { null },
-                        region = entry.optString("region").ifEmpty { null },
-                        city = entry.optString("city").ifEmpty { null },
+                    if (parsed == null || !isValidIpLiteral(ip)) skipped++ else map[ip] = parsed
+                }
+                if (skipped > 0) {
+                    LivingLog.log(
+                        "CLEAN", "cleanness cache entries skipped",
+                        mapOf("skipped" to skipped.toString()),
                     )
                 }
             }
@@ -334,7 +389,7 @@ object Cleanness {
         return map
     }
 
-    private fun store(context: Context, result: Result) {
+    private fun store(context: Context, result: Result) = synchronized(cacheLock) {
         val all = loadCache(context)
         all.remove(result.ip)
         all[result.ip] = result
@@ -346,6 +401,7 @@ object Cleanness {
     }
 
     private fun saveCache(context: Context) {
+        // Caller holds cacheLock.
         val all = cache ?: return
         val file = cacheFile ?: File(context.filesDir, "clean_cache.json").also { cacheFile = it }
         runCatching {
@@ -379,7 +435,14 @@ object Cleanness {
                 entry.put("checks", checkArray)
                 root.put(ip, entry)
             }
-            file.writeText(root.toString())
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(root.toString())
+            if (!tmp.renameTo(file)) {
+                // Keep the previous cache whole; a direct write
+                // over it could tear the JSON mid-save.
+                tmp.delete()
+                LivingLog.log("CLEAN", "cleanness cache save failed, previous cache kept")
+            }
         }
     }
 }

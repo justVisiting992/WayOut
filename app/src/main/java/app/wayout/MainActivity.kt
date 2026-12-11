@@ -46,7 +46,9 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import androidx.core.content.FileProvider
+import app.wayout.engine.AetherSupervisor
 import app.wayout.engine.Cleanness
+import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
 import app.wayout.engine.LivingLog
@@ -410,7 +412,7 @@ class MainActivity : Activity() {
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
-            contentDescription = "Next exit. Switch to another tested exit."
+            contentDescription = "Next exit. Switch to another checked exit."
             setOnClickListener { Engine.nextExit() }
             // The skip-next line icon, tinted to the label color.
             val nextIcon = getDrawable(R.drawable.ic_next)?.mutate()?.apply {
@@ -706,6 +708,12 @@ class MainActivity : Activity() {
 
         setContentView(root)
         refresh()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Audit C5: returning to the app rechecks the chain.
+        Engine.onWake()
     }
 
     override fun onStart() {
@@ -1239,7 +1247,11 @@ class MainActivity : Activity() {
                     if (Engine.activePinned(this)) palette.primary else palette.onSurfaceVariant,
                 )
                 pinView.alpha = if (Engine.activePinned(this)) 1f else 0.45f
-                line1View.text = "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
+                line1View.text = if (Engine.exitCountry.isEmpty()) {
+                    "Connected \u00b7 country unknown"
+                } else {
+                    "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
+                }
                 line1View.setTextColor(palette.onSurface)
                 // Line 2's latency follows the heartbeat: Engine.pingMs
                 // is written on every beat pass, and the number tweens
@@ -1272,13 +1284,11 @@ class MainActivity : Activity() {
                 renderGauge()
             }
             connected -> {
-                // Defensive only: since the PROVING gate, CONNECTED is
-                // set only after a proof has landed and the exit fields
-                // are never cleared while connected, so the branch above
-                // is the one that renders. If this branch were ever
-                // reached, it still shows the live status and the
-                // heartbeat latency rather than a bare "Connected" over
-                // an empty line.
+                // Connected with exit fields momentarily cleared
+                // during a switch proof: shows the live status
+                // and heartbeat latency rather than a bare
+                // Connected over an empty line. Initial CONNECTED
+                // itself waits for TUN plus proof (slice 3).
                 line1View.text = Engine.displayStatus
                 line1View.setTextColor(palette.onSurface)
                 liveDot.visibility = if (Engine.pingMs > 0) View.VISIBLE else View.GONE
@@ -1292,7 +1302,10 @@ class MainActivity : Activity() {
                 line1View.text = when {
                     Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
                     selected != null -> "${selected.flag} ${selected.name}"
-                    else -> "Automatic"
+                    Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic"
+                    // A saved code the list no longer offers is shown
+                    // as itself, never dressed up as Automatic.
+                    else -> Engine.selectedCountryCode!!
                 }
                 line1View.setTextColor(palette.onSurface)
                 renderConnectGauge()
@@ -1324,7 +1337,8 @@ class MainActivity : Activity() {
         countryValueView.text = when {
             Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
             selected != null -> "${selected.flag} ${selected.name}"
-            else -> "Automatic \u00b7 priority pool"
+            Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic \u00b7 checked first"
+            else -> Engine.selectedCountryCode!!
         }
     }
 
@@ -2074,6 +2088,13 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         row.addView(switch)
+        // The label is part of the control: tapping anywhere on the
+        // row toggles, and a disabled switch dims its whole row so
+        // it never looks tappable while it is not.
+        row.alpha = if (switch.isEnabled) 1f else 0.45f
+        row.setOnClickListener {
+            if (switch.isEnabled) switch.isChecked = !switch.isChecked
+        }
         return row
     }
 
@@ -2374,6 +2395,13 @@ class MainActivity : Activity() {
             ),
         )
         val saveButton = panelIconButton(R.drawable.ic_check, "Save settings") {
+            val networkSettingsChanged =
+                stagedRoutingEnabled != Engine.routingEnabled(this@MainActivity) ||
+                    stagedBypassLan != Engine.bypassLan(this@MainActivity) ||
+                    stagedGeoSource != Engine.geoSource(this@MainActivity) ||
+                    stagedPerAppEnabled != Engine.perAppEnabled(this@MainActivity) ||
+                    stagedPerAppBypass != Engine.perAppBypass(this@MainActivity) ||
+                    stagedPerAppSet.toSet() != Engine.perAppSet(this@MainActivity)
             Engine.setRoutingEnabled(this@MainActivity, stagedRoutingEnabled)
             Engine.setBypassLan(this@MainActivity, stagedBypassLan)
             Engine.setGeoSource(this@MainActivity, stagedGeoSource)
@@ -2384,6 +2412,11 @@ class MainActivity : Activity() {
                 stagedPureBlack != Engine.pureBlack(this@MainActivity)
             Engine.setAppThemeId(this@MainActivity, stagedTheme.id)
             Engine.setPureBlack(this@MainActivity, stagedPureBlack)
+            // Honest apply narration (slice 3): routing, bypass
+            // LAN, per-app and geo source land on the next
+            // connection, and the status line says so while a
+            // session is running instead of implying live apply.
+            if (networkSettingsChanged) Engine.narrateSettingsSaved()
             if (themeChanged) {
                 // Recreate only after the panel window is gone:
                 // recreating under the exit animation orphaned the
@@ -2616,7 +2649,17 @@ class MainActivity : Activity() {
         appearanceBody.addView(switchRow("Pure black", pureBlackSwitch))
         val routingBody = section(
             "Routing",
-            "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection.",
+            "Iranian and local sites and addresses open directly, and so does " +
+                "BitTorrent traffic. Ads are blocked, and UDP to port 443 is blocked. " +
+                "Names for the direct sites are resolved by this phone's own DNS, " +
+                "directly; other names are resolved through your connection. The " +
+                "rest goes through your connection. Changes apply on the next " +
+                "connection or exit switch. Limit: WayOut listens on two local " +
+                "SOCKS ports on this phone, ${CoreManager.SOCKS_PORT} for the full " +
+                "connection and ${AetherSupervisor.PORT} for the entry alone, both " +
+                "with no password. Another app that knows a port can dial it " +
+                "directly and skip routing, and the entry port also skips your " +
+                "exit config.",
         )
         // Bypass LAN is a single-line option, not a section, but it
         // wears the same card and the same font as the sections:
@@ -2632,14 +2675,22 @@ class MainActivity : Activity() {
             background = rounded(
                 palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
             )
+            setOnClickListener { bypassLanSwitch.isChecked = !bypassLanSwitch.isChecked }
         }
+        val bypassTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        bypassTexts.addView(TextView(this).apply {
+            text = "Bypass LAN"
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        })
+        bypassTexts.addView(TextView(this).apply {
+            text = "Local network goes direct. Applies on the next connection."
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+        })
         bypassCard.addView(
-            TextView(this).apply {
-                text = "Bypass LAN"
-                textSize = DesignTokens.Type.Body
-                typeface = rajdhaniBold
-                setTextColor(palette.onSurface)
-            },
+            bypassTexts,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         bypassCard.addView(bypassLanSwitch)
@@ -2649,7 +2700,13 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(DesignTokens.Space.S1) })
         val splitBody = section(
             "Split tunneling",
-            "Choose which apps use WayOut. Changes apply on the next connection.",
+            "Choose which apps use WayOut. Changes apply on the next connection. " +
+                "Limit: WayOut listens on two local SOCKS ports on this phone, " +
+                "${CoreManager.SOCKS_PORT} for the full connection and " +
+                "${AetherSupervisor.PORT} for the entry alone, both with no " +
+                "password. Another app that knows a port can use it directly " +
+                "and skip these choices, and the entry port also skips your " +
+                "exit config.",
         )
         // Share log lives here now, not on the main page: a card
         // exactly like Bypass LAN, Rajdhani label, but an action,
@@ -2663,19 +2720,31 @@ class MainActivity : Activity() {
             background = rounded(
                 palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
             )
-            contentDescription = "Share log"
+            contentDescription = "Share log. Addresses and destinations redacted."
             setOnClickListener {
                 session.dismiss()
                 shareLog()
             }
         }
+        val shareTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        shareTexts.addView(TextView(this).apply {
+            text = "Share log"
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        })
+        shareTexts.addView(TextView(this).apply {
+            // The export redacts IP addresses, destinations,
+            // candidate endpoints, the Wi-Fi or carrier name and
+            // the device model. The warning names what still
+            // rides along before the chooser opens.
+            text = "IPs, destinations and network name are redacted. " +
+                "It still holds config names, countries, timing and error text."
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+        })
         shareCard.addView(
-            TextView(this).apply {
-                text = "Share log"
-                textSize = DesignTokens.Type.Body
-                typeface = rajdhaniBold
-                setTextColor(palette.onSurface)
-            },
+            shareTexts,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         val shareIcon = ImageView(this).apply {
@@ -2719,6 +2788,7 @@ class MainActivity : Activity() {
             }
         }
         routingRow.addView(routingSwitch)
+        routingRow.setOnClickListener { routingSwitch.isChecked = !routingSwitch.isChecked }
         routingBody.addView(routingRow)
 
         // The routing data source rows, the country rows' shape with a
@@ -2793,6 +2863,10 @@ class MainActivity : Activity() {
             background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
             setOnClickListener {
                 if (updating) return@setOnClickListener
+                if (stagedGeoSource != Engine.geoSource(this@MainActivity)) {
+                    status.text = "Save settings first, then update routing data."
+                    return@setOnClickListener
+                }
                 updating = true
                 isEnabled = false
                 status.text = "Updating..."
@@ -2837,13 +2911,22 @@ class MainActivity : Activity() {
             stagedPerAppBypass = isChecked
             markBypassNote()
         }
+        bypassSwitch.isEnabled = stagedPerAppEnabled
+        val bypassRow = switchRow("Bypass mode", bypassSwitch)
+        // The Apps row is declared below; the split switch keeps it
+        // and the bypass row honest about being off.
+        var appsRowRef: LinearLayout? = null
         val splitSwitch = paletteSwitch(stagedPerAppEnabled) { isChecked ->
             stagedPerAppEnabled = isChecked
             bypassSwitch.isEnabled = isChecked
+            bypassRow.alpha = if (isChecked) 1f else 0.45f
+            appsRowRef?.let {
+                it.isEnabled = isChecked
+                it.alpha = if (isChecked) 1f else 0.45f
+            }
         }
-        bypassSwitch.isEnabled = stagedPerAppEnabled
         splitBody.addView(switchRow("Split tunneling", splitSwitch))
-        splitBody.addView(switchRow("Bypass mode", bypassSwitch))
+        splitBody.addView(bypassRow)
         splitBody.addView(bypassNote)
         val appsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2854,8 +2937,11 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
             states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
             background = states
-            setOnClickListener { swapContent(buildAppListView()) }
+            setOnClickListener { if (stagedPerAppEnabled) swapContent(buildAppListView()) }
         }
+        appsRowRef = appsRow
+        appsRow.isEnabled = stagedPerAppEnabled
+        appsRow.alpha = if (stagedPerAppEnabled) 1f else 0.45f
         addPressScale(appsRow)
         appsRow.addView(
             TextView(this).apply {
@@ -2870,15 +2956,25 @@ class MainActivity : Activity() {
         session.show()
     }
 
-    /** The routing data status line: the built-in data, the last update's date, or the failure over either. */
+    /**
+     * The routing data status line, honest about source and
+     * age (slice 3): there is no built-in geo data, files are
+     * downloaded through the tunnel at connect or by this
+     * update, and a source change alone replaces nothing.
+     */
     private fun geoStatusLine(failed: Boolean): String {
         val updatedAt = Engine.geoUpdatedAt(this)
         val date = SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(updatedAt))
+        val source = GeoAssets.SOURCES.firstOrNull { it.id == Engine.geoSource(this) }?.displayName
+            ?: Engine.geoSource(this)
         return when {
-            failed && updatedAt == 0L -> "Update failed. Built-in data still in use."
-            failed -> "Update failed. Last update $date."
-            updatedAt == 0L -> "Built-in data"
-            else -> "Updated $date"
+            failed && updatedAt == 0L -> "Update failed. Data downloads at connect. Saved source: $source, latest release."
+            failed -> "Update failed. Last update $date. Saved source: $source, latest release."
+            updatedAt == 0L -> "Downloads at connect. Saved source: $source, latest release."
+            // The saved source and the files on disk can differ
+            // after a source change until an update or a connect
+            // replaces them; the line does not claim otherwise.
+            else -> "Updated $date. Saved source: $source, latest release. Files change on update or at connect."
         }
     }
 
@@ -2894,9 +2990,15 @@ class MainActivity : Activity() {
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
+        sheet.addView(TextView(this).apply {
+            text = "Exits are tried in random order. The first that answers serves."
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
+        })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         list.addView(savedExitsEntry(session))
-        list.addView(countryRow(session, null, "Automatic", "Priority pool, North America and Europe first"))
+        list.addView(countryRow(session, null, "Automatic", "Any country. Random order, first that answers serves."))
         for (country in Countries.ALL) {
             list.addView(countryRow(session, country.code, "${country.flag}  ${country.name}", null))
         }
@@ -2936,7 +3038,21 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = dp(DesignTokens.Component.MinTouchDp)
                     setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                    val states = StateListDrawable()
+                    states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                    states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                    background = states
+                    contentDescription = "Use saved exits"
+                    // Same choice as the header select area: the
+                    // saved pool serves, checked first. The X keeps
+                    // its own tap for removal.
+                    setOnClickListener {
+                        Engine.setCountry(this@MainActivity, Engine.SAVED_CODE)
+                        session.dismiss()
+                        refresh()
+                    }
                 }
+                addPressScale(row)
                 val flag = Countries.flagOf(entry.country)
                 val countryName = if (entry.country.isNotEmpty()) Countries.nameOf(entry.country) else ""
                 row.addView(
@@ -2958,6 +3074,7 @@ class MainActivity : Activity() {
                     contentDescription = "Remove from saved exits"
                     setOnClickListener {
                         SavedExits.remove(this@MainActivity, entry.raw)
+                        Engine.onFavoritesChanged()
                         renderBody()
                     }
                 })
@@ -2989,7 +3106,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
         })
         texts.addView(TextView(this).apply {
-            text = "Only your starred exits serve"
+            text = "Starred exits only, checked first"
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
@@ -3250,12 +3367,13 @@ class MainActivity : Activity() {
         val risk = Engine.exitRisk
         if (risk == null) {
             if (Engine.exitIp.isNotEmpty()) content.addView(ipCard(Engine.exitIp))
-            content.addView(TextView(this).apply {
+            val unscoredNote = TextView(this).apply {
                 text = "This exit has not been scored yet."
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
                 setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
-            })
+            }
+            content.addView(unscoredNote)
             val checkNow = Button(this).apply {
                 text = "Check now"
                 textSize = DesignTokens.Type.Body
@@ -3267,7 +3385,33 @@ class MainActivity : Activity() {
                 background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
                 setOnClickListener {
                     Engine.checkCleannessNow()
-                    session.dismiss()
+                    // Stay and show the work: the button disables
+                    // and the sheet reopens with the score when it
+                    // lands. The wait is bounded near the engine's
+                    // own proof timeout, then the button returns.
+                    isEnabled = false
+                    text = "Checking..."
+                    unscoredNote.text = "Checking this exit through the connection."
+                    var tries = 0
+                    val poll = object : Runnable {
+                        override fun run() {
+                            if (!isAttachedToWindow) return
+                            tries++
+                            when {
+                                Engine.exitRisk != null -> {
+                                    session.dismiss()
+                                    showCleannessSheet()
+                                }
+                                Engine.phase != Engine.Phase.CONNECTED || tries >= 30 -> {
+                                    isEnabled = true
+                                    text = "Check now"
+                                    unscoredNote.text = "No score came back. This exit has not been scored yet."
+                                }
+                                else -> handler.postDelayed(this, 700)
+                            }
+                        }
+                    }
+                    handler.postDelayed(poll, 700)
                 }
             }
             content.addView(
@@ -3553,13 +3697,22 @@ class MainActivity : Activity() {
     }
 
     private fun shareLog() {
-        val file = LivingLog.exportFile(this)
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(intent, "Share log"))
+        // The export reads, redacts and writes a file; that work
+        // runs off the UI thread and only the chooser opens here,
+        // so a slow disk cannot freeze the screen behind the tap.
+        val appContext = applicationContext
+        Thread({
+            val file = LivingLog.exportFile(appContext)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, "Share log"))
+            }
+        }, "wayout-share-log").start()
     }
 }

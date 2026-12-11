@@ -5,6 +5,8 @@ import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import app.wayout.engine.Engine
@@ -26,14 +28,52 @@ import app.wayout.proxy.Countries
  */
 class WayOutTileService : TileService() {
 
+    private val handler = Handler(Looper.getMainLooper())
+
+    // A tap only asks the service to start or stop; the phase
+    // changes a moment later, in another component. Repainting
+    // only at listening time left the tile showing Connected
+    // after a stop tap until SystemUI happened to rebind it, so
+    // a tap schedules its own repaints and reads the phase fresh
+    // each time. The service also asks for a re-listen on phase
+    // changes; this covers the gap before that lands.
+    private fun repaintSoon() {
+        handler.postDelayed({ updateTile() }, 500)
+        handler.postDelayed({ updateTile() }, 2000)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     override fun onTileAdded() {
         super.onTileAdded()
         updateTile()
     }
 
+    // While the panel is open the tile re-reads the phase on a
+    // short cadence, so it cannot sit stale on a state the
+    // engine left behind when no service listener is alive to
+    // ask SystemUI for a re-listen (service destroyed, process
+    // restarted). Listening is the panel being open, so this
+    // costs nothing the rest of the time.
+    private val listeningRepaint = object : Runnable {
+        override fun run() {
+            updateTile()
+            handler.postDelayed(this, 2_000)
+        }
+    }
+
     override fun onStartListening() {
         super.onStartListening()
-        updateTile()
+        handler.removeCallbacks(listeningRepaint)
+        handler.post(listeningRepaint)
+    }
+
+    override fun onStopListening() {
+        handler.removeCallbacks(listeningRepaint)
+        super.onStopListening()
     }
 
     override fun onClick() {
@@ -44,6 +84,7 @@ class WayOutTileService : TileService() {
             phase == Engine.Phase.PROVING
         ) {
             startService(Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_STOP))
+            repaintSoon()
             return
         }
         val consent = VpnService.prepare(this)
@@ -54,6 +95,7 @@ class WayOutTileService : TileService() {
         startForegroundService(
             Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_START),
         )
+        repaintSoon()
     }
 
     private fun openApp() {
@@ -74,7 +116,10 @@ class WayOutTileService : TileService() {
     private fun updateTile() {
         val tile = qsTile ?: return
         val connected = Engine.phase == Engine.Phase.CONNECTED
-        tile.state = if (connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        // Connecting counts as on: a tap in that state stops, so
+        // the tile must not read as off while it is coming up.
+        val on = Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED
+        tile.state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.icon = Icon.createWithResource(this, R.drawable.ic_stat_power)
         tile.label = "WayOut"
         if (Build.VERSION.SDK_INT >= 30) {
@@ -82,6 +127,9 @@ class WayOutTileService : TileService() {
                 connected && Engine.exitCountry.isNotEmpty() -> Countries.nameOf(Engine.exitCountry)
                 connected -> "Connected"
                 Engine.phase == Engine.Phase.OFF -> "Off"
+                // FAILED carries its retained reason; connecting
+                // phases carry their honest status, never
+                // Connected before TUN plus proof (slice 3).
                 else -> Engine.statusLine
             }
         }

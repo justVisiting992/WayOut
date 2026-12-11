@@ -11,6 +11,14 @@ import java.io.File
  * the same link in a later list is the same exit. The name, exit IP
  * and country ride along for the Saved exits list only; the raw link
  * itself never reaches the UI or the log.
+ *
+ * Corruption discipline: the file is parsed into temporary state and
+ * committed only as a whole, so a torn entry can never leave half a
+ * load behind. A file that does not parse, or parses only in part
+ * (entries skipped), is copied to a unique backup name and logged
+ * before anything may overwrite it: a partial parse is never
+ * silently overwritten by the next persist, and the backup itself
+ * never overwrites an earlier backup.
  */
 object SavedExits {
 
@@ -22,26 +30,45 @@ object SavedExits {
     )
 
     private const val FILE_NAME = "saved_exits.json"
+    private const val MAX_FILE_BYTES = 1024 * 1024
+    private const val MAX_ENTRIES = 512
 
     private val lock = Any()
     private var loaded = false
     private var saved: MutableList<Saved> = ArrayList()
     private var pinnedRaw: String? = null
 
+    /** A corrupt or partial file still waiting for its backup: persist must not replace it until the copy lands. */
+    private var corruptPendingBackup = false
+
     private fun ensureLoaded(context: Context) {
         if (loaded) return
         loaded = true
         val file = File(context.applicationContext.filesDir, FILE_NAME)
         if (!file.isFile) return
-        runCatching {
+        if (file.length() > MAX_FILE_BYTES) {
+            backupCorrupt(file, "oversized")
+            return
+        }
+        val parsed = runCatching {
             val root = JSONObject(file.readText())
-            pinnedRaw = root.optString("pinned").ifEmpty { null }
+            val parsedPinned = root.optString("pinned").ifEmpty { null }
             val array = root.optJSONArray("saved") ?: JSONArray()
+            val parsedSaved = ArrayList<Saved>()
+            val seen = HashSet<String>()
+            var skipped = 0
             for (i in 0 until array.length()) {
-                val entry = array.getJSONObject(i)
-                val raw = entry.optString("raw")
-                if (raw.isEmpty()) continue
-                saved.add(
+                val entry = array.optJSONObject(i)
+                val raw = entry?.optString("raw").orEmpty()
+                if (entry == null || raw.isEmpty() || !seen.add(raw)) {
+                    skipped++
+                    continue
+                }
+                if (parsedSaved.size >= MAX_ENTRIES) {
+                    skipped++
+                    continue
+                }
+                parsedSaved.add(
                     Saved(
                         raw = raw,
                         name = entry.optString("name"),
@@ -50,7 +77,38 @@ object SavedExits {
                     ),
                 )
             }
+            Triple(parsedPinned, parsedSaved, skipped)
         }
+        val result = parsed.getOrNull()
+        if (result == null) {
+            backupCorrupt(file, "unparseable")
+            return
+        }
+        pinnedRaw = result.first
+        saved = result.second
+        if (result.third > 0) {
+            // Partial parse: the valid entries stand, but the
+            // original file is backed up and the loss is logged
+            // before any persist may replace it.
+            backupCorrupt(file, "partial, ${result.third} entries skipped")
+        }
+    }
+
+    /** Copies [file] to a fresh backup name, never overwriting an earlier backup, and logs it. */
+    private fun backupCorrupt(file: File, reason: String) {
+        var backup = File(file.parentFile, "$FILE_NAME.corrupt")
+        var suffix = 1
+        while (backup.exists()) {
+            suffix++
+            backup = File(file.parentFile, "$FILE_NAME.corrupt-$suffix")
+        }
+        val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
+        corruptPendingBackup = !copied
+        LivingLog.log(
+            "APP",
+            "saved exits file corrupt, backed up",
+            mapOf("reason" to reason, "backup" to if (copied) backup.name else "failed"),
+        )
     }
 
     private fun persist(context: Context) {
@@ -68,24 +126,30 @@ object SavedExits {
         }
         root.put("saved", array)
         val file = File(context.applicationContext.filesDir, FILE_NAME)
-        val temp = File(context.applicationContext.filesDir, "$FILE_NAME.tmp")
-        runCatching {
-            temp.writeText(root.toString())
-            if (!temp.renameTo(file)) {
-                file.writeText(root.toString())
-                temp.delete()
+        if (corruptPendingBackup && file.isFile) {
+            backupCorrupt(file, "retry before persist")
+            if (corruptPendingBackup) {
+                LivingLog.log("APP", "saved exits persist refused, corrupt file not yet backed up")
+                return
             }
+        }
+        val temp = File(context.applicationContext.filesDir, "$FILE_NAME.tmp")
+        // Atomic replace: temp plus rename in the same directory.
+        // A failed rename keeps the old file whole and says so;
+        // writing over the live file directly could tear it.
+        val done = runCatching {
+            temp.writeText(root.toString())
+            temp.renameTo(file)
+        }.getOrDefault(false)
+        if (!done) {
+            runCatching { temp.delete() }
+            LivingLog.log("APP", "saved exits persist failed, previous file kept")
         }
     }
 
     fun all(context: Context): List<Saved> = synchronized(lock) {
         ensureLoaded(context)
         ArrayList(saved)
-    }
-
-    fun raws(context: Context): Set<String> = synchronized(lock) {
-        ensureLoaded(context)
-        saved.mapTo(HashSet()) { it.raw }
     }
 
     fun isStarred(context: Context, raw: String): Boolean = synchronized(lock) {
@@ -102,6 +166,10 @@ object SavedExits {
             persist(context)
             false
         } else {
+            if (saved.size >= MAX_ENTRIES) {
+                LivingLog.log("APP", "saved exits full, star refused", mapOf("cap" to MAX_ENTRIES.toString()))
+                return@synchronized false
+            }
             saved.add(entry)
             persist(context)
             true
