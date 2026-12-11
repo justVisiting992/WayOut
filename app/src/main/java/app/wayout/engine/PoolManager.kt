@@ -201,6 +201,12 @@ class PoolManager(
         /** A beat slower than this multiple of the config's own median is degraded: a pass, plus one early challenger sweep. */
         const val DEGRADED_MULTIPLIER = 4L
 
+        /** Smart sweep bounds: one sweep never measures more than this many spares plus challengers. */
+        const val SWEEP_AWAKE_MAX = 4
+        const val SWEEP_CHALLENGER_MAX = 4
+        const val SWEEP_QUEUED_MAX = 2
+        const val SWEEP_RECHECK_MAX = 3
+
         /** Hiddify's keep-top recheck ladder, by consecutive fruitless rounds. */
         val RECHECK_LADDER_MS = longArrayOf(
             10 * 60_000L,
@@ -622,14 +628,22 @@ class PoolManager(
             val flagged = queue.filter {
                 app.wayout.proxy.ProxyLink.countryCodeOf(it.candidate.name).equals(target, ignoreCase = true)
             }
-            for (slot in flagged) {
+            // Random among the near-equal head of the flagged queue,
+            // so the pool composition varies across sessions instead
+            // of always testing the same names first.
+            for (slot in flagged.take(want * 3).shuffled()) {
                 if (wave.size >= want) break
                 queue.remove(slot)
                 wave.add(slot)
             }
         }
-        while (wave.size < want && queue.isNotEmpty()) {
-            wave.add(queue.removeFirst())
+        // Same randomization for the general queue: draw from a
+        // window three times the wave size at the ranked head.
+        val window = queue.take(want * 3).shuffled()
+        for (slot in window) {
+            if (wave.size >= want) break
+            queue.remove(slot)
+            wave.add(slot)
         }
         return wave
     }
@@ -1201,7 +1215,23 @@ class PoolManager(
             // before the pool order is consulted; it left serving alive
             // and first in line.
             val head = asleepHead?.takeIf { it.state == State.ASLEEP }
-            val best = head ?: asleep.minWithOrNull(poolOrder) ?: return null
+            val best = head ?: run {
+                // Random among near-equal spares (same cleanness band,
+                // effective delay within the takeover threshold of the
+                // best): consistently good configs still rise through
+                // history, but the awake set is not the same five
+                // names every session.
+                val sorted = asleep.sortedWith(poolOrder)
+                val top = sorted.first()
+                val threshold = maxOf(
+                    TAKEOVER_TOLERANCE_MS,
+                    (top.effectiveDelay() * TAKEOVER_RATIO).toLong(),
+                )
+                sorted.filter {
+                    cleanBand(it) == cleanBand(top) &&
+                        it.effectiveDelay() <= top.effectiveDelay() + threshold
+                }.randomOrNull() ?: top
+            }
             if (best === head) asleepHead = null
             best.state = State.AWAKE
             return best
@@ -1343,7 +1373,7 @@ class PoolManager(
      * EXIT_DOWN lets the failures stand; a HEALTHY ladder result is a
      * pass the diagnosis itself measured.
      */
-    fun runRechecks(isStopped: () -> Boolean): RecheckOutcome {
+    fun runRechecks(isStopped: () -> Boolean, maxCount: Int = Int.MAX_VALUE): RecheckOutcome {
         // Rechecks run on the ladder even while an entry event is open
         // (probing never pauses); their failures are charged to the event
         // below and advance no ladder step until the event closes.
@@ -1362,6 +1392,8 @@ class PoolManager(
         }
         val due = synchronized(lock) {
             slots.filter { (it.state == State.DEAD || it.state == State.BENCHED) && it.nextRecheckMs in 1..now }
+                .sortedBy { it.nextRecheckMs }
+                .take(maxCount)
         }
         var passes = 0
         var failures = 0
@@ -1469,6 +1501,184 @@ class PoolManager(
         challenger.state = State.AWAKE
         lastTakeoverMs = now
         return true
+    }
+
+    // --------------------------------------------------------- smart sweep
+
+    /**
+     * The smart probing sweep: the living queue adjustment. One bounded
+     * pass that re-measures awake spares, challenges them with asleep
+     * and queued candidates through the Hiddify takeover rule, and runs
+     * due ladder rechecks. Every verdict feeds slot history, so
+     * consistently good configs rise in pool order and consistently
+     * failing ones sink to dead and the ladder. Score ranks, never
+     * gates: cleanness band orders, availability decides.
+     *
+     * Bounds keep it faint beside live traffic: at most
+     * [SWEEP_AWAKE_MAX] spares, [SWEEP_CHALLENGER_MAX] asleep
+     * challengers, [SWEEP_QUEUED_MAX] queued candidates (skipped on a
+     * metered network) and [SWEEP_RECHECK_MAX] ladder rechecks, all
+     * sequential single measurements through the test instance. The
+     * serving core is never restarted here: a takeover changes pool
+     * membership and the existing awake-set callback decides, which
+     * leaves the running core alone while it can serve the active
+     * config. Pin and Saved eligibility hold throughout: a pinned
+     * active is never an incumbent, and only eligible slots challenge.
+     */
+    fun runSmartSweep(reason: String, metered: Boolean, isStopped: () -> Boolean) {
+        if (entryFrozen) {
+            LivingLog.log("POOL", "smart sweep skipped, entry event open", mapOf("reason" to reason))
+            return
+        }
+        val startedAt = System.currentTimeMillis()
+        var measured = 0
+        var passed = 0
+        var failed = 0
+        var takeovers = 0
+        var demoted = 0
+
+        // 1. Awake spares: fresh verdicts keep ordering honest and a
+        // spare that died quietly retires through the death path.
+        val spares = synchronized(lock) {
+            slots.filter { it.state == State.AWAKE && it !== active && eligible(it) }
+                .sortedWith(poolOrder)
+                .take(SWEEP_AWAKE_MAX)
+        }
+        for (slot in spares) {
+            if (isStopped() || entryFrozen) break
+            val delay = CoreManager.measureOne(slot.candidate, lane = "sweep-awake")
+            measured++
+            if (delay > 0) passed++ else failed++
+            onAwakeSweepResult(slot, delay, isStopped)
+        }
+
+        // 2. Asleep challengers: the best-ordered spares, randomized
+        // among the near-equal head, challenge the slowest awake slot.
+        val challengers = synchronized(lock) {
+            val asleep = slots.filter { it.state == State.ASLEEP && eligible(it) }
+                .sortedWith(poolOrder)
+            asleep.take(SWEEP_CHALLENGER_MAX * 2).shuffled().take(SWEEP_CHALLENGER_MAX)
+        }
+        for (slot in challengers) {
+            if (isStopped() || entryFrozen) break
+            val delay = CoreManager.measureOne(slot.candidate, lane = "sweep-challenger")
+            measured++
+            if (delay > 0) {
+                passed++
+                var changed = false
+                synchronized(lock) {
+                    slot.delayMs = delay
+                    slot.cached = false
+                    slot.consecutiveFailures = 0
+                    slot.verdictAtMs = System.currentTimeMillis()
+                    recordHistoryLocked(slot, delay)
+                    if (slot.state == State.ASLEEP &&
+                        slots.count { it.state == State.AWAKE } < AWAKE_TARGET
+                    ) {
+                        slot.state = State.AWAKE
+                        changed = true
+                    } else if (slot.state == State.ASLEEP && considerTakeoverLocked(slot)) {
+                        changed = true
+                        takeovers++
+                    }
+                }
+                if (changed) callbacks.onAwakeSetChanged()
+            } else {
+                failed++
+                val retire = synchronized(lock) {
+                    slot.consecutiveFailures++
+                    slot.verdictAtMs = System.currentTimeMillis()
+                    if (slot.consecutiveFailures >= 2 && slot.state == State.ASLEEP) {
+                        slot.state = State.DEAD
+                        slot.delayMs = -1
+                        slot.recheckRound = 0
+                        slot.nextRecheckMs = System.currentTimeMillis() + RECHECK_LADDER_MS[0]
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (retire) {
+                    demoted++
+                    LivingLog.log(
+                        "POOL",
+                        "asleep spare retired by sweep, ladder recheck scheduled",
+                        mapOf("name" to slot.candidate.name),
+                    )
+                }
+            }
+        }
+
+        // 3. Queued candidates: fresh blood for the queue, bounded,
+        // and skipped on metered networks where bulk probing defers.
+        if (!metered) {
+            val queued = synchronized(lock) {
+                val target = targetCountry
+                val pool = if (target != null && target != SAVED_CODE) {
+                    queue.filter {
+                        app.wayout.proxy.ProxyLink.countryCodeOf(it.candidate.name)
+                            .equals(target, ignoreCase = true)
+                    }.ifEmpty { queue.filter { eligible(it) } }
+                } else {
+                    queue.filter { eligible(it) }
+                }
+                pool.take(SWEEP_QUEUED_MAX * 3).shuffled().take(SWEEP_QUEUED_MAX)
+            }
+            for (slot in queued) {
+                if (isStopped() || entryFrozen) break
+                synchronized(lock) { queue.remove(slot) }
+                val delay = CoreManager.measureOne(slot.candidate, lane = "sweep-queued")
+                measured++
+                if (delay > 0) {
+                    passed++
+                    recordExternalPass(slot, delay)
+                    var changed = false
+                    synchronized(lock) {
+                        if (slot.state == State.ASLEEP &&
+                            slots.count { it.state == State.AWAKE } < AWAKE_TARGET
+                        ) {
+                            slot.state = State.AWAKE
+                            changed = true
+                        } else if (slot.state == State.ASLEEP && considerTakeoverLocked(slot)) {
+                            changed = true
+                            takeovers++
+                        }
+                    }
+                    if (changed) callbacks.onAwakeSetChanged()
+                } else {
+                    failed++
+                    recordExternalFailure(slot)
+                }
+            }
+        }
+
+        // 4. Ladder rechecks: dead and benched configs earn their way
+        // back on the 10 min to 6 h ladder, bounded per sweep.
+        var recheckPasses = 0
+        var recheckFailures = 0
+        if (!isStopped() && !entryFrozen) {
+            val outcome = runRechecks(isStopped, maxCount = SWEEP_RECHECK_MAX)
+            recheckPasses = outcome.passes
+            recheckFailures = outcome.failures
+        }
+
+        LivingLog.log(
+            "POOL",
+            "smart sweep complete",
+            counts() + mapOf(
+                "reason" to reason,
+                "measured" to measured.toString(),
+                "passed" to passed.toString(),
+                "failed" to failed.toString(),
+                "takeovers" to takeovers.toString(),
+                "demoted" to demoted.toString(),
+                "recheckPasses" to recheckPasses.toString(),
+                "recheckFailures" to recheckFailures.toString(),
+                "metered" to metered.toString(),
+                "durationMs" to (System.currentTimeMillis() - startedAt).toString(),
+            ),
+        )
+        if (verifiedCount() < AWAKE_TARGET + ASLEEP_TARGET) callbacks.onBelowTarget()
     }
 
     // ------------------------------------------------------------- country

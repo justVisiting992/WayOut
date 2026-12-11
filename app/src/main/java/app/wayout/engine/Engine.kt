@@ -877,6 +877,38 @@ object Engine {
 
     private val topUpInFlight = AtomicBoolean(false)
 
+    private val smartSweepInFlight = AtomicBoolean(false)
+
+    /**
+     * The smart probing sweep trigger: single-flight, off the heartbeat
+     * thread, paused in the outage waiting state. Degraded beats and
+     * the 60 s observatory rhythm both land here; a sweep already
+     * running absorbs the trigger instead of stacking measurements
+     * beside live traffic.
+     */
+    private fun triggerSmartSweep(reason: String) {
+        if (networkWaiting || phase != Phase.CONNECTED || stopped) return
+        val currentPool = pool ?: return
+        if (!smartSweepInFlight.compareAndSet(false, true)) {
+            LivingLog.log("POOL", "smart sweep trigger absorbed, sweep already running", mapOf("reason" to reason))
+            return
+        }
+        val gen = sessionGen.get()
+        Thread({
+            try {
+                if (sessionAlive(gen)) {
+                    currentPool.runSmartSweep(reason, isMetered()) {
+                        !sessionAlive(gen) || networkWaiting
+                    }
+                }
+            } catch (e: Exception) {
+                LivingLog.log("POOL", "smart sweep error", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+            } finally {
+                smartSweepInFlight.set(false)
+            }
+        }, "wayout-smart-sweep").start()
+    }
+
     /**
      * The pool's standing resumption rule: while connected, counts below
      * the 5 awake / 20 asleep target resume background waves on their own,
@@ -1541,6 +1573,12 @@ object Engine {
                     }
                     LivingLog.log("APP", "heartbeat summary", fields)
                     noteBaselineRange()
+                    // The observatory rhythm: every 60 s the pool
+                    // re-measures spares, challenges them, and runs
+                    // due ladder rechecks, so the queue keeps
+                    // adjusting to reality instead of freezing into
+                    // the connect-time five.
+                    triggerSmartSweep("periodic-60s")
                 }
                 if (System.currentTimeMillis() - lastSessionSummaryMs >= SESSION_SUMMARY_PERIOD_MS) {
                     lastSessionSummaryMs = System.currentTimeMillis()
@@ -1602,13 +1640,13 @@ object Engine {
      *   flows to the other members, and the re-proof that follows the
      *   pool's rotation reports the exit actually serving.
      *
-     * Gone from the beat: the entry greeting watch and its event
-     * machinery, the TUN stall verdicts, the per-beat measurement of
-     * the active config through the test instance, the degraded-beat
-     * early sweeps, and the 60 s sweep lane with its asleep rechecks.
-     * Pool testing continues where it belongs: at connect, and in the
-     * background top-up the pool's own callbacks trigger, advisory
-     * only, never with authority over the serving core.
+     * The beat also feeds the smart probing system: every pass lands
+     * in the active config's delay history, a degraded beat triggers
+     * one bounded challenger sweep, and the 60 s summary cadence runs
+     * the periodic sweep (awake spares, asleep and queued challengers,
+     * ladder rechecks). Sweeps adjust pool membership through the
+     * Hiddify takeover rule and never restart the serving core while
+     * it can serve the active config.
      */
     private fun beatOnce(context: Context, gen: Int) {
         val currentPool = pool ?: return
@@ -1637,6 +1675,15 @@ object Engine {
             heartbeatFailures = 0
             pingMs = delay
             synchronized(beatStatsLock) { beatDelayWindow.add(delay) }
+            // Every pass feeds the active config's own delay history.
+            // A degraded beat (far above its own median) is a pass
+            // that asks for one bounded challenger sweep through the
+            // normal takeover rule; serving is never disturbed by it.
+            val active = currentPool.activeSlot()
+            if (active != null && currentPool.onActiveBeatPass(active, delay)) {
+                synchronized(beatStatsLock) { degradedBeatsInWindow++ }
+                triggerSmartSweep("degraded-beat")
+            }
             if (entryWasDown) {
                 entryWasDown = false
                 refreshExitProof("entry recovered")
