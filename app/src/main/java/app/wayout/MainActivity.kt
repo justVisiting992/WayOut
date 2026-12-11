@@ -68,8 +68,8 @@ import kotlin.math.roundToLong
  * every heartbeat measurement), and the cleanness gauge as a Bettbox
  * style bar. Under it the Next exit pill, and at the very bottom the
  * country card that opens the selection menu. Tapping the rectangle
- * opens Bettbox's IP information sheet. Share log stays a minor
- * affordance; the living log itself is export-only.
+ * opens Bettbox's IP information sheet. Share log lives in the
+ * settings menu; the living log itself is export-only.
  *
  * The serving config's identity is never displayed anywhere on this
  * screen: the user's traffic goes through the MASQUE entry and the exit
@@ -169,6 +169,19 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    // Responsive main layout (user ruling, 2026-12-11): main-screen
+    // distances are fractions of the screen, never absolute lengths,
+    // so the whole stack fits tall and short phones alike. Touch
+    // targets keep their 48dp floor regardless.
+    private fun pctH(fraction: Float): Int =
+        (resources.displayMetrics.heightPixels * fraction).toInt()
+
+    private fun pctW(fraction: Float): Int =
+        (resources.displayMetrics.widthPixels * fraction).toInt()
+
+    /** The hero key's laid-out size in px, fraction-derived in onCreate. */
+    private var keySizePx: Int = 0
+
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -198,13 +211,13 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // The top group (wordmark, key, status card) starts 10% of
-            // the screen height down (user ruling, 2026-12-10: the
-            // wordmark sat stuck to the status bar). The weighted
-            // spacer further down absorbs the shift, so the Share log
-            // row and the country card stay pinned to the bottom.
-            val topInset = (resources.displayMetrics.heightPixels * 0.10f).toInt()
-            setPadding(dp(space.S3), topInset, dp(space.S3), dp(space.S3))
+            // Fractions of the screen: a small top inset so the
+            // wordmark clears the status bar without a dead band
+            // above it, side padding from the width, a small bottom
+            // inset. The weighted spacer further down absorbs the
+            // free space, so the country card stays pinned to the
+            // bottom and always fully on screen.
+            setPadding(pctW(0.055f), pctH(0.035f), pctW(0.055f), pctH(0.02f))
             background = ambientBackground()
             // The ambient glow overflows its section on purpose.
             clipChildren = false
@@ -270,7 +283,20 @@ class MainActivity : Activity() {
         // scaled up, so the wash can spill past the section without
         // inflating its height.
         val keySection = FrameLayout(this).apply { clipChildren = false }
-        val keySize = dp(DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
+        // One vertical rhythm for the main stack, as a fraction of
+        // the screen height, capped so tall phones stay calm and
+        // floored so short phones keep breathing room.
+        val mainGap = pctH(0.022f).coerceIn(dp(10), dp(24))
+        // The key is a fraction of the width and of the height,
+        // whichever is smaller, capped at its design size: it
+        // shrinks on short screens instead of pushing the country
+        // card off the bottom.
+        val keySize = minOf(
+            pctW(0.44f),
+            pctH(0.21f),
+            dp(DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp),
+        )
+        keySizePx = keySize
         glowBack = View(this)
         glowFront = View(this)
         for (glow in listOf(glowBack, glowFront)) {
@@ -278,7 +304,7 @@ class MainActivity : Activity() {
                 (DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
             glow.scaleY = glow.scaleX
             // Center the wash on the disc, above the section's middle.
-            glow.translationY = -dp(space.S2 + 15).toFloat()
+            glow.translationY = -pctH(0.035f).toFloat()
             keySection.addView(
                 glow,
                 FrameLayout.LayoutParams(keySize, keySize).apply { gravity = Gravity.CENTER },
@@ -411,7 +437,7 @@ class MainActivity : Activity() {
                 // key is S4, so S4 also separates the key from the
                 // status row, the status row from the status card,
                 // and the card from the traffic widgets.
-            ).apply { setMargins(0, dp(space.S4), 0, 0) },
+            ).apply { setMargins(0, mainGap, 0, 0) },
         )
         // The notification permission note (issue 2): shown only while
         // connecting or connected with the permission denied, because
@@ -450,7 +476,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(0, dp(space.S4), 0, 0) },
+            ).apply { setMargins(0, mainGap, 0, 0) },
         )
 
         // The status rectangle (item 1): one filled M3 card, three
@@ -459,7 +485,9 @@ class MainActivity : Activity() {
         // cleanness gauge as a bar, Bettbox style, with the percent and
         // the level word. The whole rectangle opens the cleanness
         // sheet, as the old cleanness card did.
-        statusCard = filledCard()
+        statusCard = filledCard().apply {
+            setPadding(pctW(0.045f), pctH(0.014f), pctW(0.045f), pctH(0.014f))
+        }
         statusCard.contentDescription = "Connection status. Tap for full IP information."
         line1View = TextView(this).apply {
             textSize = DesignTokens.Type.Status
@@ -468,9 +496,10 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.2f)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        // Star and pin ride in front of the country name: tappable
-        // signs, full opacity when active, dimmed when not, hidden
-        // unless a proven exit is serving.
+        // Country at its original left place; star and pin aligned
+        // to the right, after the country name. Tappable signs,
+        // full opacity when active, dimmed when not, hidden unless
+        // a proven exit is serving.
         val line1Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -502,9 +531,12 @@ class MainActivity : Activity() {
         }
         addPressScale(starView)
         addPressScale(pinView)
+        line1Row.addView(
+            line1View,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
         line1Row.addView(starView)
         line1Row.addView(pinView)
-        line1Row.addView(line1View)
         statusCard.addView(line1Row)
         // Line 2 rides in a row with the live dot: the dot sits beside
         // the latency and pulses once per heartbeat update while
@@ -565,7 +597,7 @@ class MainActivity : Activity() {
         root.addView(
             statusCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(space.S4), 0, 0)
+                setMargins(0, mainGap, 0, 0)
             },
         )
 
@@ -581,7 +613,9 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
         }
-        val speedCard = filledCard()
+        val speedCard = filledCard().apply {
+            setPadding(pctW(0.04f), pctH(0.012f), pctW(0.04f), pctH(0.012f))
+        }
         speedCard.addView(TextView(this).apply {
             text = "SPEED"
             textSize = DesignTokens.Type.Label
@@ -599,7 +633,9 @@ class MainActivity : Activity() {
             runCatching { fontFeatureSettings = "tnum" }
         }
         speedCard.addView(speedValueView)
-        val totalCard = filledCard()
+        val totalCard = filledCard().apply {
+            setPadding(pctW(0.04f), pctH(0.012f), pctW(0.04f), pctH(0.012f))
+        }
         totalCard.addView(TextView(this).apply {
             text = "TOTAL TRAFFIC"
             textSize = DesignTokens.Type.Label
@@ -627,46 +663,17 @@ class MainActivity : Activity() {
         root.addView(
             trafficRow,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, dp(space.S4), 0, 0)
+                setMargins(0, mainGap, 0, 0)
             },
         )
 
         // Flexible space pushes the bottom block down.
         root.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
 
-        // Share log: deliberately minor, still a full touch target.
-        val share = TextView(this).apply {
-            text = "Share log"
-            textSize = DesignTokens.Type.Detail
-            gravity = Gravity.CENTER
-            setTextColor(palette.primary)
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
-            setPadding(dp(space.S2), dp(space.S1), dp(space.S2), dp(space.S1))
-            background = RippleDrawable(
-                ColorStateList.valueOf(rippleOf(palette.onSurface)),
-                null,
-                rounded(Color.WHITE, DesignTokens.Radius.Chip),
-            )
-            setOnClickListener { shareLog() }
-            // The share line icon, tinted to the label color.
-            val shareIcon = getDrawable(R.drawable.ic_share)?.mutate()?.apply {
-                setTint(palette.primary)
-            }
-            if (shareIcon != null) {
-                setCompoundDrawablesWithIntrinsicBounds(shareIcon, null, null, null)
-                compoundDrawablePadding = dp(4)
-            }
-        }
-        root.addView(
-            share,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, 0, 0, dp(space.S1))
-            },
-        )
-
         // Country card at the very bottom: an M3 outlined card.
-        val countryCard = outlinedCard()
+        val countryCard = outlinedCard().apply {
+            setPadding(pctW(0.045f), pctH(0.014f), pctW(0.045f), pctH(0.014f))
+        }
         countryCard.orientation = LinearLayout.HORIZONTAL
         countryCard.gravity = Gravity.CENTER_VERTICAL
         countryCard.contentDescription = "Exit country. Tap to choose."
@@ -993,8 +1000,9 @@ class MainActivity : Activity() {
             // Local radius: the glow view is laid out at key size and
             // scaled to GlowSizeDp, so this radius lands at half the
             // glow's displayed size.
-            gradientRadius = dp(
-                DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp,
+            gradientRadius = (
+                if (keySizePx > 0) keySizePx
+                else dp(DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
             ).toFloat() / 2f
             colors = intArrayOf(
                 Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color)),
@@ -2641,6 +2649,44 @@ class MainActivity : Activity() {
             "Split tunneling",
             "Choose which apps use WayOut. Changes apply on the next connection.",
         )
+        // Share log lives here now, not on the main page: a card
+        // exactly like Bypass LAN, Rajdhani label, but an action,
+        // not a staged option. Tapping dismisses the panel and
+        // shares at once.
+        val shareCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1))
+            background = rounded(
+                palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
+            )
+            contentDescription = "Share log"
+            setOnClickListener {
+                session.dismiss()
+                shareLog()
+            }
+        }
+        shareCard.addView(
+            TextView(this).apply {
+                text = "Share log"
+                textSize = DesignTokens.Type.Body
+                typeface = rajdhaniBold
+                setTextColor(palette.onSurface)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val shareIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_share)
+            setColorFilter(palette.onSurfaceVariant)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        shareCard.addView(shareIcon, LinearLayout.LayoutParams(dp(32), dp(32)))
+        addPressScale(shareCard)
+        content.addView(shareCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(DesignTokens.Space.S1) })
 
         // The routing row: label and switch on one line.
         val routingRow = LinearLayout(this).apply {
