@@ -207,6 +207,16 @@ class PoolManager(
         const val SWEEP_QUEUED_MAX = 2
         const val SWEEP_RECHECK_MAX = 3
 
+        /**
+         * Traffic yielding: before every sweep measurement the sweep
+         * waits in slices while user traffic flows, up to this total
+         * yield per sweep. Traffic still heavy after that ends the
+         * sweep early; the next rhythm retries. No probe delays a
+         * user packet, and no sweep waits forever.
+         */
+        const val SWEEP_YIELD_SLICE_MS = 2_000L
+        const val SWEEP_YIELD_BUDGET_MS = 30_000L
+
         /** Hiddify's keep-top recheck ladder, by consecutive fruitless rounds. */
         val RECHECK_LADDER_MS = longArrayOf(
             10 * 60_000L,
@@ -1373,7 +1383,11 @@ class PoolManager(
      * EXIT_DOWN lets the failures stand; a HEALTHY ladder result is a
      * pass the diagnosis itself measured.
      */
-    fun runRechecks(isStopped: () -> Boolean, maxCount: Int = Int.MAX_VALUE): RecheckOutcome {
+    fun runRechecks(
+        isStopped: () -> Boolean,
+        maxCount: Int = Int.MAX_VALUE,
+        gate: () -> Boolean = { true },
+    ): RecheckOutcome {
         // Rechecks run on the ladder even while an entry event is open
         // (probing never pauses); their failures are charged to the event
         // below and advance no ladder step until the event closes.
@@ -1403,6 +1417,9 @@ class PoolManager(
         for (slot in due) {
             if (isStopped()) return RecheckOutcome(passes, failures)
             if (entryFrozen) break
+            // The sweep's traffic gate: yielding here keeps recheck
+            // probes off the user's packets exactly like sweep probes.
+            if (!gate()) return RecheckOutcome(passes, failures)
             val snap = synchronized(lock) { snapshotOfLocked(slot) }
             snapshots[slot] = snap
             val delay = CoreManager.measureOne(slot.candidate, lane = "recheck")
@@ -1525,7 +1542,12 @@ class PoolManager(
      * config. Pin and Saved eligibility hold throughout: a pinned
      * active is never an incumbent, and only eligible slots challenge.
      */
-    fun runSmartSweep(reason: String, metered: Boolean, isStopped: () -> Boolean) {
+    fun runSmartSweep(
+        reason: String,
+        metered: Boolean,
+        trafficBusy: () -> Boolean = { false },
+        isStopped: () -> Boolean,
+    ) {
         if (entryFrozen) {
             LivingLog.log("POOL", "smart sweep skipped, entry event open", mapOf("reason" to reason))
             return
@@ -1536,6 +1558,43 @@ class PoolManager(
         var failed = 0
         var takeovers = 0
         var demoted = 0
+        var yieldedMs = 0L
+        var endedForTraffic = false
+
+        // The traffic gate, consulted before every measurement in
+        // this sweep: while user packets flow, wait in short slices
+        // and re-check, bounded by the sweep's total yield budget.
+        // Budget spent under still-heavy traffic ends the sweep
+        // early; the 60 s rhythm retries in a quieter moment. First
+        // Light and the connect path never pass through here.
+        fun gate(): Boolean {
+            if (endedForTraffic) return false
+            while (trafficBusy()) {
+                if (isStopped()) return false
+                if (yieldedMs >= SWEEP_YIELD_BUDGET_MS) {
+                    endedForTraffic = true
+                    LivingLog.log(
+                        "POOL",
+                        "smart sweep ended early, user traffic still flowing",
+                        mapOf(
+                            "reason" to reason,
+                            "yieldedMs" to yieldedMs.toString(),
+                            "measured" to measured.toString(),
+                        ),
+                    )
+                    return false
+                }
+                val slice = minOf(SWEEP_YIELD_SLICE_MS, SWEEP_YIELD_BUDGET_MS - yieldedMs)
+                try {
+                    Thread.sleep(slice)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+                yieldedMs += slice
+            }
+            return !isStopped()
+        }
 
         // 1. Awake spares: fresh verdicts keep ordering honest and a
         // spare that died quietly retires through the death path.
@@ -1546,6 +1605,7 @@ class PoolManager(
         }
         for (slot in spares) {
             if (isStopped() || entryFrozen) break
+            if (!gate()) break
             val delay = CoreManager.measureOne(slot.candidate, lane = "sweep-awake")
             measured++
             if (delay > 0) passed++ else failed++
@@ -1561,6 +1621,7 @@ class PoolManager(
         }
         for (slot in challengers) {
             if (isStopped() || entryFrozen) break
+            if (!gate()) break
             val delay = CoreManager.measureOne(slot.candidate, lane = "sweep-challenger")
             measured++
             if (delay > 0) {
@@ -1626,6 +1687,9 @@ class PoolManager(
             }
             for (slot in queued) {
                 if (isStopped() || entryFrozen) break
+                // Gate before leaving the queue: a traffic-ended
+                // sweep must not strand the candidate outside it.
+                if (!gate()) break
                 synchronized(lock) { queue.remove(slot) }
                 val delay = CoreManager.measureOne(slot.candidate, lane = "sweep-queued")
                 measured++
@@ -1656,8 +1720,8 @@ class PoolManager(
         // back on the 10 min to 6 h ladder, bounded per sweep.
         var recheckPasses = 0
         var recheckFailures = 0
-        if (!isStopped() && !entryFrozen) {
-            val outcome = runRechecks(isStopped, maxCount = SWEEP_RECHECK_MAX)
+        if (!isStopped() && !entryFrozen && !endedForTraffic) {
+            val outcome = runRechecks(isStopped, maxCount = SWEEP_RECHECK_MAX, gate = { gate() })
             recheckPasses = outcome.passes
             recheckFailures = outcome.failures
         }
@@ -1675,6 +1739,8 @@ class PoolManager(
                 "recheckPasses" to recheckPasses.toString(),
                 "recheckFailures" to recheckFailures.toString(),
                 "metered" to metered.toString(),
+                "yieldedMs" to yieldedMs.toString(),
+                "endedForTraffic" to endedForTraffic.toString(),
                 "durationMs" to (System.currentTimeMillis() - startedAt).toString(),
             ),
         )

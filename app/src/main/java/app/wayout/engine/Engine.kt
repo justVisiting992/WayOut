@@ -894,10 +894,16 @@ object Engine {
             return
         }
         val gen = sessionGen.get()
+        // Low priority, always: user packets and the heartbeat outrank
+        // every sweep measurement, in the scheduler as in the design.
         Thread({
             try {
                 if (sessionAlive(gen)) {
-                    currentPool.runSmartSweep(reason, isMetered()) {
+                    currentPool.runSmartSweep(
+                        reason,
+                        isMetered(),
+                        trafficBusy = { userTrafficBusy() },
+                    ) {
                         !sessionAlive(gen) || networkWaiting
                     }
                 }
@@ -906,7 +912,10 @@ object Engine {
             } finally {
                 smartSweepInFlight.set(false)
             }
-        }, "wayout-smart-sweep").start()
+        }, "wayout-smart-sweep").apply {
+            priority = Thread.NORM_PRIORITY - 2
+            start()
+        }
     }
 
     /**
@@ -1495,6 +1504,9 @@ object Engine {
         if (!heartbeatRunning.compareAndSet(false, true)) return
         heartbeatFailures = 0
         entryWasDown = false
+        lastTrafficPps = 0
+        prevBeatCounterTotal = -1
+        prevBeatCounterAtMs = 0
         val thread = Thread({ heartbeatLoop(context, gen) }, "wayout-heartbeat")
         heartbeatThread = thread
         thread.start()
@@ -1609,6 +1621,21 @@ object Engine {
     @Volatile
     private var lastBeatCounterTotal = -1L
 
+    // User traffic rate from the beat-to-beat TUN counter delta, the
+    // smart sweep's yield signal: probing never competes with packets
+    // the user is actually moving. -1 total (Hev bridge, counters
+    // unreadable) leaves the rate at zero and the sweep unyielded,
+    // because there is no honest signal to yield on there. The
+    // serving stats query is never touched for this: it resets on
+    // read and belongs to the notification alone.
+    @Volatile
+    private var lastTrafficPps = 0L
+    private var prevBeatCounterTotal = -1L
+    private var prevBeatCounterAtMs = 0L
+
+    /** True while user traffic is actively flowing through the TUN. */
+    private fun userTrafficBusy(): Boolean = lastTrafficPps > TRAFFIC_BUSY_PPS
+
     /** Consecutive failed chain probes; the second earns one diagnosis run. */
     @Volatile
     private var heartbeatFailures = 0
@@ -1655,6 +1682,17 @@ object Engine {
         // legitimately rest, and the chain probe below is the traffic
         // proof that matters.
         lastBeatCounterTotal = tunPacketTotal()
+        val counterNowMs = System.currentTimeMillis()
+        if (lastBeatCounterTotal >= 0 && prevBeatCounterTotal >= 0 &&
+            lastBeatCounterTotal >= prevBeatCounterTotal && counterNowMs > prevBeatCounterAtMs
+        ) {
+            lastTrafficPps = (lastBeatCounterTotal - prevBeatCounterTotal) * 1000 /
+                (counterNowMs - prevBeatCounterAtMs)
+        } else if (lastBeatCounterTotal < 0) {
+            lastTrafficPps = 0
+        }
+        prevBeatCounterTotal = lastBeatCounterTotal
+        prevBeatCounterAtMs = counterNowMs
         // A dead Aether process cannot reconnect itself: it is
         // restarted once, off this thread. The one piece of the old
         // beat's entry watch that stays.
@@ -2543,6 +2581,14 @@ object Engine {
     private const val ESTABLISHMENT_GUARD_MS = 10_000L
     private const val LIST_STALE_MS = 24L * 60 * 60 * 1000
     private const val HEARTBEAT_PERIOD_MS = 10_000L
+
+    /**
+     * TUN packets per second (beat-to-beat average) above which user
+     * traffic counts as actively flowing and the smart sweep yields.
+     * Idle and background sync sit far below this; browsing and
+     * streaming sit far above it.
+     */
+    private const val TRAFFIC_BUSY_PPS = 40L
     private const val LISTENER_TICK_MS = 2_000L
     private const val SUMMARY_EVERY_BEATS = 6
     private const val WATCHDOG_PERIOD_MS = 5_000L
