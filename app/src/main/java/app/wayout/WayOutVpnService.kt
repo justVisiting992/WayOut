@@ -486,12 +486,26 @@ class WayOutVpnService : VpnService() {
         synchronized(bridgeLock) {
             if (!isCurrent(gen) || bridgeIsHev) return
             val tun = descriptor ?: return
-            LivingLog.log("TUN", "switching to hev", mapOf("reason" to reason))
+            LivingLog.log(
+                "TUN", "switching to hev",
+                mapOf(
+                    "reason" to reason, "serviceGen" to gen.toString(),
+                    "callerFn" to LivingLog.callerName(1),
+                ),
+            )
+            LivingLog.log(
+                "TUN", "zeptun stop requested",
+                mapOf("reason" to "bridge switch to hev: $reason", "serviceGen" to gen.toString()),
+            )
             runCatching { Zeptun.nativeStop() }
+            LivingLog.log(
+                "TUN", "zeptun stopped",
+                mapOf("reason" to "bridge switch to hev: $reason", "serviceGen" to gen.toString()),
+            )
             if (!isCurrent(gen) || descriptor !== tun) return
-            if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6)) {
+            if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6, "bridge switch to hev: $reason")) {
                 if (!publishBridgeMode(gen, tun, hev = true)) {
-                    runCatching { HevBridge.stop() }
+                    runCatching { HevBridge.stop("hev started for stale session at bridge switch") }
                     return
                 }
                 LivingLog.log("TUN", "hev bridge up", mapOf("reason" to reason))
@@ -633,13 +647,28 @@ class WayOutVpnService : VpnService() {
         // no newer bridge can start in between.
         synchronized(bridgeLock) {
             if (!isCurrent(gen) || descriptor !== tun) return TunResult.Stale
+            LivingLog.log(
+                "TUN", "zeptun start requested",
+                mapOf(
+                    "reason" to "tun raise", "serviceGen" to gen.toString(),
+                    "callerFn" to LivingLog.callerName(1),
+                    "mtu" to TUN_MTU.toString(),
+                ),
+            )
             val rc = Zeptun.nativeStart(this, tun.fd, toml)
+            LivingLog.log(
+                "TUN", "zeptun start returned",
+                mapOf(
+                    "reason" to "tun raise", "serviceGen" to gen.toString(),
+                    "rc" to rc.toString(),
+                ),
+            )
             if (rc != 0) {
                 LivingLog.log("TUN", "zeptun refused to start, falling back to hev", mapOf("rc" to rc.toString()))
                 if (!isCurrent(gen) || descriptor !== tun) return TunResult.Stale
-                if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6)) {
+                if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6, "zeptun refused at tun raise, hev fallback")) {
                     if (!publishBridgeMode(gen, tun, hev = true)) {
-                        runCatching { HevBridge.stop() }
+                        runCatching { HevBridge.stop("hev started for stale session at tun raise") }
                         return TunResult.Stale
                     }
                     return TunResult.Up
@@ -651,6 +680,10 @@ class WayOutVpnService : VpnService() {
                 // Started for a stale session: stop it here,
                 // under bridgeLock, where no newer bridge can
                 // have started yet.
+                LivingLog.log(
+                    "TUN", "zeptun stop requested",
+                    mapOf("reason" to "bridge started for a stale session", "serviceGen" to gen.toString()),
+                )
                 runCatching { Zeptun.nativeStop() }
                 LivingLog.log("TUN", "bridge started for a stale session, stopped")
                 return TunResult.Stale
@@ -1280,8 +1313,21 @@ class WayOutVpnService : VpnService() {
             }
             synchronized(bridgeLock) {
                 if (wasWorking) {
+                    LivingLog.log(
+                        "TUN", "bridge stop requested",
+                        mapOf(
+                            "reason" to "service teardown",
+                            "serviceGen" to gen.toString(),
+                            "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+                            "callerFn" to LivingLog.callerName(1),
+                        ),
+                    )
                     runCatching { Zeptun.nativeStop() }
-                    runCatching { HevBridge.stop() }
+                    runCatching { HevBridge.stop("service teardown") }
+                    LivingLog.log(
+                        "TUN", "bridge stopped",
+                        mapOf("reason" to "service teardown", "serviceGen" to gen.toString()),
+                    )
                 }
                 runCatching { claimedDescriptor?.close() }
             }
@@ -1371,8 +1417,20 @@ class WayOutVpnService : VpnService() {
             }
             synchronized(bridgeLock) {
                 if (wasWorking) {
+                    LivingLog.log(
+                        "TUN", "bridge stop requested",
+                        mapOf(
+                            "reason" to "service destroy",
+                            "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+                            "callerFn" to LivingLog.callerName(1),
+                        ),
+                    )
                     runCatching { Zeptun.nativeStop() }
-                    runCatching { HevBridge.stop() }
+                    runCatching { HevBridge.stop("service destroy") }
+                    LivingLog.log(
+                        "TUN", "bridge stopped",
+                        mapOf("reason" to "service destroy"),
+                    )
                 }
                 runCatching { claimedDescriptor?.close() }
             }

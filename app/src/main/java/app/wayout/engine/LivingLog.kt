@@ -58,6 +58,24 @@ object LivingLog {
     // records the drop count in the file itself, so the loss is
     // never silent and memory never grows without bound.
     private val droppedLines = AtomicLong(0)
+
+    // Verbose diagnostics: one sequence number per line, so a
+    // gap in an export names dropped lines exactly and lines
+    // from racing threads order by issue, not by timestamp ties.
+    private val lineSeq = AtomicLong(0)
+
+    /**
+     * The calling frame as Class.method:line, [skip] frames above
+     * the direct caller. Start and stop functions capture this at
+     * entry so their log lines name the actor that asked, not
+     * only themselves. Logging only, no state read.
+     */
+    fun callerName(skip: Int = 0): String =
+        Thread.currentThread().stackTrace
+            .filter { !it.className.contains("LivingLog") && !it.className.startsWith("java.lang.Thread") }
+            .getOrNull(skip)
+            ?.let { it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber }
+            ?: "unknown"
     private val writer = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(MAX_QUEUE_LINES),
@@ -124,11 +142,9 @@ object LivingLog {
     fun log(category: String, message: String, fields: Map<String, String> = emptyMap()) {
         // Verbose diagnostics: every line names its thread and
         // caller, so a transition can be traced to its actor.
-        val caller = Thread.currentThread().stackTrace
-            .firstOrNull { !it.className.contains("LivingLog") && !it.className.startsWith("java.lang.Thread") }
-            ?.let { it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber }
-            ?: "unknown"
+        val caller = callerName(0)
         val allFields = linkedMapOf(
+            "seq" to lineSeq.incrementAndGet().toString(),
             "thread" to Thread.currentThread().name,
             "caller" to caller,
         ).apply { putAll(fields) }

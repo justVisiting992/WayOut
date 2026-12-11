@@ -261,9 +261,19 @@ object AetherSupervisor {
      * arrives while another start or stop holds it queues behind that
      * work instead of racing it.
      */
-    fun start(context: Context): Boolean {
+    fun start(context: Context, reason: String = "unspecified"): Boolean {
+        val callerFn = LivingLog.callerName(1)
         val seq = startSeq.incrementAndGet()
-        LivingLog.log("ENTRY", "aether start requested", mapOf("seq" to seq.toString()))
+        LivingLog.log(
+            "ENTRY", "aether start requested",
+            mapOf(
+                "seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn,
+                "running" to isRunning().toString(),
+                "spawnGen" to spawnGen.get().toString(),
+                "cancelUpTo" to cancelUpTo.get().toString(),
+                "startInProgress" to startInProgress.toString(),
+            ),
+        )
         try {
             // A start queued behind another lifecycle operation
             // must still answer its caller's shutdown: interrupt
@@ -273,26 +283,32 @@ object AetherSupervisor {
             lifecycleLock.lockInterruptibly()
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
-            LivingLog.log("ENTRY", "aether start interrupted while queued")
+            LivingLog.log(
+                "ENTRY", "aether start interrupted while queued",
+                mapOf("seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
+            )
             return false
         }
         try {
             if (cancelRequestedFor(seq)) {
-                LivingLog.log("ENTRY", "aether start cancelled before it began")
+                LivingLog.log(
+                    "ENTRY", "aether start cancelled before it began",
+                    mapOf("seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
+                )
                 return false
             }
             currentStartSeq = seq
             startInProgress = true
-            return startBody(context, seq)
+            return startBody(context, seq, reason, callerFn)
         } finally {
             startInProgress = false
             lifecycleLock.unlock()
         }
     }
 
-    private fun startBody(context: Context, seq: Int): Boolean {
+    private fun startBody(context: Context, seq: Int, reason: String, callerFn: String): Boolean {
         val startStartedAt = SystemClock.elapsedRealtime()
-        stopProcess()
+        stopProcess("aether restart before spawn: $reason")
         intentionalStop = false
         reapStale(context)
         // Slice 3 foreign-listener guard: readiness is a greeting
@@ -344,6 +360,7 @@ object AetherSupervisor {
         // budget falls through to the endpoint-less scan below, and
         // the gateway that scan selects is saved in its place.
         var pinnedGateway = learned?.third
+        var attempt = 0
         for (sni in snis) {
             for (fingerprint in fingerprints) {
               // A pinned attempt that fails retries this same winning
@@ -352,9 +369,16 @@ object AetherSupervisor {
               var pinRetry = pinnedGateway != null
               while (true) {
                 if (cancelRequestedFor(seq)) {
-                    LivingLog.log("ENTRY", "aether start cancelled")
+                    LivingLog.log(
+                        "ENTRY", "aether start cancelled",
+                        mapOf(
+                            "seq" to seq.toString(), "reason" to reason,
+                            "callerFn" to callerFn, "attempt" to attempt.toString(),
+                        ),
+                    )
                     return false
                 }
+                attempt++
                 val peer = pinnedGateway
                 pinnedGateway = null
                 LivingLog.log(
@@ -364,11 +388,17 @@ object AetherSupervisor {
                         "sni" to sni,
                         "fingerprint" to fingerprint.type,
                         "port" to PORT.toString(),
-                        "peer" to (peer ?: "scan"),
+                        "peer" to if (peer != null) "remembered" else "scan",
+                        "seq" to seq.toString(), "attempt" to attempt.toString(),
+                        "reason" to reason, "callerFn" to callerFn,
+                        "spawnGen" to spawnGen.get().toString(),
                     ),
                 )
                 val attemptStartedAt = SystemClock.elapsedRealtime()
-                val spawned = spawn(context, binary, workDir, sni, fingerprint, peer, startNetworkKey) ?: break
+                val spawned = spawn(
+                    context, binary, workDir, sni, fingerprint, peer, startNetworkKey,
+                    seq, attempt, reason, callerFn,
+                ) ?: break
                 val proc = spawned.first
                 val spawnState = spawned.second
                 val end = awaitGreeting(proc, spawnState, PORT, seq, if (peer != null) PINNED_BUDGET_MS else ATTEMPT_BUDGET_MS)
@@ -396,7 +426,10 @@ object AetherSupervisor {
                             "fingerprint" to fingerprint.type,
                             "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                             "totalMs" to (SystemClock.elapsedRealtime() - startStartedAt).toString(),
-                            "gateway" to (spawnState.gatewayEndpoint?.substringBefore(':') ?: peer?.substringBefore(':') ?: "unknown"),
+                            "seq" to seq.toString(), "attempt" to attempt.toString(),
+                            "spawnGen" to spawnState.gen.toString(),
+                            "reason" to reason, "callerFn" to callerFn,
+                            "dataPlaneDrops" to spawnState.dataPlaneDrops.toString(),
                         ),
                     )
                     return true
@@ -409,11 +442,21 @@ object AetherSupervisor {
                         "fingerprint" to fingerprint.type,
                         "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                         "outcome" to end.name.lowercase(),
+                        "seq" to seq.toString(), "attempt" to attempt.toString(),
+                        "spawnGen" to spawnState.gen.toString(),
+                        "reason" to reason, "callerFn" to callerFn,
+                        "dataPlaneDrops" to spawnState.dataPlaneDrops.toString(),
                     ),
                 )
-                stopProcess()
+                stopProcess("aether attempt ended ${end.name.lowercase()}, rotating: $reason")
                 if (end == AttemptEnd.CANCELLED) {
-                    LivingLog.log("ENTRY", "aether start cancelled")
+                    LivingLog.log(
+                        "ENTRY", "aether start cancelled",
+                        mapOf(
+                            "seq" to seq.toString(), "reason" to reason,
+                            "callerFn" to callerFn, "attempt" to attempt.toString(),
+                        ),
+                    )
                     // Cleanup is done; only now restore the
                     // interrupt that ended the greeting wait.
                     if (spawnState.interrupted) Thread.currentThread().interrupt()
@@ -421,7 +464,13 @@ object AetherSupervisor {
                 }
                 if (peer != null && pinRetry) {
                     pinRetry = false
-                    LivingLog.log("ENTRY", "pinned gateway did not greet, rescanning endpoint-less", mapOf("peer" to peer))
+                    LivingLog.log(
+                        "ENTRY", "pinned gateway did not greet, rescanning endpoint-less",
+                        mapOf(
+                            "peer" to "remembered", "seq" to seq.toString(),
+                            "attempt" to attempt.toString(), "reason" to reason,
+                        ),
+                    )
                     continue
                 }
                 runCatching { stageListener?.invoke("Trying a different fingerprint") }
@@ -429,7 +478,14 @@ object AetherSupervisor {
               }
             }
         }
-        LivingLog.log("ENTRY", "aether failed on every sni and fingerprint")
+        LivingLog.log(
+            "ENTRY", "aether failed on every sni and fingerprint",
+            mapOf(
+                "seq" to seq.toString(), "attempts" to attempt.toString(),
+                "reason" to reason, "callerFn" to callerFn,
+                "totalMs" to (SystemClock.elapsedRealtime() - startStartedAt).toString(),
+            ),
+        )
         return false
     }
 
@@ -529,6 +585,10 @@ object AetherSupervisor {
         fingerprint: AetherFingerprint,
         peer: String? = null,
         spawnNetworkKey: String? = null,
+        seq: Int = 0,
+        attempt: Int = 0,
+        reason: String = "unspecified",
+        callerFn: String = "unknown",
     ): Pair<Process, SpawnState>? {
         return try {
             val builder = ProcessBuilder(
@@ -594,11 +654,21 @@ object AetherSupervisor {
                     "fingerprint" to fingerprint.name,
                     "peer" to if (peer != null) "remembered" else "scan",
                     "args" to "bind,masque,scan-balanced,ip-both,masque-sni,h2,fingerprint,quick-reconnect",
+                    "seq" to seq.toString(), "attempt" to attempt.toString(),
+                    "reason" to reason, "callerFn" to callerFn,
                 ),
             )
             val proc = builder.start()
-            LivingLog.log("ENTRY", "aether spawned", mapOf("alive" to proc.isAlive.toString()))
             val state = SpawnState(spawnGen.incrementAndGet(), spawnNetworkKey)
+            LivingLog.log(
+                "ENTRY", "aether spawned",
+                mapOf(
+                    "alive" to proc.isAlive.toString(),
+                    "seq" to seq.toString(), "attempt" to attempt.toString(),
+                    "spawnGen" to state.gen.toString(),
+                    "reason" to reason, "callerFn" to callerFn,
+                ),
+            )
             // Published before the reader starts, so its first
             // lines already belong to the current spawn.
             process = proc
@@ -629,7 +699,13 @@ object AetherSupervisor {
                             if (line.contains("data-plane validation timed out")) {
                                 state.dataPlaneDrops++
                             }
-                            LivingLog.log("ENTRY", "aether: $line")
+                            LivingLog.log(
+                                "ENTRY", "aether: $line",
+                                mapOf(
+                                    "spawnGen" to state.gen.toString(),
+                                    "dataPlaneDrops" to state.dataPlaneDrops.toString(),
+                                ),
+                            )
                             val stage = stageOf(line)
                             if (stage != null && stage != state.stage && isCurrentSpawn(state, proc)) {
                                 state.stage = stage
@@ -648,13 +724,27 @@ object AetherSupervisor {
                     !startInProgress && !proc.isAlive && !intentionalStop &&
                     startSeq.get() == currentStartSeq && !cancelRequestedFor(currentStartSeq)
                 ) {
-                    LivingLog.log("ENTRY", "aether process died on its own")
+                    LivingLog.log(
+                        "ENTRY", "aether process died on its own",
+                        mapOf(
+                            "spawnGen" to state.gen.toString(),
+                            "seq" to currentStartSeq.toString(),
+                            "dataPlaneDrops" to state.dataPlaneDrops.toString(),
+                        ),
+                    )
                     runCatching { deathListener?.invoke() }
                 }
             }, "aether-output").apply { isDaemon = true }.start()
             proc to state
         } catch (e: Exception) {
-            LivingLog.log("ENTRY", "aether spawn failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+            LivingLog.log(
+                "ENTRY", "aether spawn failed",
+                mapOf(
+                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                    "seq" to seq.toString(), "attempt" to attempt.toString(),
+                    "reason" to reason, "callerFn" to callerFn,
+                ),
+            )
             null
         }
     }
@@ -762,8 +852,18 @@ object AetherSupervisor {
      * holding the lock aborts its greeting wait within one read cycle
      * and frees the lock; the kill itself is serialized behind it.
      */
-    fun stop() {
-        LivingLog.log("ENTRY", "aether stop requested")
+    fun stop(reason: String = "unspecified") {
+        val callerFn = LivingLog.callerName(1)
+        LivingLog.log(
+            "ENTRY", "aether stop requested",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "running" to isRunning().toString(),
+                "seq" to startSeq.get().toString(),
+                "spawnGen" to spawnGen.get().toString(),
+                "startInProgress" to startInProgress.toString(),
+            ),
+        )
         // Cancel the starts begun up to now, and only those.
         val target = startSeq.get()
         cancelUpTo.accumulateAndGet(target) { a, b -> maxOf(a, b) }
@@ -774,11 +874,18 @@ object AetherSupervisor {
                 // for: it is a new session's entry, not this
                 // stop's to kill, and its death must not be
                 // muted either (slice 3).
-                LivingLog.log("ENTRY", "stale aether stop ignored, newer start owns the entry")
+                LivingLog.log(
+                    "ENTRY", "stale aether stop ignored, newer start owns the entry",
+                    mapOf(
+                        "reason" to reason, "callerFn" to callerFn,
+                        "targetSeq" to target.toString(),
+                        "seq" to startSeq.get().toString(),
+                    ),
+                )
                 return
             }
             intentionalStop = true
-            stopProcess()
+            stopProcess(reason, callerFn)
         } finally {
             lifecycleLock.unlock()
         }
@@ -817,11 +924,21 @@ object AetherSupervisor {
      * deadline, forcibly if needed, and the flag is restored at
      * the end.
      */
-    private fun stopProcess() {
+    private fun stopProcess(reason: String = "unspecified", callerFn: String = "unknown") {
+        val stopStartedAt = SystemClock.elapsedRealtime()
         intentionalStop = true
-        spawnGen.incrementAndGet()
+        val genAfter = spawnGen.incrementAndGet()
         currentSpawn = null
-        val proc = process ?: return
+        val proc = process ?: run {
+            LivingLog.log(
+                "ENTRY", "aether stop no-op, no process",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "spawnGen" to genAfter.toString(),
+                ),
+            )
+            return
+        }
         process = null
         runningSni = null
         runningFingerprint = null
@@ -832,7 +949,15 @@ object AetherSupervisor {
             waitForExit(proc, 2_000L) { interrupted = true }
         }
         if (interrupted) Thread.currentThread().interrupt()
-        LivingLog.log("ENTRY", "aether stopped")
+        LivingLog.log(
+            "ENTRY", "aether stopped",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "spawnGen" to genAfter.toString(),
+                "aliveAfter" to proc.isAlive.toString(),
+                "stopMs" to (SystemClock.elapsedRealtime() - stopStartedAt).toString(),
+            ),
+        )
     }
 
     /** Waits up to [timeoutMs] for [proc] to exit, through interrupts. True when it exited. */

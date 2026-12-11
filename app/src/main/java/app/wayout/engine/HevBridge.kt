@@ -31,13 +31,32 @@ object HevBridge {
     fun isRunning(): Boolean = running && runCatching { TProxyService.TProxyIsRunning() }.getOrDefault(false)
 
     @Synchronized
-    fun start(context: Context, fd: Int, socksPort: Int, mtu: Int, ipv4: String, ipv6: String): Boolean {
-        if (running) return false
+    fun start(
+        context: Context, fd: Int, socksPort: Int, mtu: Int, ipv4: String, ipv6: String,
+        reason: String = "unspecified",
+    ): Boolean {
+        val callerFn = LivingLog.callerName(1)
+        LivingLog.log(
+            "TUN", "hev start requested",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "running" to running.toString(),
+                "previousStopping" to (stopping != null).toString(),
+                "port" to socksPort.toString(), "mtu" to mtu.toString(),
+            ),
+        )
+        if (running) {
+            LivingLog.log("TUN", "hev start refused, already running", mapOf("reason" to reason))
+            return false
+        }
         stopping?.let { previous ->
             val onMain = Looper.myLooper() == Looper.getMainLooper()
             val finished = joinUntil(previous, if (onMain) 1_500L else 10_000L)
             if (!finished) {
-                LivingLog.log("TUN", "previous hev still stopping, not starting a second one")
+                LivingLog.log(
+                    "TUN", "previous hev still stopping, not starting a second one",
+                    mapOf("reason" to reason, "callerFn" to callerFn),
+                )
                 return false
             }
             stopping = null
@@ -47,21 +66,43 @@ object HevBridge {
             val file = File(context.filesDir, "hev-tunnel.yaml").apply { writeText(yaml) }
             val ok = TProxyService.TProxyStartService(file.absolutePath, fd)
             running = ok
-            LivingLog.log("TUN", "hev start", mapOf("ok" to ok.toString(), "port" to socksPort.toString()))
+            LivingLog.log(
+                "TUN", "hev start",
+                mapOf(
+                    "ok" to ok.toString(), "port" to socksPort.toString(),
+                    "reason" to reason, "callerFn" to callerFn,
+                ),
+            )
             ok
         } catch (e: Throwable) {
             // Throwable, not Exception: a missing libhev-socks5-tunnel.so
             // surfaces as an UnsatisfiedLinkError from the shim's init.
-            LivingLog.log("TUN", "hev start failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+            LivingLog.log(
+                "TUN", "hev start failed",
+                mapOf(
+                    "error" to (e.message ?: e.javaClass.simpleName),
+                    "reason" to reason, "callerFn" to callerFn,
+                ),
+            )
             false
         }
     }
 
     @Synchronized
-    fun stop() {
+    fun stop(reason: String = "unspecified") {
+        val callerFn = LivingLog.callerName(1)
+        LivingLog.log(
+            "TUN", "hev stop requested",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "running" to running.toString(),
+                "previousStopping" to (stopping != null).toString(),
+            ),
+        )
         if (!running) {
             // A previous stop may still be running natively; its
             // thread owns the cleanup and a later start joins it.
+            LivingLog.log("TUN", "hev stop no-op, not running", mapOf("reason" to reason))
             return
         }
         running = false
@@ -72,8 +113,20 @@ object HevBridge {
         stopping = worker
         worker.start()
         val onMain = Looper.myLooper() == Looper.getMainLooper()
+        val stopStartedAt = System.currentTimeMillis()
         if (!joinUntil(worker, if (onMain) 1_500L else 10_000L)) {
-            LivingLog.log("TUN", "hev still stopping after the join timeout")
+            LivingLog.log(
+                "TUN", "hev still stopping after the join timeout",
+                mapOf("reason" to reason, "callerFn" to callerFn),
+            )
+        } else {
+            LivingLog.log(
+                "TUN", "hev stopped",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "stopMs" to (System.currentTimeMillis() - stopStartedAt).toString(),
+                ),
+            )
         }
     }
 

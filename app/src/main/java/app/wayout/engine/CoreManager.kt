@@ -12,6 +12,7 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Owns the Xray core through patterniha's library, the way PattNG and
@@ -70,6 +71,34 @@ object CoreManager {
     private var lastGoodConfig: String? = null
     private var lastGoodName: String? = null
 
+    // Verbose diagnostics: every serving controller ever created
+    // takes the next sequence number, so a measure line names
+    // exactly which controller generation it dialed through and
+    // a restart between ping start and end is visible. The hash
+    // is the object identity, never an address or endpoint.
+    private val controllerSeq = AtomicInteger(0)
+
+    @Volatile
+    private var controllerId = 0
+
+    @Volatile
+    private var controllerHash = 0
+
+    private fun controllerFields(): Map<String, String> = mapOf(
+        "controllerSeq" to controllerId.toString(),
+        "controllerHash" to controllerHash.toString(16),
+    )
+
+    // Core warnings tail state for the periodic check in
+    // servingTrafficDelta: last tail hash logged and when the
+    // file was last inspected, so unchanged warnings never
+    // repeat and the check itself is throttled.
+    @Volatile
+    private var lastWarningTailHash = 0
+
+    @Volatile
+    private var lastWarningCheckMs = 0L
+
     @Synchronized
     fun init(context: Context) {
         if (inited) return
@@ -94,10 +123,21 @@ object CoreManager {
      * Engine's awake-set callback holds that rule).
      */
     @Synchronized
-    fun startServing(awake: List<ProxyCandidate>, routingEnabled: Boolean): Boolean {
+    fun startServing(
+        awake: List<ProxyCandidate>, routingEnabled: Boolean, reason: String = "unspecified",
+    ): Boolean {
+        val callerFn = LivingLog.callerName(1)
         LivingLog.log(
             "CHAIN", "serving start requested",
-            mapOf("candidate" to (awake.firstOrNull()?.name ?: "none"), "routingEnabled" to routingEnabled.toString()),
+            mapOf(
+                "candidate" to (awake.firstOrNull()?.name ?: "none"),
+                "awakeCount" to awake.size.toString(),
+                "routingEnabled" to routingEnabled.toString(),
+                "reason" to reason, "callerFn" to callerFn,
+                "previousControllerSeq" to controllerId.toString(),
+                "previousControllerHash" to controllerHash.toString(16),
+                "wasRunning" to (controller != null).toString(),
+            ),
         )
         // Build first, stop after: a config that cannot build must
         // never destroy the exit already serving (audit H2/H7).
@@ -115,18 +155,21 @@ object CoreManager {
             else -> LivingLog.log("CHAIN", "routing off")
         }
         val config = servingConfig(awake, routingActive) ?: run {
-            LivingLog.log("CHAIN", "serving config build failed")
+            LivingLog.log(
+                "CHAIN", "serving config build failed",
+                mapOf("reason" to reason, "callerFn" to callerFn),
+            )
             return false
         }
         logConfigShape("serving", config)
         val previousConfig = lastGoodConfig
         val previousName = lastGoodName
-        stopServing()
+        stopServing("serving restart: $reason")
         // Each serving run starts with clean core logs, so the tail
         // read at stop belongs to this run alone. Deleted, not
         // truncated in place: nothing of the last run remains.
         coreEnvDir?.let { dir -> deleteCoreLogs(dir) }
-        if (tryStart(config)) {
+        if (tryStart(config, reason)) {
             lastGoodConfig = config
             lastGoodName = awake.first().name
             LivingLog.log(
@@ -136,7 +179,8 @@ object CoreManager {
                     "serving" to awake.first().name,
                     "awake" to awake.joinToString(", ") { it.name },
                     "socks" to SOCKS_PORT.toString(),
-                ),
+                    "reason" to reason, "callerFn" to callerFn,
+                ) + controllerFields(),
             )
             return true
         }
@@ -147,10 +191,13 @@ object CoreManager {
         if (routingActive) {
             LivingLog.log("CHAIN", "serving retry with routing off, geo data refused by core")
             val retryConfig = servingConfig(awake, routingActive = false)
-            if (retryConfig != null && tryStart(retryConfig)) {
+            if (retryConfig != null && tryStart(retryConfig, "routing-off retry: $reason")) {
                 lastGoodConfig = retryConfig
                 lastGoodName = awake.first().name
-                LivingLog.log("CHAIN", "serving started routing-off after geo refusal")
+                LivingLog.log(
+                    "CHAIN", "serving started routing-off after geo refusal",
+                    mapOf("reason" to reason, "callerFn" to callerFn) + controllerFields(),
+                )
                 return true
             }
             LivingLog.log("CHAIN", "serving routing-off retry failed")
@@ -166,10 +213,13 @@ object CoreManager {
                 "CHAIN", "serving start failed, restoring previous exit",
                 mapOf("serving" to (previousName ?: "unknown")),
             )
-            if (tryStart(previousConfig)) {
+            if (tryStart(previousConfig, "rollback to previous exit: $reason")) {
                 lastGoodConfig = previousConfig
                 lastGoodName = previousName
-                LivingLog.log("CHAIN", "previous exit restored")
+                LivingLog.log(
+                    "CHAIN", "previous exit restored",
+                    mapOf("reason" to reason, "callerFn" to callerFn) + controllerFields(),
+                )
             } else {
                 lastGoodConfig = null
                 lastGoodName = null
@@ -190,31 +240,54 @@ object CoreManager {
      * interrupt during the retry wait stops the retries, restores
      * the flag, and still leaves no controller half-started.
      */
-    private fun tryStart(config: String): Boolean {
+    private fun tryStart(config: String, reason: String = "unspecified"): Boolean {
         var interrupted = false
         try {
             for (attempt in 1..3) {
+                val ctrlSeq = controllerSeq.incrementAndGet()
                 val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
                     override fun startup(): Long = 0
                     override fun shutdown(): Long = 0
                     override fun onEmitStatus(l: Long, s: String?): Long {
                         if (!s.isNullOrBlank()) {
-                            LivingLog.log("CHAIN", "core status: " + LivingLog.redact(s.take(512)))
+                            LivingLog.log(
+                                "CHAIN", "core status: " + LivingLog.redact(s.take(512)),
+                                mapOf(
+                                    "controllerSeq" to ctrlSeq.toString(),
+                                    "statusLevel" to l.toString(),
+                                ),
+                            )
                         }
                         return 0
                     }
                 })
                 var retryable = false
+                val attemptStartedAt = System.currentTimeMillis()
                 try {
                     ctrl.startLoop(config, 0)
                     if (runCatching { ctrl.isRunning }.getOrDefault(false)) {
                         controller = ctrl
+                        controllerId = ctrlSeq
+                        controllerHash = System.identityHashCode(ctrl)
+                        LivingLog.log(
+                            "CHAIN", "serving controller running",
+                            mapOf(
+                                "attempt" to attempt.toString(),
+                                "reason" to reason,
+                                "startMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
+                            ) + controllerFields(),
+                        )
                         return true
                     }
                     retryable = true
                     LivingLog.log(
                         "CHAIN", "serving start returned but core not running",
-                        mapOf("attempt" to attempt.toString()),
+                        mapOf(
+                            "attempt" to attempt.toString(),
+                            "controllerSeq" to ctrlSeq.toString(),
+                            "controllerHash" to System.identityHashCode(ctrl).toString(16),
+                            "reason" to reason,
+                        ),
                     )
                 } catch (e: Exception) {
                     val message = (e.message ?: "").lowercase()
@@ -224,6 +297,10 @@ object CoreManager {
                         "CHAIN", "serving start failed",
                         mapOf(
                             "attempt" to attempt.toString(),
+                            "controllerSeq" to ctrlSeq.toString(),
+                            "controllerHash" to System.identityHashCode(ctrl).toString(16),
+                            "retryable" to retryable.toString(),
+                            "reason" to reason,
                             "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
                         ),
                     )
@@ -247,25 +324,50 @@ object CoreManager {
     }
 
     @Synchronized
-    fun stopServing() {
-        LivingLog.log("CHAIN", "serving stop requested", mapOf("running" to (controller != null).toString()))
+    fun stopServing(reason: String = "unspecified") {
+        val callerFn = LivingLog.callerName(1)
+        val stopStartedAt = System.currentTimeMillis()
+        LivingLog.log(
+            "CHAIN", "serving stop requested",
+            mapOf(
+                "running" to (controller != null).toString(),
+                "reason" to reason, "callerFn" to callerFn,
+            ) + controllerFields(),
+        )
         val ctrl = controller ?: run {
             lastGoodConfig = null
             lastGoodName = null
+            // The warnings tail is owed on every stop, even one
+            // with no controller left: a failed start can leave
+            // the only explanation in the error log.
+            coreEnvDir?.let { dir ->
+                tailIntoLog(File(dir, ERROR_LOG), "core error tail on stop, no controller", reason)
+                deleteCoreLogs(dir)
+            }
+            LivingLog.log(
+                "CHAIN", "serving stop no-op, no controller",
+                mapOf("reason" to reason, "callerFn" to callerFn),
+            )
             return
         }
         controller = null
         lastGoodConfig = null
         lastGoodName = null
         runCatching { ctrl.stopLoop() }
-        LivingLog.log("CHAIN", "serving stopped")
+        LivingLog.log(
+            "CHAIN", "serving stopped",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "stopMs" to (System.currentTimeMillis() - stopStartedAt).toString(),
+            ) + controllerFields(),
+        )
         // The core's own record of this run, tailed into the living
         // log with destinations redacted, bounded to the last
         // lines so the export stays small. The files themselves
         // are then deleted: plaintext dial errors do not outlive
         // the session that made them.
         coreEnvDir?.let { dir ->
-            tailIntoLog(File(dir, ERROR_LOG), "core error tail")
+            tailIntoLog(File(dir, ERROR_LOG), "core error tail on stop", reason)
             deleteCoreLogs(dir)
         }
     }
@@ -273,6 +375,8 @@ object CoreManager {
     private fun deleteCoreLogs(dir: File) {
         runCatching { File(dir, ACCESS_LOG).delete() }
         runCatching { File(dir, ERROR_LOG).delete() }
+        lastWarningTailHash = 0
+        lastWarningCheckMs = 0L
     }
 
     /**
@@ -302,7 +406,7 @@ object CoreManager {
         }
     }
 
-    private fun tailIntoLog(file: File, message: String) {
+    private fun tailIntoLog(file: File, message: String, reason: String = "unspecified") {
         val lines = runCatching {
             if (!file.isFile) return
             // Bounded tail: last 64 KiB only, never the whole file
@@ -321,7 +425,53 @@ object CoreManager {
         // the export is shareable. Outbound tags and error kinds
         // stay readable, which is what the tail is for.
         val safe = lines.map { LivingLog.redact(it.take(512)) }
-        LivingLog.log("CHAIN", message, mapOf("lines" to safe.joinToString("\n")))
+        LivingLog.log(
+            "CHAIN", message,
+            mapOf(
+                "lines" to safe.joinToString("\n"),
+                "lineCount" to safe.size.toString(),
+                "reason" to reason,
+            ) + controllerFields(),
+        )
+    }
+
+    /**
+     * Periodic core warnings tail, on the traffic poll cadence:
+     * at most one check per 15 seconds, a bounded tail read, and
+     * a line only when the redacted tail actually changed since
+     * the last one logged. A warning storm therefore shows as
+     * one fresh tail per interval, never a flood, and a quiet
+     * core adds nothing. Logging only; the file is untouched
+     * here beyond the read trimErrorLogIfNeeded already bounds.
+     */
+    private fun maybeLogCoreWarningsPeriodic() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastWarningCheckMs < 15_000L) return
+        lastWarningCheckMs = now
+        val dir = coreEnvDir ?: return
+        val file = File(dir, ERROR_LOG)
+        val lines = runCatching {
+            if (!file.isFile || file.length() == 0L) return
+            val len = file.length()
+            val skip = maxOf(0L, len - 16_384L)
+            file.inputStream().use { input ->
+                input.skip(skip)
+                input.readBytes().decodeToString()
+            }.replace("\u0000", "").lines().filter { it.isNotBlank() }.takeLast(8)
+        }.getOrNull() ?: return
+        if (lines.isEmpty()) return
+        val safe = lines.map { LivingLog.redact(it.take(512)) }
+        val hash = safe.joinToString("\n").hashCode()
+        if (hash == lastWarningTailHash) return
+        lastWarningTailHash = hash
+        LivingLog.log(
+            "CHAIN", "core warnings tail periodic, changed",
+            mapOf(
+                "lines" to safe.joinToString("\n"),
+                "lineCount" to safe.size.toString(),
+                "errorLogBytes" to file.length().toString(),
+            ) + controllerFields(),
+        )
     }
 
     /**
@@ -341,6 +491,7 @@ object CoreManager {
      */
     fun servingTrafficDelta(): Pair<Long, Long>? {
         trimErrorLogIfNeeded()
+        maybeLogCoreWarningsPeriodic()
         val ctrl = controller ?: return null
         val raw = runCatching { ctrl.queryAllOutboundTrafficStats() }.getOrNull() ?: return null
         if (raw.isEmpty()) return 0L to 0L
@@ -413,20 +564,63 @@ object CoreManager {
     private val candidateMeasurePermits = java.util.concurrent.Semaphore(16, true)
     private val servingMeasurePermits = java.util.concurrent.Semaphore(2, true)
 
+    // Verbose diagnostics: one sequence number per serving
+    // measure call, so start, refusal and end lines of the same
+    // ping join up and a late worker names its own measure.
+    private val servingMeasureSeq = AtomicInteger(0)
+
+    fun isServingRunning(): Boolean {
+        val ctrl = controller ?: return false
+        return runCatching { ctrl.isRunning }.getOrDefault(false)
+    }
+
     fun measureServingDelay(): Long {
         val probeStart = System.currentTimeMillis()
-        LivingLog.log("PROBE", "serving measure start")
-        val ctrl = controller ?: run {
-            LivingLog.log("PROBE", "serving measure end, no controller")
+        val measureId = servingMeasureSeq.incrementAndGet()
+        val ctrlAtStart = controller
+        val ctrlSeqAtStart = controllerId
+        val ctrlHashAtStart = controllerHash
+        fun measureFields(): Map<String, String> = mapOf(
+            "measureId" to measureId.toString(),
+            "controllerSeq" to ctrlSeqAtStart.toString(),
+            "controllerHash" to ctrlHashAtStart.toString(16),
+            "controllerNowSeq" to controllerId.toString(),
+            "servingPermitsFree" to servingMeasurePermits.availablePermits().toString(),
+            "servingPermitsWaiting" to servingMeasurePermits.queueLength.toString(),
+            "candidatePermitsFree" to candidateMeasurePermits.availablePermits().toString(),
+            "candidatePermitsWaiting" to candidateMeasurePermits.queueLength.toString(),
+            "elapsedMs" to (System.currentTimeMillis() - probeStart).toString(),
+        )
+        LivingLog.log("PROBE", "serving measure start", measureFields())
+        val ctrl = ctrlAtStart ?: run {
+            LivingLog.log("PROBE", "serving measure end, no controller", measureFields())
             return -1L
         }
-        if (!runCatching { ctrl.isRunning }.getOrDefault(false)) return -1L
-        if (!AetherSupervisor.isRunning()) return -1L
+        if (!runCatching { ctrl.isRunning }.getOrDefault(false)) {
+            LivingLog.log("PROBE", "serving measure end, controller not running", measureFields())
+            return -1L
+        }
+        if (!AetherSupervisor.isRunning()) {
+            LivingLog.log("PROBE", "serving measure end, aether not running", measureFields())
+            return -1L
+        }
         val generation = Any()
-        if (!measureSlot.compareAndSet(null, generation)) return -1L
+        if (!measureSlot.compareAndSet(null, generation)) {
+            LivingLog.log(
+                "PROBE", "serving measure end, measure slot busy",
+                measureFields() + mapOf(
+                    "slotOwnerHash" to (measureSlot.get()?.let { System.identityHashCode(it) } ?: 0).toString(16),
+                    "generationHash" to System.identityHashCode(generation).toString(16),
+                ),
+            )
+            return -1L
+        }
         if (!servingMeasurePermits.tryAcquire()) {
             measureSlot.compareAndSet(generation, null)
-            LivingLog.log("CHAIN", "serving measure refused, hung native workers at cap")
+            LivingLog.log(
+                "CHAIN", "serving measure refused, hung native workers at cap",
+                measureFields(),
+            )
             return -1L
         }
         val result = java.util.concurrent.atomic.AtomicLong(-1L)
@@ -436,19 +630,37 @@ object CoreManager {
                 try {
                     time = ctrl.measureDelay(DELAY_TEST_URL)
                 } catch (e: Exception) {
-                    LivingLog.log("CHAIN", "delay measure failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                    LivingLog.log(
+                        "CHAIN", "delay measure failed",
+                        mapOf(
+                            "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        ) + measureFields(),
+                    )
                 }
                 if (time == -1L) {
                     try {
                         time = ctrl.measureDelay(DELAY_TEST_URL2)
                     } catch (e: Exception) {
-                        LivingLog.log("CHAIN", "delay measure fallback failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                        LivingLog.log(
+                            "CHAIN", "delay measure fallback failed",
+                            mapOf(
+                                "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                            ) + measureFields(),
+                        )
                     }
                 }
                 result.set(time)
             } finally {
-                measureSlot.compareAndSet(generation, null)
+                val slotWasOurs = measureSlot.compareAndSet(generation, null)
                 servingMeasurePermits.release()
+                LivingLog.log(
+                    "PROBE", "serving measure worker finished",
+                    measureFields() + mapOf(
+                        "delayMs" to result.get().toString(),
+                        "slotWasOurs" to slotWasOurs.toString(),
+                        "generationHash" to System.identityHashCode(generation).toString(16),
+                    ),
+                )
             }
         }, "wayout-measure")
         worker.isDaemon = true
@@ -457,6 +669,12 @@ object CoreManager {
         } catch (e: Exception) {
             measureSlot.compareAndSet(generation, null)
             servingMeasurePermits.release()
+            LivingLog.log(
+                "PROBE", "serving measure end, worker start failed",
+                measureFields() + mapOf(
+                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                ),
+            )
             return -1L
         }
         try {
@@ -467,18 +685,22 @@ object CoreManager {
             // replaced watcher exits, report no reply. The
             // worker's late result is discarded by generation.
             measureSlot.compareAndSet(generation, null)
+            LivingLog.log("PROBE", "serving measure end, caller interrupted", measureFields())
             Thread.currentThread().interrupt()
             return -1L
         }
         if (worker.isAlive) {
-            LivingLog.log("CHAIN", "delay measure exceeded PattNG test budget, no reply")
+            LivingLog.log(
+                "CHAIN", "delay measure exceeded PattNG test budget, no reply",
+                measureFields(),
+            )
             measureSlot.compareAndSet(generation, null)
             return -1L
         }
         val measured = result.get()
         LivingLog.log(
             "PROBE", "serving measure end",
-            mapOf("delayMs" to measured.toString(), "elapsedMs" to (System.currentTimeMillis() - probeStart).toString()),
+            measureFields() + mapOf("delayMs" to measured.toString()),
         )
         return measured
     }
@@ -501,12 +723,16 @@ object CoreManager {
      */
     fun measureCandidateDelay(candidate: ProxyCandidate, batch: String): Long {
         val probeStart = System.currentTimeMillis()
-        LivingLog.log(
-            "PROBE", "candidate measure start",
-            mapOf("name" to candidate.name, "batch" to batch.take(8)),
-        )
+        fun candidateFields(): Map<String, String> = mapOf(
+            "name" to candidate.name, "batch" to batch.take(8),
+            "candidatePermitsFree" to candidateMeasurePermits.availablePermits().toString(),
+            "candidatePermitsWaiting" to candidateMeasurePermits.queueLength.toString(),
+            "servingPermitsFree" to servingMeasurePermits.availablePermits().toString(),
+            "elapsedMs" to (System.currentTimeMillis() - probeStart).toString(),
+        ) + controllerFields()
+        LivingLog.log("PROBE", "candidate measure start", candidateFields())
         val config = speedtestConfig(candidate) ?: run {
-            LivingLog.log("PROBE", "candidate measure end, config rejected", mapOf("name" to candidate.name))
+            LivingLog.log("PROBE", "candidate measure end, config rejected", candidateFields())
             return -1L
         }
         // Timeout wrapper (slice 2, item 5), named adaptation:
@@ -524,6 +750,7 @@ object CoreManager {
         // log 2026-12-12: 32 refusals in one batch). PattNG's
         // limiter queues; the wait is bounded by its test
         // budget, after which the candidate honestly fails.
+        val permitWaitStart = System.currentTimeMillis()
         val acquired = try {
             candidateMeasurePermits.tryAcquire(
                 MEASURE_BUDGET_MS, java.util.concurrent.TimeUnit.MILLISECONDS,
@@ -532,10 +759,17 @@ object CoreManager {
             Thread.currentThread().interrupt()
             false
         }
+        LivingLog.log(
+            "PROBE", "candidate measure permit acquire",
+            candidateFields() + mapOf(
+                "acquired" to acquired.toString(),
+                "permitWaitMs" to (System.currentTimeMillis() - permitWaitStart).toString(),
+            ),
+        )
         if (!acquired) {
             LivingLog.log(
                 "CHAIN", "candidate measure permit wait exceeded PattNG test budget",
-                mapOf("name" to candidate.name),
+                candidateFields(),
             )
             return -1L
         }
@@ -546,12 +780,21 @@ object CoreManager {
                     try {
                         Libv2ray.measureOutboundDelayInBatch(batch, config, DELAY_TEST_URL)
                     } catch (e: Exception) {
-                        LivingLog.log("CHAIN", "candidate delay measure failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                        LivingLog.log(
+                            "CHAIN", "candidate delay measure failed",
+                            candidateFields() + mapOf(
+                                "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                            ),
+                        )
                         -1L
                     },
                 )
             } finally {
                 candidateMeasurePermits.release()
+                LivingLog.log(
+                    "PROBE", "candidate measure worker finished, permit released",
+                    candidateFields() + mapOf("delayMs" to result.get().toString()),
+                )
             }
         }, "wayout-candidate-measure")
         worker.isDaemon = true
@@ -559,21 +802,32 @@ object CoreManager {
             worker.start()
         } catch (e: Exception) {
             candidateMeasurePermits.release()
+            LivingLog.log(
+                "PROBE", "candidate measure end, worker start failed",
+                candidateFields() + mapOf(
+                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                ),
+            )
             return -1L
         }
         try {
             worker.join(MEASURE_BUDGET_MS)
         } catch (e: InterruptedException) {
+            LivingLog.log("PROBE", "candidate measure end, caller interrupted", candidateFields())
             Thread.currentThread().interrupt()
             return -1L
         }
         if (worker.isAlive) {
             LivingLog.log(
                 "CHAIN", "candidate delay measure exceeded PattNG test budget, no reply",
-                mapOf("name" to candidate.name),
+                candidateFields(),
             )
             return -1L
         }
+        LivingLog.log(
+            "PROBE", "candidate measure end",
+            candidateFields() + mapOf("delayMs" to result.get().toString()),
+        )
         return result.get()
     }
 
@@ -582,11 +836,30 @@ object CoreManager {
      * measurements of a batch at once, running ones return -1 and
      * so do those that start later.
      */
-    fun cancelCandidateDelays(batch: String) {
+    fun cancelCandidateDelays(batch: String, reason: String = "unspecified") {
+        val callerFn = LivingLog.callerName(1)
+        LivingLog.log(
+            "CHAIN", "candidate batch cancel requested",
+            mapOf(
+                "batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn,
+                "candidatePermitsFree" to candidateMeasurePermits.availablePermits().toString(),
+                "candidatePermitsWaiting" to candidateMeasurePermits.queueLength.toString(),
+            ) + controllerFields(),
+        )
         try {
             Libv2ray.cancelOutboundDelays(batch)
+            LivingLog.log(
+                "CHAIN", "candidate batch cancel done",
+                mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
+            )
         } catch (e: Exception) {
-            LivingLog.log("CHAIN", "cancel candidate delays failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+            LivingLog.log(
+                "CHAIN", "cancel candidate delays failed",
+                mapOf(
+                    "batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn,
+                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                ),
+            )
         }
     }
 

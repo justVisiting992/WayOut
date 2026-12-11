@@ -200,16 +200,78 @@ object Engine {
 
     private fun spareCount(): Int = synchronized(spareLock) { spares.size }
 
+    // Verbose diagnostics helpers, logging only. Spare ages are
+    // bounded by the spare target (four) and carry name, age,
+    // measured delay, due-in and epoch, never an endpoint. The
+    // state fields stamp phase, session generation and every
+    // epoch and actor token on a transition, so one line shows
+    // the whole ground it happened on.
+    private fun spareAgesField(): String {
+        val now = nowMs()
+        return synchronized(spareLock) {
+            if (spares.isEmpty()) {
+                "none"
+            } else {
+                spares.joinToString(";") { spare ->
+                    val age = if (spare.verifiedAtMs > 0L) (now - spare.verifiedAtMs).toString() else "unverified"
+                    spare.candidate.name + ":ageMs=" + age +
+                        ":delayMs=" + spare.delayMs +
+                        ":dueInMs=" + (spare.dueAtMs - now) +
+                        ":epoch=" + spare.epoch
+                }
+            }
+        }
+    }
+
+    private fun spareAgeMsField(): String {
+        val now = nowMs()
+        return synchronized(spareLock) {
+            if (spares.isEmpty()) {
+                "none"
+            } else {
+                spares.joinToString(",") { spare ->
+                    if (spare.verifiedAtMs > 0L) (now - spare.verifiedAtMs).toString() else "unverified"
+                }
+            }
+        }
+    }
+
+    private fun stateFields(): Map<String, String> = mapOf(
+        "phase" to phase.name,
+        "gen" to sessionGen.get().toString(),
+        "epoch" to ownershipEpoch.get().toString(),
+        "spareEpoch" to spareEpoch.get().toString(),
+        "watcherToken" to watcherGen.get().toString(),
+        "keeperToken" to spareGen.get().toString(),
+        "spares" to spareCount().toString(),
+        "spareAgesMs" to spareAgeMsField(),
+        "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+        "servingRunning" to CoreManager.isServingRunning().toString(),
+        "aetherRunning" to AetherSupervisor.isRunning().toString(),
+        "networkDown" to networkDown.toString(),
+        "switching" to switching.get().toString(),
+        "suspicion" to watcherSuspicion.toString(),
+        "active" to (activeCandidate?.name ?: "none"),
+    )
+
     private fun wakeSpares() {
         spareThread?.interrupt()
     }
 
     private fun clearSpares(reason: String) {
-        spareEpoch.incrementAndGet()
+        val callerFn = LivingLog.callerName(1)
+        val agesBefore = spareAgesField()
+        val epochAfter = spareEpoch.incrementAndGet()
         synchronized(spareLock) {
-            if (spares.isNotEmpty()) {
-                LivingLog.log("POOL", "spares cleared", mapOf("reason" to reason, "count" to spares.size.toString()))
-            }
+            LivingLog.log(
+                "POOL", "spares cleared",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "count" to spares.size.toString(),
+                    "spareAgesBefore" to agesBefore,
+                    "spareEpoch" to epochAfter.toString(),
+                ) + stateFields(),
+            )
             spares.clear()
         }
         wakeSpares()
@@ -228,7 +290,14 @@ object Engine {
         synchronized(spareLock) {
             for (i in spares.indices) spares[i] = spares[i].copy(verifiedAtMs = 0L, epoch = epoch, dueAtMs = 0L)
         }
-        LivingLog.log("POOL", "spares marked for re-probe", mapOf("reason" to reason))
+        LivingLog.log(
+            "POOL", "spares marked for re-probe",
+            mapOf(
+                "reason" to reason, "callerFn" to LivingLog.callerName(1),
+                "spareEpoch" to epoch.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         wakeSpares()
     }
 
@@ -258,9 +327,18 @@ object Engine {
             spares.addAll(kept.map { it.copy(poolCode = pool, epoch = epoch) })
             LivingLog.log(
                 "POOL", "pool change spares retained",
-                mapOf("kept" to kept.size.toString(), "dropped" to dropped.toString()),
+                mapOf(
+                    "kept" to kept.size.toString(), "dropped" to dropped.toString(),
+                    "callerFn" to LivingLog.callerName(1),
+                    "spareEpoch" to epoch.toString(),
+                    "pool" to (pool ?: "automatic"),
+                ),
             )
         }
+        LivingLog.log(
+            "POOL", "pool change spare ages after retain",
+            mapOf("spareAges" to spareAgesField()) + stateFields(),
+        )
         wakeSpares()
     }
 
@@ -290,23 +368,59 @@ object Engine {
             // for the keeper to re-probe, just never served.
             val invalid = spares.filter { it.poolCode != pool || it.epoch != epoch }
             if (invalid.isNotEmpty()) {
+                val agesBefore = spares.joinToString(";") { spare ->
+                    spare.candidate.name + ":ageMs=" +
+                        (if (spare.verifiedAtMs > 0L) (now - spare.verifiedAtMs).toString() else "unverified") +
+                        ":epoch=" + spare.epoch + ":pool=" + (spare.poolCode ?: "automatic")
+                }
                 spares.removeAll(invalid)
                 LivingLog.log(
                     "POOL", "spares dropped at take, stale or wrong pool or epoch",
-                    mapOf("dropped" to invalid.size.toString(), "sparesLeft" to spares.size.toString()),
+                    mapOf(
+                        "dropped" to invalid.size.toString(),
+                        "sparesLeft" to spares.size.toString(),
+                        "spareAgesBefore" to agesBefore,
+                        "spareEpoch" to epoch.toString(),
+                        "pool" to (pool ?: "automatic"),
+                        "differentDataCenter" to differentDataCenter.toString(),
+                    ),
                 )
                 wakeSpares()
             }
+            // No age expiry: PattNG leaves profiles untested
+            // beside a live Aether session, and device log
+            // 2026-12-12 proved candidate measures beside the
+            // serving controller kill its pipe (serving
+            // measure closed pipe forever after spare fill,
+            // exit proof connection closed, traffic stalled).
+            // Spares are verified before serving starts and
+            // never re-probed beside it; age is logged and
+            // the switch exit proof validates the spare.
             val usable = spares.filter {
-                it.candidate.raw != current?.raw &&
-                    it.verifiedAtMs > 0L && now - it.verifiedAtMs <= SPARE_REPROBE_MS
+                it.candidate.raw != current?.raw && it.verifiedAtMs > 0L
             }
             val chosen = if (differentDataCenter && current != null) {
                 usable.firstOrNull { dataCenterKey(it.candidate) != dataCenterKey(current) }
                     ?: usable.firstOrNull()
             } else {
                 usable.firstOrNull()
-            } ?: return null
+            } ?: run {
+                LivingLog.log(
+                    "POOL", "spare take found none usable",
+                    mapOf(
+                        "sparesHeld" to spares.size.toString(),
+                        "differentDataCenter" to differentDataCenter.toString(),
+                        "spareEpoch" to epoch.toString(),
+                        "pool" to (pool ?: "automatic"),
+                    ),
+                )
+                return null
+            }
+            val agesBeforeTake = spares.joinToString(";") { spare ->
+                spare.candidate.name + ":ageMs=" +
+                    (if (spare.verifiedAtMs > 0L) (now - spare.verifiedAtMs).toString() else "unverified") +
+                    ":delayMs=" + spare.delayMs + ":epoch=" + spare.epoch
+            }
             spares.remove(chosen)
             LivingLog.log(
                 "POOL", "switching to ready spare, already checked",
@@ -315,6 +429,9 @@ object Engine {
                     "delayMs" to chosen.delayMs.toString(),
                     "ageMs" to (nowMs() - chosen.verifiedAtMs).toString(),
                     "sparesLeft" to spares.size.toString(),
+                    "spareAgesBefore" to agesBeforeTake,
+                    "spareEpoch" to epoch.toString(),
+                    "differentDataCenter" to differentDataCenter.toString(),
                 ),
             )
             return Picked(chosen.candidate, chosen.delayMs)
@@ -490,10 +607,14 @@ object Engine {
     private fun sessionAlive(gen: Int): Boolean = !stopped && gen == sessionGen.get()
 
     private fun bumpEpoch(reason: String): Int {
+        val callerFn = LivingLog.callerName(1)
         val next = ownershipEpoch.incrementAndGet()
         LivingLog.log(
             "STATE", "ownership epoch changed",
-            mapOf("epoch" to next.toString(), "reason" to reason, "phase" to phase.name),
+            mapOf(
+                "epoch" to next.toString(), "reason" to reason,
+                "callerFn" to callerFn,
+            ) + stateFields(),
         )
         return next
     }
@@ -514,6 +635,17 @@ object Engine {
                 "pingMs" to pingMs.toString(),
                 "networkDown" to networkDown.toString(),
                 "switching" to switching.get().toString(),
+                "spareEpoch" to spareEpoch.get().toString(),
+                "watcherToken" to watcherGen.get().toString(),
+                "keeperToken" to spareGen.get().toString(),
+                "spareAgesMs" to spareAgeMsField(),
+                "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+                "servingRunning" to CoreManager.isServingRunning().toString(),
+                "aetherRunning" to AetherSupervisor.isRunning().toString(),
+                "probeGateFree" to probeGate.availablePermits().toString(),
+                "probeGateWaiting" to probeGate.queueLength.toString(),
+                "coreDownTotalBytes" to trafficDownTotalBytes.toString(),
+                "coreUpTotalBytes" to trafficUpTotalBytes.toString(),
             ),
         )
     }
@@ -566,12 +698,11 @@ object Engine {
         LivingLog.log(
             "APP", "phase $from -> $p",
             mapOf(
+                "from" to from.name, "to" to p.name,
                 "status" to status,
-                "gen" to sessionGen.get().toString(),
-                "epoch" to ownershipEpoch.get().toString(),
+                "callerFn" to LivingLog.callerName(1),
                 "tunUp" to tunUp.toString(),
-                "active" to (activeCandidate?.name ?: "none"),
-            ),
+            ) + stateFields(),
         )
         logCounters("phase $from -> $p")
         fireStateListener()
@@ -694,7 +825,7 @@ object Engine {
         // The keeper loop runs only while CONNECTED, so a
         // keeper started in PROVING has already exited; start
         // it on the transition itself.
-        startSpares(gen)
+        startSpares(gen, "connected on exit proof")
     }
 
     private fun markConnectedOnWatcherReply(gen: Int) {
@@ -702,7 +833,7 @@ object Engine {
         connectedSinceMs = System.currentTimeMillis()
         LivingLog.log("CHAIN", "connected on watcher real delay reply, exit ip proof still retrying")
         setPhase(Phase.CONNECTED, "Connected")
-        startSpares(gen)
+        startSpares(gen, "connected on watcher reply")
     }
 
     // ------------------------------------------------------------- selection
@@ -808,12 +939,7 @@ object Engine {
         thread(name = "wayout-cleanness-proof", isDaemon = true) {
             // Global probe gate, one permit, bounded wait:
             // a manual recheck never stacks on a batch.
-            val got = try {
-                probeGate.tryAcquire(1, PING_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            }
+            val got = acquireProbePermitsTimed(1, PING_DELAY_MS, "cleanness proof")
             if (!got) {
                 LivingLog.log("CLEAN", "cleanness proof yielded, probe gate busy")
                 return@thread
@@ -821,7 +947,7 @@ object Engine {
             val proof = try {
                 CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)
             } finally {
-                releaseProbePermits(1)
+                releaseProbePermits(1, "cleanness proof")
             } ?: return@thread
             if (!owns(gen, epoch) || activeCandidate?.raw != activeRaw) {
                 LivingLog.log("CLEAN", "cleanness proof stale, ownership moved, dropped")
@@ -906,7 +1032,7 @@ object Engine {
             val result = if (cached != null) {
                 cached
             } else {
-                if (!tryProbePermits(1)) {
+                if (!tryProbePermits(1, "cleanness fetch")) {
                     LivingLog.log("CLEAN", "cleanness fetch yielded, probe gate busy")
                     cleannessFailAtMs[key] = nowMs()
                     return@thread
@@ -914,7 +1040,7 @@ object Engine {
                 try {
                     Cleanness.resultFor(context, ip, CoreManager.SOCKS_PORT, force)
                 } finally {
-                    releaseProbePermits(1)
+                    releaseProbePermits(1, "cleanness fetch")
                 }
             }
             if (result == null) {
@@ -1060,7 +1186,17 @@ object Engine {
                 return false
             }
             stopped = false
+            val previousGen = sessionGen.get()
             gen = sessionGen.incrementAndGet()
+            LivingLog.log(
+                "APP", "session generation changed, prepare claimed",
+                mapOf(
+                    "previousGen" to previousGen.toString(),
+                    "batchGen" to gen.toString(),
+                    "callerFn" to LivingLog.callerName(1),
+                    "spareAgesBefore" to spareAgesField(),
+                ) + stateFields(),
+            )
             activeGen = gen
             prepareInFlightGen = gen
             // New session, new ground (slice 1): queued switches,
@@ -1097,6 +1233,13 @@ object Engine {
             exitCountry = ""
             pingMs = -1
             clearCleanness()
+            LivingLog.log(
+                "POOL", "spares cleared at prepare",
+                mapOf(
+                    "reason" to "new session prepare",
+                    "spareAgesBefore" to spareAgesField(),
+                ) + stateFields(),
+            )
             synchronized(spareLock) { spares.clear() }
             watcherSuspicion = false
             lastVerdictWasEntry = null
@@ -1132,15 +1275,15 @@ object Engine {
                 return
             }
             LivingLog.log("APP", "prepare stale or failed cleanup, stopping entry and core")
-            CoreManager.stopServing()
-            AetherSupervisor.stop()
+            CoreManager.stopServing("prepare stale or failed cleanup")
+            AetherSupervisor.stop("prepare stale or failed cleanup")
         }
     }
 
     /** Entry start for prepare, with post-start stale cleanup. */
     private fun startEntryForPrepare(gen: Int, context: Context): Boolean {
         if (!sessionAlive(gen)) return false
-        val started = AetherSupervisor.start(context)
+        val started = AetherSupervisor.start(context, "connect prepare entry")
         if (!sessionAlive(gen)) {
             finishPrepareCleanup(gen)
             return false
@@ -1155,7 +1298,7 @@ object Engine {
         routing: Boolean,
     ): Boolean {
         if (!sessionAlive(gen)) return false
-        val started = CoreManager.startServing(awake, routing)
+        val started = CoreManager.startServing(awake, routing, "connect prepare serving")
         if (!sessionAlive(gen)) {
             finishPrepareCleanup(gen)
             return false
@@ -1166,8 +1309,8 @@ object Engine {
     private fun finishPrepareCleanup(gen: Int) {
         synchronized(lifecycleLock) {
             if (activeGen != gen) return
-            CoreManager.stopServing()
-            AetherSupervisor.stop()
+            CoreManager.stopServing("prepare stale cleanup after start")
+            AetherSupervisor.stop("prepare stale cleanup after start")
         }
     }
 
@@ -1216,7 +1359,7 @@ object Engine {
                     continue
                 }
                 setPhase(Phase.FAILED, "No list")
-                AetherSupervisor.stop()
+                AetherSupervisor.stop("connect failed, no list")
                 return false
             }
         }
@@ -1304,12 +1447,26 @@ object Engine {
                         else -> "No answering config"
                     },
                 )
-                AetherSupervisor.stop()
+                AetherSupervisor.stop("connect failed, no answering config")
             }
             return false
         }
         activeCandidate = first
         activeName = first.name
+        // Prefill the four spares now, before the serving
+        // controller starts: PattNG leaves profiles
+        // untested beside a live Aether session, and
+        // candidate measures beside serving killed its
+        // pipe on device (2026-12-12 log: initial watcher
+        // ping replied 385 ms, spare fill ran, every
+        // serving measure then died closed pipe and the
+        // exit looped). Checked batch here is the same
+        // road as checked-first selection, nothing live
+        // to stall yet.
+        if (!isPinned()) {
+            narrate("Checking spare exits", StepKind.POOL)
+            fillSpares(gen, spareGen.get())
+        }
         LivingLog.log(
             "CHAIN",
             "serving first answering config, checked before selection",
@@ -1318,7 +1475,7 @@ object Engine {
         if (!startServingForPrepare(gen, listOf(first), routingEnabled(context))) {
             if (sessionAlive(gen)) {
                 setPhase(Phase.FAILED, "Core failed")
-                AetherSupervisor.stop()
+                AetherSupervisor.stop("connect failed, core failed")
             }
             return false
         }
@@ -1449,13 +1606,13 @@ object Engine {
             LivingLog.log("NET", "entry restart owed from before tun up, recovering")
             thread(name = "wayout-entry-recovery", isDaemon = true) {
                 recoverEntry(gen, "Entry down, reconnecting")
-                if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen)
+                if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen, "entry recovery owed at tun up finished")
             }
             if (phase == Phase.PROVING && exitIp.isEmpty()) retryProof(gen)
             drainPendingSwitch(gen)
             return
         }
-        startWatcher(gen)
+        startWatcher(gen, "tun up")
         if (phase == Phase.PROVING && exitIp.isEmpty()) retryProof(gen)
         drainPendingSwitch(gen)
     }
@@ -1486,7 +1643,7 @@ object Engine {
                     // waits behind a switch batch, recovery
                     // or reload instead of stacking.
                     if (switching.get() || recoveringEntry.get() || reloading.get() ||
-                        !tryProbePermits(1)
+                        !tryProbePermits(1, "proof retry")
                     ) {
                         try {
                             Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
@@ -1498,7 +1655,7 @@ object Engine {
                     val proof = try {
                         CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)
                     } finally {
-                        releaseProbePermits(1)
+                        releaseProbePermits(1, "proof retry")
                     }
                     if (!owns(gen, epoch) || activeCandidate?.raw != activeRaw) return@thread
                     if (proof != null) {
@@ -1549,8 +1706,21 @@ object Engine {
         }
     }
 
-    private fun startSpares(gen: Int) {
+    private fun startSpares(gen: Int, reason: String = "unspecified") {
+        val callerFn = LivingLog.callerName(1)
+        val previousToken = spareGen.get()
         val token = spareGen.incrementAndGet()
+        LivingLog.log(
+            "POOL", "spare keeper start requested",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "batchGen" to gen.toString(),
+                "previousKeeperToken" to previousToken.toString(),
+                "keeperToken" to token.toString(),
+                "previousThreadAlive" to (spareThread?.isAlive ?: false).toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         spareThread?.interrupt()
         val thread = Thread({
             try {
@@ -1558,13 +1728,27 @@ object Engine {
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
             } catch (e: Throwable) {
-                LivingLog.log("POOL", "spare keeper error", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                LivingLog.log(
+                    "POOL", "spare keeper error",
+                    mapOf(
+                        "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        "batchGen" to gen.toString(), "keeperToken" to token.toString(),
+                    ) + stateFields(),
+                )
             }
         }, "wayout-spares")
         thread.isDaemon = true
         thread.priority = Thread.MIN_PRIORITY + 1
         spareThread = thread
         thread.start()
+        LivingLog.log(
+            "POOL", "spare keeper started",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "batchGen" to gen.toString(), "keeperToken" to token.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
     }
 
     /**
@@ -1581,15 +1765,68 @@ object Engine {
         var lastUp = -1L
         var lastDown = -1L
         var nextReprobeNotBeforeMs = 0L
+        // Pause transitions only, never per poll: the keeper
+        // sits paused beside serving for whole sessions, and
+        // one line per reason-set change shows exactly why it
+        // is not probing without flooding the log.
+        var lastPauseKey = ""
+        LivingLog.log(
+            "POOL", "spare keeper loop up",
+            mapOf(
+                "batchGen" to gen.toString(), "keeperToken" to token.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         // Short settle after TUN up / switch before first fill,
         // so connect proof and first user traffic go first.
         sleepQuiet(SPARE_SETTLE_MS)
         while (sessionAlive(gen) && phase == Phase.CONNECTED && token == spareGen.get()) {
+            // PattNG AetherDelayTester SKIP rule, copied:
+            // profiles are left untested beside a live
+            // session. Candidate measures beside the serving
+            // controller killed its pipe on device
+            // (2026-12-12 log), so the keeper never probes
+            // while serving runs. Spares are prefilled
+            // before serving starts at connect.
             val paused = networkDown || reloading.get() || switching.get() ||
-                watcherSuspicion || isPinned() || !AetherSupervisor.isRunning()
+                watcherSuspicion || isPinned() || !AetherSupervisor.isRunning() ||
+                CoreManager.isServingRunning()
             if (paused) {
+                val pauseKey = listOf(
+                    "networkDown" to networkDown,
+                    "reloading" to reloading.get(),
+                    "switching" to switching.get(),
+                    "suspicion" to watcherSuspicion,
+                    "pinned" to isPinned(),
+                    "aetherDown" to !AetherSupervisor.isRunning(),
+                    "servingRunning" to CoreManager.isServingRunning(),
+                ).filter { it.second }.joinToString(",") { it.first }
+                if (pauseKey != lastPauseKey) {
+                    lastPauseKey = pauseKey
+                    LivingLog.log(
+                        "POOL", "spare keeper paused",
+                        mapOf(
+                            "pauseReasons" to pauseKey,
+                            "batchGen" to gen.toString(),
+                            "keeperToken" to token.toString(),
+                            "spareAges" to spareAgesField(),
+                        ) + stateFields(),
+                    )
+                }
                 sleepQuiet(SPARE_PAUSE_POLL_MS)
                 continue
+            }
+            if (lastPauseKey.isNotEmpty()) {
+                LivingLog.log(
+                    "POOL", "spare keeper resumed",
+                    mapOf(
+                        "previousPauseReasons" to lastPauseKey,
+                        "batchGen" to gen.toString(),
+                        "keeperToken" to token.toString(),
+                        "spareAges" to spareAgesField(),
+                    ) + stateFields(),
+                )
+                lastPauseKey = ""
             }
             // Traffic sample for the yield rule.
             val (up, down) = bridgeCounters()
@@ -1639,7 +1876,17 @@ object Engine {
                     rememberDead(due.candidate.raw)
                 }
                 nextReprobeNotBeforeMs = nowMs() + SPARE_REPROBE_STAGGER_MS
-                if (!sessionAlive(gen) || token != spareGen.get()) return
+                if (!sessionAlive(gen) || token != spareGen.get()) {
+                    LivingLog.log(
+                        "POOL", "spare keeper loop exit after re-probe, session or token moved",
+                        mapOf(
+                            "batchGen" to gen.toString(),
+                            "keeperToken" to token.toString(),
+                            "spareAges" to spareAgesField(),
+                        ) + stateFields(),
+                    )
+                    return
+                }
                 // Resurrection gate: the spare must still be
                 // held, under the same epoch and pool, or the
                 // result is dropped. A clear, pool change or
@@ -1673,7 +1920,12 @@ object Engine {
                         delay >= 0 -> "spare re-probe dropped, epoch or pool moved"
                         else -> "spare dead on re-probe, replacing"
                     },
-                    mapOf("name" to due.candidate.name, "delayMs" to delay.toString(), "spares" to spareCount().toString()),
+                    mapOf(
+                        "name" to due.candidate.name, "delayMs" to delay.toString(),
+                        "spares" to spareCount().toString(),
+                        "spareAges" to spareAgesField(),
+                        "epochAtStart" to epochAtStart.toString(),
+                    ) + stateFields(),
                 )
                 continue
             }
@@ -1683,6 +1935,14 @@ object Engine {
             }
             sleepQuiet(SPARE_IDLE_POLL_MS)
         }
+        LivingLog.log(
+            "POOL", "spare keeper loop exit",
+            mapOf(
+                "batchGen" to gen.toString(), "keeperToken" to token.toString(),
+                "sessionAlive" to sessionAlive(gen).toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
     }
 
     /**
@@ -1698,11 +1958,11 @@ object Engine {
     private fun measureSpareCandidate(candidate: ProxyCandidate): Long {
         // Global probe gate, one permit or yield: re-probe
         // beside live traffic never stacks on a batch.
-        if (!tryProbePermits(1)) return PROBE_YIELDED
+        if (!tryProbePermits(1, "spare re-probe")) return PROBE_YIELDED
         try {
             return measureSpareCandidateGated(candidate)
         } finally {
-            releaseProbePermits(1)
+            releaseProbePermits(1, "spare re-probe")
         }
     }
 
@@ -1710,6 +1970,10 @@ object Engine {
         val batch = UUID.randomUUID().toString()
         checkBatches.add(batch)
         spareBatches.add(batch)
+        logBatchStart(
+            "spare-reprobe", batch,
+            mapOf("candidates" to "1", "name" to candidate.name),
+        )
         try {
             val delay = CoreManager.measureCandidateDelay(candidate, batch)
             // A cancelled batch reports no reply for every
@@ -1721,8 +1985,15 @@ object Engine {
             }
             return delay
         } finally {
+            logBatchEnd(
+                "spare-reprobe", batch,
+                mapOf(
+                    "candidates" to "1", "name" to candidate.name,
+                    "interrupted" to Thread.currentThread().isInterrupted.toString(),
+                ),
+            )
             if (Thread.currentThread().isInterrupted) {
-                thread(name = "RealPingCancel") { CoreManager.cancelCandidateDelays(batch) }
+                cancelBatch(batch, "spare re-probe interrupted")
             }
             checkBatches.remove(batch)
             spareBatches.remove(batch)
@@ -1753,11 +2024,11 @@ object Engine {
      */
     private fun entryAliveWitness(): Boolean {
         if (!AetherSupervisor.isRunning()) return false
-        if (!tryProbePermits(1)) return false
+        if (!tryProbePermits(1, "entry witness")) return false
         return try {
             CoreManager.entryAlive(TRAFFIC_FLOW_TIMEOUT_MS.toInt())
         } finally {
-            releaseProbePermits(1)
+            releaseProbePermits(1, "entry witness")
         }
     }
 
@@ -1778,6 +2049,17 @@ object Engine {
      * loop resumes it later. Never in the connect path.
      */
     private fun fillSpares(gen: Int, token: Int) {
+        if (CoreManager.isServingRunning()) {
+            LivingLog.log(
+                "POOL", "spare fill skipped beside live serving session, PattNG rule",
+                mapOf(
+                    "batchGen" to gen.toString(), "keeperToken" to token.toString(),
+                    "spareAges" to spareAgesField(),
+                ) + stateFields(),
+            )
+            sleepQuiet(SPARE_IDLE_POLL_MS)
+            return
+        }
         logCounters("spare fill start")
         val need = SPARE_TARGET - spareCount()
         if (need <= 0) return
@@ -1800,26 +2082,52 @@ object Engine {
         val ordered = (if (differentDc.size >= need) differentDc else pool)
             .take(SPARE_FILL_CANDIDATES)
         if (ordered.isEmpty()) {
-            LivingLog.log("POOL", "spare fill: pool holds no candidates")
+            LivingLog.log(
+                "POOL", "spare fill: pool holds no candidates",
+                mapOf(
+                    "need" to need.toString(),
+                    "epochAtStart" to epochAtStart.toString(),
+                    "spareAges" to spareAgesField(),
+                ) + stateFields(),
+            )
             sleepQuiet(SPARE_IDLE_POLL_MS)
             return
         }
         LivingLog.log(
-            "POOL", "spare fill starting beside live traffic",
-            mapOf("need" to need.toString(), "candidates" to ordered.size.toString()),
+            "POOL", "spare fill starting",
+            mapOf(
+                "need" to need.toString(), "candidates" to ordered.size.toString(),
+                "batchGen" to gen.toString(), "keeperToken" to token.toString(),
+                "epochAtStart" to epochAtStart.toString(),
+                "pool" to (poolAtStart ?: "automatic"),
+                "poolCandidates" to pool.size.toString(),
+                "differentDataCenterCandidates" to differentDc.size.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
         )
         // Global probe gate, two permits for the round or
         // yield whole: fill concurrency 2 is inside the
         // shared 16, never on top of it.
-        if (!tryProbePermits(SPARE_FILL_CONCURRENCY)) {
-            LivingLog.log("POOL", "spare fill yielded, probe gate busy")
+        // Serving is not running here (guard above), so fill
+        // runs at PattNG real ping concurrency 16, not the
+        // beside-traffic 2: nothing live to make hiccups in.
+        val concurrency = 16
+        if (!tryProbePermits(concurrency, "spare fill")) {
+            LivingLog.log(
+                "POOL", "spare fill yielded, probe gate busy",
+                mapOf(
+                    "need" to need.toString(), "candidates" to ordered.size.toString(),
+                    "concurrency" to concurrency.toString(),
+                    "spareAges" to spareAgesField(),
+                ) + stateFields(),
+            )
             sleepQuiet(SPARE_PAUSE_POLL_MS)
             return
         }
         try {
-            fillSparesGated(gen, token, need, epochAtStart, poolAtStart, ordered)
+            fillSparesGated(gen, token, need, epochAtStart, poolAtStart, ordered, concurrency)
         } finally {
-            releaseProbePermits(SPARE_FILL_CONCURRENCY)
+            releaseProbePermits(concurrency, "spare fill")
         }
     }
 
@@ -1830,11 +2138,24 @@ object Engine {
         epochAtStart: Int,
         poolAtStart: String?,
         ordered: List<ProxyCandidate>,
+        concurrency: Int,
     ) {
         val batch = UUID.randomUUID().toString()
         checkBatches.add(batch)
         spareBatches.add(batch)
-        val executor = Executors.newFixedThreadPool(SPARE_FILL_CONCURRENCY)
+        logBatchStart(
+            "spare-fill", batch,
+            mapOf(
+                "candidates" to ordered.size.toString(),
+                "need" to need.toString(),
+                "concurrency" to concurrency.toString(),
+                "batchGen" to gen.toString(),
+                "keeperToken" to token.toString(),
+                "epochAtStart" to epochAtStart.toString(),
+                "pool" to (poolAtStart ?: "automatic"),
+            ),
+        )
+        val executor = Executors.newFixedThreadPool(concurrency)
         val completion = ExecutorCompletionService<Pair<ProxyCandidate, Long>>(executor)
         var submitted = 0
         var finished = 0
@@ -1866,7 +2187,7 @@ object Engine {
                     }
                 }
                 var inFlight = submitted - finished
-                while (inFlight < SPARE_FILL_CONCURRENCY && submitted < ordered.size) {
+                while (inFlight < concurrency && submitted < ordered.size) {
                     val candidate = ordered[submitted]
                     completion.submit { candidate to CoreManager.measureCandidateDelay(candidate, batch) }
                     submitted++
@@ -1908,7 +2229,11 @@ object Engine {
                             "name" to candidate.name,
                             "delayMs" to delay.toString(),
                             "spares" to spareCount().toString(),
-                        ),
+                            "submitted" to submitted.toString(),
+                            "finished" to finished.toString(),
+                            "added" to added.toString(),
+                            "spareAges" to spareAgesField(),
+                        ) + stateFields(),
                     )
                 }
             }
@@ -1916,7 +2241,20 @@ object Engine {
             // Wake signal; keeper loop rechecks conditions.
         } finally {
             batchCancelled = batch in cancelledBatches
-            thread(name = "RealPingCancel") { CoreManager.cancelCandidateDelays(batch) }
+            logBatchEnd(
+                "spare-fill", batch,
+                mapOf(
+                    "candidates" to ordered.size.toString(),
+                    "submitted" to submitted.toString(),
+                    "finished" to finished.toString(),
+                    "added" to added.toString(),
+                    "failed" to failedRaws.size.toString(),
+                    "cancelled" to batchCancelled.toString(),
+                    "need" to need.toString(),
+                    "concurrency" to concurrency.toString(),
+                ),
+            )
+            cancelBatch(batch, "spare fill round ended")
             executor.shutdownNow()
             checkBatches.remove(batch)
             spareBatches.remove(batch)
@@ -1934,7 +2272,13 @@ object Engine {
         }
         LivingLog.log(
             "POOL", "spare fill round done",
-            mapOf("spares" to spareCount().toString(), "tested" to finished.toString()),
+            mapOf(
+                "spares" to spareCount().toString(), "tested" to finished.toString(),
+                "submitted" to submitted.toString(), "added" to added.toString(),
+                "failed" to failedRaws.size.toString(),
+                "cancelled" to batchCancelled.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
         )
         // A round that verified nothing backs off on Mullvad's
         // traffic timeout instead of re-probing a dead pool
@@ -2149,6 +2493,54 @@ object Engine {
      */
     private val cancelledBatches = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    // Verbose diagnostics: every candidate batch logs its start
+    // and end with the short batch id and its counts, and every
+    // cancel names its reason and caller, so a batch killed by
+    // a switch, a handover or shutdown is never mistaken for a
+    // batch of dead candidates. Logging only.
+    private fun logBatchStart(kind: String, batch: String, counts: Map<String, String>) {
+        LivingLog.log(
+            "CHAIN", "candidate batch start",
+            mapOf(
+                "kind" to kind, "batch" to batch.take(8),
+                "callerFn" to LivingLog.callerName(1),
+                "checkBatches" to checkBatches.size.toString(),
+                "spareBatches" to spareBatches.size.toString(),
+                "probeGateFree" to probeGate.availablePermits().toString(),
+                "probeGateWaiting" to probeGate.queueLength.toString(),
+                "spareAges" to spareAgesField(),
+            ) + counts + stateFields(),
+        )
+    }
+
+    private fun logBatchEnd(kind: String, batch: String, counts: Map<String, String>) {
+        LivingLog.log(
+            "CHAIN", "candidate batch end",
+            mapOf(
+                "kind" to kind, "batch" to batch.take(8),
+                "cancelled" to (batch in cancelledBatches).toString(),
+                "checkBatches" to checkBatches.size.toString(),
+                "spareBatches" to spareBatches.size.toString(),
+                "probeGateFree" to probeGate.availablePermits().toString(),
+                "probeGateWaiting" to probeGate.queueLength.toString(),
+                "spareAges" to spareAgesField(),
+            ) + counts + stateFields(),
+        )
+    }
+
+    private fun cancelBatch(batch: String, reason: String) {
+        LivingLog.log(
+            "CHAIN", "candidate batch cancel",
+            mapOf(
+                "batch" to batch.take(8), "reason" to reason,
+                "callerFn" to LivingLog.callerName(1),
+                "checkBatches" to checkBatches.size.toString(),
+                "spareBatches" to spareBatches.size.toString(),
+            ) + stateFields(),
+        )
+        thread(name = "RealPingCancel") { CoreManager.cancelCandidateDelays(batch, reason) }
+    }
+
     /**
      * The one global probe budget gate (slice 2). Every
      * probe through the entry takes permits from this single
@@ -2177,10 +2569,78 @@ object Engine {
      */
     private val probeGate = java.util.concurrent.Semaphore(REAL_PING_CONCURRENCY, true)
 
-    private fun tryProbePermits(count: Int): Boolean = probeGate.tryAcquire(count)
+    // Verbose diagnostics: every gate acquire and release logs
+    // permits available and waiting before and after, with the
+    // purpose that asked, so a probe starved by a batch (or a
+    // batch starved by background probes) reads directly off
+    // the log. Logging only; the semaphore calls are unchanged.
+    private fun probeGateFields(purpose: String): Map<String, String> = mapOf(
+        "purpose" to purpose,
+        "probeGateFree" to probeGate.availablePermits().toString(),
+        "probeGateWaiting" to probeGate.queueLength.toString(),
+        "phase" to phase.name,
+        "gen" to sessionGen.get().toString(),
+        "epoch" to ownershipEpoch.get().toString(),
+    )
 
-    private fun releaseProbePermits(count: Int) {
-        if (count > 0) probeGate.release(count)
+    private fun tryProbePermits(count: Int, purpose: String = "unspecified"): Boolean {
+        val freeBefore = probeGate.availablePermits()
+        val waitingBefore = probeGate.queueLength
+        val got = probeGate.tryAcquire(count)
+        LivingLog.log(
+            "PROBE", "probe gate acquire",
+            probeGateFields(purpose) + mapOf(
+                "requested" to count.toString(), "acquired" to got.toString(),
+                "freeBefore" to freeBefore.toString(),
+                "waitingBefore" to waitingBefore.toString(),
+                "callerFn" to LivingLog.callerName(1),
+            ),
+        )
+        return got
+    }
+
+    /** Bounded-wait gate acquire, same logging as [tryProbePermits]. */
+    private fun acquireProbePermitsTimed(
+        count: Int, timeoutMs: Long, purpose: String,
+    ): Boolean {
+        val freeBefore = probeGate.availablePermits()
+        val waitingBefore = probeGate.queueLength
+        val waitStart = nowMs()
+        val got = try {
+            probeGate.tryAcquire(count, timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        LivingLog.log(
+            "PROBE", "probe gate acquire timed",
+            probeGateFields(purpose) + mapOf(
+                "requested" to count.toString(), "acquired" to got.toString(),
+                "freeBefore" to freeBefore.toString(),
+                "waitingBefore" to waitingBefore.toString(),
+                "timeoutMs" to timeoutMs.toString(),
+                "waitMs" to (nowMs() - waitStart).toString(),
+                "interrupted" to Thread.currentThread().isInterrupted.toString(),
+                "callerFn" to LivingLog.callerName(1),
+            ),
+        )
+        return got
+    }
+
+    private fun releaseProbePermits(count: Int, purpose: String = "unspecified") {
+        if (count <= 0) return
+        val freeBefore = probeGate.availablePermits()
+        val waitingBefore = probeGate.queueLength
+        probeGate.release(count)
+        LivingLog.log(
+            "PROBE", "probe gate release",
+            probeGateFields(purpose) + mapOf(
+                "released" to count.toString(),
+                "freeBefore" to freeBefore.toString(),
+                "waitingBefore" to waitingBefore.toString(),
+                "callerFn" to LivingLog.callerName(1),
+            ),
+        )
     }
 
     /**
@@ -2191,7 +2651,17 @@ object Engine {
      */
     private fun acquireBatchPermits(): Int {
         val free = probeGate.availablePermits().coerceIn(0, REAL_PING_CONCURRENCY)
-        if (free > 0 && probeGate.tryAcquire(free)) return free
+        if (free > 0 && probeGate.tryAcquire(free)) {
+            LivingLog.log(
+                "PROBE", "probe gate batch acquire",
+                probeGateFields("checked batch") + mapOf(
+                    "requested" to free.toString(), "acquired" to "true",
+                    "held" to free.toString(), "waitMs" to "0",
+                ),
+            )
+            return free
+        }
+        val waitStart = nowMs()
         val got = try {
             probeGate.tryAcquire(1, PING_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
@@ -2199,13 +2669,25 @@ object Engine {
             false
         }
         if (!got) {
-            LivingLog.log("CHAIN", "probe gate full past bound, checked batch not started")
+            LivingLog.log(
+                "CHAIN", "probe gate full past bound, checked batch not started",
+                probeGateFields("checked batch") + mapOf(
+                    "waitMs" to (nowMs() - waitStart).toString(),
+                ),
+            )
             return 0
         }
         // Top up with whatever else freed while waiting.
         var held = 1
         val more = probeGate.availablePermits().coerceIn(0, REAL_PING_CONCURRENCY - held)
         if (more > 0 && probeGate.tryAcquire(more)) held += more
+        LivingLog.log(
+            "PROBE", "probe gate batch acquire after wait",
+            probeGateFields("checked batch") + mapOf(
+                "held" to held.toString(),
+                "waitMs" to (nowMs() - waitStart).toString(),
+            ),
+        )
         return held
     }
 
@@ -2216,10 +2698,20 @@ object Engine {
      * switch batch starts, so fill concurrency never stacks
      * on top of the 16-wide checked batch.
      */
-    private fun cancelSpareProbes(await: Boolean = false) {
+    private fun cancelSpareProbes(await: Boolean = false, reason: String = "unspecified") {
+        LivingLog.log(
+            "POOL", "cancelling spare probes",
+            mapOf(
+                "reason" to reason, "callerFn" to LivingLog.callerName(1),
+                "await" to await.toString(),
+                "spareBatches" to spareBatches.size.toString(),
+                "batches" to spareBatches.joinToString(",") { it.take(8) },
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         for (batch in spareBatches) {
             cancelledBatches.add(batch)
-            thread(name = "RealPingCancel") { CoreManager.cancelCandidateDelays(batch) }
+            cancelBatch(batch, "spare probes cancelled: $reason")
         }
         wakeSpares()
         if (!await) return
@@ -2280,10 +2772,19 @@ object Engine {
     private fun dataCenterKey(candidate: ProxyCandidate): String =
         candidate.server.lowercase().trimEnd('.')
 
-    private fun cancelAllBatches() {
+    private fun cancelAllBatches(reason: String = "unspecified") {
+        LivingLog.log(
+            "CHAIN", "cancelling all candidate batches",
+            mapOf(
+                "reason" to reason, "callerFn" to LivingLog.callerName(1),
+                "checkBatches" to checkBatches.size.toString(),
+                "batches" to checkBatches.joinToString(",") { it.take(8) },
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         for (batch in checkBatches) {
             cancelledBatches.add(batch)
-            thread(name = "RealPingCancel") { CoreManager.cancelCandidateDelays(batch) }
+            cancelBatch(batch, "all batches cancelled: $reason")
         }
     }
 
@@ -2371,7 +2872,7 @@ object Engine {
             "ENTRY", "restarting entry before checked selection",
             mapOf("handover" to handover.toString()),
         )
-        val started = AetherSupervisor.start(context)
+        val started = AetherSupervisor.start(context, "entry restart before checked selection")
         if (!sessionAlive(gen)) {
             finishPrepareCleanup(gen)
             return false
@@ -2390,7 +2891,7 @@ object Engine {
         // Global probe budget: spare probing is cancelled and
         // awaited before this batch, so fill concurrency
         // never stacks on the 16-wide checked batch.
-        if (tunUp) cancelSpareProbes(await = true)
+        if (tunUp) cancelSpareProbes(await = true, reason = "checked selection batch starting")
         while (true) {
             if (!waitForNetwork(gen)) return null
             val context = appContext ?: return null
@@ -2423,6 +2924,18 @@ object Engine {
             if (permits == 0) return null
             val batch = UUID.randomUUID().toString()
             checkBatches.add(batch)
+            logBatchStart(
+                "checked-selection", batch,
+                mapOf(
+                    "candidates" to ordered.size.toString(),
+                    "permits" to permits.toString(),
+                    "budgetTested" to budget.tested.toString(),
+                    "budgetUpTimeMs" to budget.upTimeMs.toString(),
+                    "exclude" to (exclude?.name ?: "none"),
+                    "differentDataCenter" to (differentDataCenterFrom != null).toString(),
+                    "excludedCount" to excludeRaws.size.toString(),
+                ),
+            )
             val pool = Executors.newFixedThreadPool(permits)
             val completion = ExecutorCompletionService<Pair<ProxyCandidate, Long>>(pool)
             val startedAt = nowMs()
@@ -2446,7 +2959,7 @@ object Engine {
             fun flushDeadWithWitness() {
                 if (failedRaws.isEmpty()) return
                 if (permits > 0) {
-                    releaseProbePermits(1)
+                    releaseProbePermits(1, "checked batch witness flush")
                     permits--
                 }
                 flushDead(entryAliveWitness())
@@ -2520,11 +3033,24 @@ object Engine {
                 return null
             } finally {
                 cancelledBatches.add(batch)
-                thread(name = "RealPingCancel") { CoreManager.cancelCandidateDelays(batch) }
+                logBatchEnd(
+                    "checked-selection", batch,
+                    mapOf(
+                        "candidates" to ordered.size.toString(),
+                        "tested" to tested.toString(),
+                        "failed" to failedRaws.size.toString(),
+                        "permits" to permits.toString(),
+                        "networkLost" to networkLost.toString(),
+                        "elapsedMs" to (nowMs() - startedAt).toString(),
+                        "budgetTested" to budget.tested.toString(),
+                        "budgetUpTimeMs" to budget.upTimeMs.toString(),
+                    ),
+                )
+                cancelBatch(batch, "checked selection batch ended")
                 pool.shutdownNow()
                 checkBatches.remove(batch)
                 cancelledBatches.remove(batch)
-                releaseProbePermits(permits)
+                releaseProbePermits(permits, "checked batch")
             }
             // Iterative recheck after network return, no recursion
             // growth per flap (audit low).
@@ -2549,11 +3075,32 @@ object Engine {
      * Callers include the main thread, so the join is bounded
      * by the copied interval, never open-ended.
      */
-    private fun startWatcher(gen: Int) {
+    private fun startWatcher(gen: Int, reason: String = "unspecified") {
+        val callerFn = LivingLog.callerName(1)
         synchronized(watcherLock) {
+            val previousToken = watcherGen.get()
             val token = watcherGen.incrementAndGet()
             val previous = watcherThread
+            LivingLog.log(
+                "NET", "stall watcher start requested",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "batchGen" to gen.toString(),
+                    "previousWatcherToken" to previousToken.toString(),
+                    "watcherToken" to token.toString(),
+                    "previousThreadAlive" to (previous?.isAlive ?: false).toString(),
+                    "spareAges" to spareAgesField(),
+                ) + stateFields(),
+            )
             if (previous != null && previous !== Thread.currentThread()) {
+                LivingLog.log(
+                    "NET", "stall watcher stop requested, replaced by successor",
+                    mapOf(
+                        "reason" to reason, "callerFn" to callerFn,
+                        "previousWatcherToken" to previousToken.toString(),
+                        "watcherToken" to token.toString(),
+                    ) + stateFields(),
+                )
                 previous.interrupt()
                 try {
                     previous.join(CONNECTIVITY_CHECK_INTERVAL_MS)
@@ -2561,7 +3108,14 @@ object Engine {
                     Thread.currentThread().interrupt()
                 }
                 if (previous.isAlive) {
-                    LivingLog.log("NET", "previous watcher still finishing, successor starting on fresh token")
+                    LivingLog.log(
+                        "NET", "previous watcher still finishing, successor starting on fresh token",
+                        mapOf(
+                            "reason" to reason,
+                            "previousWatcherToken" to previousToken.toString(),
+                            "watcherToken" to token.toString(),
+                        ) + stateFields(),
+                    )
                 }
             }
             val thread = Thread({
@@ -2570,14 +3124,46 @@ object Engine {
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
                 } catch (e: Throwable) {
-                    LivingLog.log("NET", "stall watcher error", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+                    LivingLog.log(
+                        "NET", "stall watcher error",
+                        mapOf(
+                            "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                            "batchGen" to gen.toString(),
+                            "watcherToken" to token.toString(),
+                        ) + stateFields(),
+                    )
                 }
             }, "wayout-stall-watcher")
             thread.isDaemon = true
             thread.priority = Thread.MIN_PRIORITY + 1
             watcherThread = thread
             thread.start()
+            LivingLog.log(
+                "NET", "stall watcher started",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "batchGen" to gen.toString(), "watcherToken" to token.toString(),
+                ) + stateFields(),
+            )
         }
+    }
+
+    /** Watcher stop outside replacement: token invalidated first, then interrupt, both logged with reason and caller. */
+    private fun stopWatcher(reason: String) {
+        val callerFn = LivingLog.callerName(1)
+        val previousToken = watcherGen.get()
+        val tokenAfter = watcherGen.incrementAndGet()
+        LivingLog.log(
+            "NET", "stall watcher stop requested",
+            mapOf(
+                "reason" to reason, "callerFn" to callerFn,
+                "previousWatcherToken" to previousToken.toString(),
+                "watcherToken" to tokenAfter.toString(),
+                "threadAlive" to (watcherThread?.isAlive ?: false).toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
+        watcherThread?.interrupt()
     }
 
     /**
@@ -2658,6 +3244,106 @@ object Engine {
         var frozenFlowFresh = false
         var frozenBlind = false
 
+        // Verbose diagnostics: per-tick counter deltas are
+        // accumulated and summarized at most every five
+        // seconds, so the log holds every tick's tx/rx delta
+        // and the window traffic rates without one line per
+        // second for a whole session. The delta list is capped
+        // and drops are counted, never silent. Logging only;
+        // no watcher decision reads any of this.
+        var tickSeq = 0L
+        var summaryWindowStartMs = nowMs()
+        var summaryLastMs = summaryWindowStartMs
+        var prevTickTx = -1L
+        var prevTickRx = -1L
+        var windowTxBytes = 0L
+        var windowRxBytes = 0L
+        var windowCoreDownStart = trafficDownTotalBytes
+        var windowCoreUpStart = trafficUpTotalBytes
+        val tickDeltas = ArrayList<String>()
+        var droppedTickDeltas = 0
+        var lastEvaluation = "none"
+
+        fun noteWatcherTick(tx: Long, rx: Long, marker: String?) {
+            tickSeq++
+            val entry = when {
+                marker != null -> marker
+                tx < 0L || rx < 0L -> "blind"
+                prevTickTx < 0L || prevTickRx < 0L -> "baseline"
+                tx < prevTickTx || rx < prevTickRx -> "reset"
+                else -> {
+                    val dTx = tx - prevTickTx
+                    val dRx = rx - prevTickRx
+                    windowTxBytes += dTx
+                    windowRxBytes += dRx
+                    "$dTx/$dRx"
+                }
+            }
+            if (tx >= 0L && rx >= 0L) {
+                prevTickTx = tx
+                prevTickRx = rx
+            }
+            if (tickDeltas.size >= 32) {
+                tickDeltas.removeAt(0)
+                droppedTickDeltas++
+            }
+            tickDeltas.add(entry)
+        }
+
+        fun maybeLogTickSummary(now: Long, force: Boolean = false) {
+            if (!force && now - summaryLastMs < 5_000L) return
+            if (tickDeltas.isEmpty()) return
+            val windowMs = (now - summaryWindowStartMs).coerceAtLeast(1L)
+            val coreDownDelta = (trafficDownTotalBytes - windowCoreDownStart).coerceAtLeast(0L)
+            val coreUpDelta = (trafficUpTotalBytes - windowCoreUpStart).coerceAtLeast(0L)
+            LivingLog.log(
+                "NET", "watcher tick summary",
+                mapOf(
+                    "batchGen" to gen.toString(),
+                    "loopWatcherToken" to token.toString(),
+                    "tickSeq" to tickSeq.toString(),
+                    "windowMs" to windowMs.toString(),
+                    "ticksInWindow" to (tickDeltas.size + droppedTickDeltas).toString(),
+                    "tickDeltasTxRx" to tickDeltas.joinToString(","),
+                    "droppedTickDeltas" to droppedTickDeltas.toString(),
+                    "windowTxBytes" to windowTxBytes.toString(),
+                    "windowRxBytes" to windowRxBytes.toString(),
+                    "txRateBps" to (windowTxBytes * 1000L / windowMs).toString(),
+                    "rxRateBps" to (windowRxBytes * 1000L / windowMs).toString(),
+                    "txTotalBytes" to prevTickTx.toString(),
+                    "rxTotalBytes" to prevTickRx.toString(),
+                    "coreDownDeltaBytes" to coreDownDelta.toString(),
+                    "coreUpDeltaBytes" to coreUpDelta.toString(),
+                    "coreDownRateBps" to (coreDownDelta * 1000L / windowMs).toString(),
+                    "coreUpRateBps" to (coreUpDelta * 1000L / windowMs).toString(),
+                    "coreDownTotalBytes" to trafficDownTotalBytes.toString(),
+                    "coreUpTotalBytes" to trafficUpTotalBytes.toString(),
+                    "evaluation" to lastEvaluation,
+                    "connecting" to connecting.toString(),
+                    "heartbeatSuspended" to heartbeatSuspended.toString(),
+                    "counterBlind" to counterBlind.toString(),
+                    "frozenBlind" to frozenBlind.toString(),
+                    "retryAttempt" to retryAttempt.toString(),
+                    "pingMs" to pingMs.toString(),
+                    "sinceLastRequestMs" to (lastRequestMs?.let { now - it } ?: -1L).toString(),
+                    "sinceLastReplyMs" to (lastReplyMs?.let { now - it } ?: -1L).toString(),
+                    "sinceCounterTxMs" to (lastCounterTxMs?.let { now - it } ?: -1L).toString(),
+                    "sinceCounterRxMs" to (lastCounterRxMs?.let { now - it } ?: -1L).toString(),
+                    "probeGateFree" to probeGate.availablePermits().toString(),
+                    "probeGateWaiting" to probeGate.queueLength.toString(),
+                    "spareAges" to spareAgesField(),
+                ) + stateFields(),
+            )
+            summaryLastMs = now
+            summaryWindowStartMs = now
+            windowTxBytes = 0L
+            windowRxBytes = 0L
+            windowCoreDownStart = trafficDownTotalBytes
+            windowCoreUpStart = trafficUpTotalBytes
+            tickDeltas.clear()
+            droppedTickDeltas = 0
+        }
+
         fun restartMonitoring() {
             netRx = 0L
             netTx = 0L
@@ -2689,12 +3375,12 @@ object Engine {
             // Global probe gate, one permit or skip this
             // ping: the next tick retries, and lastRequest
             // is untouched so no timeout is manufactured.
-            if (!tryProbePermits(1)) return
+            if (!tryProbePermits(1, "watcher ping")) return
             lastRequestMs = nowMs()
             val delay = try {
                 CoreManager.measureServingDelay()
             } finally {
-                releaseProbePermits(1)
+                releaseProbePermits(1, "watcher ping")
             }
             if (!sessionAlive(gen) || token != watcherGen.get() ||
                 Thread.currentThread().isInterrupted
@@ -2729,7 +3415,16 @@ object Engine {
                     markConnectedOnWatcherReply(gen)
                     retryProof(gen)
                 }
-                LivingLog.log("NET", "watcher ping reply", mapOf("delayMs" to delay.toString()))
+                LivingLog.log(
+                    "NET", "watcher ping reply",
+                    mapOf(
+                        "delayMs" to delay.toString(),
+                        "batchGen" to gen.toString(),
+                        "loopWatcherToken" to token.toString(),
+                        "connecting" to connecting.toString(),
+                        "retryAttempt" to retryAttempt.toString(),
+                    ) + stateFields(),
+                )
                 if (connecting) {
                     connecting = false
                     retryAttempt = 0
@@ -2737,11 +3432,27 @@ object Engine {
                 }
             } else {
                 watcherSuspicion = true
-                LivingLog.log("NET", "watcher ping no reply")
+                LivingLog.log(
+                    "NET", "watcher ping no reply",
+                    mapOf(
+                        "batchGen" to gen.toString(),
+                        "loopWatcherToken" to token.toString(),
+                        "connecting" to connecting.toString(),
+                        "retryAttempt" to retryAttempt.toString(),
+                        "sinceLastReplyMs" to (lastReplyMs?.let { nowMs() - it } ?: -1L).toString(),
+                    ) + stateFields(),
+                )
             }
         }
 
-        LivingLog.log("NET", "stall watcher up, Mullvad TunnelMonitor copy")
+        LivingLog.log(
+            "NET", "stall watcher up, Mullvad TunnelMonitor copy",
+            mapOf(
+                "batchGen" to gen.toString(), "loopWatcherToken" to token.toString(),
+                "retryAttempt" to retryAttempt.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         var wasNetworkDown = false
         while (sessionAlive(gen) && servingPhase() && token == watcherGen.get()) {
             // Sleep-gap detection before any verdict (slice 2,
@@ -2765,8 +3476,16 @@ object Engine {
             if (networkDown) {
                 if (!wasNetworkDown) {
                     wasNetworkDown = true
-                    LivingLog.log("NET", "watcher suspended, device network down")
+                    LivingLog.log(
+                        "NET", "watcher suspended, device network down",
+                        mapOf(
+                            "batchGen" to gen.toString(),
+                            "loopWatcherToken" to token.toString(),
+                        ) + stateFields(),
+                    )
                 }
+                noteWatcherTick(-1L, -1L, "networkDown")
+                maybeLogTickSummary(tickStartMs)
                 try {
                     Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
                 } catch (e: InterruptedException) {
@@ -2795,6 +3514,7 @@ object Engine {
             val (tx, rx) = bridgeCounters()
             val countersReadable = tx >= 0 && rx >= 0
             val now = nowMs()
+            noteWatcherTick(tx, rx, null)
             if (!countersReadable && !counterBlind) {
                 counterBlind = true
                 counterBlindSinceMs = now
@@ -3030,6 +3750,7 @@ object Engine {
                     }
                 }
 
+                lastEvaluation = evaluation.name
                 when (evaluation) {
                     WatchEvaluation.OK -> {}
                     WatchEvaluation.SUSPEND_HEARTBEAT -> {
@@ -3060,19 +3781,52 @@ object Engine {
                             timeoutReferenceMs = now
                             LivingLog.log("NET", "watcher heartbeat resumed")
                         }
-                        LivingLog.log("NET", "watcher evaluation", mapOf("evaluation" to evaluation.name))
+                        LivingLog.log(
+                            "NET", "watcher evaluation",
+                            mapOf(
+                                "evaluation" to evaluation.name,
+                                "batchGen" to gen.toString(),
+                                "loopWatcherToken" to token.toString(),
+                                "txTotalBytes" to tx.toString(),
+                                "rxTotalBytes" to rx.toString(),
+                                "connecting" to connecting.toString(),
+                                "counterBlind" to counterBlind.toString(),
+                                "frozenBlind" to frozenBlind.toString(),
+                            ) + stateFields(),
+                        )
                         sendPing()
                         if (!sessionAlive(gen)) return
                     }
                 }
             }
+            maybeLogTickSummary(nowMs())
             lastTickEndMs = nowMs()
             try {
                 Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
             } catch (e: InterruptedException) {
+                maybeLogTickSummary(nowMs(), force = true)
+                LivingLog.log(
+                    "NET", "stall watcher loop exit, interrupted",
+                    mapOf(
+                        "batchGen" to gen.toString(),
+                        "loopWatcherToken" to token.toString(),
+                        "tickSeq" to tickSeq.toString(),
+                    ) + stateFields(),
+                )
                 return
             }
         }
+        maybeLogTickSummary(nowMs(), force = true)
+        LivingLog.log(
+            "NET", "stall watcher loop exit",
+            mapOf(
+                "batchGen" to gen.toString(), "loopWatcherToken" to token.toString(),
+                "sessionAlive" to sessionAlive(gen).toString(),
+                "servingPhase" to servingPhase().toString(),
+                "tickSeq" to tickSeq.toString(),
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
     }
 
     /**
@@ -3165,7 +3919,7 @@ object Engine {
         // Probe budget: verdict probes outrank spare
         // probing, cancelled and awaited bounded before
         // the witnesses run.
-        cancelSpareProbes(await = true)
+        cancelSpareProbes(await = true, reason = "stall verdict witnesses")
         // Flowing traffic protection, before any entry
         // condemnation: traffic fresh in both directions is
         // proof the chain carries user traffic, so no entry
@@ -3263,17 +4017,12 @@ object Engine {
 
     /** Exit trace through one probe-gate permit; gate busy reads as no proof this round. */
     private fun gatedTrace(): CoreManager.ExitProof? {
-        val got = try {
-            probeGate.tryAcquire(1, PING_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
+        val got = acquireProbePermitsTimed(1, PING_DELAY_MS, "exit trace proof")
         if (!got) return null
         return try {
             CoreManager.fetchTrace(CoreManager.SOCKS_PORT, TRAFFIC_FLOW_TIMEOUT_MS.toInt())
         } finally {
-            releaseProbePermits(1)
+            releaseProbePermits(1, "exit trace proof")
         }
     }
 
@@ -3309,7 +4058,7 @@ object Engine {
         LivingLog.log("NET", "entry process died while connected, recovering")
         thread(name = "wayout-entry-recovery", isDaemon = true) {
             recoverEntry(gen, "Entry died, reconnecting", epoch)
-            if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen)
+            if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen, "entry death recovery finished")
         }
     }
 
@@ -3360,7 +4109,7 @@ object Engine {
             LivingLog.log("NET", "entry recovery already under way, coalesced")
             return true
         }
-        cancelSpareProbes(await = true)
+        cancelSpareProbes(await = true, reason = "entry recovery")
         // Bounded recovery: the same watchdog shape as the
         // handover reload, two Aether attempt budgets, so no
         // recovery hunts forever behind an honest phase.
@@ -3376,7 +4125,7 @@ object Engine {
                 timedOut.set(true)
                 LivingLog.log("NET", "entry recovery budget spent, cancelling entry start")
                 narrate("Reconnect timed out", StepKind.NET, StepTone.WARN)
-                AetherSupervisor.stop()
+                AetherSupervisor.stop("entry recovery budget spent")
             }
         }
         try {
@@ -3416,10 +4165,10 @@ object Engine {
                 staleSpares("entry recovery")
                 clearDeadMemory("entry recovery")
                 noteNetworkKey(context)
-                if (!AetherSupervisor.start(context)) {
+                if (!AetherSupervisor.start(context, "entry recovery")) {
                     LivingLog.log("NET", "entry recovery restart failed")
                 } else if (!sessionAlive(gen)) {
-                    if (phase == Phase.OFF) AetherSupervisor.stop()
+                    if (phase == Phase.OFF) AetherSupervisor.stop("entry recovery finished after off")
                 } else {
                     ok = serveCheckedLocked(
                         gen, current, null, "Entry reconnected", StepTone.GOOD,
@@ -3514,7 +4263,7 @@ object Engine {
                     thread(name = "wayout-wake-recovery", isDaemon = true) {
                         try {
                             recoverEntry(gen, "Entry died in sleep, reconnecting", epoch)
-                            if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen)
+                            if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen, "wake entry recovery finished")
                         } finally {
                             wakeClaim.compareAndSet(gen, null)
                         }
@@ -3525,7 +4274,7 @@ object Engine {
                 }
                 return
             }
-            startWatcher(gen)
+            startWatcher(gen, "wake recheck")
         } finally {
             if (!handedOff) wakeClaim.compareAndSet(gen, null)
         }
@@ -3549,7 +4298,7 @@ object Engine {
         // tested, 36 s total, never refreshed per cycle.
         budget: ScanBudget = ScanBudget(),
     ): Boolean {
-        cancelSpareProbes(await = true)
+        cancelSpareProbes(await = true, reason = "stall switch")
         val tried = HashSet<String>()
         activeCandidate?.let { tried.add(it.raw) }
         var attempts = 0
@@ -3691,16 +4440,16 @@ object Engine {
         }
         // Recapture the previous exit inside the lock (slice 1).
         val previous = activeCandidate
-        if (!CoreManager.startServing(listOf(next), routingEnabled(context))) {
+        if (!CoreManager.startServing(listOf(next), routingEnabled(context), "serve checked switch candidate")) {
             LivingLog.log("NET", "switch serving start failed", mapOf("name" to next.name))
             if (!sessionAlive(gen) || epochAtStart != ownershipEpoch.get()) {
                 // Stopped meanwhile: no restore resurrection.
-                if (phase == Phase.OFF) CoreManager.stopServing()
+                if (phase == Phase.OFF) CoreManager.stopServing("switch start failed after off")
                 return false
             }
             // Audit H2: restore the previous serving config.
             if (previous != null && previous.raw != next.raw &&
-                CoreManager.startServing(listOf(previous), routingEnabled(context))
+                CoreManager.startServing(listOf(previous), routingEnabled(context), "restore previous exit after switch start failure")
             ) {
                 // The restore proves the core itself works, so
                 // the failed candidate is remembered dead; a
@@ -3732,12 +4481,21 @@ object Engine {
             return false
         }
         if (!sessionAlive(gen)) {
-            if (phase == Phase.OFF) CoreManager.stopServing()
+            if (phase == Phase.OFF) CoreManager.stopServing("switch serving started after off")
             return false
         }
         activeCandidate = next
         activeName = next.name
+        val spareAgesBeforeServe = spareAgesField()
         synchronized(spareLock) { spares.removeAll { it.candidate.raw == next.raw } }
+        LivingLog.log(
+            "POOL", "serving candidate removed from spares",
+            mapOf(
+                "name" to next.name,
+                "spareAgesBefore" to spareAgesBeforeServe,
+                "spareAges" to spareAgesField(),
+            ) + stateFields(),
+        )
         wakeSpares()
         if (delayMs != null) pingMs = delayMs
         exitIp = ""
@@ -3753,12 +4511,7 @@ object Engine {
         // timeout: the proof is part of the switch, so it
         // waits its turn instead of yielding, and a gate
         // still full past the bound reads as no proof.
-        val proofPermit = try {
-            probeGate.tryAcquire(1, PING_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
+        val proofPermit = acquireProbePermitsTimed(1, PING_TIMEOUT_MS, "serving proof")
         val proof = if (!proofPermit) {
             LivingLog.log("CHAIN", "serving proof yielded, probe gate busy past bound")
             null
@@ -3766,13 +4519,13 @@ object Engine {
             try {
                 CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 20_000)
             } finally {
-                releaseProbePermits(1)
+                releaseProbePermits(1, "serving proof")
             }
         }
         if (!sessionAlive(gen)) {
             // Stopped during proof: release, never resurrect
             // or overwrite the stopped state with this proof.
-            if (phase == Phase.OFF) CoreManager.stopServing()
+            if (phase == Phase.OFF) CoreManager.stopServing("switch proof finished after off")
             return false
         }
         if (proof != null && activeCandidate?.raw == next.raw &&
@@ -3836,12 +4589,12 @@ object Engine {
         // the next spare. Restore checks the session first:
         // after Off there is no resurrection.
         if (!sessionAlive(gen) || epochAtStart != ownershipEpoch.get()) {
-            if (phase == Phase.OFF) CoreManager.stopServing()
+            if (phase == Phase.OFF) CoreManager.stopServing("failed switch restore skipped after off")
             return false
         }
-        if (CoreManager.startServing(listOf(previous), routingEnabled(context))) {
+        if (CoreManager.startServing(listOf(previous), routingEnabled(context), "restore previous exit after failed switch")) {
             if (!sessionAlive(gen)) {
-                if (phase == Phase.OFF) CoreManager.stopServing()
+                if (phase == Phase.OFF) CoreManager.stopServing("previous exit restored after off")
                 return false
             }
             activeCandidate = previous
@@ -3970,7 +4723,7 @@ object Engine {
             LivingLog.log("NET", "owed entry restart draining")
             thread(name = "wayout-entry-recovery", isDaemon = true) {
                 recoverEntry(gen, "Entry down, reconnecting")
-                if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen)
+                if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen, "owed entry restart drained")
             }
             return
         }
@@ -4138,7 +4891,7 @@ object Engine {
                 // cancelled and awaited, cleanness and proof
                 // yield through the gate, and the batch
                 // itself stays inside the shared 16.
-                cancelSpareProbes(await = true)
+                cancelSpareProbes(await = true, reason = "user switch batch")
                 val pinAtStart = SavedExits.pinned(context)
                 // Recapture inside the switch, not at press
                 // time: the config excluded is the one serving
@@ -4348,7 +5101,7 @@ object Engine {
         if (phase != Phase.OFF && phase != Phase.FAILED) {
             entryPausedOffline = true
             thread(name = "wayout-entry-pause", isDaemon = true) {
-                if (networkDown) AetherSupervisor.stop()
+                if (networkDown) AetherSupervisor.stop("device network lost, entry pause")
             }
         }
     }
@@ -4389,7 +5142,7 @@ object Engine {
                 if (phase != Phase.OFF && phase != Phase.FAILED) {
                     entryPausedOffline = true
                     thread(name = "wayout-entry-pause", isDaemon = true) {
-                        if (networkDown) AetherSupervisor.stop()
+                        if (networkDown) AetherSupervisor.stop("captive portal while down, entry pause")
                     }
                 }
                 return
@@ -4414,7 +5167,7 @@ object Engine {
             if (phase != Phase.OFF && phase != Phase.FAILED) {
                 entryPausedOffline = true
                 thread(name = "wayout-entry-pause", isDaemon = true) {
-                    if (networkDown) AetherSupervisor.stop()
+                    if (networkDown) AetherSupervisor.stop("captive portal network, entry pause")
                 }
             }
             return
@@ -4522,7 +5275,7 @@ object Engine {
                     entryPausedOffline = false
                     recoverEntry(session, "Network back, reconnecting entry")
                     if (sessionAlive(session) && servingPhase() && !networkDown) {
-                        startWatcher(session)
+                        startWatcher(session, "network back entry recovery finished")
                     }
                 }
                 // Offline intent reapplies on return whether
@@ -4610,7 +5363,7 @@ object Engine {
                     LivingLog.log("NET", "handover claim budget spent, reload dropped")
                     if (servingPhase()) {
                         narrate("Network change not applied, watcher checking", StepKind.NET, StepTone.WARN)
-                        startWatcher(session)
+                        startWatcher(session, "handover claim budget spent")
                     }
                     drainPendingSwitch(session)
                     break
@@ -4666,12 +5419,12 @@ object Engine {
         val epoch = ownershipEpoch.get()
         LivingLog.log("NET", "handover reload start, restarting entry and serving in place")
         narrate("Network changed, reconnecting", StepKind.NET)
-        watcherGen.incrementAndGet()
-        watcherThread?.interrupt()
+        stopWatcher("handover reload")
+
         var served = false
         var failed = false
         val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
-        cancelAllBatches()
+        cancelAllBatches("handover reload")
         val reloadDone = java.util.concurrent.atomic.AtomicBoolean(false)
         thread(name = "wayout-reload-watchdog", isDaemon = true) {
             try {
@@ -4683,7 +5436,7 @@ object Engine {
                 timedOut.set(true)
                 LivingLog.log("NET", "handover reload budget spent, cancelling entry start")
                 narrate("Reconnect timed out", StepKind.NET, StepTone.WARN)
-                AetherSupervisor.stop()
+                AetherSupervisor.stop("handover reload budget spent")
             }
         }
         try {
@@ -4715,7 +5468,7 @@ object Engine {
                 clearDeadMemory("handover reload")
                 noteNetworkKey(context)
                 if (!sessionAlive(gen)) return@withRebuildLock
-                if (!AetherSupervisor.start(context)) {
+                if (!AetherSupervisor.start(context, "handover reload entry restart")) {
                     LivingLog.log("NET", "handover reload entry restart failed")
                     failed = true
                     return@withRebuildLock
@@ -4725,8 +5478,8 @@ object Engine {
                     // the reload started, unless a new session owns
                     // the cores now (ReloadOutcome.RELEASE_CORES).
                     if (phase == Phase.OFF) {
-                        CoreManager.stopServing()
-                        AetherSupervisor.stop()
+                        CoreManager.stopServing("handover reload finished after off")
+                        AetherSupervisor.stop("handover reload finished after off")
                     }
                     return@withRebuildLock
                 }
@@ -4749,7 +5502,7 @@ object Engine {
                 entryPausedOffline = true
                 narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
             } else {
-                startWatcher(gen)
+                startWatcher(gen, "handover reload finished")
             }
         } else if (failed && sessionAlive(gen)) {
             if (networkDown) {
@@ -4979,7 +5732,18 @@ object Engine {
                 return
             }
             val failedReason = if (preserveFailure && phase == Phase.FAILED) statusLine else null
-            sessionGen.incrementAndGet()
+            val previousGen = sessionGen.get()
+            val genAfter = sessionGen.incrementAndGet()
+            LivingLog.log(
+                "APP", "session generation changed, shutdown claimed",
+                mapOf(
+                    "previousGen" to previousGen.toString(),
+                    "batchGen" to genAfter.toString(),
+                    "preserveFailure" to preserveFailure.toString(),
+                    "callerFn" to LivingLog.callerName(1),
+                    "spareAgesBefore" to spareAgesField(),
+                ) + stateFields(),
+            )
             stopped = true
             pendingHandover = false
             handoverDuringConnect = false
@@ -5002,15 +5766,29 @@ object Engine {
             bumpEpoch("state transition")
             spareEpoch.incrementAndGet()
             AetherSupervisor.deathListener = null
-            cancelAllBatches()
+            cancelAllBatches("engine shutdown")
+            LivingLog.log(
+                "POOL", "spare keeper stop requested",
+                mapOf(
+                    "reason" to "engine shutdown",
+                    "callerFn" to LivingLog.callerName(1),
+                    "previousKeeperToken" to spareGen.get().toString(),
+                    "threadAlive" to (spareThread?.isAlive ?: false).toString(),
+                    "spareAgesBefore" to spareAgesField(),
+                ) + stateFields(),
+            )
             spareGen.incrementAndGet()
             spareThread?.interrupt()
             spareThread = null
             synchronized(spareLock) { spares.clear() }
+            LivingLog.log(
+                "POOL", "spares cleared at shutdown",
+                mapOf("reason" to "engine shutdown") + stateFields(),
+            )
             watcherSuspicion = false
             lastVerdictWasEntry = null
-            watcherGen.incrementAndGet()
-            watcherThread?.interrupt()
+            stopWatcher("engine shutdown")
+
             watcherThread = null
             networkDown = false
             upstreamPresent = false
@@ -5018,10 +5796,18 @@ object Engine {
             candidates = emptyList()
             AetherSupervisor.stageListener = null
             if (counter(0) >= 0) logZeptunCounters()
+            LivingLog.log(
+                "TUN", "bridge stop requested",
+                mapOf(
+                    "reason" to "engine shutdown",
+                    "callerFn" to LivingLog.callerName(1),
+                    "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+                ) + stateFields(),
+            )
             runCatching { Zeptun.nativeStop() }
-            runCatching { HevBridge.stop() }
-            CoreManager.stopServing()
-            AetherSupervisor.stop()
+            runCatching { HevBridge.stop("engine shutdown") }
+            CoreManager.stopServing("engine shutdown")
+            AetherSupervisor.stop("engine shutdown")
             activeCandidate = null
             activeName = ""
             exitIp = ""
