@@ -1889,15 +1889,27 @@ class MainActivity : Activity() {
             dismissing = true
             onDismissed?.invoke()
             if (!ValueAnimator.areAnimatorsEnabled()) {
-                dialog.dismiss()
+                runCatching { dialog.dismiss() }
                 return
             }
             animatePanel(
                 0f,
                 DesignTokens.Motion.SheetExitMs,
                 DesignTokens.Motion.emphasizedAccelerate(),
-                onEnd = { dialog.dismiss() },
+                // Guarded: if the activity was recreated under the
+                // exit animation (theme change), the dialog window
+                // is already gone and dismiss throws.
+                onEnd = { runCatching { dialog.dismiss() } },
             )
+        }
+
+        /** Instant exit for theme-change recreation: no animation, no orphan window. */
+        fun dismissNow() {
+            if (dismissing) return
+            dismissing = true
+            panelAnimator?.cancel()
+            onDismissed?.invoke()
+            runCatching { dialog.dismiss() }
         }
 
         /** One animation fraction drives the scrim, the fade, the scale and the rise together. */
@@ -2302,8 +2314,15 @@ class MainActivity : Activity() {
                 stagedPureBlack != Engine.pureBlack(this@MainActivity)
             Engine.setAppThemeId(this@MainActivity, stagedTheme.id)
             Engine.setPureBlack(this@MainActivity, stagedPureBlack)
-            session.dismiss()
-            if (themeChanged) recreate()
+            if (themeChanged) {
+                // Recreate only after the panel window is gone:
+                // recreating under the exit animation orphaned the
+                // dialog and crashed on its dismiss.
+                session.dismissNow()
+                recreate()
+            } else {
+                session.dismiss()
+            }
         }
         headerRow.addView(
             saveButton,
