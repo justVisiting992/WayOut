@@ -1121,17 +1121,20 @@ class PoolManager(
             // centers instead of circling the first two.
             val currentKey = dataCenterKey(context, current)
             usedDataCenters.add(currentKey)
-            val fresh = awake.firstOrNull {
+            // Random among the fresh data centers: pool order made
+            // every Next exit string walk the same exits in the same
+            // sequence, connection after connection.
+            val fresh = awake.filter {
                 it !== current && eligible(it) && it.exitIp.isNotEmpty() && dataCenterKey(context, it) !in usedDataCenters
-            }
+            }.randomOrNull()
             to = if (fresh != null) {
                 fresh
             } else {
                 usedDataCenters.clear()
                 usedDataCenters.add(currentKey)
-                awake.firstOrNull {
+                awake.filter {
                     it !== current && eligible(it) && it.exitIp.isNotEmpty() && it.exitIp != current.exitIp
-                } ?: awake.firstOrNull { it !== current && eligible(it) }
+                }.randomOrNull() ?: awake.filter { it !== current && eligible(it) }.randomOrNull()
                     ?: return RotateOutcome.TooFewAwake(awake.size)
             }
             pickReason = if (fresh != null) "different data center" else "cycle complete, repeat data center"
