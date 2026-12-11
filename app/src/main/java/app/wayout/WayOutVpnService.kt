@@ -12,6 +12,7 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -81,6 +82,7 @@ class WayOutVpnService : VpnService() {
         }
         if (working) return START_STICKY
         working = true
+        bridgeIsHev = false
         createNotificationChannel()
         synchronized(notifyLock) {
             foregroundStarted = false
@@ -157,6 +159,7 @@ class WayOutVpnService : VpnService() {
         val bypassLan = Engine.bypassLan(this)
         val builder = Builder()
             .setSession("WayOut")
+            .setMetered(false)
             .setMtu(TUN_MTU)
             .addAddress(TUN_ADDRESS, 30)
             // IPv6 captured too, PattNG's Builder shape: address /126.
@@ -217,7 +220,7 @@ class WayOutVpnService : VpnService() {
             appendLine("server = \"127.0.0.1:${CoreManager.SOCKS_PORT}\"")
             appendLine("udp = true")
             appendLine("udp_mode = \"udp\"")
-            appendLine("pipeline = false")
+            appendLine("pipeline = true")
             appendLine()
             appendLine("[route]")
             appendLine("auto_route = false")
@@ -298,14 +301,21 @@ class WayOutVpnService : VpnService() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // PattNG keeps the VPN's underlying networks on the
-                // network that actually carries the tunnel, updated the
-                // moment it changes (its onUnderlyingNetworksChanged).
+                // PattNG warns registerDefaultNetworkCallback returns
+                // the VPN interface itself once the TUN is up. Pinning
+                // underlying networks to our own VPN leaves TUN up,
+                // exit proven through SOCKS, and app traffic nowhere:
+                // the complete stall. Only a non-VPN network may be
+                // underlying.
+                val caps = manager.getNetworkCapabilities(network)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
                 runCatching { setUnderlyingNetworks(arrayOf(network)) }
                 Engine.onNetworkChanged()
             }
 
             override fun onLost(network: Network) {
+                val caps = manager.getNetworkCapabilities(network)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
                 runCatching { setUnderlyingNetworks(null) }
                 Engine.onNetworkChanged()
             }

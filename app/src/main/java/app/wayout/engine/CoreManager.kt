@@ -459,6 +459,7 @@ object CoreManager {
      * pool membership changes alone never restart this instance (the
      * Engine's awake-set callback holds that rule).
      */
+    @Synchronized
     fun startServing(awake: List<ProxyCandidate>, routingEnabled: Boolean): Boolean {
         stopServing()
         // Routing rides only when its geo files are really on disk in
@@ -508,6 +509,7 @@ object CoreManager {
         }
     }
 
+    @Synchronized
     fun stopServing() {
         val ctrl = controller ?: return
         controller = null
@@ -727,6 +729,13 @@ object CoreManager {
             put(
                 "policy",
                 buildJsonObject {
+                    put(
+                        "levels",
+                        buildJsonObject {
+                            put("0", buildJsonObject { put("uplinkOnly", 0); put("downlinkOnly", 0) })
+                            put("12", buildJsonObject { put("connIdle", 12); put("uplinkOnly", 0); put("downlinkOnly", 0) })
+                        },
+                    )
                     put(
                         "system",
                         buildJsonObject {

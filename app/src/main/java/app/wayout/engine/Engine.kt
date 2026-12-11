@@ -1696,6 +1696,7 @@ object Engine {
     /** Consecutive failed chain probes; the second earns one diagnosis run. */
     @Volatile
     private var heartbeatFailures = 0
+    private var healthyVerdictStreak = 0
 
     /** An entry-down verdict is open: the next passing beat re-proves the exit once. */
     @Volatile
@@ -1782,6 +1783,7 @@ object Engine {
             // delay enters the history or the summary window.
             // Cleanness scoring also defers to an idle beat.
             heartbeatFailures = 0
+            healthyVerdictStreak = 0
             if (entryWasDown) {
                 entryWasDown = false
                 refreshExitProof("entry recovered")
@@ -1797,6 +1799,7 @@ object Engine {
         val delay = CoreManager.measureServingDelay()
         if (delay > 0) {
             heartbeatFailures = 0
+            healthyVerdictStreak = 0
             pingMs = delay
             synchronized(beatStatsLock) { beatDelayWindow.add(delay) }
             // Every pass feeds the active config's own delay history.
@@ -1849,9 +1852,21 @@ object Engine {
                 }
             }
             Diagnose.Layer.HEALTHY -> {
-                // The ladder found the chain answering (its own exit
-                // measurement just passed): the beat's failure was one
-                // fetch's bad moment. Nothing is acted on.
+                // Serving probe failed twice, test instance healthy:
+                // the serving instance itself is dead while the config
+                // lives (user log 2026-12-11, 20 minute stall cleared
+                // only by a user rebuild). First time may be a bad
+                // moment; second time rebuild serving on same active.
+                healthyVerdictStreak++
+                if (healthyVerdictStreak >= 2) {
+                    healthyVerdictStreak = 0
+                    LivingLog.log("CHAIN", "serving dead but config healthy, rebuilding serving")
+                    narrate("Reconnecting exit", StepKind.WARN)
+                    CoreManager.startServing(
+                        currentPool.awakeSet(),
+                        appContext?.let { routingEnabled(it) } ?: true,
+                    )
+                }
             }
         }
     }
