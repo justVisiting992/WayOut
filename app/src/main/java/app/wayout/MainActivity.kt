@@ -202,7 +202,7 @@ class MainActivity : Activity() {
             // row and the country card stay pinned to the bottom.
             val topInset = (resources.displayMetrics.heightPixels * 0.10f).toInt()
             setPadding(dp(space.S3), topInset, dp(space.S3), dp(space.S3))
-            setBackgroundColor(palette.surface)
+            background = ambientBackground()
             // The ambient glow overflows its section on purpose.
             clipChildren = false
         }
@@ -904,6 +904,47 @@ class MainActivity : Activity() {
      * invisible in light mode by design (the wash is a dark mode
      * pleasure; light mode keeps only a hint of it).
      */
+    /**
+     * The ambient canvas, Asha's lite glowy background: the theme
+     * surface washed by two soft radial glows, emerald from the top
+     * and a faint sky from the bottom corner. Alpha stays low so
+     * cards and text keep their contrast in every theme; pure black
+     * keeps only a whisper so true black stays true.
+     */
+    private fun ambientBackground(): android.graphics.drawable.LayerDrawable {
+        val accent = palette.primary
+        val sky = if (darkMode) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
+        val pureBlack = palette.surface == Color.BLACK
+        val topAlpha = when {
+            pureBlack -> 18
+            darkMode -> 34
+            else -> 22
+        }
+        val bottomAlpha = when {
+            pureBlack -> 10
+            darkMode -> 20
+            else -> 14
+        }
+        fun wash(color: Int, alpha: Int, centerX: Float, centerY: Float) =
+            GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                gradientType = GradientDrawable.RADIAL_GRADIENT
+                gradientRadius = resources.displayMetrics.widthPixels * 0.95f
+                setGradientCenter(centerX, centerY)
+                colors = intArrayOf(
+                    Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color)),
+                    Color.TRANSPARENT,
+                )
+            }
+        return android.graphics.drawable.LayerDrawable(
+            arrayOf(
+                android.graphics.drawable.ColorDrawable(palette.surface),
+                wash(accent, topAlpha, 0.5f, -0.05f),
+                wash(sky, bottomAlpha, 1.05f, 1.05f),
+            ),
+        )
+    }
+
     private fun glowDrawable(color: Int): GradientDrawable {
         val alpha = if (darkMode) 56 else 26
         return GradientDrawable().apply {
