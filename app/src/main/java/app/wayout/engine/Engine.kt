@@ -1798,13 +1798,10 @@ object Engine {
         val context = appContext ?: return
         if (stopped || proof.ip != exitIp) return
         if (!tunnelSettled()) return
-        if (isMetered()) {
-            if (cleanMeteredLoggedFor != proof.ip) {
-                cleanMeteredLoggedFor = proof.ip
-                LivingLog.log("CLEAN", "cleanness fetch deferred on a metered network", mapOf("ip" to proof.ip))
-            }
-            return
-        }
+        // No metered gate on the serving exit's score: one fetch per
+        // exit IP, cached 30 days, and the user ruled the score must
+        // work automatically. The metered deferral left it pending
+        // forever on cellular, so only Check now ever scored.
         pendingCleanProof = null
         val gen = sessionGen.get()
         Thread({

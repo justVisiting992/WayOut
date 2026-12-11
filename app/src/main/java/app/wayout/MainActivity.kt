@@ -2548,11 +2548,35 @@ class MainActivity : Activity() {
             "Routing",
             "Local and Iranian sites open directly. Ads are blocked. Everything else goes through your connection.",
         )
-        // Bypass LAN is a single-line option, not a section.
+        // Bypass LAN is a single-line option, not a section, but it
+        // wears the same card and the same font as the sections:
+        // every option in this menu is one rounded rectangle.
         val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
             stagedBypassLan = isChecked
         }
-        content.addView(switchRow("Bypass LAN", bypassLanSwitch))
+        val bypassCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1))
+            background = rounded(
+                palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
+            )
+        }
+        bypassCard.addView(
+            TextView(this).apply {
+                text = "Bypass LAN"
+                textSize = DesignTokens.Type.Body
+                typeface = rajdhaniBold
+                setTextColor(palette.onSurface)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        bypassCard.addView(bypassLanSwitch)
+        content.addView(bypassCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(DesignTokens.Space.S1) })
         val splitBody = section(
             "Split tunneling",
             "Choose which apps use WayOut. Changes apply on the next connection.",
@@ -2754,7 +2778,7 @@ class MainActivity : Activity() {
         // The country sheet is capped at 55% of the screen height (the
         // recording showed it taking about 78%); the list scrolls
         // inside the cap.
-        val session = SheetSession(0.55f)
+        val session = SheetSession(0.5f)
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Exit country"
@@ -2845,7 +2869,7 @@ class MainActivity : Activity() {
             // The list is inside the scroll view's child, so the
             // auto-scroll to the bottom (fullScroll) lands on this
             // padded end and the last row ends fully in view.
-            setPadding(0, 0, 0, dp(DesignTokens.Space.S2 + DesignTokens.Radius.SheetTop))
+            setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
         }
         content.addView(list)
         historySession = session
