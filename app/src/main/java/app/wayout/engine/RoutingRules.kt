@@ -55,13 +55,14 @@ object RoutingRules {
         for (rule in PRESET) {
             add(
                 buildJsonObject {
+                    // PattNG RulesBean key order.
                     put("type", "field")
-                    rule.protocol?.let { put("protocol", strings(it)) }
+                    rule.ip?.let { put("ip", strings(it.map(::rewriteIp))) }
+                    rule.domain?.let { put("domain", strings(it)) }
+                    put("outboundTag", rule.outboundTag)
                     rule.port?.let { put("port", it) }
                     rule.network?.let { put("network", it) }
-                    rule.domain?.let { put("domain", strings(it)) }
-                    rule.ip?.let { put("ip", strings(it.map(::rewriteIp))) }
-                    put("outboundTag", rule.outboundTag)
+                    rule.protocol?.let { put("protocol", strings(it)) }
                 },
             )
         }
@@ -78,14 +79,19 @@ object RoutingRules {
 
     /** The "direct" outbound the preset's direct rules name: a plain freedom outbound. */
     fun directOutbound(): JsonObject = buildJsonObject {
-        put("tag", "direct")
         put("protocol", "freedom")
+        put("tag", "direct")
     }
+
+    /** Direct domain rules as separate lists, PattNG per-rule domestic DNS servers. */
+    fun directRuleDomains(): List<List<String>> =
+        PRESET.filter { it.outboundTag == "direct" && !it.domain.isNullOrEmpty() }
+            .map { it.domain.orEmpty() }
 
     /** The "block" outbound the preset's block rules name: a blackhole outbound. */
     fun blockOutbound(): JsonObject = buildJsonObject {
-        put("tag", "block")
         put("protocol", "blackhole")
+        put("tag", "block")
     }
 
     private fun strings(values: List<String>): JsonArray = buildJsonArray {

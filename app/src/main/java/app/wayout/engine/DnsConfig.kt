@@ -10,8 +10,8 @@ import kotlinx.serialization.json.put
 /**
  * PattNG's DNS mechanism, copied whole from its CoreConfigManager
  * (configureDns and configureLocalDns) with its AppConfig defaults, and
- * adapted only at WayOut's seams: the SOCKS inbound tag is "socks-in",
- * the serving outbound tag is "proxy-0", and the only routing ruleset is
+ * adapted only at WayOut's seams: the SOCKS inbound tag is "socks",
+ * the serving outbound tag is "proxy", and the only routing ruleset is
  * the Iran preset in RoutingRules.
  *
  * The DNS mechanism rides in the serving config in both routing
@@ -81,22 +81,29 @@ object DnsConfig {
                     )
                 }
                 if (routingActive) {
-                    add(
-                        buildJsonObject {
-                            put("address", DOMESTIC_DNS)
-                            put("domains", strings(directDomains))
-                            put("skipFallback", true)
-                            put("finalQuery", true)
-                            put("tag", "domestic-dns")
-                        },
-                    )
+                    // PattNG: one domestic server object per direct
+                    // domain rule, finalQuery only on the last.
+                    val ruleDomains = RoutingRules.directRuleDomains()
+                    ruleDomains.forEachIndexed { index, domains ->
+                        add(
+                            buildJsonObject {
+                                put("address", DOMESTIC_DNS)
+                                put("domains", strings(domains))
+                                put("skipFallback", true)
+                                if (index == ruleDomains.lastIndex) put("finalQuery", true)
+                                put("tag", "domestic-dns")
+                            },
+                        )
+                    }
                 }
                 add(JsonPrimitive(REMOTE_DNS))
             },
         )
         put("hosts", hosts())
-        put("tag", "dns-module")
         put("disableFallbackIfMatch", true)
+        put("serveStale", false)
+        put("enableParallelQuery", false)
+        put("tag", "dns-module")
     }
 
     /** The "dns-out" outbound the port-53 hijack rule names: the core's DNS protocol outbound at PattNG's user level. */
@@ -121,25 +128,25 @@ object DnsConfig {
         add(
             buildJsonObject {
                 put("type", "field")
-                put("inboundTag", strings(listOf("socks-in")))
-                put("port", "53")
                 put("outboundTag", "dns-out")
+                put("port", "53")
+                put("inboundTag", strings(listOf("socks")))
             },
         )
         if (routingActive) {
             add(
                 buildJsonObject {
                     put("type", "field")
-                    put("inboundTag", strings(listOf("domestic-dns")))
                     put("outboundTag", "direct")
+                    put("inboundTag", strings(listOf("domestic-dns")))
                 },
             )
         }
         add(
             buildJsonObject {
                 put("type", "field")
+                put("outboundTag", "proxy")
                 put("inboundTag", strings(listOf("dns-module")))
-                put("outboundTag", "proxy-0")
             },
         )
     }

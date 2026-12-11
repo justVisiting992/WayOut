@@ -68,14 +68,15 @@ object OutboundBuilder {
 
     fun buildOutbound(
         candidate: ProxyCandidate,
-        aetherTag: String = "aether",
+        aetherTag: String = "proxy-proxy-1",
         tag: String = "proxy",
     ): JsonObject? = buildOutboundChecked(candidate, aetherTag, tag).outbound
 
     fun buildOutboundChecked(
         candidate: ProxyCandidate,
-        aetherTag: String = "aether",
+        aetherTag: String = "proxy-proxy-1",
         tag: String = "proxy",
+        includeMux: Boolean = true,
     ): Result {
         return try {
             val parts = partsOf(candidate) ?: reject("link does not parse")
@@ -98,11 +99,19 @@ object OutboundBuilder {
                             // top level. A top-level sockopt is an unknown field
                             // the core ignores, so the config server would be
                             // dialed directly, outside the Aether tunnel.
+                            "settings" -> put("settings", reorder(value as JsonObject, SETTINGS_ORDER))
                             "streamSettings" -> put(
                                 "streamSettings",
                                 buildJsonObject {
-                                    for ((streamKey, streamValue) in (value as JsonObject)) {
-                                        if (streamKey != "sockopt") put(streamKey, streamValue)
+                                    val ordered = reorder(value as JsonObject, STREAM_ORDER)
+                                    for ((streamKey, streamValue) in ordered) {
+                                        if (streamKey == "sockopt") continue
+                                        val nestedOrder = NESTED_ORDER[streamKey]
+                                        if (nestedOrder != null && streamValue is JsonObject) {
+                                            put(streamKey, reorder(streamValue, nestedOrder))
+                                        } else {
+                                            put(streamKey, streamValue)
+                                        }
                                     }
                                     put("sockopt", buildJsonObject { put("dialerProxy", aetherTag) })
                                 },
@@ -110,8 +119,11 @@ object OutboundBuilder {
                             else -> put(key, value)
                         }
                     }
-                    // PattNG always emits mux explicitly disabled.
-                    put("mux", buildJsonObject { put("enabled", false); put("concurrency", -1) })
+                    // PattNG serving emits mux explicitly disabled;
+                    // speedtest trimming removes mux entirely.
+                    if (includeMux) {
+                        put("mux", buildJsonObject { put("enabled", false); put("concurrency", -1) })
+                    }
                     if ("streamSettings" !in outbound) {
                         put(
                             "streamSettings",
@@ -126,6 +138,41 @@ object OutboundBuilder {
         } catch (e: Reject) {
             Result(null, e.reason)
         }
+    }
+
+    // PattNG DTO serialization order (V2rayConfig.kt): Gson emits
+    // fields in declaration order, nulls absent.
+    private val SETTINGS_ORDER = listOf(
+        "address", "port", "level", "email", "userLevel", "user", "pass",
+        "headers", "id", "security", "encryption", "flow", "password",
+        "method", "version",
+    )
+    private val STREAM_ORDER = listOf(
+        "network", "method", "security", "rawSettings", "tcpSettings",
+        "kcpSettings", "wsSettings", "httpupgradeSettings", "xhttpSettings",
+        "httpSettings", "tlsSettings", "quicSettings", "realitySettings",
+        "grpcSettings", "hysteriaSettings", "masqueSettings",
+        "xdriveSettings", "finalmask", "dsSettings", "sockopt",
+    )
+    private val NESTED_ORDER = mapOf(
+        "wsSettings" to listOf("path", "host", "headers"),
+        "httpupgradeSettings" to listOf("path", "host"),
+        "xhttpSettings" to listOf("path", "host", "mode", "extra"),
+        "httpSettings" to listOf("host", "path"),
+        "tlsSettings" to listOf(
+            "allowInsecure", "serverName", "alpn", "fingerprint",
+            "cipherSuites", "curvePreferences", "enableSessionResumption",
+            "echConfigList", "verifyPeerCertByName", "pinnedPeerCertSha256",
+        ),
+        "realitySettings" to listOf(
+            "allowInsecure", "serverName", "fingerprint", "publicKey",
+            "shortId", "spiderX", "mldsa65Verify",
+        ),
+    )
+
+    private fun reorder(obj: JsonObject, order: List<String>): JsonObject = buildJsonObject {
+        for (key in order) obj[key]?.let { put(key, it) }
+        for ((key, value) in obj) if (key !in order) put(key, value)
     }
 
     /** Fields with config meaning that this builder does not honor reject the candidate by name. */
@@ -352,9 +399,13 @@ object OutboundBuilder {
                             put("auth", parts.userinfo)
                         },
                     )
-                    if (masks.isNotEmpty()) {
-                        put("finalmask", buildJsonObject { put("udp", masks) })
-                    }
+                    put(
+                        "finalmask",
+                        buildJsonObject {
+                            put("udp", masks)
+                            put("quicParams", buildJsonObject { })
+                        },
+                    )
                 },
             )
         }
@@ -597,9 +648,9 @@ object OutboundBuilder {
                         buildJsonObject {
                             val service = params["serviceName"]?.takeIf { it.isNotEmpty() }
                                 ?: path?.removePrefix("/") ?: ""
+                            put("multiMode", params["mode"] == "multi" || fields?.get("type") == "multi")
                             put("serviceName", service)
                             put("authority", authority ?: "")
-                            put("multiMode", params["mode"] == "multi" || fields?.get("type") == "multi")
                             put("idle_timeout", 60)
                             put("health_check_timeout", 20)
                         },

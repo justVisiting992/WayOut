@@ -263,6 +263,7 @@ object AetherSupervisor {
      */
     fun start(context: Context): Boolean {
         val seq = startSeq.incrementAndGet()
+        LivingLog.log("ENTRY", "aether start requested", mapOf("seq" to seq.toString()))
         try {
             // A start queued behind another lifecycle operation
             // must still answer its caller's shutdown: interrupt
@@ -586,7 +587,17 @@ object AetherSupervisor {
             env["HOME"] = workDir.absolutePath
             env["TMPDIR"] = context.cacheDir.absolutePath
             env["WAYOUT_AETHER_OWNER"] = android.os.Process.myPid().toString()
+            LivingLog.log(
+                "ENTRY", "aether spawn",
+                mapOf(
+                    "sni" to sni,
+                    "fingerprint" to fingerprint.name,
+                    "peer" to if (peer != null) "remembered" else "scan",
+                    "args" to "bind,masque,scan-balanced,ip-both,masque-sni,h2,fingerprint,quick-reconnect",
+                ),
+            )
             val proc = builder.start()
+            LivingLog.log("ENTRY", "aether spawned", mapOf("alive" to proc.isAlive.toString()))
             val state = SpawnState(spawnGen.incrementAndGet(), spawnNetworkKey)
             // Published before the reader starts, so its first
             // lines already belong to the current spawn.
@@ -752,6 +763,7 @@ object AetherSupervisor {
      * and frees the lock; the kill itself is serialized behind it.
      */
     fun stop() {
+        LivingLog.log("ENTRY", "aether stop requested")
         // Cancel the starts begun up to now, and only those.
         val target = startSeq.get()
         cancelUpTo.accumulateAndGet(target) { a, b -> maxOf(a, b) }

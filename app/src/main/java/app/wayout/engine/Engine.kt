@@ -489,7 +489,61 @@ object Engine {
 
     private fun sessionAlive(gen: Int): Boolean = !stopped && gen == sessionGen.get()
 
+    private fun bumpEpoch(reason: String): Int {
+        val next = ownershipEpoch.incrementAndGet()
+        LivingLog.log(
+            "STATE", "ownership epoch changed",
+            mapOf("epoch" to next.toString(), "reason" to reason, "phase" to phase.name),
+        )
+        return next
+    }
+
+    private fun logCounters(event: String) {
+        val (up, down) = runCatching { bridgeCounters() }.getOrDefault(-1L to -1L)
+        LivingLog.log(
+            "STATE", "counter snapshot",
+            mapOf(
+                "event" to event,
+                "phase" to phase.name,
+                "epoch" to ownershipEpoch.get().toString(),
+                "gen" to sessionGen.get().toString(),
+                "uploadBytes" to up.toString(),
+                "downloadBytes" to down.toString(),
+                "spares" to spareCount().toString(),
+                "active" to (activeCandidate?.name ?: "none"),
+                "pingMs" to pingMs.toString(),
+                "networkDown" to networkDown.toString(),
+                "switching" to switching.get().toString(),
+            ),
+        )
+    }
+
+    private inline fun <T> withRebuildLock(reason: String, block: () -> T): T {
+        val waitStart = nowMs()
+        LivingLog.log("LOCK", "rebuild lock wait", mapOf("reason" to reason))
+        rebuildLock.lock()
+        try {
+            val waited = nowMs() - waitStart
+            LivingLog.log(
+                "LOCK", "rebuild lock acquired",
+                mapOf("reason" to reason, "waitMs" to waited.toString()),
+            )
+            val result = block()
+            LivingLog.log(
+                "LOCK", "rebuild lock released",
+                mapOf(
+                    "reason" to reason,
+                    "heldMs" to (nowMs() - waitStart - waited).toString(),
+                ),
+            )
+            return result
+        } finally {
+            rebuildLock.unlock()
+        }
+    }
+
     private fun setPhase(p: Phase, status: String) {
+        val from = phase
         phase = p
         statusLine = status
         narration = status
@@ -509,7 +563,17 @@ object Engine {
             },
             status,
         )
-        LivingLog.log("APP", "phase $p", mapOf("status" to status))
+        LivingLog.log(
+            "APP", "phase $from -> $p",
+            mapOf(
+                "status" to status,
+                "gen" to sessionGen.get().toString(),
+                "epoch" to ownershipEpoch.get().toString(),
+                "tunUp" to tunUp.toString(),
+                "active" to (activeCandidate?.name ?: "none"),
+            ),
+        )
+        logCounters("phase $from -> $p")
         fireStateListener()
     }
 
@@ -1013,7 +1077,7 @@ object Engine {
             deadCandidates.clear()
             cleannessInFlight.clear()
             cleannessForcePending.clear()
-            ownershipEpoch.incrementAndGet()
+            bumpEpoch("state transition")
             spareEpoch.incrementAndGet()
             captiveDown = false
             entryPausedOffline = false
@@ -1315,7 +1379,7 @@ object Engine {
             narrate("Exit unproven, watcher checking", StepKind.PROOF, StepTone.WARN)
         }
         if (!sessionAlive(gen)) return false
-        ownershipEpoch.incrementAndGet()
+        bumpEpoch("state transition")
         // Slice 3: prepare ends PROVING, never CONNECTED. The
         // service raises the TUN next, and CONNECTED is set
         // only once the TUN is up and the exit proof stands
@@ -1714,6 +1778,7 @@ object Engine {
      * loop resumes it later. Never in the connect path.
      */
     private fun fillSpares(gen: Int, token: Int) {
+        logCounters("spare fill start")
         val need = SPARE_TARGET - spareCount()
         if (need <= 0) return
         // Ground this fill verifies under; a completion under
@@ -3318,8 +3383,8 @@ object Engine {
             pingMs = -1
             var ok = false
             var stale = false
-            synchronized(rebuildLock) {
-                if (!sessionAlive(gen)) return false
+            withRebuildLock("rebuild") {
+                if (!sessionAlive(gen)) return@withRebuildLock
                 if (epoch != ownershipEpoch.get() ||
                     (verdictToken >= 0 && verdictToken != watcherGen.get())
                 ) {
@@ -3328,14 +3393,14 @@ object Engine {
                     // entry is checked by that owner's proof
                     // and the watcher, so drop quietly.
                     stale = true
-                    return@synchronized
+                    return@withRebuildLock
                 }
                 if (networkDown) {
                     entryPausedOffline = true
-                    return@synchronized
+                    return@withRebuildLock
                 }
                 // Recapture inside the lock (slice 1).
-                val current = activeCandidate ?: return false
+                val current = activeCandidate ?: return@withRebuildLock
                 // Honest phase during the recovery blackhole:
                 // not CONNECTED, no old exit identity shown,
                 // until the re-serve proves again. Existing
@@ -3421,6 +3486,7 @@ object Engine {
     private val wakeClaim = java.util.concurrent.atomic.AtomicReference<Int?>(null)
 
     fun onWake() {
+        logCounters("wake")
         if (!servingPhase()) return
         // Wake before TUN up: the TUN raise and its watcher
         // start are imminent, a wake recheck here would
@@ -3537,7 +3603,7 @@ object Engine {
         epoch: Int = ownershipEpoch.get(),
         pinAtStart: String? = null,
         pinAtStartKnown: Boolean = false,
-    ): Boolean = synchronized(rebuildLock) {
+    ): Boolean = withRebuildLock("rebuild") {
         // Ownership gate inside the lock (slice 1): a switch
         // that waited behind a recovery, handover or another
         // serve drops instead of serving over the new owner.
@@ -3718,7 +3784,7 @@ object Engine {
             watcherSuspicion = false
             lastVerdictWasEntry = null
             resetIncident()
-            ownershipEpoch.incrementAndGet()
+            bumpEpoch("state transition")
             LivingLog.log(
                 "CHAIN",
                 "exit proven through serving socks",
@@ -3760,7 +3826,7 @@ object Engine {
             } else {
                 narrate("Exit unproven, watcher checking", StepKind.PROOF, StepTone.WARN)
             }
-            ownershipEpoch.incrementAndGet()
+            bumpEpoch("state transition")
             if (tunUp && !networkDown) retryProof(gen)
             fireStateListener()
             return true
@@ -4235,7 +4301,7 @@ object Engine {
     private var handoverDuringConnect = false
 
     /** Serializes serving rebuilds: switches and the handover reload. */
-    private val rebuildLock = Any()
+    private val rebuildLock = java.util.concurrent.locks.ReentrantLock()
 
     /**
      * PattNG ReloadOutcome.STOP_SERVICE: a reload that leaves no
@@ -4269,7 +4335,7 @@ object Engine {
         if (networkDown) return
         networkDown = true
         pendingHandover = false
-        ownershipEpoch.incrementAndGet()
+        bumpEpoch("state transition")
         staleSpares("network lost")
         clearDeadMemory("network lost")
         LivingLog.log("NET", "device network lost, probes and selection waiting")
@@ -4331,7 +4397,7 @@ object Engine {
             captiveDown = true
             upstreamPresent = true
             networkDown = true
-            ownershipEpoch.incrementAndGet()
+            bumpEpoch("state transition")
             staleSpares("captive portal")
             clearDeadMemory("captive portal")
             // A pending handover survives the captive wait:
@@ -4586,6 +4652,7 @@ object Engine {
      */
     /** True when a reload actually ran, for the flap stamp. */
     private fun reloadAfterHandover(gen: Int): Boolean {
+        logCounters("handover reload start")
         val context = appContext ?: return false
         if (!tunUp || switching.get()) {
             // Never reload before TUN up or under a switch
@@ -4620,15 +4687,15 @@ object Engine {
             }
         }
         try {
-            synchronized(rebuildLock) {
-                if (!sessionAlive(gen)) return false
+            withRebuildLock("rebuild") {
+                if (!sessionAlive(gen)) return@withRebuildLock
                 if (networkDown) {
                     entryPausedOffline = true
-                    return@synchronized
+                    return@withRebuildLock
                 }
                 // Recapture inside the lock (slice 1): serve
                 // the config serving now, never a stale one.
-                val current = activeCandidate ?: return false
+                val current = activeCandidate ?: return@withRebuildLock
                 LivingLog.log(
                     "NET", "handover reload serving recaptured",
                     mapOf("name" to current.name, "epochMoved" to (epoch != ownershipEpoch.get()).toString()),
@@ -4647,11 +4714,11 @@ object Engine {
                 }
                 clearDeadMemory("handover reload")
                 noteNetworkKey(context)
-                if (!sessionAlive(gen)) return false
+                if (!sessionAlive(gen)) return@withRebuildLock
                 if (!AetherSupervisor.start(context)) {
                     LivingLog.log("NET", "handover reload entry restart failed")
                     failed = true
-                    return@synchronized
+                    return@withRebuildLock
                 }
                 if (!sessionAlive(gen)) {
                     // Stopped while the entry restarted: release what
@@ -4661,7 +4728,7 @@ object Engine {
                         CoreManager.stopServing()
                         AetherSupervisor.stop()
                     }
-                    return@synchronized
+                    return@withRebuildLock
                 }
                 served = serveCheckedLocked(
                     gen, current, null, "Network changed, reconnected", StepTone.GOOD,
@@ -4932,7 +4999,7 @@ object Engine {
             deadCandidates.clear()
             cleannessInFlight.clear()
             cleannessForcePending.clear()
-            ownershipEpoch.incrementAndGet()
+            bumpEpoch("state transition")
             spareEpoch.incrementAndGet()
             AetherSupervisor.deathListener = null
             cancelAllBatches()

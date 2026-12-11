@@ -122,11 +122,21 @@ object LivingLog {
     }
 
     fun log(category: String, message: String, fields: Map<String, String> = emptyMap()) {
+        // Verbose diagnostics: every line names its thread and
+        // caller, so a transition can be traced to its actor.
+        val caller = Thread.currentThread().stackTrace
+            .firstOrNull { !it.className.contains("LivingLog") && !it.className.startsWith("java.lang.Thread") }
+            ?.let { it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber }
+            ?: "unknown"
+        val allFields = linkedMapOf(
+            "thread" to Thread.currentThread().name,
+            "caller" to caller,
+        ).apply { putAll(fields) }
         val line = buildString {
             append("{\"t\":\"").append(stampNow()).append("\"")
             append(",\"cat\":\"").append(escape(cap(category, MAX_CATEGORY_CHARS))).append("\"")
             append(",\"msg\":\"").append(escape(cap(message, MAX_MESSAGE_CHARS))).append("\"")
-            for ((k, v) in fields) {
+            for ((k, v) in allFields) {
                 append(",\"").append(escape(cap(k, MAX_FIELD_KEY_CHARS))).append("\":\"")
                     .append(escape(cap(v, MAX_FIELD_VALUE_CHARS))).append("\"")
             }

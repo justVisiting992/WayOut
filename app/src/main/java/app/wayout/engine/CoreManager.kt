@@ -95,6 +95,10 @@ object CoreManager {
      */
     @Synchronized
     fun startServing(awake: List<ProxyCandidate>, routingEnabled: Boolean): Boolean {
+        LivingLog.log(
+            "CHAIN", "serving start requested",
+            mapOf("candidate" to (awake.firstOrNull()?.name ?: "none"), "routingEnabled" to routingEnabled.toString()),
+        )
         // Build first, stop after: a config that cannot build must
         // never destroy the exit already serving (audit H2/H7).
         // Routing rides only when its geo files are really on disk in
@@ -110,7 +114,11 @@ object CoreManager {
             routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing or corrupt")
             else -> LivingLog.log("CHAIN", "routing off")
         }
-        val config = servingConfig(awake, routingActive) ?: return false
+        val config = servingConfig(awake, routingActive) ?: run {
+            LivingLog.log("CHAIN", "serving config build failed")
+            return false
+        }
+        logConfigShape("serving", config)
         val previousConfig = lastGoodConfig
         val previousName = lastGoodName
         stopServing()
@@ -240,6 +248,7 @@ object CoreManager {
 
     @Synchronized
     fun stopServing() {
+        LivingLog.log("CHAIN", "serving stop requested", mapOf("running" to (controller != null).toString()))
         val ctrl = controller ?: run {
             lastGoodConfig = null
             lastGoodName = null
@@ -344,7 +353,7 @@ object CoreManager {
             if (parts.size != 3) continue
             val value = parts[2].toLongOrNull() ?: continue
             entries++
-            if (!parts[0].startsWith("proxy-")) continue
+            if (parts[0] != "proxy") continue
             when (parts[1]) {
                 "downlink" -> down += value
                 "uplink" -> up += value
@@ -405,7 +414,12 @@ object CoreManager {
     private val servingMeasurePermits = java.util.concurrent.Semaphore(2, true)
 
     fun measureServingDelay(): Long {
-        val ctrl = controller ?: return -1L
+        val probeStart = System.currentTimeMillis()
+        LivingLog.log("PROBE", "serving measure start")
+        val ctrl = controller ?: run {
+            LivingLog.log("PROBE", "serving measure end, no controller")
+            return -1L
+        }
         if (!runCatching { ctrl.isRunning }.getOrDefault(false)) return -1L
         if (!AetherSupervisor.isRunning()) return -1L
         val generation = Any()
@@ -461,7 +475,12 @@ object CoreManager {
             measureSlot.compareAndSet(generation, null)
             return -1L
         }
-        return result.get()
+        val measured = result.get()
+        LivingLog.log(
+            "PROBE", "serving measure end",
+            mapOf("delayMs" to measured.toString(), "elapsedMs" to (System.currentTimeMillis() - probeStart).toString()),
+        )
+        return measured
     }
 
     /**
@@ -481,7 +500,15 @@ object CoreManager {
      * cancelled.
      */
     fun measureCandidateDelay(candidate: ProxyCandidate, batch: String): Long {
-        val config = speedtestConfig(candidate) ?: return -1L
+        val probeStart = System.currentTimeMillis()
+        LivingLog.log(
+            "PROBE", "candidate measure start",
+            mapOf("name" to candidate.name, "batch" to batch.take(8)),
+        )
+        val config = speedtestConfig(candidate) ?: run {
+            LivingLog.log("PROBE", "candidate measure end, config rejected", mapOf("name" to candidate.name))
+            return -1L
+        }
         // Timeout wrapper (slice 2, item 5), named adaptation:
         // PattNG's batch cancel ends a measurement, but a native
         // call that ignores cancel would wedge its caller, the
@@ -572,7 +599,7 @@ object CoreManager {
      * where PattNG's trim clears it to absent. Both mean mux off.
      */
     private fun speedtestConfig(candidate: ProxyCandidate): String? {
-        val built = OutboundBuilder.buildOutboundChecked(candidate, tag = "proxy")
+        val built = OutboundBuilder.buildOutboundChecked(candidate, tag = "proxy", includeMux = false)
         val outbound = built.outbound ?: run {
             LivingLog.log(
                 "CHAIN", "candidate rejected, outbound not built",
@@ -580,17 +607,36 @@ object CoreManager {
             )
             return null
         }
+        // PattNG postProcessForSpeedtest shape: the full unified
+        // config trimmed, inbounds and routing rules cleared,
+        // dns/stats/policy absent, mux and targetStrategy removed
+        // from every outbound. Outbound list and order are the
+        // serving list: chain hops, direct, block, dns-out.
         val json = buildJsonObject {
+            put("remarks", candidate.name)
             put("log", buildJsonObject { put("loglevel", "warning") })
+            put("inbounds", buildJsonArray { })
             put(
                 "outbounds",
                 buildJsonArray {
                     add(outbound)
-                    add(aetherOutbound())
+                    add(aetherOutbound(includeMux = false))
+                    add(RoutingRules.directOutbound())
+                    add(RoutingRules.blockOutbound())
+                    add(DnsConfig.dnsOutbound())
+                },
+            )
+            put(
+                "routing",
+                buildJsonObject {
+                    put("domainStrategy", "AsIs")
+                    put("rules", buildJsonArray { })
                 },
             )
         }
-        return json.toString()
+        val text = json.toString()
+        logConfigShape("speedtest", text)
+        return text
     }
 
     /** A trace fetch through any local SOCKS port: the serving instance, or an OpenExit port for one candidate's chain. */
@@ -715,6 +761,38 @@ object CoreManager {
      * startServing); otherwise no direct or block outbound exists, so
      * traffic that cannot use the chain does not leave the phone.
      */
+    private fun logConfigShape(kind: String, config: String) {
+        val root = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(config) as kotlinx.serialization.json.JsonObject
+        }.getOrNull() ?: run {
+            LivingLog.log("CHAIN", "config shape unparseable", mapOf("kind" to kind))
+            return
+        }
+        fun tags(key: String): String =
+            (root[key] as? kotlinx.serialization.json.JsonArray)?.joinToString(",") { el ->
+                val o = el as? kotlinx.serialization.json.JsonObject
+                val tag = (o?.get("tag") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "?"
+                val proto = (o?.get("protocol") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "?"
+                "$tag:$proto"
+            } ?: "none"
+        val rules = ((root["routing"] as? kotlinx.serialization.json.JsonObject)
+            ?.get("rules") as? kotlinx.serialization.json.JsonArray)?.size ?: 0
+        val dnsServers = ((root["dns"] as? kotlinx.serialization.json.JsonObject)
+            ?.get("servers") as? kotlinx.serialization.json.JsonArray)?.size ?: 0
+        LivingLog.log(
+            "CHAIN", "config shape",
+            mapOf(
+                "kind" to kind,
+                "topKeys" to root.keys.joinToString(","),
+                "inbounds" to tags("inbounds"),
+                "outbounds" to tags("outbounds"),
+                "rules" to rules.toString(),
+                "dnsServers" to dnsServers.toString(),
+                "bytes" to config.length.toString(),
+            ),
+        )
+    }
+
     private fun servingConfig(awake: List<ProxyCandidate>, routingActive: Boolean): String? {
         // One serving outbound: the active config, first in the awake
         // set's serving order. PattNG serves one profile, never a
@@ -731,7 +809,7 @@ object CoreManager {
         // 2026-12-11), while the heartbeat still answers. Catch-all
         // and DNS-module rules name proxy-0 directly.
         val active = awake.firstOrNull() ?: return null
-        val builtActive = OutboundBuilder.buildOutboundChecked(active, tag = "proxy-0")
+        val builtActive = OutboundBuilder.buildOutboundChecked(active, tag = "proxy")
         val activeOutbound = builtActive.outbound ?: run {
             LivingLog.log(
                 "CHAIN", "serving candidate rejected, outbound not built",
@@ -739,16 +817,18 @@ object CoreManager {
             )
             return null
         }
+        // PattNG outbound order: chain hops prepended, template
+        // direct and block always present, dns-out appended.
         val outbounds = buildJsonArray {
             add(activeOutbound)
             add(aetherOutbound())
+            add(RoutingRules.directOutbound())
+            add(RoutingRules.blockOutbound())
             add(DnsConfig.dnsOutbound())
-            if (routingActive) {
-                add(RoutingRules.directOutbound())
-                add(RoutingRules.blockOutbound())
-            }
         }
         val json = buildJsonObject {
+            put("remarks", active.name)
+            put("stats", buildJsonObject { })
             put(
                 "log",
                 buildJsonObject {
@@ -767,7 +847,6 @@ object CoreManager {
                     }
                 },
             )
-            put("stats", buildJsonObject { })
             put(
                 "policy",
                 buildJsonObject {
@@ -792,7 +871,7 @@ object CoreManager {
                 buildJsonArray {
                     add(
                         buildJsonObject {
-                            put("tag", "socks-in")
+                            put("tag", "socks")
                             put("listen", "127.0.0.1")
                             put("port", SOCKS_PORT)
                             put("protocol", "socks")
@@ -819,6 +898,7 @@ object CoreManager {
                                             if (routingActive) add(JsonPrimitive("fakedns"))
                                         },
                                     )
+                                    put("routeOnly", false)
                                 },
                             )
                         },
@@ -838,16 +918,6 @@ object CoreManager {
                             if (routingActive) {
                                 for (rule in RoutingRules.buildRules()) add(rule)
                             }
-                            add(
-                                buildJsonObject {
-                                    put("type", "field")
-                                    put(
-                                        "inboundTag",
-                                        buildJsonArray { add(JsonPrimitive("socks-in")) },
-                                    )
-                                    put("outboundTag", "proxy-0")
-                                },
-                            )
                         },
                     )
                 },
@@ -856,8 +926,11 @@ object CoreManager {
         return json.toString()
     }
 
-    private fun aetherOutbound() = buildJsonObject {
-        put("tag", "aether")
+    private fun aetherOutbound(includeMux: Boolean = true) = buildJsonObject {
+        // PattNG chain hop shape: tag proxy-<resolvedTag>-<index>,
+        // socks settings flat, streamSettings network tcp, mux
+        // forced off. Speedtest trimming removes mux.
+        put("tag", "proxy-proxy-1")
         put("protocol", "socks")
         put(
             "settings",
@@ -866,5 +939,9 @@ object CoreManager {
                 put("port", AetherSupervisor.PORT)
             },
         )
+        put("streamSettings", buildJsonObject { put("network", "tcp") })
+        if (includeMux) {
+            put("mux", buildJsonObject { put("enabled", false); put("concurrency", -1) })
+        }
     }
 }
