@@ -2338,7 +2338,7 @@ class MainActivity : Activity() {
         // then the section's controls. One section open at a time
         // keeps the panel short; tapping the open one closes it.
         val sectionBodies = ArrayList<LinearLayout>()
-        val sectionChevrons = ArrayList<TextView>()
+        val sectionChevrons = ArrayList<ImageView>()
         // Expand and collapse animate the body's real height on the
         // M3 emphasized curve, content fading with it. A fade pop
         // with a layout jump is what made sections feel raw.
@@ -2406,11 +2406,12 @@ class MainActivity : Activity() {
                 visibility = View.GONE
                 setPadding(dp(DesignTokens.Space.S2), 0, dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S2))
             }
-            val chevron = TextView(this).apply {
-                text = "\u2304"
-                textSize = 18f
-                gravity = Gravity.CENTER
-                setTextColor(palette.onSurfaceVariant)
+            // A real vector chevron, centered by construction. The
+            // text glyph sat low in its circle on the font baseline.
+            val chevron = ImageView(this).apply {
+                setImageResource(R.drawable.ic_chevron)
+                setColorFilter(palette.onSurfaceVariant)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
                 background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
             }
             val header = LinearLayout(this).apply {
