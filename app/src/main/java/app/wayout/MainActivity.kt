@@ -115,8 +115,8 @@ class MainActivity : Activity() {
     private var glowColorShown: Int = 0
     private var glowAnimator: ValueAnimator? = null
     private lateinit var statusCard: LinearLayout
-    private lateinit var starView: TextView
-    private lateinit var pinView: TextView
+    private lateinit var starView: ImageView
+    private lateinit var pinView: ImageView
     private lateinit var line1View: TextView
     private lateinit var line2View: TextView
     private lateinit var line3Row: LinearLayout
@@ -475,12 +475,12 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        starView = TextView(this).apply {
-            text = "\u2B50"
-            textSize = 17f
-            gravity = Gravity.CENTER
-            minWidth = dp(DesignTokens.Component.MinTouchDp)
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
+        // Unicolor vector signs, tinted by state. Never emoji.
+        starView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_star)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            minimumWidth = dp(DesignTokens.Component.MinTouchDp)
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
             contentDescription = "Save this exit"
             visibility = View.GONE
             setOnClickListener {
@@ -488,12 +488,11 @@ class MainActivity : Activity() {
                 refresh()
             }
         }
-        pinView = TextView(this).apply {
-            text = "\uD83D\uDCCC"
-            textSize = 17f
-            gravity = Gravity.CENTER
-            minWidth = dp(DesignTokens.Component.MinTouchDp)
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
+        pinView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_pin)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            minimumWidth = dp(DesignTokens.Component.MinTouchDp)
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
             contentDescription = "Pin this exit"
             visibility = View.GONE
             setOnClickListener {
@@ -1222,8 +1221,14 @@ class MainActivity : Activity() {
             connected && Engine.exitIp.isNotEmpty() -> {
                 starView.visibility = View.VISIBLE
                 pinView.visibility = View.VISIBLE
-                starView.alpha = if (Engine.activeStarred(this)) 1f else 0.35f
-                pinView.alpha = if (Engine.activePinned(this)) 1f else 0.35f
+                starView.setColorFilter(
+                    if (Engine.activeStarred(this)) palette.primary else palette.onSurfaceVariant,
+                )
+                starView.alpha = if (Engine.activeStarred(this)) 1f else 0.45f
+                pinView.setColorFilter(
+                    if (Engine.activePinned(this)) palette.primary else palette.onSurfaceVariant,
+                )
+                pinView.alpha = if (Engine.activePinned(this)) 1f else 0.45f
                 line1View.text = "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
                 line1View.setTextColor(palette.onSurface)
                 // Line 2's latency follows the heartbeat: Engine.pingMs
