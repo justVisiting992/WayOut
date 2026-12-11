@@ -211,13 +211,15 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Fractions of the screen: a small top inset so the
-            // wordmark clears the status bar without a dead band
-            // above it, side padding from the width, a small bottom
-            // inset. The weighted spacer further down absorbs the
-            // free space, so the country card stays pinned to the
-            // bottom and always fully on screen.
-            setPadding(pctW(0.055f), pctH(0.035f), pctW(0.055f), pctH(0.02f))
+            // Fractions of the screen: the wordmark top sits about
+            // 6 percent of the height down, breathing below the
+            // status bar, neither stuck to the ceiling nor under
+            // the old 10 percent dead band. Side padding from the
+            // width, a small bottom inset. The weighted spacer
+            // further down absorbs the free space, so the country
+            // card stays pinned to the bottom and always fully on
+            // screen.
+            setPadding(pctW(0.055f), pctH(0.06f), pctW(0.055f), pctH(0.02f))
             background = ambientBackground()
             // The ambient glow overflows its section on purpose.
             clipChildren = false
