@@ -888,6 +888,16 @@ object Engine {
      */
     private fun triggerSmartSweep(reason: String) {
         if (networkWaiting || phase != Phase.CONNECTED || stopped) return
+        // A sweep starts only in a quiet moment: its measurements
+        // share the one Aether tunnel with user traffic, so a busy
+        // trigger is dropped whole and the next rhythm retries.
+        if (userTrafficBusy()) {
+            LivingLog.log(
+                "POOL", "smart sweep not started, user traffic flowing",
+                mapOf("reason" to reason),
+            )
+            return
+        }
         val currentPool = pool ?: return
         if (!smartSweepInFlight.compareAndSet(false, true)) {
             LivingLog.log("POOL", "smart sweep trigger absorbed, sweep already running", mapOf("reason" to reason))
@@ -1507,6 +1517,8 @@ object Engine {
         lastTrafficPps = 0
         prevBeatCounterTotal = -1
         prevBeatCounterAtMs = 0
+        lastCounterCheckTotal = -1
+        lastCounterCheckAtMs = 0
         val thread = Thread({ heartbeatLoop(context, gen) }, "wayout-heartbeat")
         heartbeatThread = thread
         thread.start()
@@ -1633,8 +1645,35 @@ object Engine {
     private var prevBeatCounterTotal = -1L
     private var prevBeatCounterAtMs = 0L
 
-    /** True while user traffic is actively flowing through the TUN. */
-    private fun userTrafficBusy(): Boolean = lastTrafficPps > TRAFFIC_BUSY_PPS
+    // The fresh-counter baseline for userTrafficBusy: the last TUN
+    // total it read and when, so each gate check measures the flow
+    // since the previous check instead of trusting the 10 s beat
+    // average, which reacts a full beat late.
+    @Volatile
+    private var lastCounterCheckTotal = -1L
+    @Volatile
+    private var lastCounterCheckAtMs = 0L
+
+    /**
+     * True while user traffic is actively flowing through the TUN.
+     * Reads the counters fresh on every call and rates the delta
+     * since the previous check; the beat average is only the
+     * fallback when counters are unreadable (the Hev bridge).
+     */
+    private fun userTrafficBusy(): Boolean {
+        val total = tunPacketTotal()
+        if (total < 0) return lastTrafficPps > TRAFFIC_BUSY_PPS
+        val nowMs = System.currentTimeMillis()
+        val prevTotal = lastCounterCheckTotal
+        val prevAtMs = lastCounterCheckAtMs
+        lastCounterCheckTotal = total
+        lastCounterCheckAtMs = nowMs
+        if (prevTotal < 0 || total < prevTotal || nowMs <= prevAtMs) {
+            return lastTrafficPps > TRAFFIC_BUSY_PPS
+        }
+        val pps = (total - prevTotal) * 1000 / (nowMs - prevAtMs)
+        return pps > TRAFFIC_BUSY_PPS
+    }
 
     /** Consecutive failed chain probes; the second earns one diagnosis run. */
     @Volatile
@@ -1683,6 +1722,13 @@ object Engine {
         // proof that matters.
         lastBeatCounterTotal = tunPacketTotal()
         val counterNowMs = System.currentTimeMillis()
+        // Traffic is proof: TUN counters advancing since the last
+        // beat mean user packets are crossing the whole chain right
+        // now. That proves the chain better than any probe fetch,
+        // and the probe would only compete with those packets
+        // inside the one Aether tunnel.
+        val trafficFlowed = lastBeatCounterTotal >= 0 && prevBeatCounterTotal >= 0 &&
+            lastBeatCounterTotal > prevBeatCounterTotal
         if (lastBeatCounterTotal >= 0 && prevBeatCounterTotal >= 0 &&
             lastBeatCounterTotal >= prevBeatCounterTotal && counterNowMs > prevBeatCounterAtMs
         ) {
@@ -1693,6 +1739,10 @@ object Engine {
         }
         prevBeatCounterTotal = lastBeatCounterTotal
         prevBeatCounterAtMs = counterNowMs
+        if (lastBeatCounterTotal >= 0) {
+            lastCounterCheckTotal = lastBeatCounterTotal
+            lastCounterCheckAtMs = counterNowMs
+        }
         // A dead Aether process cannot reconnect itself: it is
         // restarted once, off this thread. The one piece of the old
         // beat's entry watch that stays.
@@ -1705,6 +1755,18 @@ object Engine {
                         entryRestartInFlight.set(false)
                     }
                 }, "wayout-entry-restart").start()
+            }
+            return
+        }
+        if (trafficFlowed) {
+            // The beat passes on the traffic itself: no probe fetch,
+            // the last known delay stays on screen, and no synthetic
+            // delay enters the history or the summary window.
+            // Cleanness scoring also defers to an idle beat.
+            heartbeatFailures = 0
+            if (entryWasDown) {
+                entryWasDown = false
+                refreshExitProof("entry recovered")
             }
             return
         }
@@ -2582,12 +2644,13 @@ object Engine {
     private const val HEARTBEAT_PERIOD_MS = 10_000L
 
     /**
-     * TUN packets per second (beat-to-beat average) above which user
-     * traffic counts as actively flowing and the smart sweep yields.
-     * Idle and background sync sit far below this; browsing and
-     * streaming sit far above it.
+     * TUN packets per second above which user traffic counts as
+     * actively flowing and the smart sweep yields or does not
+     * start. Deliberately low: any meaningful flow outranks every
+     * probe, because sweep measurements share the one Aether
+     * MASQUE tunnel with user traffic.
      */
-    private const val TRAFFIC_BUSY_PPS = 40L
+    private const val TRAFFIC_BUSY_PPS = 10L
     private const val LISTENER_TICK_MS = 2_000L
     private const val SUMMARY_EVERY_BEATS = 6
     private const val WATCHDOG_PERIOD_MS = 5_000L

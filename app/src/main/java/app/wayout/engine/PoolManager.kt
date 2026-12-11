@@ -203,10 +203,10 @@ class PoolManager(
         const val DEGRADED_MULTIPLIER = 4L
 
         /** Smart sweep bounds: one sweep never measures more than this many spares plus challengers. */
-        const val SWEEP_AWAKE_MAX = 4
-        const val SWEEP_CHALLENGER_MAX = 4
-        const val SWEEP_QUEUED_MAX = 2
-        const val SWEEP_RECHECK_MAX = 3
+        const val SWEEP_AWAKE_MAX = 2
+        const val SWEEP_CHALLENGER_MAX = 2
+        const val SWEEP_QUEUED_MAX = 1
+        const val SWEEP_RECHECK_MAX = 2
 
         /**
          * Traffic yielding: before every sweep measurement the sweep
@@ -331,7 +331,15 @@ class PoolManager(
         }
     }
 
-    /** Records a pass measured outside the fill (a country retarget wave): the slot joins asleep, outside the fill quotas. */
+    /**
+     * Records a pass measured outside the fill (a country or Saved
+     * retarget wave). The cap law holds here too: a newcomer joins
+     * asleep only under cap, or by displacing the worst asleep
+     * spare (ineligible first, never active or pinned) when the
+     * pool is full. Net growth past 25 never happens. With no
+     * displaceable spare the pass is recorded as history only,
+     * parked outside the recheck ladder like a quota-full wave pass.
+     */
     fun recordExternalPass(slot: Slot, delay: Long) {
         synchronized(lock) {
             slot.delayMs = delay
@@ -339,7 +347,40 @@ class PoolManager(
             slot.consecutiveFailures = 0
             slot.verdictAtMs = System.currentTimeMillis()
             recordHistoryLocked(slot, delay)
-            if (slot.state == State.QUEUED || slot.state == State.DEAD) slot.state = State.ASLEEP
+            if (slot.state == State.QUEUED || slot.state == State.DEAD || slot.state == State.BENCHED) {
+                trimToCapLocked()
+                when {
+                    verifiedCountLocked() < poolCapLocked() -> {
+                        queue.remove(slot)
+                        slot.state = State.ASLEEP
+                    }
+                    else -> {
+                        val victim = slots.filter {
+                            it.state == State.ASLEEP && it !== active && !isPinned(it) && it !== slot
+                        }.sortedWith(compareBy<Slot> { if (eligible(it)) 1 else 0 }.then(poolOrder))
+                            .lastOrNull()
+                        if (victim != null) {
+                            evictLocked(victim)
+                            queue.remove(slot)
+                            slot.state = State.ASLEEP
+                            LivingLog.log(
+                                "POOL", "pool full, external pass displaced worst asleep spare",
+                                countsLocked() + mapOf(
+                                    "name" to slot.candidate.name,
+                                    "displaced" to victim.candidate.name,
+                                ),
+                            )
+                        } else {
+                            slot.state = State.DEAD
+                            slot.nextRecheckMs = Long.MAX_VALUE
+                            LivingLog.log(
+                                "POOL", "pool full and nothing displaceable, external pass parked",
+                                countsLocked() + mapOf("name" to slot.candidate.name),
+                            )
+                        }
+                    }
+                }
+            }
         }
         LivingLog.log("POOL", "country candidate verified", mapOf("name" to slot.candidate.name, "delayMs" to delay.toString()))
     }
@@ -358,20 +399,62 @@ class PoolManager(
 
     fun verifiedCount(): Int = synchronized(lock) { slots.count { it.state == State.AWAKE || it.state == State.ASLEEP } }
 
+    /**
+     * The pool cap, a hard law: awake plus asleep never exceeds 25,
+     * under every selection. Under Saved exits newcomers are
+     * additionally restricted to the starred set by eligibility, as
+     * before, so the starred pool is capped by both. Every
+     * admission path (fill waves, external passes, recheck
+     * resurrection, sweep queued challengers) enforces this; when
+     * the pool is full a newcomer enters only by displacing an
+     * incumbent, never by net growth.
+     */
+    private fun poolCapLocked(): Int = AWAKE_TARGET + ASLEEP_TARGET
+
+    /** Evicts a verified slot back to the queue as cached history (call under lock). */
+    private fun evictLocked(slot: Slot) {
+        slot.state = State.QUEUED
+        slot.cached = true
+        slot.consecutiveFailures = 0
+        if (slot === asleepHead) asleepHead = null
+        queue.remove(slot)
+        queue.addLast(slot)
+    }
+
+    /**
+     * Safety net for the cap law: if any path ever left the pool
+     * over cap, the worst asleep spares (ineligible first, never
+     * the active or pinned config) return to the queue until the
+     * pool is back at cap. Call under lock.
+     */
+    private fun trimToCapLocked() {
+        while (verifiedCountLocked() > poolCapLocked()) {
+            val victim = slots.filter {
+                it.state == State.ASLEEP && it !== active && !isPinned(it)
+            }.sortedWith(compareBy<Slot> { if (eligible(it)) 1 else 0 }.then(poolOrder)).lastOrNull()
+                ?: break
+            evictLocked(victim)
+            LivingLog.log(
+                "POOL", "pool over cap, worst asleep spare returned to queue",
+                countsLocked() + mapOf("name" to victim.candidate.name),
+            )
+        }
+    }
+
+    private fun countsLocked(): Map<String, String> = mapOf(
+        "awake" to slots.count { it.state == State.AWAKE }.toString(),
+        "asleep" to slots.count { it.state == State.ASLEEP }.toString(),
+        "queued" to slots.count { it.state == State.QUEUED }.toString(),
+        "benched" to slots.count { it.state == State.BENCHED }.toString(),
+        "dead" to slots.count { it.state == State.DEAD }.toString(),
+    )
+
     fun awakeSlots(): List<Slot> = synchronized(lock) { orderedAwakeLocked() }
 
     /** The awake set in serving order: the active config first, then pool order. */
     fun awakeSet(): List<ProxyCandidate> = awakeSlots().map { it.candidate }
 
-    fun counts(): Map<String, String> = synchronized(lock) {
-        mapOf(
-            "awake" to slots.count { it.state == State.AWAKE }.toString(),
-            "asleep" to slots.count { it.state == State.ASLEEP }.toString(),
-            "queued" to slots.count { it.state == State.QUEUED }.toString(),
-            "benched" to slots.count { it.state == State.BENCHED }.toString(),
-            "dead" to slots.count { it.state == State.DEAD }.toString(),
-        )
-    }
+    fun counts(): Map<String, String> = synchronized(lock) { countsLocked() }
 
     // ---------------------------------------------------------------- fill
 
@@ -430,7 +513,8 @@ class PoolManager(
             if (entryFrozen && !awaitEntryRecovery(isStopped)) return
             var poolFull = false
             val wave = synchronized(lock) {
-                if (verifiedCountLocked() >= AWAKE_TARGET + ASLEEP_TARGET) {
+                trimToCapLocked()
+                if (verifiedCountLocked() >= poolCapLocked()) {
                     LivingLog.log("POOL", "pool full at 5 awake / 20 asleep", counts())
                     poolFull = true
                     emptyList()
@@ -617,7 +701,7 @@ class PoolManager(
     }
 
     private fun takeWaveLocked(maxWave: Int = Int.MAX_VALUE): List<Slot> {
-        val remaining = (AWAKE_TARGET + ASLEEP_TARGET) - verifiedCountLocked()
+        val remaining = poolCapLocked() - verifiedCountLocked()
         if (remaining <= 0) return emptyList()
         val wave = ArrayList<Slot>()
         // A wave asks for a little more than the open quota, because some
@@ -696,11 +780,12 @@ class PoolManager(
                         becameFirstLight = true
                         awakeChanged = true
                     }
-                    slots.count { it.state == State.AWAKE } < AWAKE_TARGET -> {
+                    slots.count { it.state == State.AWAKE } < AWAKE_TARGET &&
+                        verifiedCountLocked() < poolCapLocked() -> {
                         slot.state = State.AWAKE
                         awakeChanged = true
                     }
-                    slots.count { it.state == State.ASLEEP } < ASLEEP_TARGET -> {
+                    verifiedCountLocked() < poolCapLocked() -> {
                         slot.state = State.ASLEEP
                     }
                     else -> {
@@ -1330,17 +1415,43 @@ class PoolManager(
             slot.verdictAtMs = System.currentTimeMillis()
             recordHistoryLocked(slot, delay)
             slot.recheckRound = 0
+            trimToCapLocked()
             if (!eligible(slot)) {
-                slot.state = State.ASLEEP
-            } else if (slots.count { it.state == State.AWAKE } < AWAKE_TARGET) {
+                // Ineligible under Saved exits: a resurrection never
+                // joins the starred pool. It returns to the queue as
+                // cached history, where a later selection can wave it.
+                evictLocked(slot)
+            } else if (verifiedCountLocked() < poolCapLocked() &&
+                slots.count { it.state == State.AWAKE } < AWAKE_TARGET
+            ) {
+                queue.remove(slot)
                 slot.state = State.AWAKE
                 changed = true
                 promoted = true
-            } else if (considerTakeoverLocked(slot)) {
+            } else if (verifiedCountLocked() < poolCapLocked()) {
+                // Under cap but awake full: the old takeover-or-asleep
+                // shape, net growth only into the open quota.
+                if (considerTakeoverLocked(slot)) {
+                    changed = true
+                    tookOver = true
+                } else {
+                    queue.remove(slot)
+                    slot.state = State.ASLEEP
+                }
+            } else if (considerTakeoverLocked(slot, evictIncumbent = true)) {
+                // Pool full: resurrection only by takeover, the
+                // incumbent leaves the pool, net-zero growth.
                 changed = true
                 tookOver = true
             } else {
-                slot.state = State.ASLEEP
+                // Pool full and the challenger did not win: the pass
+                // is history only, parked outside the ladder.
+                slot.state = State.DEAD
+                slot.nextRecheckMs = Long.MAX_VALUE
+                LivingLog.log(
+                    "POOL", "pool full, recheck pass parked without admission",
+                    countsLocked() + mapOf("name" to slot.candidate.name),
+                )
             }
             LivingLog.log("POOL", "recheck passed", mapOf("name" to slot.candidate.name, "delayMs" to delay.toString(), "state" to slot.state.name))
         }
@@ -1494,7 +1605,7 @@ class PoolManager(
      * the incumbent's result is cached), and only after the 30 s
      * minimum stay since the last takeover.
      */
-    private fun considerTakeoverLocked(challenger: Slot): Boolean {
+    private fun considerTakeoverLocked(challenger: Slot, evictIncumbent: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
         if (now - lastTakeoverMs < MIN_STAY_MS) return false
         if (!eligible(challenger)) return false
@@ -1519,9 +1630,18 @@ class PoolManager(
             ),
         )
         if (!wins) return false
-        incumbent.state = State.ASLEEP
-        if (incumbent === asleepHead) asleepHead = null
+        if (evictIncumbent) {
+            // The challenger comes from outside the verified pool
+            // (queued or dead) and the pool is full: the incumbent
+            // leaves the pool entirely, back to the queue as cached
+            // history, so the takeover is net-zero growth.
+            evictLocked(incumbent)
+        } else {
+            incumbent.state = State.ASLEEP
+            if (incumbent === asleepHead) asleepHead = null
+        }
         incumbent.verdictAtMs = now
+        queue.remove(challenger)
         challenger.state = State.AWAKE
         lastTakeoverMs = now
         return true
@@ -1559,6 +1679,7 @@ class PoolManager(
             LivingLog.log("POOL", "smart sweep skipped, entry event open", mapOf("reason" to reason))
             return
         }
+        synchronized(lock) { trimToCapLocked() }
         val startedAt = System.currentTimeMillis()
         var measured = 0
         var passed = 0
@@ -1702,17 +1823,38 @@ class PoolManager(
                 measured++
                 if (delay > 0) {
                     passed++
-                    recordExternalPass(slot, delay)
                     var changed = false
                     synchronized(lock) {
-                        if (slot.state == State.ASLEEP &&
-                            slots.count { it.state == State.AWAKE } < AWAKE_TARGET
-                        ) {
-                            slot.state = State.AWAKE
-                            changed = true
-                        } else if (slot.state == State.ASLEEP && considerTakeoverLocked(slot)) {
-                            changed = true
-                            takeovers++
+                        slot.delayMs = delay
+                        slot.cached = false
+                        slot.consecutiveFailures = 0
+                        slot.verdictAtMs = System.currentTimeMillis()
+                        recordHistoryLocked(slot, delay)
+                        trimToCapLocked()
+                        when {
+                            !eligible(slot) -> evictLocked(slot)
+                            verifiedCountLocked() < poolCapLocked() &&
+                                slots.count { it.state == State.AWAKE } < AWAKE_TARGET -> {
+                                slot.state = State.AWAKE
+                                changed = true
+                            }
+                            verifiedCountLocked() < poolCapLocked() -> {
+                                if (considerTakeoverLocked(slot)) {
+                                    changed = true
+                                    takeovers++
+                                } else {
+                                    slot.state = State.ASLEEP
+                                }
+                            }
+                            // Pool full: admission only via takeover,
+                            // the incumbent leaves the pool. A losing
+                            // challenger returns to the queue as
+                            // cached history. Never net growth.
+                            considerTakeoverLocked(slot, evictIncumbent = true) -> {
+                                changed = true
+                                takeovers++
+                            }
+                            else -> evictLocked(slot)
                         }
                     }
                     if (changed) callbacks.onAwakeSetChanged()
