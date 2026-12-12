@@ -152,5 +152,5 @@ tasks.matching {
 }.configureEach { dependsOn("generateLauncherIcons") }
 
 android.sourceSets.getByName("main").res.srcDir(
-    layout.buildDirectory.dir("generated/launcherIcons/res")
+    File(layout.buildDirectory.get().asFile, "generated/launcherIcons/res")
 )
