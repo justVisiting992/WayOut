@@ -98,6 +98,22 @@ object Engine {
     @Volatile
     var trafficSampleSeq: Long = 0L
 
+    /**
+     * Last moment received bytes actually rose, TUN download
+     * or core downlink, written by the watcher only. Received
+     * flow is round-trip proof the chain carries traffic
+     * (Psiphon received-bytes principle, the approved
+     * heartbeat-suspension refinement), so wake and sleep-gap
+     * roads read it and never probe beside a flowing main
+     * flow. PattNG measures delay only on a user tap; an
+     * automatic probe beside live traffic is the surroundings
+     * touching the pipe (device log 2026-12-13: 36 serving
+     * measures in 29 minutes, several while download flowed,
+     * each a new connection through the serving exit).
+     */
+    @Volatile
+    private var lastReceivedFlowMs: Long = 0L
+
     // The last 60 seconds of rates live here, fed by the service
     // stats poll, not in the activity (user order, 2026-12-12):
     // backgrounding the app must not lose the plot. The service
@@ -757,6 +773,7 @@ object Engine {
         trafficUpTotalBytes = 0L
         trafficDownBps = 0L
         trafficUpBps = 0L
+        lastReceivedFlowMs = 0L
         clearTrafficRing()
     }
 
@@ -4919,8 +4936,30 @@ object Engine {
             counterBaselinePending = true
         }
 
-        fun sendPing() {
+        fun sendPing(flowGuard: Boolean = true) {
             if (token != watcherGen.get()) return
+            // Last-line flow guard: received bytes rising
+            // inside the flow timeout is proof the chain
+            // carries the main flow, and a probe beside it
+            // is a new connection through the serving exit
+            // competing with that flow. The frozen-bridge
+            // probe passes flowGuard false: its whole
+            // purpose is probing while TUN counters stand
+            // still and only core totals move.
+            if (flowGuard) {
+                val counterRx = lastCounterRxMs
+                val coreDown = lastCoreDownMs
+                val nowGuard = nowMs()
+                val receivedFresh =
+                    (counterRx != null && nowGuard - counterRx <= TRAFFIC_FLOW_TIMEOUT_MS) ||
+                        (coreDown != null && nowGuard - coreDown <= PING_TIMEOUT_MS)
+                if (receivedFresh) {
+                    heartbeatSuspended = true
+                    connecting = false
+                    timeoutReferenceMs = nowGuard
+                    return
+                }
+            }
             // Global probe budget seam: the watcher ping
             // waits behind a switch batch, entry recovery or
             // reload, which prove the chain themselves,
@@ -5045,12 +5084,38 @@ object Engine {
             val tickStartMs = nowMs()
             val tickGapMs = tickStartMs - lastTickEndMs
             if (tickGapMs > CONNECTIVITY_CHECK_INTERVAL_MS * 2 && !wasNetworkDown) {
-                LivingLog.log(
-                    "NET", "watcher sleep gap, fresh ping before any verdict",
-                    mapOf("gapMs" to tickGapMs.toString()),
-                )
-                pingMs = -1
-                restartMonitoring()
+                // Received counters rising across the gap is
+                // flow proof: the main flow carried traffic
+                // while this thread slept, so no fresh ping
+                // beside it and no monitoring restart. Only a
+                // gap with no received rise restarts fresh,
+                // Mullvad's wake shape. Device log
+                // 2026-12-13: 39 sleep gaps forced 25 initial
+                // pings, several beside flowing download.
+                val (_, gapRx) = bridgeCounters()
+                val receivedAcrossGap =
+                    (prevTickRx >= 0L && gapRx > prevTickRx) ||
+                        (prevCoreDownBytes >= 0L &&
+                            trafficDownTotalBytes - prevCoreDownBytes >= CORE_FLOW_MIN_BYTES)
+                if (receivedAcrossGap) {
+                    LivingLog.log(
+                        "NET", "watcher sleep gap, received flow across gap, no probe",
+                        mapOf("gapMs" to tickGapMs.toString()),
+                    )
+                    connecting = false
+                    heartbeatSuspended = true
+                    timeoutReferenceMs = tickStartMs
+                    lastCounterRxMs = tickStartMs
+                    lastSeenRxMs = tickStartMs
+                    lastReceivedFlowMs = tickStartMs
+                } else {
+                    LivingLog.log(
+                        "NET", "watcher sleep gap, fresh ping before any verdict",
+                        mapOf("gapMs" to tickGapMs.toString()),
+                    )
+                    pingMs = -1
+                    restartMonitoring()
+                }
             }
             if (networkDown) {
                 if (!wasNetworkDown) {
@@ -5111,6 +5176,7 @@ object Engine {
                 coreDownNow - prevCoreDownBytes >= CORE_FLOW_MIN_BYTES
             ) {
                 lastCoreDownMs = now
+                lastReceivedFlowMs = now
             }
             if (prevCoreUpBytes >= 0L &&
                 coreUpNow - prevCoreUpBytes >= CORE_FLOW_MIN_BYTES
@@ -5191,7 +5257,7 @@ object Engine {
                     val weakExpected = !bridgeIsHev && frozenFlowFresh && activeFlows > 0L
                     if (upstreamMoved || totalsMoved || weakExpected) {
                         val replyBefore = lastReplyMs ?: 0L
-                        sendPing()
+                        sendPing(flowGuard = false)
                         if (!sessionAlive(gen) || token != watcherGen.get()) return
                         val probeOk = (lastReplyMs ?: 0L) > replyBefore &&
                             (lastReplyMs ?: 0L) >= frozenSinceMs
@@ -5274,6 +5340,7 @@ object Engine {
                     if (rx > netRx) {
                         lastSeenRxMs = now
                         lastCounterRxMs = now
+                        lastReceivedFlowMs = now
                     }
                     if (tx > netTx) {
                         lastSeenTxMs = now
@@ -5293,18 +5360,35 @@ object Engine {
                 }
 
                 // Mullvad evaluateConnection, order and
-                // conditions copied, with exactly one approved
-                // adaptation: heartbeat also suspends while
-                // traffic flows fresh in both directions,
-                // because flowing traffic is proof. Mullvad's
-                // own idle suspension stands beside it. One
-                // fresh direction still earns a heartbeat ping,
-                // Mullvad's way. Counter-blind monitoring is
-                // the named seam adaptation above: with no
-                // counters, heartbeat never suspends and the
-                // ping alone judges, on Mullvad's timings.
+                // conditions copied, with the approved
+                // adaptation, widened 2026-12-13 on device
+                // evidence: heartbeat suspends while received
+                // traffic flows fresh, because received bytes
+                // are round-trip proof the chain carries the
+                // main flow, and a probe beside it competes
+                // with that flow through the serving exit.
+                // Download-heavy flow often leaves upload
+                // stale past the flow timeout; the old
+                // both-directions rule pinged beside it every
+                // heartbeat interval. Upload-only flow earns
+                // its ping still: sent bytes prove nothing
+                // about the return road, Mullvad's inbound
+                // timeout shape. Counter timestamps only,
+                // never probe-refreshed seen timestamps, so a
+                // probe can never manufacture its own proof.
+                // Core downlink freshness allows the ping
+                // timeout because stats publish at most every
+                // five seconds screen-off. Mullvad's idle
+                // suspension stands beside it.
+                val counterRxSeen = lastCounterRxMs
+                val coreDownSeenEval = lastCoreDownMs
+                val receivedFresh =
+                    (counterRxSeen != null && now - counterRxSeen <= TRAFFIC_FLOW_TIMEOUT_MS) ||
+                        (coreDownSeenEval != null && now - coreDownSeenEval <= PING_TIMEOUT_MS)
                 val evaluation = if (connecting) {
                     when {
+                        receivedFresh ->
+                            WatchEvaluation.SUSPEND_HEARTBEAT
                         now - timeoutReferenceMs >= pingTimeoutMs ->
                             WatchEvaluation.PING_TIMEOUT
                         lastRequestMs == null ->
@@ -5317,6 +5401,8 @@ object Engine {
                     val lastRequest = lastRequestMs
                     val lastReply = lastReplyMs
                     when {
+                        receivedFresh ->
+                            WatchEvaluation.SUSPEND_HEARTBEAT
                         now - timeoutReferenceMs >= pingTimeoutMs ->
                             WatchEvaluation.PING_TIMEOUT
                         lastRequest == null ->
@@ -5334,6 +5420,8 @@ object Engine {
                     val seenRx = lastSeenRxMs
                     val seenTx = lastSeenTxMs
                     when {
+                        receivedFresh ->
+                            WatchEvaluation.SUSPEND_HEARTBEAT
                         now - timeoutReferenceMs >= pingTimeoutMs && !heartbeatSuspended ->
                             WatchEvaluation.PING_TIMEOUT
                         lastRequest == null ->
@@ -5350,12 +5438,7 @@ object Engine {
                             val txElapsed = now - seenTx
                             when {
                                 sincePing >= HEARTBEAT_PING_INTERVAL_MS &&
-                                    rxElapsed <= TRAFFIC_FLOW_TIMEOUT_MS &&
                                     txElapsed <= TRAFFIC_FLOW_TIMEOUT_MS ->
-                                    WatchEvaluation.SUSPEND_HEARTBEAT
-                                sincePing >= HEARTBEAT_PING_INTERVAL_MS &&
-                                    (rxElapsed <= TRAFFIC_FLOW_TIMEOUT_MS ||
-                                        txElapsed <= TRAFFIC_FLOW_TIMEOUT_MS) ->
                                     WatchEvaluation.SEND_HEARTBEAT_PING
                                 sincePing >= HEARTBEAT_PING_INTERVAL_MS && !heartbeatSuspended ->
                                     WatchEvaluation.SUSPEND_HEARTBEAT
@@ -5379,6 +5462,11 @@ object Engine {
                     WatchEvaluation.SUSPEND_HEARTBEAT -> {
                         // Mullvad suspendHeartbeat: the flag
                         // alone, timeout reference untouched.
+                        // Received-flow suspension also ends
+                        // the connecting state: flow is the
+                        // establishment proof a ping would
+                        // have given.
+                        connecting = false
                         if (!heartbeatSuspended) {
                             heartbeatSuspended = true
                             LivingLog.log("NET", "watcher heartbeat suspended")
@@ -5965,6 +6053,19 @@ object Engine {
             val epoch = ownershipEpoch.get()
             if (switching.get() || recoveringEntry.get() || reloading.get()) {
                 LivingLog.log("NET", "wake recheck skipped, rebuild under way")
+                return
+            }
+            // Received flow inside the heartbeat interval
+            // is proof the chain is alive right now: no
+            // watcher replacement, no initial ping beside
+            // the main flow, ping display untouched. Wake
+            // recheck exists for a sleep-killed tunnel,
+            // which by definition shows no received rise.
+            if (entryRunning() && lastReceivedFlowMs > 0L &&
+                now - lastReceivedFlowMs <= HEARTBEAT_PING_INTERVAL_MS
+            ) {
+                lastWakeMs = now
+                LivingLog.log("NET", "wake recheck skipped, received flow fresh")
                 return
             }
             lastWakeMs = now
