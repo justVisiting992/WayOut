@@ -174,7 +174,6 @@ class MainActivity : Activity() {
     private lateinit var trafficUpView: TextView
     private lateinit var trafficTotalDownView: TextView
     private lateinit var trafficTotalUpView: TextView
-    private lateinit var trafficPeakView: TextView
     private lateinit var trafficGraph: TrafficGraphView
     private var trafficLastSeq: Long = -1L
     // The open Session steps sheet, while it is open: its list, its
@@ -852,18 +851,17 @@ class MainActivity : Activity() {
             },
         )
 
-        // One big traffic widget under the status card (user order,
-        // 2026-12-12, replacing the two speed and total widgets):
-        // Traffic title with Last 60 seconds, download and upload
-        // current rates, a live two-line graph of the last 60
-        // seconds, session total numbers at the top beside the
-        // current rates.
-        // Samples come from the service stats poll on Engine, one
-        // per second; this screen only reads them.
+        // Traffic widget (user redesign, 2026-12-13): only two
+        // rectangles, SPEED and TOTAL, each with its word rotated
+        // 270 degrees at the left and two horizontal signed lines
+        // in front of it. No Traffic header, no Last 60 seconds;
+        // the freed height goes to the plot. Download green and
+        // upload sky everywhere: palette.primary equals
+        // connectedGreen in the shipped themes, so upload never
+        // uses primary here or in the graph.
+        val trafficDownColor = palette.connectedGreen
+        val trafficUpColor = toneOf(Color.rgb(0x0E, 0xA5, 0xE9))
         trafficCard = filledCard().apply {
-            // Theme-aware gradient wash, low to high container, so
-            // the card glows gently in dark themes and stays calm
-            // in daylight. Colors are palette roles, never fixed.
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 intArrayOf(palette.surfaceContainerLow, palette.surfaceContainer, palette.surfaceContainerHigh),
@@ -871,150 +869,104 @@ class MainActivity : Activity() {
                 cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
                 setStroke(dp(1), palette.outlineVariant)
             }
-            setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
+            setPadding(pctW(0.035f), pctH(0.011f), pctW(0.035f), pctH(0.011f))
             visibility = View.GONE
-            // Tap opens the Bettbox speed test sheet (user order,
-            // 2026-12-12).
             isClickable = true
             contentDescription = "Traffic. Tap for speed test."
             setOnClickListener { showSpeedTestSheet() }
         }
-        val trafficHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        trafficHeader.addView(TextView(this).apply {
-            text = "Traffic"
-            textSize = ts(DesignTokens.Type.Detail)
-            maxLines = 1
-            typeface = rajdhaniBold
-            setTextColor(palette.onSurface)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        trafficHeader.addView(TextView(this).apply {
-            text = "Last 60 seconds"
-            textSize = ts(DesignTokens.Type.Label)
-            maxLines = 1
-            typeface = rajdhaniBold
-            setTextColor(palette.onPrimaryContainer)
-            setPadding(pctW(0.025f), pctH(0.003f), pctW(0.025f), pctH(0.003f))
-            background = rounded(palette.primaryContainer, DesignTokens.Radius.Full)
-        })
-        trafficCard.addView(trafficHeader, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.03f)))
-        val trafficRates = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, pctH(0.008f), 0, 0)
-        }
-        // Each number lives in its own tinted glowing panel:
-        // download in the connected green, upload in the theme
-        // primary, totals on the high container. Tint alpha and
-        // glow strength follow the theme, stronger in the dark.
         fun tintOf(color: Int): Int = Color.argb(
             if (darkMode) 36 else 24, Color.red(color), Color.green(color), Color.blue(color),
         )
-        fun rateColumn(label: String, color: Int): TextView {
-            val column = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = rounded(tintOf(color), DesignTokens.Radius.Chip + 4)
-                setPadding(pctW(0.028f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
-            }
-            column.addView(TextView(this).apply {
-                text = label
-                textSize = ts(DesignTokens.Type.Label)
-                maxLines = 1
-                typeface = rajdhaniBold
-                letterSpacing = 0.08f
-                setTextColor(color)
-            })
-            val value = TextView(this).apply {
-                text = "0 B/s"
-                textSize = ts(DesignTokens.Type.Status + 2f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                typeface = rajdhaniBold
-                setTextColor(color)
-                setShadowLayer(
-                    dp(6).toFloat(), 0f, 0f,
-                    Color.argb(if (darkMode) 150 else 70, Color.red(color), Color.green(color), Color.blue(color)),
-                )
-                setPadding(0, pctH(0.002f), 0, 0)
-                runCatching { fontFeatureSettings = "tnum" }
-            }
-            column.addView(value)
-            trafficRates.addView(
-                column,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-                    .apply { marginEnd = pctW(0.02f) },
-            )
-            return value
-        }
-        trafficDownView = rateColumn("↓ Download", palette.connectedGreen)
-        trafficUpView = rateColumn("↑ Upload", palette.primary)
-        // Session total at the top, next to the current speed
-        // counters (user order, 2026-12-12), not under the graph.
-        val totalColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip + 4, palette.outlineVariant)
-            setPadding(pctW(0.028f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
-        }
-        totalColumn.addView(TextView(this).apply {
-            text = "Total"
-            textSize = ts(DesignTokens.Type.Label)
-            maxLines = 1
-            typeface = rajdhaniBold
-            letterSpacing = 0.08f
-            setTextColor(palette.onSurfaceVariant)
-        })
-        fun totalLine(color: Int): TextView = TextView(this).apply {
-            text = "0 B"
-            textSize = ts(DesignTokens.Type.Detail)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            typeface = rajdhaniBold
-            setTextColor(color)
-            setShadowLayer(
-                dp(5).toFloat(), 0f, 0f,
-                Color.argb(if (darkMode) 120 else 55, Color.red(color), Color.green(color), Color.blue(color)),
-            )
-            setPadding(0, pctH(0.002f), 0, 0)
-            runCatching { fontFeatureSettings = "tnum" }
-        }
-        trafficTotalDownView = totalLine(palette.connectedGreen)
-        trafficTotalUpView = totalLine(palette.primary)
-        totalColumn.addView(trafficTotalDownView)
-        totalColumn.addView(trafficTotalUpView)
-        trafficRates.addView(
-            totalColumn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
+        fun glowOf(color: Int, alpha: Int): Int = Color.argb(
+            alpha, Color.red(color), Color.green(color), Color.blue(color),
         )
-        trafficCard.addView(trafficRates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.082f)))
-        trafficPeakView = TextView(this).apply {
-            text = ""
-            textSize = ts(DesignTokens.Type.Label)
-            maxLines = 1
-            typeface = rajdhaniBold
-            letterSpacing = 0.06f
-            setTextColor(palette.connectedGreen)
-            setShadowLayer(
-                dp(5).toFloat(), 0f, 0f,
-                Color.argb(
-                    if (darkMode) 130 else 60,
-                    Color.red(palette.connectedGreen), Color.green(palette.connectedGreen),
-                    Color.blue(palette.connectedGreen),
-                ),
-            )
-            setPadding(0, pctH(0.005f), 0, 0)
-            runCatching { fontFeatureSettings = "tnum" }
+        // One rectangle: vertical word at the left, two signed
+        // horizontal lines filling the rest of the width.
+        fun trafficRectangle(
+            word: String, wordColor: Int,
+        ): Pair<LinearLayout, Pair<TextView, TextView>> {
+            val rect = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(tintOf(wordColor), DesignTokens.Radius.Chip + 4, glowOf(wordColor, if (darkMode) 90 else 55))
+                setPadding(pctW(0.012f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
+            }
+            val wordHolder = FrameLayout(this)
+            wordHolder.addView(TextView(this).apply {
+                text = word
+                textSize = ts(DesignTokens.Type.Label + 1f)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                typeface = rajdhaniBold
+                letterSpacing = 0.22f
+                setTextColor(wordColor)
+                setShadowLayer(dp(5).toFloat(), 0f, 0f, glowOf(wordColor, if (darkMode) 140 else 65))
+                rotation = 270f
+                contentDescription = word.lowercase().replaceFirstChar { it.uppercase() }
+            }, FrameLayout.LayoutParams(pctH(0.082f), pctW(0.055f), Gravity.CENTER))
+            rect.addView(wordHolder, LinearLayout.LayoutParams(pctW(0.065f), LinearLayout.LayoutParams.MATCH_PARENT))
+            val lines = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            fun signedLine(sign: String, color: Int): TextView {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                row.addView(TextView(this).apply {
+                    text = sign
+                    textSize = ts(DesignTokens.Type.Status + 2f)
+                    maxLines = 1
+                    typeface = rajdhaniBold
+                    setTextColor(color)
+                    setShadowLayer(dp(6).toFloat(), 0f, 0f, glowOf(color, if (darkMode) 150 else 70))
+                })
+                val value = TextView(this).apply {
+                    text = "0 B"
+                    textSize = ts(DesignTokens.Type.Status + 2f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    typeface = rajdhaniBold
+                    setTextColor(color)
+                    setShadowLayer(dp(6).toFloat(), 0f, 0f, glowOf(color, if (darkMode) 150 else 70))
+                    setPadding(pctW(0.018f), 0, 0, 0)
+                    runCatching { fontFeatureSettings = "tnum" }
+                }
+                row.addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                lines.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                return value
+            }
+            val down = signedLine("↓", trafficDownColor)
+            val up = signedLine("↑", trafficUpColor)
+            rect.addView(lines, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            return rect to (down to up)
         }
-        trafficCard.addView(trafficPeakView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.026f)))
-        trafficGraph = TrafficGraphView(palette.connectedGreen, palette.primary, palette.outlineVariant).apply {
+        val trafficRects = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val (speedRect, speedValues) = trafficRectangle("SPEED", trafficDownColor)
+        trafficDownView = speedValues.first
+        trafficUpView = speedValues.second
+        trafficRects.addView(
+            speedRect,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                .apply { marginEnd = pctW(0.02f) },
+        )
+        val (totalRect, totalValues) = trafficRectangle("TOTAL", trafficUpColor)
+        trafficTotalDownView = totalValues.first
+        trafficTotalUpView = totalValues.second
+        trafficRects.addView(totalRect, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        trafficCard.addView(trafficRects, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.082f)))
+        trafficGraph = TrafficGraphView(trafficDownColor, trafficUpColor, palette.outlineVariant).apply {
             contentDescription = "Traffic graph, last 60 seconds"
         }
+        // Freed header and peak height goes to the plot.
         trafficCard.addView(
             trafficGraph,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                pctH(0.068f),
-            ),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.118f))
+                .apply { topMargin = pctH(0.008f) },
         )
         root.addView(
             trafficCard,
@@ -1470,33 +1422,15 @@ class MainActivity : Activity() {
      * correct at any width.
      */
     /**
-     * Live traffic graph, complete overhaul (user order
-     * 2026-12-12). Foundation copied from MPAndroidChart's
-     * realtime pattern (PhilJay, open source): a fixed visible
-     * x range with the viewport moving to the newest entry,
-     * cubic-bezier soft lines, filled under the line. Read in
-     * its dynamic-data and viewport guides and the
-     * RealtimeLineChartActivity loop: add entry, limit visible
-     * range, moveViewToX(entryCount).
-     *
-     * Named adaptations, no library dependency: the viewport is
-     * a continuous time axis. It scrolls left at a constant
-     * rate, one second of plot per second of wall time, driven
-     * by Choreographer at about 30 fps only while visible. The
-     * plot renders one second behind the newest sample, so the
-     * head at the right edge interpolates between the last two
-     * samples and never jumps when a sample lands. The whole
-     * shape is never tweened and nothing ticks: points keep
-     * their shape and only their x moves, exactly a moving
-     * viewport. Peak scale eases exponentially toward its
-     * target instead of rescaling in one step.
-     *
-     * Soft filled lines: 1-2-1 smoothing, Catmull-Rom cubic
-     * beziers, gradient fill under each line in its theme
-     * color, a glowing head dot at the live edge. Samples come
-     * from the Engine ring, held across background and reopen.
-     * Reduced motion draws the newest sample at the right edge
-     * with no frame loop. Idle zero traffic stops the loop.
+     * Live traffic graph. Restored first-place plot behavior
+     * (user order, 2026-12-13): a static viewport, newest
+     * sample at the right edge, redrawn once per sample. No
+     * continuous scrolling, no frame loop, nothing jumping
+     * or ticking between samples. Only the soft curves stay:
+     * 1-2-1 smoothing and Catmull-Rom cubic beziers, no sharp
+     * edges, gradient fill, download green and upload sky.
+     * Samples come from the Engine ring, held across
+     * background and reopen.
      */
     private inner class TrafficGraphView(
         private val downColor: Int,
@@ -1506,11 +1440,8 @@ class MainActivity : Activity() {
         private val windowSeconds = 59f
         private var down = FloatArray(0)
         private var up = FloatArray(0)
-        private var lastArrivalMs = 0L
         private var shownPeak = 1f
         private var targetPeak = 1f
-        private var running = false
-        private var lastFrameNanos = 0L
         private val smoothScratch = FloatArray(64)
         private val linePath = Path()
         private val fillPath = Path()
@@ -1538,46 +1469,6 @@ class MainActivity : Activity() {
         }
         private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
-        private val frameCallback: android.view.Choreographer.FrameCallback =
-            android.view.Choreographer.FrameCallback { frameTimeNanos ->
-                if (!running) return@FrameCallback
-                if (frameTimeNanos - lastFrameNanos >= 33_333_333L) {
-                    lastFrameNanos = frameTimeNanos
-                    // Peak scale glides, never snaps.
-                    shownPeak += (targetPeak - shownPeak) * 0.08f
-                    if (kotlin.math.abs(targetPeak - shownPeak) < targetPeak * 0.005f) {
-                        shownPeak = targetPeak
-                    }
-                    invalidate()
-                    // Idle: no traffic and the newest sample has
-                    // scrolled past the head. Stop until a sample.
-                    val phase = phaseSeconds()
-                    if (targetPeak <= 1f && phase > 1.2f) {
-                        running = false
-                        return@FrameCallback
-                    }
-                }
-                android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
-            }
-
-        private fun phaseSeconds(): Float =
-            if (lastArrivalMs == 0L) 1f
-            else ((android.os.SystemClock.uptimeMillis() - lastArrivalMs) / 1000f).coerceAtLeast(0f)
-
-        private fun startLoop() {
-            if (running || down.isEmpty()) return
-            if (!ValueAnimator.areAnimatorsEnabled()) return
-            if (!isAttachedToWindow || visibility != View.VISIBLE || windowVisibility != View.VISIBLE) return
-            running = true
-            lastFrameNanos = 0L
-            android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
-        }
-
-        private fun stopLoop() {
-            running = false
-            android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
-        }
-
         fun peakBps(): Long {
             var peak = 0f
             for (v in down) if (v > peak) peak = v
@@ -1597,14 +1488,8 @@ class MainActivity : Activity() {
             for (v in down) if (v > peak) peak = v
             for (v in up) if (v > peak) peak = v
             targetPeak = peak
-            val now = android.os.SystemClock.uptimeMillis()
-            // Live sample: it becomes the future point the head
-            // interpolates toward over the next second. Restore
-            // or reduced motion: newest already at the edge.
-            lastArrivalMs = if (animate && ValueAnimator.areAnimatorsEnabled()) now else now - 1000L
-            if (!animate) shownPeak = targetPeak
+            shownPeak = targetPeak
             invalidate()
-            startLoop()
         }
 
         fun clear() {
@@ -1612,29 +1497,7 @@ class MainActivity : Activity() {
             up = FloatArray(0)
             shownPeak = 1f
             targetPeak = 1f
-            lastArrivalMs = 0L
-            stopLoop()
             invalidate()
-        }
-
-        override fun onAttachedToWindow() {
-            super.onAttachedToWindow()
-            startLoop()
-        }
-
-        override fun onDetachedFromWindow() {
-            stopLoop()
-            super.onDetachedFromWindow()
-        }
-
-        override fun onVisibilityChanged(changedView: View, visibility: Int) {
-            super.onVisibilityChanged(changedView, visibility)
-            if (visibility == View.VISIBLE) startLoop() else stopLoop()
-        }
-
-        override fun onWindowVisibilityChanged(visibility: Int) {
-            super.onWindowVisibilityChanged(visibility)
-            if (visibility == View.VISIBLE) startLoop() else stopLoop()
         }
 
         private fun pointY(value: Float, h: Float, peak: Float): Float {
@@ -1652,16 +1515,14 @@ class MainActivity : Activity() {
             )
 
         /**
-         * One series on the moving time axis. Sample i sits
-         * (n-1-i) seconds before the newest; the viewport right
-         * edge sits (phase-1) seconds past the newest, so during
-         * the first second after a sample the newest point is
-         * still offscreen right and the head interpolates to it.
+         * One series on the static axis: sample i sits
+         * (n-1-i) seconds left of the right edge, newest at
+         * the edge.
          */
         private fun drawSeries(
             canvas: Canvas, values: FloatArray, color: Int,
             stroke: Paint, fill: Paint, fillAlpha: Int,
-            w: Float, h: Float, peak: Float, phase: Float,
+            w: Float, h: Float, peak: Float,
         ): Float {
             val n = values.size
             if (n == 0) return h - 1f
@@ -1672,7 +1533,7 @@ class MainActivity : Activity() {
                 smooth[i] = (prev + 2f * values[i] + next) / 4f
             }
             val pxPerSecond = w / windowSeconds
-            fun xOf(i: Int): Float = w - ((n - 1 - i) + (phase - 1f)) * pxPerSecond
+            fun xOf(i: Int): Float = w - (n - 1 - i) * pxPerSecond
             linePath.reset()
             if (n == 1) {
                 linePath.moveTo(0f, pointY(smooth[0], h, peak))
@@ -1691,11 +1552,7 @@ class MainActivity : Activity() {
                     val c2y = pointY(p2 - (p3 - p1) / 6f, h, peak)
                     linePath.cubicTo(x1 + dx, c1y, x2 - dx, c2y, x2, pointY(p2, h, peak))
                 }
-                // Past the newest sample the head holds its value
-                // flat to the right edge while time scrolls on.
-                if (phase > 1f) linePath.lineTo(w, pointY(smooth[n - 1], h, peak))
             }
-            // Gradient fill under the soft line, clipped to plot.
             fillPath.reset()
             fillPath.addPath(linePath)
             fillPath.lineTo(w, h)
@@ -1704,22 +1561,7 @@ class MainActivity : Activity() {
             fill.shader = fillShader(color, h, fillAlpha)
             canvas.drawPath(fillPath, fill)
             canvas.drawPath(linePath, stroke)
-            // Head value at the right edge, interpolated.
-            val headValue = when {
-                n == 1 -> smooth[0]
-                phase >= 1f -> smooth[n - 1]
-                else -> {
-                    val p0 = smooth[(n - 3).coerceAtLeast(0)]
-                    val p1 = smooth[n - 2]
-                    val p2 = smooth[n - 1]
-                    val t = phase
-                    // Catmull-Rom basis, same curve as the line.
-                    0.5f * ((2f * p1) + (-p0 + p2) * t +
-                        (2f * p0 - 5f * p1 + 4f * p2) * t * t +
-                        (-p0 + 3f * p1 - 3f * p2 + p2) * t * t * t)
-                }
-            }
-            return pointY(headValue.coerceAtLeast(0f), h, peak)
+            return pointY(smooth[n - 1].coerceAtLeast(0f), h, peak)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1735,13 +1577,12 @@ class MainActivity : Activity() {
             canvas.drawLine(0f, h * 0.15f, w, h * 0.15f, gridPaint)
             if (down.isEmpty()) return
             val peak = shownPeak.coerceAtLeast(1f)
-            val phase = if (ValueAnimator.areAnimatorsEnabled()) phaseSeconds() else 1f
             canvas.save()
             canvas.clipRect(0f, 0f, w, h)
-            drawSeries(canvas, up, upColor, upPaint, upFillPaint, if (darkMode) 70 else 45, w, h, peak, phase)
+            drawSeries(canvas, up, upColor, upPaint, upFillPaint, if (darkMode) 70 else 45, w, h, peak)
             val headY = drawSeries(
                 canvas, down, downColor, downPaint, downFillPaint,
-                if (darkMode) 110 else 70, w, h, peak, phase,
+                if (darkMode) 110 else 70, w, h, peak,
             )
             canvas.restore()
             // Glowing live head dot at the right edge.
@@ -1958,13 +1799,10 @@ class MainActivity : Activity() {
                     trafficGraph.contentDescription =
                         "Traffic graph, last 60 seconds. " +
                             "Download ${trafficDownView.text}, upload ${trafficUpView.text}."
-                    val (peak, unit) = formatRate(trafficGraph.peakBps())
-                    setTextIfChanged(trafficPeakView, if (trafficGraph.peakBps() > 0) "● Peak $peak $unit" else "")
                 }
             } else if (trafficLastSeq != -1L) {
                 trafficLastSeq = -1L
                 trafficGraph.clear()
-                setTextIfChanged(trafficPeakView, "")
             }
         }
         // The notification note lives only while connecting or
