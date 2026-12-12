@@ -974,13 +974,20 @@ class WayOutVpnService : VpnService() {
         if (!isCurrent(gen)) return
         statsThread?.interrupt()
         val thread = Thread({
+            var tick = 0
             while (working && gen == serviceGen.get()) {
                 try {
-                    Thread.sleep(3_000)
+                    Thread.sleep(1_000)
                 } catch (e: InterruptedException) {
                     return@Thread
                 }
-                if (isCurrent(gen)) refreshNotification(gen)
+                if (!isCurrent(gen)) break
+                // One stats sample per second feeds the traffic
+                // graph; the notification itself still refreshes
+                // on PattNG's 3 s cadence.
+                pollSpeeds()
+                tick++
+                if (tick % 3 == 0) refreshNotification(gen)
             }
         }, "wayout-stats")
         thread.isDaemon = true
@@ -1161,7 +1168,7 @@ class WayOutVpnService : VpnService() {
         // successful read.
         val now = SystemClock.elapsedRealtime()
         val cached = cachedSpeeds
-        if (cached != null && lastStatsAtMs > 0 && now - lastStatsAtMs < 3_000L) {
+        if (cached != null && lastStatsAtMs > 0 && now - lastStatsAtMs < 1_000L) {
             return cached
         }
         var downBps = 0L
@@ -1207,6 +1214,9 @@ class WayOutVpnService : VpnService() {
         // never by parsing formatted text back.
         Engine.trafficDownTotalBytes = sessionDownBytes
         Engine.trafficUpTotalBytes = sessionUpBytes
+        Engine.trafficDownBps = downBps
+        Engine.trafficUpBps = upBps
+        Engine.trafficSampleSeq++
         val result = speeds to totals
         cachedSpeeds = result
         return result

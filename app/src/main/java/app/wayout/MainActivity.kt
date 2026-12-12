@@ -13,7 +13,10 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -54,6 +57,7 @@ import app.wayout.engine.GeoAssets
 import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.SavedExits
+import app.wayout.engine.formatRate
 import app.wayout.engine.StepKind
 import app.wayout.engine.StepTone
 import app.wayout.proxy.Countries
@@ -132,11 +136,15 @@ class MainActivity : Activity() {
     private var connectAnimator: ValueAnimator? = null
     private var connectTarget: Float = -1f
     private lateinit var nextExitButton: Button
-    // The two traffic widgets under the status card: current speed
-    // and session total, rendering the notification's own lines.
-    private lateinit var trafficRow: LinearLayout
-    private lateinit var speedValueView: TextView
-    private lateinit var totalValueView: TextView
+    // The big traffic widget under the status card: current rates,
+    // a live 60 second graph, and the session total as numbers.
+    private lateinit var trafficCard: LinearLayout
+    private lateinit var trafficDownView: TextView
+    private lateinit var trafficUpView: TextView
+    private lateinit var trafficTotalView: TextView
+    private lateinit var trafficPeakView: TextView
+    private lateinit var trafficGraph: TrafficGraphView
+    private var trafficLastSeq: Long = -1L
     // The open Session steps sheet, while it is open: its list, its
     // scroll view, and the steps already rendered, so refresh() can
     // append new steps live and keep the list pinned to the newest.
@@ -608,67 +616,88 @@ class MainActivity : Activity() {
             },
         )
 
-        // Two traffic widgets under the status card (user request,
-        // 2026-12-10): current speed and total traffic, side by side,
-        // in the same filled card style. They render the exact lines
-        // the notification shows: the service's stats poll publishes
-        // them on Engine and this screen only reads them, because the
-        // core's counters reset as they are read and a second reader
-        // would steal the notification's deltas. Visible only while
-        // connected, the one state where those numbers exist.
-        trafficRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // One big traffic widget under the status card (user order,
+        // 2026-12-12, replacing the two speed and total widgets):
+        // Traffic title with Last 60 seconds, download and upload
+        // current rates, a live two-line graph of the last 60
+        // seconds, and the session total shown only by numbers.
+        // Samples come from the service stats poll on Engine, one
+        // per second; this screen only reads them.
+        trafficCard = filledCard().apply {
+            setPadding(pctW(0.045f), pctH(0.014f), pctW(0.045f), pctH(0.014f))
             visibility = View.GONE
         }
-        val speedCard = filledCard().apply {
-            setPadding(pctW(0.04f), pctH(0.012f), pctW(0.04f), pctH(0.012f))
+        val trafficHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        speedCard.addView(TextView(this).apply {
-            text = "SPEED"
-            textSize = DesignTokens.Type.Label
+        trafficHeader.addView(TextView(this).apply {
+            text = "Traffic"
+            textSize = DesignTokens.Type.Detail
             typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        trafficHeader.addView(TextView(this).apply {
+            text = "Last 60 seconds"
+            textSize = DesignTokens.Type.Label
             setTextColor(palette.onSurfaceVariant)
         })
-        speedValueView = TextView(this).apply {
-            textSize = DesignTokens.Type.Detail
-            setTextColor(palette.onSurface)
-            setPadding(0, dp(2), 0, 0)
-            // Receive and send on their own lines (user ruling,
-            // 2026-12-10): one combined line ellipsized the up number
-            // away behind the dots.
-            maxLines = 2
-            runCatching { fontFeatureSettings = "tnum" }
+        trafficCard.addView(trafficHeader)
+        val trafficRates = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, pctH(0.008f), 0, 0)
         }
-        speedCard.addView(speedValueView)
-        val totalCard = filledCard().apply {
-            setPadding(pctW(0.04f), pctH(0.012f), pctW(0.04f), pctH(0.012f))
+        fun rateColumn(label: String): TextView {
+            val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            column.addView(TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Label
+                setTextColor(palette.onSurfaceVariant)
+            })
+            val value = TextView(this).apply {
+                text = "0 B/s"
+                textSize = DesignTokens.Type.Status
+                typeface = rajdhaniBold
+                setTextColor(palette.onSurface)
+                setPadding(0, dp(2), 0, 0)
+                runCatching { fontFeatureSettings = "tnum" }
+            }
+            column.addView(value)
+            trafficRates.addView(
+                column,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            return value
         }
-        totalCard.addView(TextView(this).apply {
-            text = "TOTAL TRAFFIC"
+        trafficDownView = rateColumn("↓ Download")
+        trafficUpView = rateColumn("↑ Upload")
+        trafficCard.addView(trafficRates)
+        trafficPeakView = TextView(this).apply {
+            text = ""
             textSize = DesignTokens.Type.Label
-            typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
-        })
-        totalValueView = TextView(this).apply {
-            textSize = DesignTokens.Type.Detail
-            setTextColor(palette.onSurface)
-            setPadding(0, dp(2), 0, 0)
-            maxLines = 2
+            setPadding(0, pctH(0.006f), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        totalCard.addView(totalValueView)
-        trafficRow.addView(
-            speedCard,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        trafficCard.addView(trafficPeakView)
+        trafficGraph = TrafficGraphView(palette.connectedGreen, palette.outline, palette.outlineVariant)
+        trafficCard.addView(
+            trafficGraph,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                pctH(0.085f).coerceAtLeast(dp(56)),
+            ),
         )
-        trafficRow.addView(
-            totalCard,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(dp(space.S2), 0, 0, 0)
-            },
-        )
+        trafficTotalView = TextView(this).apply {
+            text = ""
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, pctH(0.008f), 0, 0)
+            runCatching { fontFeatureSettings = "tnum" }
+        }
+        trafficCard.addView(trafficTotalView)
         root.addView(
-            trafficRow,
+            trafficCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(0, mainGap, 0, 0)
             },
@@ -1066,6 +1095,90 @@ class MainActivity : Activity() {
      * Widths are applied on layout and on every setValue, so the bar is
      * correct at any width.
      */
+    /**
+     * Live traffic graph: two lines, download and upload, one point
+     * per second over the last 60 seconds. Ring buffers of 60, no
+     * allocation in onDraw beyond the paths reused each frame.
+     */
+    private inner class TrafficGraphView(
+        private val downColor: Int,
+        private val upColor: Int,
+        private val gridColor: Int,
+    ) : View(this@MainActivity) {
+        private val down = LongArray(60)
+        private val up = LongArray(60)
+        private var count = 0
+        private var head = 0
+        private val downPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = downColor
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val upPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = upColor
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val gridPaint = Paint().apply {
+            color = gridColor
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat()
+            alpha = 90
+        }
+        private val path = Path()
+
+        fun addSample(downBps: Long, upBps: Long) {
+            down[head] = downBps.coerceAtLeast(0L)
+            up[head] = upBps.coerceAtLeast(0L)
+            head = (head + 1) % 60
+            if (count < 60) count++
+            invalidate()
+        }
+
+        fun clear() {
+            count = 0
+            head = 0
+            invalidate()
+        }
+
+        fun peakBps(): Long {
+            var peak = 0L
+            for (i in 0 until count) {
+                if (down[i] > peak) peak = down[i]
+                if (up[i] > peak) peak = up[i]
+            }
+            return peak
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            // Baseline and one mid grid line, hairlines only.
+            canvas.drawLine(0f, h - 1f, w, h - 1f, gridPaint)
+            canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
+            if (count == 0) return
+            val peak = peakBps().coerceAtLeast(1L).toFloat()
+            fun drawLine(values: LongArray, paint: Paint) {
+                path.reset()
+                for (i in 0 until count) {
+                    val index = (head - count + i + 60) % 60
+                    val x = if (count == 1) w else w * i / 59f
+                    val y = h - (values[index] / peak) * (h * 0.92f) - h * 0.04f
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                canvas.drawPath(path, paint)
+            }
+            drawLine(up, upPaint)
+            drawLine(down, downPaint)
+        }
+    }
+
     private inner class GradientBar(private val colors: IntArray) {
         val root: FrameLayout = FrameLayout(this@MainActivity)
         private val fillClip: FrameLayout = FrameLayout(this@MainActivity).apply { clipChildren = true }
@@ -1170,13 +1283,30 @@ class MainActivity : Activity() {
         // times; it is hidden only while Off.
         statusView.text = Engine.displayStatus
         statusRow.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
-        // The traffic widgets live only while connected, the one
-        // state where the notification carries these numbers.
-        if (::trafficRow.isInitialized) {
-            trafficRow.visibility = if (connected) View.VISIBLE else View.GONE
-            if (connected && Engine.trafficDownRate.isNotEmpty()) {
-                speedValueView.text = "${Engine.trafficDownRate}\n${Engine.trafficUpRate}"
-                totalValueView.text = "${Engine.trafficDownTotal}\n${Engine.trafficUpTotal}"
+        // The traffic widget lives only while connected, the one
+        // state where the stats samples exist. Sampling stops with
+        // the service stats thread on disconnect; here a fresh
+        // sample sequence adds exactly one graph point.
+        if (::trafficCard.isInitialized) {
+            trafficCard.visibility = if (connected) View.VISIBLE else View.GONE
+            if (connected) {
+                if (Engine.trafficDownRate.isNotEmpty()) {
+                    trafficDownView.text = Engine.trafficDownRate.removePrefix("↓ ").trim()
+                    trafficUpView.text = Engine.trafficUpRate.removePrefix("↑ ").trim()
+                    trafficTotalView.text =
+                        "Total  ${Engine.trafficDownTotal}   ${Engine.trafficUpTotal}"
+                }
+                val seq = Engine.trafficSampleSeq
+                if (seq != trafficLastSeq) {
+                    trafficLastSeq = seq
+                    trafficGraph.addSample(Engine.trafficDownBps, Engine.trafficUpBps)
+                    val (peak, unit) = formatRate(trafficGraph.peakBps())
+                    trafficPeakView.text = if (trafficGraph.peakBps() > 0) "$peak $unit" else ""
+                }
+            } else if (trafficLastSeq != -1L) {
+                trafficLastSeq = -1L
+                trafficGraph.clear()
+                trafficPeakView.text = ""
             }
         }
         // The notification note lives only while connecting or

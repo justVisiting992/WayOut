@@ -966,6 +966,106 @@ object CoreManager {
         }
     }
 
+    // PattNG exitTurns: the exit takes one core at a time, so
+    // candidate country proofs take turns on this lock.
+    private val exitLock = Any()
+
+    /**
+     * Country proof for one candidate before it serves:
+     * PattNG CoreNativeManager.openExit copied. The config
+     * carries the candidate outbound tagged exit-node
+     * (AppConfig.TAG_EXIT_NODE) with the Aether outbound it
+     * dials through; openExit opens a mixed inbound on
+     * loopback inside the measurement instance and returns
+     * its port, the trace fetch through that port proves
+     * where the candidate chain exits, closeExit ends it.
+     * Each successful open is followed by close, however the
+     * fetch ends. Null when the exit does not open or the
+     * trace does not land; the caller rejects the candidate
+     * for a chosen country and continues its batch.
+     */
+    fun proveCandidateExit(candidate: ProxyCandidate, timeoutMs: Int): ExitProof? {
+        val built = OutboundBuilder.buildOutboundChecked(candidate, tag = "exit-node", includeMux = false)
+        val outbound = built.outbound ?: run {
+            LivingLog.log(
+                "CHAIN", "candidate country proof rejected, outbound not built",
+                mapOf("name" to candidate.name, "reason" to (built.rejectReason ?: "unknown")),
+            )
+            return null
+        }
+        val json = buildJsonObject {
+            put("remarks", candidate.name)
+            put("log", buildJsonObject { put("loglevel", "warning") })
+            put("inbounds", buildJsonArray { })
+            put(
+                "outbounds",
+                buildJsonArray {
+                    add(outbound)
+                    add(aetherOutbound(includeMux = false))
+                },
+            )
+            put(
+                "routing",
+                buildJsonObject {
+                    put("domainStrategy", "AsIs")
+                    put("rules", buildJsonArray { })
+                },
+            )
+        }
+        val config = json.toString()
+        logConfigShape("candidate-proof", config)
+        synchronized(exitLock) {
+            val startedAt = System.currentTimeMillis()
+            var opened = false
+            try {
+                val port = Libv2ray.openExit(config).toInt()
+                opened = true
+                LivingLog.log(
+                    "CHAIN", "candidate exit opened for country proof",
+                    mapOf(
+                        "name" to candidate.name, "port" to port.toString(),
+                        "timeoutMs" to timeoutMs.toString(),
+                    ) + controllerFields(),
+                )
+                val proof = fetchTrace(port, timeoutMs)
+                LivingLog.log(
+                    "CHAIN", "candidate country proof finished",
+                    mapOf(
+                        "name" to candidate.name,
+                        "loc" to (proof?.country ?: "none"),
+                        "ip" to (proof?.ip ?: "none"),
+                        "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
+                    ),
+                )
+                return proof
+            } catch (e: Exception) {
+                LivingLog.log(
+                    "CHAIN", "candidate exit did not open for country proof",
+                    mapOf(
+                        "name" to candidate.name,
+                        "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
+                    ),
+                )
+                return null
+            } finally {
+                if (opened) {
+                    try {
+                        Libv2ray.closeExit()
+                    } catch (e: Exception) {
+                        LivingLog.log(
+                            "CHAIN", "candidate exit close failed",
+                            mapOf(
+                                "name" to candidate.name,
+                                "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Entry-alone liveness with more than one witness (slice 2,
      * item 6): the Cloudflare trace through the Aether SOCKS,

@@ -82,6 +82,17 @@ object Engine {
     @Volatile
     var trafficUpTotalBytes: Long = 0L
 
+    /** Current rates as raw bytes per second, for the traffic graph. */
+    @Volatile
+    var trafficDownBps: Long = 0L
+
+    @Volatile
+    var trafficUpBps: Long = 0L
+
+    /** Bumped on every fresh stats sample, so the graph adds one point per sample. */
+    @Volatile
+    var trafficSampleSeq: Long = 0L
+
     /** Bettbox cleanness of the proven exit, display only. */
     @Volatile
     var cleanPercent: Int = -1
@@ -151,6 +162,12 @@ object Engine {
         // freshness interval ends, never at expiry, and four
         // spares verified together do not expire together.
         val dueAtMs: Long = 0L,
+        // Exit country proven through the candidate chain
+        // before this spare was kept, when a country pool
+        // required it. Null under Automatic or Saved, where
+        // no country proof runs. A country pool serves only
+        // spares proven in that country, never name-flagged.
+        val provenCountry: String? = null,
     )
 
     /** Staggered early-refresh due time for the spare taking slot [slot]. */
@@ -217,7 +234,8 @@ object Engine {
                     spare.candidate.name + ":ageMs=" + age +
                         ":delayMs=" + spare.delayMs +
                         ":dueInMs=" + (spare.dueAtMs - now) +
-                        ":epoch=" + spare.epoch
+                        ":epoch=" + spare.epoch +
+                        ":provenCountry=" + (spare.provenCountry ?: "none")
                 }
             }
         }
@@ -319,7 +337,11 @@ object Engine {
                     pool == null -> true
                     pool == SAVED_CODE -> context != null &&
                         SavedExits.isStarred(context, spare.candidate.raw)
-                    else -> ProxyLink.countryCodeOf(spare.candidate.name) == pool
+                    // Country pool retention reads the proven
+                    // exit country, not the name flag: a spare
+                    // kept under Automatic was never country
+                    // proven and drops here.
+                    else -> spare.provenCountry?.equals(pool, ignoreCase = true) == true
                 }
             }
             val dropped = spares.size - kept.size
@@ -396,8 +418,11 @@ object Engine {
             // Spares are verified before serving starts and
             // never re-probed beside it; age is logged and
             // the switch exit proof validates the spare.
+            val required = requiredCountry()
             val usable = spares.filter {
-                it.candidate.raw != current?.raw && it.verifiedAtMs > 0L
+                it.candidate.raw != current?.raw && it.verifiedAtMs > 0L &&
+                    (required == null ||
+                        it.provenCountry?.equals(required, ignoreCase = true) == true)
             }
             val chosen = if (differentDataCenter && current != null) {
                 usable.firstOrNull { dataCenterKey(it.candidate) != dataCenterKey(current) }
@@ -432,9 +457,11 @@ object Engine {
                     "spareAgesBefore" to agesBeforeTake,
                     "spareEpoch" to epoch.toString(),
                     "differentDataCenter" to differentDataCenter.toString(),
+                    "provenCountry" to (chosen.provenCountry ?: "none"),
+                    "requiredCountry" to (required ?: "none"),
                 ),
             )
-            return Picked(chosen.candidate, chosen.delayMs)
+            return Picked(chosen.candidate, chosen.delayMs, chosen.provenCountry)
         }
     }
 
@@ -546,6 +573,8 @@ object Engine {
         trafficUpTotal = ""
         trafficDownTotalBytes = 0L
         trafficUpTotalBytes = 0L
+        trafficDownBps = 0L
+        trafficUpBps = 0L
     }
 
     /** Last automatic cleanness failure per identity key, for failure backoff. */
@@ -2079,8 +2108,17 @@ object Engine {
         val pool = orderedCandidates(exclude = activeCandidate, strictDead = true)
             .filter { it.raw !in held }
         val differentDc = pool.filter { dataCenterKey(it) !in usedHosts }
+        // A country pool rejects name-flagged mismatches at
+        // proof, so its fill round may scan the full scan
+        // budget to land four proven spares; Automatic and
+        // Saved keep the smaller round. Either way bounded.
+        val fillCandidates = if (requiredCountry() != null) {
+            MAX_TESTED_CANDIDATES
+        } else {
+            SPARE_FILL_CANDIDATES
+        }
         val ordered = (if (differentDc.size >= need) differentDc else pool)
-            .take(SPARE_FILL_CANDIDATES)
+            .take(fillCandidates)
         if (ordered.isEmpty()) {
             LivingLog.log(
                 "POOL", "spare fill: pool holds no candidates",
@@ -2162,12 +2200,27 @@ object Engine {
         var added = 0
         val failedRaws = ArrayList<String>()
         var batchCancelled = false
+        var countryRejected = 0
+        val fillStartedAt = nowMs()
+        val required = requiredCountry()
         var sampleMs = nowMs()
         var (sampleUp, sampleDown) = bridgeCounters()
         try {
             // Submit in small rounds so a busy turn or a filled
             // target stops new probes starting.
             while (spareCount() < SPARE_TARGET && sessionAlive(gen) && token == spareGen.get()) {
+                if (required != null && nowMs() - fillStartedAt >= BATCH_DEADLINE_MS) {
+                    LivingLog.log(
+                        "POOL", "spare fill country round deadline, stopping",
+                        mapOf(
+                            "requiredCountry" to required,
+                            "spares" to spareCount().toString(),
+                            "countryRejected" to countryRejected.toString(),
+                            "elapsedMs" to (nowMs() - fillStartedAt).toString(),
+                        ),
+                    )
+                    break
+                }
                 if (epochAtStart != spareEpoch.get() || poolAtStart != selectedCountryCode) break
                 if (networkDown || reloading.get() || switching.get() || watcherSuspicion || isPinned()) break
                 // Yield mid-round too: traffic turning busy stops
@@ -2206,6 +2259,37 @@ object Engine {
                     failedRaws.add(candidate.raw)
                 }
                 if (delay >= 0) {
+                    // Country pool spares are country-proven
+                    // before they are kept, same gate as
+                    // selection: mismatch rejects, fill
+                    // continues inside its deadline.
+                    var provenCountry: String? = null
+                    if (required != null) {
+                        val remainingMs = BATCH_DEADLINE_MS - (nowMs() - fillStartedAt)
+                        provenCountry = if (remainingMs < COUNTRY_PROOF_MIN_MS) {
+                            LivingLog.log(
+                                "POOL", "spare country proof skipped, fill deadline spent",
+                                mapOf(
+                                    "name" to candidate.name,
+                                    "requiredCountry" to required,
+                                    "remainingMs" to remainingMs.toString(),
+                                ),
+                            )
+                            null
+                        } else {
+                            proveCountry(
+                                candidate, required,
+                                remainingMs.coerceIn(
+                                    COUNTRY_PROOF_MIN_MS, COUNTRY_PROOF_TIMEOUT_MS,
+                                ).toInt(),
+                                "spare-fill",
+                            )
+                        }
+                        if (provenCountry == null) {
+                            countryRejected++
+                            continue
+                        }
+                    }
                     synchronized(spareLock) {
                         if (epochAtStart == spareEpoch.get() &&
                             poolAtStart == selectedCountryCode &&
@@ -2218,6 +2302,7 @@ object Engine {
                                 Spare(
                                     candidate, delay, verifiedAt, poolAtStart, epochAtStart,
                                     dueAtMs = spareDueAtMs(verifiedAt, spares.size),
+                                    provenCountry = provenCountry,
                                 ),
                             )
                             added++
@@ -2232,6 +2317,8 @@ object Engine {
                             "submitted" to submitted.toString(),
                             "finished" to finished.toString(),
                             "added" to added.toString(),
+                            "provenCountry" to (provenCountry ?: "none"),
+                            "requiredCountry" to (required ?: "none"),
                             "spareAges" to spareAgesField(),
                         ) + stateFields(),
                     )
@@ -2276,6 +2363,8 @@ object Engine {
                 "spares" to spareCount().toString(), "tested" to finished.toString(),
                 "submitted" to submitted.toString(), "added" to added.toString(),
                 "failed" to failedRaws.size.toString(),
+                "countryRejected" to countryRejected.toString(),
+                "requiredCountry" to (required ?: "none"),
                 "cancelled" to batchCancelled.toString(),
                 "spareAges" to spareAgesField(),
             ) + stateFields(),
@@ -2452,7 +2541,20 @@ object Engine {
                 narrate("Pinned exit unreadable, checking pool", StepKind.POOL, StepTone.WARN)
             }
         }
-        val live = pool.filter { !isDeadRemembered(it.raw) }
+        // Country pool: a config already proven to exit
+        // outside the chosen country never re-enters a
+        // country batch. The name flag got it here once;
+        // the trace verdict stands.
+        val required = requiredCountry()
+        val countryPool = if (required == null) {
+            pool
+        } else {
+            pool.filter { candidate ->
+                val known = provenCountryByRaw[candidate.raw]
+                known == null || known.equals(required, ignoreCase = true)
+            }
+        }
+        val live = countryPool.filter { !isDeadRemembered(it.raw) }
         // Small-pool rule, one rule everywhere: selection
         // falls back to remembered-dead candidates only when
         // no live candidate exists at all, because serving
@@ -2462,13 +2564,13 @@ object Engine {
             live.isNotEmpty() -> live
             strictDead -> emptyList()
             else -> {
-                if (pool.isNotEmpty()) {
+                if (countryPool.isNotEmpty()) {
                     LivingLog.log(
                         "LIST", "pool holds only remembered-dead configs, checking them as last resort",
-                        mapOf("pool" to pool.size.toString()),
+                        mapOf("pool" to countryPool.size.toString()),
                     )
                 }
-                pool
+                countryPool
             }
         }
         if (differentDataCenterFrom == null) return base.shuffled()
@@ -2800,7 +2902,100 @@ object Engine {
     }
 
     /** A config proven answering, with its measured delay. Ping is published only after serving starts (audit low). */
-    private data class Picked(val candidate: ProxyCandidate, val delayMs: Long)
+    private data class Picked(
+        val candidate: ProxyCandidate,
+        val delayMs: Long,
+        // Exit country proven through the candidate chain
+        // before serving, when a country pool required it.
+        val provenCountry: String? = null,
+    )
+
+    /** Chosen country a candidate must prove before serving; Automatic and Saved require none. */
+    private fun requiredCountry(): String? =
+        selectedCountryCode?.takeIf { it != SAVED_CODE }
+
+    // Proven exit country per config raw, learned at
+    // candidate proof. A config proven outside the chosen
+    // country is skipped by later country batches instead
+    // of being traced again; Automatic never reads this.
+    private val provenCountryByRaw =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * Country proof gate for one answering candidate: trace
+     * loc through the candidate chain (CoreManager
+     * .proveCandidateExit, PattNG openExit) must equal the
+     * chosen country. Mismatch and unlanded trace both
+     * reject, logged with name, required and proven; the
+     * batch continues. A pinned candidate is exempt: the
+     * pin is the user's explicit config order, and the
+     * serving proof narration still names a mismatch.
+     * Returns the proven country, or null on reject.
+     */
+    private fun proveCountry(
+        candidate: ProxyCandidate,
+        required: String,
+        timeoutMs: Int,
+        road: String,
+    ): String? {
+        val pinnedRaw = appContext?.let { SavedExits.pinned(it) }
+        if (pinnedRaw == candidate.raw) {
+            LivingLog.log(
+                "POOL", "country proof skipped, pinned config is the user order",
+                mapOf("name" to candidate.name, "requiredCountry" to required, "road" to road),
+            )
+            return required
+        }
+        val known = provenCountryByRaw[candidate.raw]
+        if (known != null && !known.equals(required, ignoreCase = true)) {
+            LivingLog.log(
+                "POOL", "candidate country mismatch, known proven country, rejected",
+                mapOf(
+                    "name" to candidate.name, "requiredCountry" to required,
+                    "provenCountry" to known, "road" to road,
+                ),
+            )
+            return null
+        }
+        val proof = CoreManager.proveCandidateExit(candidate, timeoutMs)
+        if (proof == null || proof.country.isEmpty()) {
+            LivingLog.log(
+                "POOL", "candidate country unproven, trace did not land, rejected",
+                mapOf(
+                    "name" to candidate.name, "requiredCountry" to required,
+                    "road" to road, "timeoutMs" to timeoutMs.toString(),
+                ),
+            )
+            return null
+        }
+        provenCountryByRaw[candidate.raw] = proof.country
+        if (!proof.country.equals(required, ignoreCase = true)) {
+            LivingLog.log(
+                "POOL", "candidate country mismatch, rejected, batch continues",
+                mapOf(
+                    "name" to candidate.name, "requiredCountry" to required,
+                    "provenCountry" to proof.country, "ip" to proof.ip,
+                    "road" to road,
+                ),
+            )
+            if (road == "checked-selection") {
+                narrate(
+                    "Exit is in ${proof.country}, not $required, checking next",
+                    StepKind.POOL, StepTone.WARN,
+                )
+            }
+            return null
+        }
+        LivingLog.log(
+            "POOL", "candidate country proven before serving",
+            mapOf(
+                "name" to candidate.name, "requiredCountry" to required,
+                "provenCountry" to proof.country, "ip" to proof.ip,
+                "road" to road,
+            ),
+        )
+        return proof.country
+    }
 
     /**
      * Checked-first selection, PattNG's real ping batch copied:
@@ -2904,6 +3099,26 @@ object Engine {
                 LivingLog.log("CHAIN", "checked selection cannot run, entry down")
                 return null
             }
+            val required = requiredCountry()
+            if (required != null && tunUp && CoreManager.isServingRunning()) {
+                // No probing beside live serving: candidate
+                // measures beside the serving controller
+                // killed its pipe on device, and a country
+                // trace is one more probe. A country switch
+                // beside traffic rides the country-proven
+                // spares prefilled before serving; with none
+                // ready it stays and says so, never serving
+                // a name-flagged config unproven.
+                LivingLog.log(
+                    "POOL", "country selection beside live serving refused, proven spares only",
+                    mapOf(
+                        "requiredCountry" to required,
+                        "spares" to spareCount().toString(),
+                    ) + stateFields(),
+                )
+                narrate("No proven $required exit ready, staying", StepKind.POOL, StepTone.WARN)
+                return null
+            }
             if (budget.spent()) {
                 LivingLog.log(
                     "CHAIN", "checked selection scan budget spent for this switch",
@@ -2934,12 +3149,14 @@ object Engine {
                     "exclude" to (exclude?.name ?: "none"),
                     "differentDataCenter" to (differentDataCenterFrom != null).toString(),
                     "excludedCount" to excludeRaws.size.toString(),
+                    "requiredCountry" to (required ?: "none"),
                 ),
             )
             val pool = Executors.newFixedThreadPool(permits)
             val completion = ExecutorCompletionService<Pair<ProxyCandidate, Long>>(pool)
             val startedAt = nowMs()
             var tested = 0
+            var countryRejected = 0
             var networkLost = false
             // Failures are held, not remembered on sight: they
             // enter dead memory only once the entry is proven
@@ -2992,6 +3209,42 @@ object Engine {
                     budget.tested++
                     if (delay < 0) failedRaws.add(candidate.raw)
                     if (delay >= 0) {
+                        // Chosen country: delay alone never
+                        // selects. Trace loc through the
+                        // candidate chain must equal the
+                        // chosen country before serving;
+                        // mismatch rejects and the batch
+                        // continues inside the same budget.
+                        // Proof timeout is bounded by the
+                        // batch deadline still standing.
+                        var provenCountry: String? = null
+                        if (required != null) {
+                            val remainingMs = BATCH_DEADLINE_MS -
+                                (budget.upTimeMs + (nowMs() - startedAt))
+                            if (remainingMs < COUNTRY_PROOF_MIN_MS) {
+                                LivingLog.log(
+                                    "POOL", "country proof skipped, batch deadline spent",
+                                    mapOf(
+                                        "name" to candidate.name,
+                                        "requiredCountry" to required,
+                                        "remainingMs" to remainingMs.toString(),
+                                    ),
+                                )
+                                continue
+                            }
+                            val proven = proveCountry(
+                                candidate, required,
+                                remainingMs.coerceIn(
+                                    COUNTRY_PROOF_MIN_MS, COUNTRY_PROOF_TIMEOUT_MS,
+                                ).toInt(),
+                                "checked-selection",
+                            )
+                            if (proven == null) {
+                                countryRejected++
+                                continue
+                            }
+                            provenCountry = proven
+                        }
                         budget.upTimeMs += nowMs() - startedAt
                         flushDead(entryProven = true)
                         LivingLog.log(
@@ -3004,9 +3257,11 @@ object Engine {
                                 "tested" to tested.toString(),
                                 "candidates" to ordered.size.toString(),
                                 "elapsedMs" to (nowMs() - startedAt).toString(),
+                                "requiredCountry" to (required ?: "none"),
+                                "provenCountry" to (provenCountry ?: "none"),
                             ),
                         )
-                        return Picked(candidate, delay)
+                        return Picked(candidate, delay, provenCountry)
                     }
                 }
                 budget.upTimeMs += nowMs() - startedAt
@@ -3016,6 +3271,8 @@ object Engine {
                         "no config answered the real delay test",
                         mapOf(
                             "tested" to tested.toString(),
+                            "countryRejected" to countryRejected.toString(),
+                            "requiredCountry" to (required ?: "none"),
                             "elapsedMs" to (nowMs() - startedAt).toString(),
                         ),
                     )
@@ -4528,7 +4785,33 @@ object Engine {
             if (phase == Phase.OFF) CoreManager.stopServing("switch proof finished after off")
             return false
         }
-        if (proof != null && activeCandidate?.raw == next.raw &&
+        // Country backstop at the serving proof: selection
+        // and spares are country-proven before serving, so
+        // a mismatch here means the exit moved under the
+        // proof or an unproven road served. In a country
+        // pool that is a failed switch, restored like a
+        // proof failure, never narrated and kept. A pinned
+        // candidate is exempt, the pin is the user order.
+        val requiredAtServe = requiredCountry()
+        val countryMismatch = proof != null && requireProof &&
+            requiredAtServe != null && proof.country.isNotEmpty() &&
+            !proof.country.equals(requiredAtServe, ignoreCase = true) &&
+            SavedExits.pinned(context) != next.raw
+        if (countryMismatch) {
+            provenCountryByRaw[next.raw] = proof.country
+            LivingLog.log(
+                "POOL", "serving proof country mismatch, switch failed, restoring",
+                mapOf(
+                    "name" to next.name, "requiredCountry" to requiredAtServe,
+                    "provenCountry" to proof.country, "ip" to proof.ip,
+                ),
+            )
+            narrate(
+                "Exit is in ${proof.country}, not $requiredAtServe, checking next",
+                StepKind.POOL, StepTone.WARN,
+            )
+        }
+        if (proof != null && !countryMismatch && activeCandidate?.raw == next.raw &&
             epochAtStart == ownershipEpoch.get() && !networkDown
         ) {
             exitIp = proof.ip
@@ -4560,12 +4843,20 @@ object Engine {
         // one re-probe interval.
         pingMs = -1
         watcherSuspicion = true
-        LivingLog.log("CHAIN", "switch exit proof did not land", mapOf("name" to next.name))
+        LivingLog.log(
+            "CHAIN", "switch exit proof did not land",
+            mapOf(
+                "name" to next.name,
+                "countryMismatch" to countryMismatch.toString(),
+                "requiredCountry" to (requiredAtServe ?: "none"),
+                "provenCountry" to (proof?.country ?: "none"),
+            ),
+        )
         // Dead memory only when the entry witnesses answer:
         // a proof failure behind a dead entry, a network
         // loss epoch move, or our own teardown brands
         // nobody.
-        if (requireProof && epochAtStart == ownershipEpoch.get() &&
+        if (requireProof && !countryMismatch && epochAtStart == ownershipEpoch.get() &&
             genuineFailure(checkRebuild = false) && entryAliveWitness()
         ) {
             rememberDead(next.raw)
@@ -5950,6 +6241,11 @@ object Engine {
     // three concurrency rounds, three PattNG 12 s test budgets.
     private const val MAX_TESTED_CANDIDATES = REAL_PING_CONCURRENCY * 3
     private const val BATCH_DEADLINE_MS = 36_000L
+    // Country proof trace bound: PattNG's 12 s test budget,
+    // never past the batch deadline still standing. The
+    // minimum is three trace hosts at their 2 s floor.
+    private const val COUNTRY_PROOF_TIMEOUT_MS = 12_000L
+    private const val COUNTRY_PROOF_MIN_MS = 6_000L
     // PattNG NetworkMonitor HANDOVER_DEBOUNCE_MS, copied unchanged.
     private const val HANDOVER_DEBOUNCE_MS = 1_000L
     // Slice 1 named adaptations from copied values: minimum
