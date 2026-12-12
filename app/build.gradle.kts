@@ -146,9 +146,8 @@ tasks.register("generateLauncherIcons") {
     }
 }
 tasks.matching {
-    (it.name.startsWith("merge") || it.name.startsWith("compile") ||
-        it.name.startsWith("process") || it.name.startsWith("package")) &&
-        it.name.endsWith("Resources")
+    it.name == "preBuild" || it.name.contains("Resource") ||
+        it.name.contains("SourceSet")
 }.configureEach { dependsOn("generateLauncherIcons") }
 
 android.sourceSets.getByName("main").res.srcDir(
