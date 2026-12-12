@@ -1,3 +1,7 @@
+import java.io.ByteArrayInputStream
+import java.util.Base64
+import javax.imageio.ImageIO
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -77,7 +81,7 @@ run {
             "ic_launcher_foreground.png" to foregroundSize
         ).forEach { (name, expected) ->
             val encoded = iconDir.file("$density/$name.b64").asFile.readText()
-            val bytes = java.util.Base64.getMimeDecoder().decode(encoded)
+            val bytes = Base64.getMimeDecoder().decode(encoded)
             check(bytes.size > 24 && bytes.copyOfRange(0, 8).contentEquals(pngSignature)) {
                 "$density/$name decoded from base64 is not a PNG"
             }
@@ -95,7 +99,7 @@ run {
             // Signature and header alone pass a truncated
             // file: decode the whole PNG so corrupt image
             // data fails here, not as a silent default icon.
-            val decoded = javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(bytes))
+            val decoded = ImageIO.read(ByteArrayInputStream(bytes))
             check(decoded != null && decoded.width == expected && decoded.height == expected) {
                 "$density/$name decoded from base64 is a corrupt PNG"
             }
