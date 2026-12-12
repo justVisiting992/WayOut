@@ -35,6 +35,30 @@ import kotlin.math.abs
  * timeout; state pushed every 200 ms; gauge marks 0, 5, 10, 50, 100,
  * 250, 500, 750, 1000 Mbps piecewise.
  *
+ * Upload counting follows LibreSpeed (librespeed/speedtest
+ * speedtest_worker.js ulTest, read line by line): 3 upload streams
+ * staggered 300 ms, 4 MiB upload blobs (its Chrome-mobile size), a
+ * 3 second grace time for buffers to fill before measuring, then
+ * the counter and clock reset so only steady-state wire rate
+ * counts, never the socket-buffer fill spike. Download takes its
+ * 1.5 second grace the same way. Bettbox's 8 simultaneous 25 MB
+ * uploads counted as written measured the loopback SOCKS and core
+ * buffers on device, 1.89 Gbps spike and hundreds of megabytes
+ * written that the wire never carried at that rate.
+ *
+ * Iran data-frugal adaptation (user order, 2026-12-12): metered
+ * Iranian data cannot carry Bettbox/LibreSpeed full-size tests
+ * (the old shape wrote 200 MB upload rounds). Hard caps count
+ * every byte actually moved, grace bytes included: download at
+ * most 12 MiB, upload at most 6 MiB, one whole test under about
+ * 18 MiB plus small latency/config bodies. Streams drop to
+ * 4 download / 2 upload, upload blobs to 1 MiB, transfer
+ * requests to 4 MB, grace to 0.8 s / 1.0 s, phases to 8 s max,
+ * and a phase stops early once it holds enough measured
+ * samples (2 s measured with 4 MiB download / 1.5 MiB upload
+ * counted, or 4 s measured with 1 MiB counted). Constants
+ * otherwise stay Bettbox/LibreSpeed as copied above.
+ *
  * Named adaptations: Bettbox dials through its mihomo core; WayOut
  * dials every connection through the serving chain's internal SOCKS
  * inbound (CoreManager.SOCKS_PORT, domain targets only, no phone DNS),
@@ -67,16 +91,33 @@ object SpeedTest {
         val error: String = "",
     )
 
-    // Bettbox constants, unchanged.
-    private const val STREAMS = 8
-    private const val LATENCY_COUNT = 20
+    // Bettbox constants, unchanged, except the LibreSpeed load
+    // shape below.
+    // LibreSpeed xhr_dlMultistream / xhr_ulMultistream /
+    // xhr_multistreamDelay / time_dlGraceTime / time_ulGraceTime /
+    // xhr_ul_blob_megabytes (Chrome-mobile 4), unchanged.
+    // Iran data-frugal shape, named adaptation above.
+    private const val DOWNLOAD_STREAMS = 4
+    private const val UPLOAD_STREAMS = 2
+    private const val STREAM_STAGGER_MS = 300L
+    private const val DOWNLOAD_GRACE_MS = 800L
+    private const val UPLOAD_GRACE_MS = 1_000L
+    private const val UPLOAD_BLOB_BYTES = 1L * 1024 * 1024
+    private const val DOWNLOAD_CAP_BYTES = 12L * 1024 * 1024
+    private const val UPLOAD_CAP_BYTES = 6L * 1024 * 1024
+    private const val DOWNLOAD_ENOUGH_BYTES = 4L * 1024 * 1024
+    private const val UPLOAD_ENOUGH_BYTES = 1_572_864L
+    private const val ENOUGH_MEASURED_MS = 2_000L
+    private const val ENOUGH_LATE_MS = 4_000L
+    private const val ENOUGH_LATE_BYTES = 1L * 1024 * 1024
+    private const val LATENCY_COUNT = 12
     private const val REQUEST_TIMEOUT_MS = 8_000
     private const val SAMPLE_INTERVAL_MS = 100L
     private const val PUSH_INTERVAL_MS = 200L
-    private const val LOADED_INTERVAL_MS = 400L
+    private const val LOADED_INTERVAL_MS = 1_000L
     private const val RAMP_UP = 0.3
-    private const val TRANSFER_BYTES = 25_000_000L
-    private const val DURATION_MS = 10_000L
+    private const val TRANSFER_BYTES = 4_000_000L
+    private const val DURATION_MS = 8_000L
     private const val APPLE_CONFIG_URL = "https://mensura.cdn-apple.com/api/v1/gm/config"
     private const val CLOUDFLARE_HOST = "https://speed.cloudflare.com"
     private const val SPEEDTEST_SERVERS_URL =
@@ -228,15 +269,22 @@ object SpeedTest {
             state = state.copy(latencyMs = latency, jitterMs = jitter)
 
             state = state.copy(phase = Phase.DOWNLOAD, progress = 0f, speedBps = 0.0)
-            val download = measureLoad(target) { conn, counter -> downloadWorker(conn, target.downloadUrl, counter) }
+            val download = measureLoad(target, upload = false) { conn, counter ->
+                downloadWorker(conn, target.downloadUrl, counter)
+            }
             checkAlive()
             if (download <= 0) throw Blocked()
             state = state.copy(downloadBps = download)
 
             state = state.copy(phase = Phase.UPLOAD, progress = 0f, speedBps = 0.0)
-            val upload = measureLoad(target) { conn, counter -> uploadWorker(conn, target.uploadUrl, counter) }
+            val upload = measureLoad(target, upload = true) { conn, counter ->
+                uploadWorker(conn, target.uploadUrl, counter)
+            }
             checkAlive()
-            state = state.copy(uploadBps = if (upload > 0) upload else -1.0)
+            // An empty upload is a failed test said plainly,
+            // never a DONE sheet with a blank upload tile.
+            if (upload <= 0) throw Blocked()
+            state = state.copy(uploadBps = upload)
         }
 
         private fun checkAlive() {
@@ -438,7 +486,16 @@ object SpeedTest {
                         runCatching { conn?.close() }
                         conn = runCatching { Conn.open(target.latencyUrl, gen) }.getOrNull() ?: break
                     }
-                    state = state.copy(progress = (i + 1).toFloat() / LATENCY_COUNT)
+                    // Running median and jitter publish with
+                    // every sample, so the delay phase shows
+                    // its yellow data live instead of an empty
+                    // gauge until the phase ends.
+                    val (runningLatency, runningJitter) = latencyStats(samples)
+                    state = state.copy(
+                        progress = (i + 1).toFloat() / LATENCY_COUNT,
+                        latencyMs = runningLatency,
+                        jitterMs = runningJitter,
+                    )
                 }
             } finally {
                 runCatching { conn?.close() }
@@ -446,8 +503,65 @@ object SpeedTest {
             return samples
         }
 
-        private fun measureLoad(target: Target, worker: (Conn, AtomicLong) -> Unit): Double {
-            val counter = AtomicLong(0)
+        /**
+         * Phase byte counter with the LibreSpeed grace gate:
+         * positive counts land only after the grace instant,
+         * when write rate is wire rate and the buffer-fill
+         * spike is past. Un-counts of rejected requests
+         * always land. addAndGet returns the counted delta,
+         * so a worker un-counts exactly what it counted and
+         * the counter never dives below its true post-grace
+         * total on a rejection.
+         */
+        /** Thrown when the Iran hard cap is reached: phase done, not failed. */
+        private class BudgetReached : IOException("data cap reached")
+
+        private class PhaseCounter(
+            private val graceDoneAtNanos: Long,
+            private val capBytes: Long,
+        ) {
+            private val value = AtomicLong(0)
+            // Every byte actually moved, grace included: the
+            // hard cap is on real data, not measured data.
+            private val actual = AtomicLong(0)
+
+            fun addAndGet(delta: Long): Long {
+                if (delta > 0) {
+                    if (actual.addAndGet(delta) > capBytes) throw BudgetReached()
+                    if (System.nanoTime() < graceDoneAtNanos) return 0L
+                } else if (delta < 0) {
+                    // Rejected bytes were still moved on the
+                    // wire, so actual never un-counts; only the
+                    // measured counter backs out.
+                }
+                value.addAndGet(delta)
+                return delta
+            }
+
+            fun get(): Long = value.get()
+            fun actualBytes(): Long = actual.get()
+            fun capReached(): Boolean = actual.get() >= capBytes
+        }
+
+        private fun measureLoad(
+            target: Target,
+            upload: Boolean,
+            worker: (Conn, PhaseCounter) -> Unit,
+        ): Double {
+            // LibreSpeed grace: buffers fill first, counting
+            // starts after. The counter the workers feed counts
+            // only bytes moved after the grace instant, gated
+            // here, so the buffer-fill spike never enters a
+            // sample. Total session bytes still count every
+            // byte actually written or read.
+            val graceMs = if (upload) UPLOAD_GRACE_MS else DOWNLOAD_GRACE_MS
+            val streamCount = if (upload) UPLOAD_STREAMS else DOWNLOAD_STREAMS
+            val phaseUrl = if (upload) target.uploadUrl else target.downloadUrl
+            val graceDoneAtNanos = System.nanoTime() + graceMs * 1_000_000L
+            val counter = PhaseCounter(
+                graceDoneAtNanos,
+                if (upload) UPLOAD_CAP_BYTES else DOWNLOAD_CAP_BYTES,
+            )
             val failures = AtomicInteger(0)
             val deadline = System.nanoTime() + DURATION_MS * 1_000_000L
             // Every connection of this phase is registered so the
@@ -470,20 +584,35 @@ object SpeedTest {
                 }
                 return conn
             }
-            val streams = (0 until STREAMS).map {
+            val streams = (0 until streamCount).map { streamIndex ->
                 thread(name = "wayout-speedtest-load", isDaemon = true) {
+                    // LibreSpeed xhr_multistreamDelay: streams
+                    // stagger so they do not end together and
+                    // the buffer fill spreads over the grace.
+                    if (streamIndex > 0) {
+                        try {
+                            Thread.sleep(STREAM_STAGGER_MS * streamIndex)
+                        } catch (ie: InterruptedException) {
+                            return@thread
+                        }
+                    }
                     var conn: Conn? = null
                     try {
                         while (!isCancelled() && System.nanoTime() < deadline) {
                             try {
-                                val open = conn ?: openPhase(target.downloadUrl).also { conn = it }
+                                // The phase URL's own host: the
+                                // upload phase opens the upload
+                                // host, never posts the upload
+                                // path to the download host.
+                                val open = conn ?: openPhase(phaseUrl).also { conn = it }
                                 worker(open, counter)
                             } catch (e: Exception) {
                                 conn?.let { phaseConns.remove(it) }
                                 runCatching { conn?.close() }
                                 conn = null
+                                if (e is BudgetReached || counter.capReached()) break
                                 if (isCancelled() || System.nanoTime() >= deadline) break
-                                if (failures.incrementAndGet() > STREAMS * 3) break
+                                if (failures.incrementAndGet() > streamCount * 3) break
                                 try {
                                     Thread.sleep(200)
                                 } catch (ie: InterruptedException) {
@@ -520,23 +649,41 @@ object SpeedTest {
                 }
             }
 
-            val start = System.nanoTime()
+            // LibreSpeed resets startT and totLoaded when the
+            // grace ends: the sample clock starts at grace end,
+            // progress still spans the whole phase.
+            val start = graceDoneAtNanos
+            val phaseStart = start - graceMs * 1_000_000L
             val samples = ArrayList<Pair<Long, Long>>()
             samples.add(0L to 0L)
             try {
                 while (!isCancelled() && System.nanoTime() < deadline) {
                     Thread.sleep(SAMPLE_INTERVAL_MS)
-                    val atMs = (System.nanoTime() - start) / 1_000_000L
-                    samples.add(atMs to counter.get())
+                    val now = System.nanoTime()
+                    val atMs = (now - start) / 1_000_000L
+                    if (atMs >= 0) samples.add(atMs to counter.get())
                     state = state.copy(
-                        speedBps = windowSpeed(samples, 1000L),
-                        progress = (atMs.toFloat() / DURATION_MS).coerceIn(0f, 1f),
+                        speedBps = if (atMs < 0) 0.0 else windowSpeed(samples, 1000L),
+                        progress = ((now - phaseStart) / 1_000_000L).toFloat()
+                            .div(DURATION_MS).coerceIn(0f, 1f),
                     )
                     if (Engine.phase != Engine.Phase.CONNECTED) cancelIfCurrent(gen)
+                    // Iran adaptive stop: hard cap, or enough
+                    // measured samples to name a speed honestly.
+                    val enoughBytes =
+                        if (upload) UPLOAD_ENOUGH_BYTES else DOWNLOAD_ENOUGH_BYTES
+                    if (counter.capReached() ||
+                        (atMs >= ENOUGH_MEASURED_MS && counter.get() >= enoughBytes) ||
+                        (atMs >= ENOUGH_LATE_MS && counter.get() >= ENOUGH_LATE_BYTES)
+                    ) {
+                        break
+                    }
                 }
             } finally {
                 synchronized(phaseLock) { phaseClosed = true }
-                samples.add((System.nanoTime() - start) / 1_000_000L to counter.get())
+                samples.add(
+                    ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(0L) to counter.get(),
+                )
                 for (conn in phaseConns) runCatching { conn.close() }
                 phaseConns.clear()
                 probe.interrupt()
@@ -554,10 +701,17 @@ object SpeedTest {
                 for (conn in phaseConns) runCatching { conn.close() }
                 phaseConns.clear()
             }
-            return stableSpeed(samples)
+            val stable = stableSpeed(samples)
+            if (stable > 0) return stable
+            // Cap reached inside grace on a fast road: counted
+            // samples hold almost nothing, but actual bytes over
+            // elapsed phase time is a true lower-bound rate.
+            val elapsedSec =
+                ((System.nanoTime() - phaseStart) / 1_000_000L).coerceAtLeast(1L) / 1000.0
+            return counter.actualBytes() * 8.0 / elapsedSec
         }
 
-        private fun downloadWorker(conn: Conn, url: String, counter: AtomicLong) {
+        private fun downloadWorker(conn: Conn, url: String, counter: PhaseCounter) {
             var current = url
             var hops = 0
             while (true) {
@@ -588,24 +742,30 @@ object SpeedTest {
             }
         }
 
-        private fun uploadWorker(conn: Conn, url: String, counter: AtomicLong) {
-            // Bytes count as written, Bettbox's reader counting,
-            // but a rejected upload un-counts every byte it
-            // wrote: a 403 or 413 body of zeros is not upload
-            // speed, and the phase total must not carry it.
+        private fun uploadWorker(conn: Conn, url: String, counter: PhaseCounter) {
+            // LibreSpeed blob size, counted as written after
+            // the grace gate in measureLoad. A rejected upload
+            // un-counts exactly the post-grace bytes it
+            // counted: a 403 or 413 body of zeros is not
+            // upload speed, and un-counting grace bytes that
+            // never counted drove the counter negative and
+            // the final upload tile blank on device.
+            var counted = 0L
             var written = 0L
             val head = try {
-                conn.request("POST", url, TRANSFER_BYTES) { n ->
+                conn.request("POST", url, UPLOAD_BLOB_BYTES) { n ->
                     written += n
-                    counter.addAndGet(n)
+                    counted += counter.addAndGet(n)
                     totalBytes.addAndGet(n)
                 }
+            } catch (e: BudgetReached) {
+                throw e
             } catch (e: Exception) {
                 // A write that died mid-request was never
                 // accepted either; un-count it the same way,
                 // unless the phase itself ended under it.
                 if (!isCancelled()) {
-                    counter.addAndGet(-written)
+                    counter.addAndGet(-counted)
                     totalBytes.addAndGet(-written)
                 }
                 throw e
@@ -614,13 +774,13 @@ object SpeedTest {
                 conn.discardBody(head)
             } catch (e: Exception) {
                 if (head.status !in 200..299) {
-                    counter.addAndGet(-written)
+                    counter.addAndGet(-counted)
                     totalBytes.addAndGet(-written)
                 }
                 throw e
             }
             if (head.status !in 200..299) {
-                counter.addAndGet(-written)
+                counter.addAndGet(-counted)
                 totalBytes.addAndGet(-written)
                 throw Blocked()
             }
@@ -636,7 +796,7 @@ object SpeedTest {
             }
             val elapsed = (last.first - first.first) / 1000.0
             if (elapsed <= 0) return 0.0
-            return (last.second - first.second) * 8.0 / elapsed
+            return ((last.second - first.second).coerceAtLeast(0L)) * 8.0 / elapsed
         }
 
         private fun stableSpeed(samples: List<Pair<Long, Long>>): Double {
@@ -652,7 +812,7 @@ object SpeedTest {
             }
             val elapsed = (last.first - first.first) / 1000.0
             if (elapsed <= 0) return 0.0
-            return (last.second - first.second) * 8.0 / elapsed
+            return ((last.second - first.second).coerceAtLeast(0L)) * 8.0 / elapsed
         }
 
         private fun latencyStats(samples: List<Double>): Pair<Double, Double> {

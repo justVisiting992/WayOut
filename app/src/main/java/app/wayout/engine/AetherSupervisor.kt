@@ -302,7 +302,11 @@ object AetherSupervisor {
      * arrives while another start or stop holds it queues behind that
      * work instead of racing it.
      */
-    fun start(context: Context, reason: String = "unspecified"): Boolean {
+    fun start(
+        context: Context,
+        reason: String = "unspecified",
+        forgetRememberedGateway: Boolean = false,
+    ): Boolean {
         val callerFn = LivingLog.callerName(1)
         val seq = startSeq.incrementAndGet()
         synchronized(ownershipLock) { startsInFlight++ }
@@ -348,7 +352,7 @@ object AetherSupervisor {
             }
             currentStartSeq = seq
             startInProgress = true
-            val started = startBody(context, seq, reason, callerFn)
+            val started = startBody(context, seq, reason, callerFn, forgetRememberedGateway)
             // A process that died during the start, after the
             // greeting but before this return, had its death
             // suppressed by the reader's startInProgress gate.
@@ -424,7 +428,13 @@ object AetherSupervisor {
         }
     }
 
-    private fun startBody(context: Context, seq: Int, reason: String, callerFn: String): Boolean {
+    private fun startBody(
+        context: Context,
+        seq: Int,
+        reason: String,
+        callerFn: String,
+        forgetRememberedGateway: Boolean = false,
+    ): Boolean {
         val startStartedAt = SystemClock.elapsedRealtime()
         if (!stopProcess("aether restart before spawn: $reason")) {
             LivingLog.log(
@@ -483,7 +493,21 @@ object AetherSupervisor {
         // first attempt pins; a pin that does not greet inside its
         // budget falls through to the endpoint-less scan below, and
         // the gateway that scan selects is saved in its place.
-        var pinnedGateway = learned?.third
+        // Entry-dead verdict recovery forgets it instead: the
+        // remembered gateway is the one that just died, and
+        // forcing it again with the probe skipped cost the
+        // 2026-12-12 log a data-plane validation timeout, the
+        // core's own last-known-good retry, and a 20 s pinned
+        // budget kill mid-recovery before the scan that cured
+        // it. PattNG's scan shape names no peer; the scan here
+        // selects and saves the replacement gateway the same way.
+        var pinnedGateway = if (forgetRememberedGateway) null else learned?.third
+        if (forgetRememberedGateway && learned?.third != null) {
+            LivingLog.log(
+                "ENTRY", "remembered gateway forgotten, scanning endpoint-less",
+                mapOf("seq" to seq.toString(), "reason" to reason),
+            )
+        }
         var attempt = 0
         for (sni in snis) {
             for (fingerprint in fingerprints) {

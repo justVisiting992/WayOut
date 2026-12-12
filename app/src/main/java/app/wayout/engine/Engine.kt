@@ -288,11 +288,12 @@ object Engine {
      * A verified spare, tagged with the pool and the spare epoch
      * it was verified under (slice 1). takeSpare serves only a
      * spare whose pool still is the selected pool and whose
-     * epoch still is current; anything else is dropped. Age is
-     * logged and is no expiry except a country proof, which
-     * expires on the proven-country interval: spares are not
-     * re-probed beside serving, and the switch exit proof
-     * validates the spare.
+     * epoch still is current; anything else is dropped.
+     * Verification expires on the re-probe interval in every
+     * pool: spares are not re-probed beside serving, an
+     * expired set drops at the next ground change or take
+     * and refills fresh in the next rebuild window, and the
+     * switch exit proof validates the spare served.
      */
     private data class Spare(
         val candidate: ProxyCandidate,
@@ -431,16 +432,32 @@ object Engine {
      * exit proof is what validates it on the new ground.
      */
     private fun staleSpares(reason: String) {
+        // Fresh spares retag and stay ready. Spares verified
+        // longer ago than the re-probe interval drop instead
+        // of retagging forever: device log 2026-12-12 showed
+        // the exact same four spares, verified 25 minutes
+        // earlier, retagged through two entry recoveries and
+        // presented as the ready set after every reconnect,
+        // because a full set never refills. Dropping the
+        // expired ones lets the existing recovery and
+        // handover refill windows check a fresh random set
+        // before serving resumes, never beside live serving.
+        var droppedExpired = 0
         val epoch = synchronized(spareLock) {
             val next = spareEpoch.incrementAndGet()
-            for (i in spares.indices) spares[i] = spares[i].copy(epoch = next)
+            val now = nowMs()
+            val fresh = spares.filter { now - it.verifiedAtMs <= SPARE_REPROBE_MS }
+            droppedExpired = spares.size - fresh.size
+            spares.clear()
+            spares.addAll(fresh.map { it.copy(epoch = next) })
             next
         }
         LivingLog.log(
-            "POOL", "spares retagged after ground change, kept ready, proof validates on switch",
+            "POOL", "spares retagged after ground change, expired dropped for refill",
             mapOf(
                 "reason" to reason, "callerFn" to LivingLog.callerName(1),
                 "spareEpoch" to epoch.toString(),
+                "droppedExpired" to droppedExpired.toString(),
                 "spareAges" to spareAgesField(),
             ) + stateFields(),
         )
@@ -515,15 +532,17 @@ object Engine {
             val now = nowMs()
             val epoch = spareEpoch.get()
             val pool = selectedCountryCode
-            val requiredAtTake = requiredCountry()
-            // Wrong pool or epoch: dropped. Merely old: kept,
-            // age logged, the switch proof validates it.
+            // Wrong pool, wrong epoch or expired verification:
+            // dropped. The switch proof validates the rest.
             val invalid = spares.filter {
                 it.poolCode != pool || it.epoch != epoch ||
-                    // A country proof expires on the same
-                    // interval as the proven-country cache: an
-                    // old proof never serves a country pool.
-                    (requiredAtTake != null && now - it.verifiedAtMs > SPARE_REPROBE_MS)
+                    // Verification expires on the re-probe
+                    // interval in every pool, not only country
+                    // pools: an old verification never serves.
+                    // staleSpares drops expired spares at ground
+                    // changes; this is the same rule at take
+                    // time for a set that simply aged in place.
+                    now - it.verifiedAtMs > SPARE_REPROBE_MS
             }
             if (invalid.isNotEmpty()) {
                 val agesBefore = spares.joinToString(";") { spare ->
@@ -544,15 +563,16 @@ object Engine {
                     ),
                 )
             }
-            // No age expiry: PattNG leaves profiles untested
-            // beside a live Aether session, and device log
-            // 2026-12-12 proved candidate measures beside the
-            // serving controller kill its pipe (serving
-            // measure closed pipe forever after spare fill,
-            // exit proof connection closed, traffic stalled).
-            // Spares are verified before serving starts and
-            // never re-probed beside it; age is logged and
-            // the switch exit proof validates the spare.
+            // PattNG leaves profiles untested beside a live
+            // Aether session, and device log 2026-12-12 proved
+            // candidate measures beside the serving controller
+            // kill its pipe. Spares are verified before serving
+            // starts and never re-probed beside it; the switch
+            // exit proof validates the spare. Verification
+            // still expires on the re-probe interval above, so
+            // a set verified long ago drops and the next
+            // rebuild window refills a fresh random set instead
+            // of the exact same nodes after every reconnect.
             val required = requiredCountry()
             val usable = spares.filter {
                 (exactRaw == null || it.candidate.raw == exactRaw) &&
@@ -560,12 +580,21 @@ object Engine {
                     (required == null ||
                         it.provenCountry?.equals(required, ignoreCase = true) == true)
             }
-            val chosen = if (differentDataCenter && current != null) {
-                usable.firstOrNull { dataCenterKey(it.candidate) != dataCenterKey(current) }
-                    ?: usable.firstOrNull()
+            // Uniform random take among the usable spares,
+            // different data center first when asked. The old
+            // firstOrNull take always served the first spare
+            // in fill completion order, the fastest of the
+            // fill batch, so Next exit and stall switches
+            // landed on the exact same node every time the
+            // set stood. Selection is random order by the
+            // user's founding rule; the take is too.
+            val preferred = if (differentDataCenter && current != null) {
+                usable.filter { dataCenterKey(it.candidate) != dataCenterKey(current) }
+                    .ifEmpty { usable }
             } else {
-                usable.firstOrNull()
-            } ?: run {
+                usable
+            }
+            val chosen = preferred.randomOrNull() ?: run {
                 LivingLog.log(
                     "POOL", "spare take found none usable",
                     mapOf(
@@ -868,10 +897,17 @@ object Engine {
         }
     }
 
-    private fun startEntryOwned(gen: Int, context: Context, reason: String): Boolean {
+    private fun startEntryOwned(
+        gen: Int,
+        context: Context,
+        reason: String,
+        forgetRememberedGateway: Boolean = false,
+    ): Boolean {
         if (!sessionAlive(gen)) return false
         entryOwnerGen = gen
-        val started = runCatching { AetherSupervisor.start(context, reason) }
+        val started = runCatching {
+            AetherSupervisor.start(context, reason, forgetRememberedGateway)
+        }
             .getOrElse { e ->
                 LivingLog.log(
                     "ENTRY", "entry start threw, counted failed",
@@ -2641,14 +2677,38 @@ object Engine {
      * back to the full list or a flagged config exits elsewhere.
      */
     private fun narrateCountryMismatch(provenCountry: String) {
-        val selected = selectedCountryCode ?: return
-        if (!isCountryCode(selected) || provenCountry.isEmpty()) return
-        if (!selected.equals(provenCountry, ignoreCase = true)) {
+        if (provenCountry.isEmpty()) return
+        val selected = selectedCountryCode
+        if (selected != null && isCountryCode(selected) &&
+            !selected.equals(provenCountry, ignoreCase = true)
+        ) {
             LivingLog.log(
                 "LIST", "proven exit country differs from selection",
                 mapOf("selected" to selected, "proven" to provenCountry),
             )
             narrate("Exit is in $provenCountry, not $selected", StepKind.POOL, StepTone.WARN)
+            return
+        }
+        // Automatic and Saved have no selected country to
+        // differ from, but the config name can still claim a
+        // country the proven exit is not in: a config named
+        // UAE exiting in the Netherlands read as two lying
+        // screens, cleanness Netherlands against speed sheet
+        // UAE, when the name is only a label and the trace
+        // proof is the exit. Say it plainly in the steps.
+        val named = activeCandidate?.let { ProxyLink.countryCodeOf(it.name) }
+        if (named != null && !named.equals(provenCountry, ignoreCase = true)) {
+            LivingLog.log(
+                "LIST", "config name country differs from proven exit",
+                mapOf(
+                    "name" to (activeCandidate?.name ?: "none"),
+                    "named" to named, "proven" to provenCountry,
+                ),
+            )
+            narrate(
+                "Config named $named, exit is in $provenCountry",
+                StepKind.POOL, StepTone.WARN,
+            )
         }
     }
 
@@ -2698,12 +2758,24 @@ object Engine {
      * dead. A verdict that cannot witness defers instead of
      * condemning the entry on a busy gate.
      */
-    private fun entryAliveWitness(timeoutMs: Long = TRAFFIC_FLOW_TIMEOUT_MS): Boolean? {
+    private fun entryAliveWitness(timeoutMs: Long = PING_TIMEOUT_MS): Boolean? {
         if (!entryRunning()) return false
         if (timeoutMs <= 0L) return null
         if (!tryProbePermits(1, "entry witness")) return null
         return try {
-            CoreManager.entryAlive(timeoutMs.coerceAtMost(TRAFFIC_FLOW_TIMEOUT_MS).toInt())
+            // The verdict witness gets Mullvad's full ping
+            // timeout, not the 5 s flow timeout: entryAlive
+            // splits its budget across five witnesses, so
+            // 5 s left each trace host about 0.83 s and each
+            // delay URL about 1.25 s. On the 2026-12-12
+            // device log the entry itself reported 450 to
+            // 1057 ms to Cloudflare and every trace witness
+            // read-timed-out at its share boundary, so a
+            // slow-but-living entry read as dead on every
+            // witness and was restarted under a working
+            // exit. 15 s leaves each trace host about 2.5 s
+            // and each delay URL about 3.75 s.
+            CoreManager.entryAlive(timeoutMs.coerceAtMost(PING_TIMEOUT_MS).toInt())
         } catch (e: Throwable) {
             LivingLog.log(
                 "NET", "entry witness threw, counted not alive",
@@ -4682,6 +4754,21 @@ object Engine {
         // expected-traffic evidence the bridge verdict needs.
         var lastCounterRxMs: Long? = null
         var lastCounterTxMs: Long? = null
+        // Core traffic flow, the LAN seam: guests on the
+        // local network proxy ride the serving core without
+        // moving one TUN counter, so TUN freshness alone
+        // read a chain carrying megabytes for a guest as
+        // idle and the verdict condemned its entry
+        // (2026-12-12 log: core downlink rose 1.6 MB in the
+        // window before the second entry restart while TUN
+        // counters stood frozen). Published core totals
+        // rising in both directions is the same flowing
+        // proof the TUN counters give, judged at verdict
+        // time only; heartbeat timing is untouched.
+        var lastCoreDownMs: Long? = null
+        var lastCoreUpMs: Long? = null
+        var prevCoreDownBytes = -1L
+        var prevCoreUpBytes = -1L
         var counterBaselinePending = true
         var counterBlind = false
         var counterBlindSinceMs = 0L
@@ -4825,6 +4912,10 @@ object Engine {
             frozenBlind = false
             lastCounterRxMs = null
             lastCounterTxMs = null
+            lastCoreDownMs = null
+            lastCoreUpMs = null
+            prevCoreDownBytes = -1L
+            prevCoreUpBytes = -1L
             counterBaselinePending = true
         }
 
@@ -5007,6 +5098,27 @@ object Engine {
             val countersReadable = tx >= 0 && rx >= 0
             val now = nowMs()
             noteWatcherTick(tx, rx)
+            // Core flow timestamps: a rise past a small
+            // threshold in each direction, so the watcher
+            // probe and a cleanness fetch alone never read
+            // as guest traffic. Totals only rise when the
+            // stats poll publishes, screen-on every second
+            // and screen-off every five, so freshness at
+            // verdict time allows the ping timeout below.
+            val coreDownNow = trafficDownTotalBytes
+            val coreUpNow = trafficUpTotalBytes
+            if (prevCoreDownBytes >= 0L &&
+                coreDownNow - prevCoreDownBytes >= CORE_FLOW_MIN_BYTES
+            ) {
+                lastCoreDownMs = now
+            }
+            if (prevCoreUpBytes >= 0L &&
+                coreUpNow - prevCoreUpBytes >= CORE_FLOW_MIN_BYTES
+            ) {
+                lastCoreUpMs = now
+            }
+            prevCoreDownBytes = coreDownNow
+            prevCoreUpBytes = coreUpNow
             if (!countersReadable && !counterBlind) {
                 counterBlind = true
                 counterBlindSinceMs = now
@@ -5275,13 +5387,25 @@ object Engine {
                     WatchEvaluation.PING_TIMEOUT -> {
                         retryAttempt++
                         // Flowing means counters rose, not
-                        // probe-refreshed timestamps.
+                        // probe-refreshed timestamps. TUN
+                        // counters prove phone traffic; core
+                        // totals prove guest traffic through
+                        // the LAN proxy, which never touches
+                        // the TUN. Either both-direction flow
+                        // protects the entry from condemnation
+                        // and lets the exit trace decide.
                         val seenRx = lastCounterRxMs
                         val seenTx = lastCounterTxMs
-                        val flowingBothFresh = !counterBlind && !frozenBlind &&
+                        val tunFlowing = !counterBlind && !frozenBlind &&
                             seenRx != null && seenTx != null &&
                             now - seenRx <= TRAFFIC_FLOW_TIMEOUT_MS &&
                             now - seenTx <= TRAFFIC_FLOW_TIMEOUT_MS
+                        val coreDownSeen = lastCoreDownMs
+                        val coreUpSeen = lastCoreUpMs
+                        val coreFlowing = coreDownSeen != null && coreUpSeen != null &&
+                            now - coreDownSeen <= PING_TIMEOUT_MS &&
+                            now - coreUpSeen <= PING_TIMEOUT_MS
+                        val flowingBothFresh = tunFlowing || coreFlowing
                         try {
                             handleStallVerdict(gen, token, retryAttempt, flowingBothFresh)
                         } catch (e: Throwable) {
@@ -5509,7 +5633,10 @@ object Engine {
                     "NET", "watcher verdict: entry dead on every witness, restarting entry, keeping exit",
                     mapOf("retryAttempt" to retryAttempt.toString()),
                 )
-                recoverEntry(gen, "Entry down, reconnecting", epoch, token)
+                recoverEntry(
+                    gen, "Entry down, reconnecting", epoch, token,
+                    forgetRememberedGateway = true,
+                )
                 return
             }
             if (!entryAlive) {
@@ -5636,8 +5763,9 @@ object Engine {
         narrationText: String,
         epoch: Int = ownershipEpoch.get(),
         verdictToken: Int = -1,
+        forgetRememberedGateway: Boolean = false,
     ): Boolean = try {
-        recoverEntryInner(gen, narrationText, epoch, verdictToken)
+        recoverEntryInner(gen, narrationText, epoch, verdictToken, forgetRememberedGateway)
     } catch (e: Throwable) {
         // A throwing recovery never kills the watcher or the
         // session while a picked config exists (finding 7).
@@ -5658,6 +5786,7 @@ object Engine {
         narrationText: String,
         epoch: Int = ownershipEpoch.get(),
         verdictToken: Int = -1,
+        forgetRememberedGateway: Boolean = false,
     ): Boolean {
         val context = appContext ?: return false
         if (!sessionAlive(gen) || activeCandidate == null) return false
@@ -5734,7 +5863,11 @@ object Engine {
                 staleSpares("entry recovery")
                 clearDeadMemory("entry recovery")
                 noteNetworkKey(context)
-                if (!startEntryOwned(gen, context, "entry recovery")) {
+                if (!startEntryOwned(
+                        gen, context, "entry recovery",
+                        forgetRememberedGateway = forgetRememberedGateway,
+                    )
+                ) {
                     LivingLog.log("NET", "entry recovery restart failed")
                 } else if (!sessionAlive(gen)) {
                     stopEntryIfOwned(gen, "entry recovery finished after session ended")
@@ -7963,6 +8096,10 @@ object Engine {
     private const val CONNECTIVITY_CHECK_INTERVAL_MS = 1_000L
     private const val INBOUND_TRAFFIC_TIMEOUT_MS = 5_000L
     private const val TRAFFIC_TIMEOUT_MS = 120_000L
+    // Core-flow rise that counts as guest traffic at verdict
+    // time: above one probe or cleanness fetch, far below
+    // one second of real LAN use.
+    private const val CORE_FLOW_MIN_BYTES = 4_096L
     // Spares (user order 2026-12-11): five total ready configs,
     // serving plus four spares, filled before serving only.
     private const val SPARE_TARGET = 4

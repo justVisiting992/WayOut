@@ -286,40 +286,49 @@ class MainActivity : Activity() {
     // read displayMetrics, which includes the system bars the
     // content never sees, so the connected stack summed past the
     // real height and the country card fell off the screen.
-    private fun windowHeightPx(): Int {
-        val dp = resources.configuration.screenHeightDp
-        return if (dp > 0) (dp * resources.displayMetrics.density).toInt()
+    // Actual window bounds (Android responsive guidance: lay out
+    // against the window the app gets, split screen and landscape
+    // included, never the physical display).
+    private fun windowHeightPx(): Int =
+        if (Build.VERSION.SDK_INT >= 30) windowManager.currentWindowMetrics.bounds.height()
         else resources.displayMetrics.heightPixels
-    }
 
-    private fun windowWidthPx(): Int {
-        val dp = resources.configuration.screenWidthDp
-        return if (dp > 0) (dp * resources.displayMetrics.density).toInt()
+    private fun windowWidthPx(): Int =
+        if (Build.VERSION.SDK_INT >= 30) windowManager.currentWindowMetrics.bounds.width()
         else resources.displayMetrics.widthPixels
-    }
 
     private fun pctH(fraction: Float): Int = (windowHeightPx() * fraction).toInt()
 
     private fun pctW(fraction: Float): Int = (windowWidthPx() * fraction).toInt()
 
-    // One height scale for the whole main stack: type and touch
-    // boxes shrink with the window height, so header, key, status,
-    // traffic and country always sum inside the screen, short or
-    // tall, with the weighted spacer absorbing only the surplus.
+    // One height scale for the whole main stack (overhaul
+    // 2026-12-12, user order): every component is a fraction of
+    // the window height, laid out sequentially from the top,
+    // each relative to the previous, all fitting one page with
+    // no scrolling and no pinned bottom card. Type shrinks with
+    // the window height and compensates the system font scale,
+    // so a large font cannot push the stack past the bottom.
+    // Connected budget, percent of window height: top 6, header
+    // 7.5, gap 1.6, hero 21, gap 1.6, status row 5.5, gap 1.6,
+    // status card 14, gap 1.6, traffic 23, gap 1.6, country 8,
+    // bottom 6 = 99. Disconnected hides status row and traffic,
+    // so the country card simply follows the status card up.
     private val mainScale: Float
         get() {
-            val hDp = resources.configuration.screenHeightDp
-            return if (hDp > 0) (hDp / 820f).coerceIn(0.70f, 1.05f) else 1f
+            val hDp = windowHeightPx() / resources.displayMetrics.density
+            val font = resources.configuration.fontScale.coerceAtLeast(0.85f)
+            return ((hDp / 820f) / font).coerceIn(0.34f, 1.05f)
         }
 
     /** Main-screen text size, scaled by the window height. */
     private fun ts(base: Float): Float = base * mainScale
 
     /** Main-screen touch box: a height fraction, capped, never fixed. */
-    // 48dp touch floor, always: a shorter box on a short screen made
-    // the header, star and pin targets smaller than a fingertip.
-    // The middle of the stack scrolls instead of shrinking targets.
-    private fun mainBox(): Int = pctH(0.06f).coerceIn(dp(DesignTokens.Component.MinTouchDp), dp(56))
+    // No 48dp floor on the main stack: the floor is what forced
+    // the old scrolling middle and the pinned country card. The
+    // box is 5.5 percent of the window height, so targets shrink
+    // proportionally on short windows and the page still fits.
+    private fun mainBox(): Int = pctH(0.055f).coerceIn(dp(28), dp(56))
 
     /** The hero key's laid-out size in px, fraction-derived in onCreate. */
     private var keySizePx: Int = 0
@@ -363,13 +372,13 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Fractions of the window: the wordmark top sits 5
+            // Fractions of the window: the wordmark top sits 6
             // percent of the height down, and the bottom inset is
             // the same fraction, so the country rectangle's
             // distance from the bottom equals the wordmark's from
-            // the top and it is always fully on screen. Side
-            // padding from the width. The weighted spacer further
-            // down absorbs only surplus height.
+            // the top. Everything between is sequential, each
+            // component relative to the previous, no spacer and
+            // no scrolling. Side padding from the width.
             // Tablet cap: past the panel width the side padding
             // grows so the stack centers at a readable width
             // instead of stretching across the whole display.
@@ -377,16 +386,19 @@ class MainActivity : Activity() {
                 pctW(0.055f),
                 (windowWidthPx() - dp(DesignTokens.Component.MaxPanelWidthDp)) / 2,
             )
-            setPadding(sidePad, pctH(0.05f), sidePad, pctH(0.05f))
+            setPadding(sidePad, pctH(0.06f), sidePad, pctH(0.06f))
             // Target 35 draws edge to edge: system bars and the
             // cutout add to the fraction padding instead of
             // covering the wordmark or the country card, in
             // landscape and split screen as in portrait.
             setOnApplyWindowInsetsListener { view, insets ->
                 val bars = barInsets(insets)
+                // The 6 percent already contains the system bars
+                // on a normal phone; only a bar taller than the
+                // fraction pushes past it, by a small clearance.
                 view.setPadding(
-                    sidePad + bars[0], pctH(0.05f) + bars[1],
-                    sidePad + bars[2], pctH(0.05f) + bars[3],
+                    sidePad + bars[0], maxOf(pctH(0.06f), bars[1] + pctH(0.008f)),
+                    sidePad + bars[2], maxOf(pctH(0.06f), bars[3] + pctH(0.008f)),
                 )
                 insets
             }
@@ -488,7 +500,7 @@ class MainActivity : Activity() {
             settingsButton,
             LinearLayout.LayoutParams(mainBox(), mainBox()),
         )
-        root.addView(headerRow)
+        root.addView(headerRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.075f)))
 
         // The hero key section: two stacked glow washes (cross-faded on
         // state changes) behind a column holding the circular key and
@@ -499,13 +511,12 @@ class MainActivity : Activity() {
         // One vertical rhythm for the main stack, as a fraction of
         // the screen height, capped so tall phones stay calm and
         // floored so short phones keep breathing room.
-        val mainGap = pctH(0.018f).coerceIn(dp(6), dp(20))
+        val mainGap = pctH(0.016f)
         // The key is a fraction of the width and of the height,
         // whichever is smaller, capped at its design size: it
         // shrinks on short screens instead of pushing the country
         // card off the bottom.
-        val keySize = minOf(pctW(0.46f), pctH(0.20f), dp(200))
-            .coerceAtLeast(dp(DesignTokens.Component.MinTouchDp))
+        val keySize = minOf(pctW(0.46f), pctH(0.21f), dp(200))
         keySizePx = keySize
         glowBack = View(this)
         glowFront = View(this)
@@ -543,7 +554,7 @@ class MainActivity : Activity() {
                     // with the key), so the ring's center is the disc's
                     // center exactly; CENTER gravity would sink it by
                     // half the label and status height below.
-                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    gravity = Gravity.CENTER
                 },
             )
         }
@@ -644,18 +655,8 @@ class MainActivity : Activity() {
                 mainBox(),
             ).apply { marginStart = pctW(0.025f) },
         )
-        keyColumn.addView(
-            statusRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                // One rhythm for the whole top stack (user ruling,
-                // 2026-12-10): the gap between the wordmark and the
-                // key is S4, so S4 also separates the key from the
-                // status row, the status row from the status card,
-                // and the card from the traffic widgets.
-            ).apply { setMargins(0, mainGap, 0, 0) },
-        )
+        // statusRow joins the root stack below, sequential after
+        // the hero, not inside the key column.
         // The notification permission note (issue 2): shown only while
         // connecting or connected with the permission denied, because
         // that is exactly when the missing persistent notification
@@ -669,21 +670,20 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.25f)
             setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), 0)
             visibility = View.GONE
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full, palette.outlineVariant)
             gravity = Gravity.CENTER
             contentDescription =
                 "Notifications are off. Tap to allow the persistent notification."
             setOnClickListener { askNotificationsAgain() }
         }
-        keyColumn.addView(
+        // Overlay at the hero section's bottom edge: a transient
+        // alert must never push the sequential stack off the page.
+        keySection.addView(
             notifNote,
-            LinearLayout.LayoutParams(
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, pctH(0.006f), 0, 0)
-            },
+            ).apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL },
         )
         keySection.addView(
             keyColumn,
@@ -692,35 +692,23 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        // The middle of the stack scrolls: header and country card
-        // stay pinned, and a short window (landscape, split screen)
-        // or a large font scale scrolls the key, status and traffic
-        // instead of pushing the country card off the bottom or
-        // clipping it. On a normal phone nothing scrolls and the
-        // weighted scroll area is exactly the old spacer.
-        val middleScroll = ScrollView(this).apply {
-            isFillViewport = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-        }
-        val middle = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-        }
-        middleScroll.addView(
-            middle,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-        middle.addView(
+        // Sequential stack, top to bottom, each component
+        // relative to the previous (user order 2026-12-12): hero,
+        // status row, status card, traffic, country. No scroll
+        // area, no pinned bottom, no overlap. Heights are the
+        // fractions in the budget at mainScale.
+        root.addView(
             keySection,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                pctH(0.21f),
+            ).apply { setMargins(0, mainGap, 0, 0) },
+        )
+        root.addView(
+            statusRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                pctH(0.055f),
             ).apply { setMargins(0, mainGap, 0, 0) },
         )
 
@@ -731,7 +719,7 @@ class MainActivity : Activity() {
         // the level word. The whole rectangle opens the cleanness
         // sheet, as the old cleanness card did.
         statusCard = filledCard().apply {
-            setPadding(pctW(0.045f), pctH(0.013f), pctW(0.045f), pctH(0.013f))
+            setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
         }
         statusCard.contentDescription = "Connection status. Tap for full IP information."
         line1View = TextView(this).apply {
@@ -786,9 +774,9 @@ class MainActivity : Activity() {
             line1View,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
-        line1Row.addView(starView, LinearLayout.LayoutParams(mainBox(), mainBox()))
-        line1Row.addView(pinView, LinearLayout.LayoutParams(mainBox(), mainBox()))
-        statusCard.addView(line1Row)
+        line1Row.addView(starView, LinearLayout.LayoutParams(pctH(0.045f), pctH(0.045f)))
+        line1Row.addView(pinView, LinearLayout.LayoutParams(pctH(0.045f), pctH(0.045f)))
+        statusCard.addView(line1Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.045f)))
         // Line 2 rides in a row with the live dot: the dot sits beside
         // the latency and pulses once per heartbeat update while
         // connected, so the line reads as alive, not static text.
@@ -817,7 +805,7 @@ class MainActivity : Activity() {
             runCatching { fontFeatureSettings = "tnum" }
         }
         line2Row.addView(line2View)
-        statusCard.addView(line2Row)
+        statusCard.addView(line2Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.032f)))
         line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -849,17 +837,17 @@ class MainActivity : Activity() {
             // clipped by the bar's own row.
             LinearLayout.LayoutParams(
                 0,
-                maxOf(pctH(0.012f), dp(DesignTokens.Component.BarMarkerDp)),
+                pctH(0.02f).coerceAtLeast(dp(10)),
                 1f,
             ).apply {
                 marginStart = pctW(0.03f)
             },
         )
-        statusCard.addView(line3Row)
+        statusCard.addView(line3Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.032f)))
         statusCard.setOnClickListener { showCleannessSheet() }
-        middle.addView(
+        root.addView(
             statusCard,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.14f)).apply {
                 setMargins(0, mainGap, 0, 0)
             },
         )
@@ -873,7 +861,17 @@ class MainActivity : Activity() {
         // Samples come from the service stats poll on Engine, one
         // per second; this screen only reads them.
         trafficCard = filledCard().apply {
-            setPadding(pctW(0.045f), pctH(0.013f), pctW(0.045f), pctH(0.013f))
+            // Theme-aware gradient wash, low to high container, so
+            // the card glows gently in dark themes and stays calm
+            // in daylight. Colors are palette roles, never fixed.
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(palette.surfaceContainerLow, palette.surfaceContainer, palette.surfaceContainerHigh),
+            ).apply {
+                cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
+                setStroke(dp(1), palette.outlineVariant)
+            }
+            setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
             visibility = View.GONE
             // Tap opens the Bettbox speed test sheet (user order,
             // 2026-12-12).
@@ -896,103 +894,138 @@ class MainActivity : Activity() {
             text = "Last 60 seconds"
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
-            setTextColor(palette.onSurfaceVariant)
+            typeface = rajdhaniBold
+            setTextColor(palette.onPrimaryContainer)
+            setPadding(pctW(0.025f), pctH(0.003f), pctW(0.025f), pctH(0.003f))
+            background = rounded(palette.primaryContainer, DesignTokens.Radius.Full)
         })
-        trafficCard.addView(trafficHeader)
+        trafficCard.addView(trafficHeader, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.03f)))
         val trafficRates = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, pctH(0.008f), 0, 0)
         }
-        fun rateColumn(label: String): TextView {
-            val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Each number lives in its own tinted glowing panel:
+        // download in the connected green, upload in the theme
+        // primary, totals on the high container. Tint alpha and
+        // glow strength follow the theme, stronger in the dark.
+        fun tintOf(color: Int): Int = Color.argb(
+            if (darkMode) 36 else 24, Color.red(color), Color.green(color), Color.blue(color),
+        )
+        fun rateColumn(label: String, color: Int): TextView {
+            val column = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(tintOf(color), DesignTokens.Radius.Chip + 4)
+                setPadding(pctW(0.028f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
+            }
             column.addView(TextView(this).apply {
                 text = label
                 textSize = ts(DesignTokens.Type.Label)
                 maxLines = 1
-                setTextColor(palette.onSurfaceVariant)
+                typeface = rajdhaniBold
+                letterSpacing = 0.08f
+                setTextColor(color)
             })
             val value = TextView(this).apply {
                 text = "0 B/s"
-                textSize = ts(DesignTokens.Type.Status)
+                textSize = ts(DesignTokens.Type.Status + 2f)
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 typeface = rajdhaniBold
-                setTextColor(palette.onSurface)
+                setTextColor(color)
+                setShadowLayer(
+                    dp(6).toFloat(), 0f, 0f,
+                    Color.argb(if (darkMode) 150 else 70, Color.red(color), Color.green(color), Color.blue(color)),
+                )
                 setPadding(0, pctH(0.002f), 0, 0)
                 runCatching { fontFeatureSettings = "tnum" }
             }
             column.addView(value)
             trafficRates.addView(
                 column,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                    .apply { marginEnd = pctW(0.02f) },
             )
             return value
         }
-        trafficDownView = rateColumn("↓ Download")
-        trafficUpView = rateColumn("↑ Upload")
+        trafficDownView = rateColumn("↓ Download", palette.connectedGreen)
+        trafficUpView = rateColumn("↑ Upload", palette.primary)
         // Session total at the top, next to the current speed
         // counters (user order, 2026-12-12), not under the graph.
-        val totalColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val totalColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip + 4, palette.outlineVariant)
+            setPadding(pctW(0.028f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
+        }
         totalColumn.addView(TextView(this).apply {
             text = "Total"
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
+            typeface = rajdhaniBold
+            letterSpacing = 0.08f
             setTextColor(palette.onSurfaceVariant)
         })
-        fun totalLine(): TextView = TextView(this).apply {
+        fun totalLine(color: Int): TextView = TextView(this).apply {
             text = "0 B"
             textSize = ts(DesignTokens.Type.Detail)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             typeface = rajdhaniBold
-            setTextColor(palette.onSurface)
+            setTextColor(color)
+            setShadowLayer(
+                dp(5).toFloat(), 0f, 0f,
+                Color.argb(if (darkMode) 120 else 55, Color.red(color), Color.green(color), Color.blue(color)),
+            )
             setPadding(0, pctH(0.002f), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        trafficTotalDownView = totalLine()
-        trafficTotalUpView = totalLine()
+        trafficTotalDownView = totalLine(palette.connectedGreen)
+        trafficTotalUpView = totalLine(palette.primary)
         totalColumn.addView(trafficTotalDownView)
         totalColumn.addView(trafficTotalUpView)
         trafficRates.addView(
             totalColumn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
         )
-        trafficCard.addView(trafficRates)
+        trafficCard.addView(trafficRates, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.082f)))
         trafficPeakView = TextView(this).apply {
             text = ""
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
-            setTextColor(palette.onSurfaceVariant)
+            typeface = rajdhaniBold
+            letterSpacing = 0.06f
+            setTextColor(palette.connectedGreen)
+            setShadowLayer(
+                dp(5).toFloat(), 0f, 0f,
+                Color.argb(
+                    if (darkMode) 130 else 60,
+                    Color.red(palette.connectedGreen), Color.green(palette.connectedGreen),
+                    Color.blue(palette.connectedGreen),
+                ),
+            )
             setPadding(0, pctH(0.005f), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        trafficCard.addView(trafficPeakView)
-        trafficGraph = TrafficGraphView(palette.connectedGreen, palette.outline, palette.outlineVariant).apply {
+        trafficCard.addView(trafficPeakView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.026f)))
+        trafficGraph = TrafficGraphView(palette.connectedGreen, palette.primary, palette.outlineVariant).apply {
             contentDescription = "Traffic graph, last 60 seconds"
         }
         trafficCard.addView(
             trafficGraph,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                pctH(0.075f).coerceIn(dp(36), dp(84)),
+                pctH(0.068f),
             ),
         )
-        middle.addView(
+        root.addView(
             trafficCard,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.23f)).apply {
                 setMargins(0, mainGap, 0, 0)
             },
         )
 
-        // The scroll area takes every leftover pixel, pushing the
-        // country card to the bottom exactly as the old spacer did.
-        root.addView(
-            middleScroll,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
-        )
-
         // Country card at the very bottom: an M3 outlined card.
         val countryCard = outlinedCard().apply {
-            setPadding(pctW(0.045f), pctH(0.013f), pctW(0.045f), pctH(0.013f))
+            setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
         }
         countryCard.orientation = LinearLayout.HORIZONTAL
         countryCard.gravity = Gravity.CENTER_VERTICAL
@@ -1027,7 +1060,12 @@ class MainActivity : Activity() {
         })
         countryCard.setOnClickListener { showCountryDialog() }
         addPressScale(countryCard)
-        root.addView(countryCard)
+        root.addView(
+            countryCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.08f)).apply {
+                setMargins(0, mainGap, 0, 0)
+            },
+        )
 
         setContentView(root)
         refresh()
@@ -1432,238 +1470,256 @@ class MainActivity : Activity() {
      * correct at any width.
      */
     /**
-     * Live traffic graph: two soft lines, download and upload, one
-     * point per second over the last 60 seconds, newest at the
-     * right edge. Samples come from the Engine ring, which the
-     * service keeps feeding while the app is backgrounded, so the
-     * plot holds its data across reopen (user order, 2026-12-12).
+     * Live traffic graph, complete overhaul (user order
+     * 2026-12-12). Foundation copied from MPAndroidChart's
+     * realtime pattern (PhilJay, open source): a fixed visible
+     * x range with the viewport moving to the newest entry,
+     * cubic-bezier soft lines, filled under the line. Read in
+     * its dynamic-data and viewport guides and the
+     * RealtimeLineChartActivity loop: add entry, limit visible
+     * range, moveViewToX(entryCount).
      *
-     * Fluidity: each new sample tweens the whole line from where it
-     * is drawn to the new shape over about 700 ms, so the plot
-     * glides left and the new point grows in instead of ticking.
-     * Frames run on Choreographer, throttled to about 30 fps, and
-     * only while a tween is live and the view is attached and
-     * visible, so the cost is one small redraw per frame for part
-     * of each second, nothing at rest. Reduced motion snaps.
+     * Named adaptations, no library dependency: the viewport is
+     * a continuous time axis. It scrolls left at a constant
+     * rate, one second of plot per second of wall time, driven
+     * by Choreographer at about 30 fps only while visible. The
+     * plot renders one second behind the newest sample, so the
+     * head at the right edge interpolates between the last two
+     * samples and never jumps when a sample lands. The whole
+     * shape is never tweened and nothing ticks: points keep
+     * their shape and only their x moves, exactly a moving
+     * viewport. Peak scale eases exponentially toward its
+     * target instead of rescaling in one step.
      *
-     * Softness: points pass through a light 1-2-1 smoothing and
-     * are joined with Catmull-Rom curves converted to cubic
-     * Beziers, clamped to the plot area, so no sharp edges and no
-     * overshoot under the baseline.
+     * Soft filled lines: 1-2-1 smoothing, Catmull-Rom cubic
+     * beziers, gradient fill under each line in its theme
+     * color, a glowing head dot at the live edge. Samples come
+     * from the Engine ring, held across background and reopen.
+     * Reduced motion draws the newest sample at the right edge
+     * with no frame loop. Idle zero traffic stops the loop.
      */
     private inner class TrafficGraphView(
         private val downColor: Int,
         private val upColor: Int,
         private val gridColor: Int,
     ) : View(this@MainActivity) {
-        private val capacity = 60
-        // Target shape (latest snapshot) and drawn shape (tweened).
-        private var targetDown = FloatArray(0)
-        private var targetUp = FloatArray(0)
-        private var shownDown = FloatArray(0)
-        private var shownUp = FloatArray(0)
-        private var fromDown = FloatArray(0)
-        private var fromUp = FloatArray(0)
+        private val windowSeconds = 59f
+        private var down = FloatArray(0)
+        private var up = FloatArray(0)
+        private var lastArrivalMs = 0L
         private var shownPeak = 1f
-        private var fromPeak = 1f
-        private var targetPeakValue = 1f
-        // Smoothing scratch, reused every frame instead of a fresh
-        // array per line per frame.
-        private val smoothScratch = FloatArray(capacity)
-        private var tweenStartMs = 0L
-        private var tweening = false
+        private var targetPeak = 1f
+        private var running = false
         private var lastFrameNanos = 0L
-        private val downPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = downColor
+        private val smoothScratch = FloatArray(64)
+        private val linePath = Path()
+        private val fillPath = Path()
+
+        private fun strokePaint(color: Int, widthDp: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
             style = Paint.Style.STROKE
-            strokeWidth = dp(2).toFloat()
+            strokeWidth = dp(widthDp).toFloat()
             strokeJoin = Paint.Join.ROUND
             strokeCap = Paint.Cap.ROUND
+            setShadowLayer(
+                dp(5).toFloat(), 0f, 0f,
+                Color.argb(if (darkMode) 140 else 60, Color.red(color), Color.green(color), Color.blue(color)),
+            )
         }
-        private val upPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = upColor
-            style = Paint.Style.STROKE
-            strokeWidth = dp(2).toFloat()
-            strokeJoin = Paint.Join.ROUND
-            strokeCap = Paint.Cap.ROUND
-        }
+        private val downPaint = strokePaint(downColor, 2)
+        private val upPaint = strokePaint(upColor, 2)
+        private val downFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val upFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val gridPaint = Paint().apply {
             color = gridColor
             style = Paint.Style.STROKE
             strokeWidth = dp(1).toFloat()
-            alpha = 90
+            alpha = 70
         }
-        private val path = Path()
+        private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
         private val frameCallback: android.view.Choreographer.FrameCallback =
             android.view.Choreographer.FrameCallback { frameTimeNanos ->
-            if (!tweening) return@FrameCallback
-            // Choreographer hands nanoseconds, not milliseconds:
-            // comparing against 33 made the throttle a no-op and
-            // the graph redrew at full refresh rate. About 30 fps
-            // is plenty for a one second glide.
-            if (frameTimeNanos - lastFrameNanos >= 33_333_333L) {
-                lastFrameNanos = frameTimeNanos
-                val elapsed = android.os.SystemClock.uptimeMillis() - tweenStartMs
-                val t = (elapsed / 700f).coerceIn(0f, 1f)
-                // Ease out cubic: fast settle, gentle landing.
-                val eased = 1f - (1f - t) * (1f - t) * (1f - t)
-                blend(fromDown, targetDown, shownDown, eased)
-                blend(fromUp, targetUp, shownUp, eased)
-                shownPeak = fromPeak + (targetPeakValue - fromPeak) * eased
-                invalidate()
-                if (t >= 1f) {
-                    tweening = false
-                    return@FrameCallback
+                if (!running) return@FrameCallback
+                if (frameTimeNanos - lastFrameNanos >= 33_333_333L) {
+                    lastFrameNanos = frameTimeNanos
+                    // Peak scale glides, never snaps.
+                    shownPeak += (targetPeak - shownPeak) * 0.08f
+                    if (kotlin.math.abs(targetPeak - shownPeak) < targetPeak * 0.005f) {
+                        shownPeak = targetPeak
+                    }
+                    invalidate()
+                    // Idle: no traffic and the newest sample has
+                    // scrolled past the head. Stop until a sample.
+                    val phase = phaseSeconds()
+                    if (targetPeak <= 1f && phase > 1.2f) {
+                        running = false
+                        return@FrameCallback
+                    }
                 }
+                android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
             }
+
+        private fun phaseSeconds(): Float =
+            if (lastArrivalMs == 0L) 1f
+            else ((android.os.SystemClock.uptimeMillis() - lastArrivalMs) / 1000f).coerceAtLeast(0f)
+
+        private fun startLoop() {
+            if (running || down.isEmpty()) return
+            if (!ValueAnimator.areAnimatorsEnabled()) return
+            if (!isAttachedToWindow || visibility != View.VISIBLE || windowVisibility != View.VISIBLE) return
+            running = true
+            lastFrameNanos = 0L
             android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
         }
 
-        private fun blend(from: FloatArray, target: FloatArray, out: FloatArray, t: Float) {
-            for (i in out.indices) {
-                val a = if (i < from.size) from[i] else 0f
-                val b = if (i < target.size) target[i] else 0f
-                out[i] = a + (b - a) * t
-            }
-        }
-
-        private fun targetPeak(): Float {
-            var peak = 1f
-            for (v in targetDown) if (v > peak) peak = v
-            for (v in targetUp) if (v > peak) peak = v
-            return peak
+        private fun stopLoop() {
+            running = false
+            android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
         }
 
         fun peakBps(): Long {
             var peak = 0f
-            for (v in targetDown) if (v > peak) peak = v
-            for (v in targetUp) if (v > peak) peak = v
+            for (v in down) if (v > peak) peak = v
+            for (v in up) if (v > peak) peak = v
             return peak.toLong()
         }
 
-        /**
-         * New snapshot from the Engine ring. Restore (activity
-         * reopen) snaps to the held minute; a live sample glides.
-         */
-        fun setSamples(down: LongArray, up: LongArray, animate: Boolean) {
-            // Buffers are reused when the size holds (the steady
-            // state is a full 60 point ring): a sample a second must
-            // not allocate six arrays a second.
+        fun setSamples(downValues: LongArray, upValues: LongArray, animate: Boolean) {
             fun fill(reuse: FloatArray, values: LongArray): FloatArray {
                 val out = if (reuse.size == values.size) reuse else FloatArray(values.size)
                 for (i in values.indices) out[i] = values[i].toFloat()
                 return out
             }
-            val newDown = fill(targetDown, down)
-            val newUp = fill(targetUp, up)
-            val canAnimate = animate && ValueAnimator.areAnimatorsEnabled() &&
-                isAttachedToWindow && visibility == View.VISIBLE &&
-                shownDown.isNotEmpty()
-            targetDown = newDown
-            targetUp = newUp
-            targetPeakValue = targetPeak()
-            if (!canAnimate) {
-                shownDown = fill(shownDown, down)
-                shownUp = fill(shownUp, up)
-                shownPeak = targetPeakValue
-                tweening = false
-                invalidate()
-                return
-            }
-            // Align by recency: the drawn line's newest point stays
-            // the newest while older points glide one step left.
-            // Padding the from-shape at the front with its oldest
-            // value makes a growing line unfold instead of jump.
-            fromDown = alignTo(shownDown, newDown.size, fromDown)
-            fromUp = alignTo(shownUp, newUp.size, fromUp)
-            shownDown = alignTo(fromDown, fromDown.size, shownDown)
-            shownUp = alignTo(fromUp, fromUp.size, shownUp)
-            fromPeak = shownPeak
-            tweenStartMs = android.os.SystemClock.uptimeMillis()
-            lastFrameNanos = 0L
-            if (!tweening) {
-                tweening = true
-                android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
-            }
-        }
-
-        private fun alignTo(values: FloatArray, size: Int, reuse: FloatArray): FloatArray {
-            val out = if (reuse.size == size && reuse !== values) reuse else FloatArray(size)
-            if (values.size == size) {
-                values.copyInto(out)
-                return out
-            }
-            val offset = size - values.size
-            for (i in 0 until size) {
-                out[i] = when {
-                    values.isEmpty() -> 0f
-                    i < offset -> values[0]
-                    else -> values[i - offset]
-                }
-            }
-            return out
+            down = fill(down, downValues)
+            up = fill(up, upValues)
+            var peak = 1f
+            for (v in down) if (v > peak) peak = v
+            for (v in up) if (v > peak) peak = v
+            targetPeak = peak
+            val now = android.os.SystemClock.uptimeMillis()
+            // Live sample: it becomes the future point the head
+            // interpolates toward over the next second. Restore
+            // or reduced motion: newest already at the edge.
+            lastArrivalMs = if (animate && ValueAnimator.areAnimatorsEnabled()) now else now - 1000L
+            if (!animate) shownPeak = targetPeak
+            invalidate()
+            startLoop()
         }
 
         fun clear() {
-            targetDown = FloatArray(0)
-            targetUp = FloatArray(0)
-            shownDown = FloatArray(0)
-            shownUp = FloatArray(0)
+            down = FloatArray(0)
+            up = FloatArray(0)
             shownPeak = 1f
-            targetPeakValue = 1f
-            tweening = false
-            android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
+            targetPeak = 1f
+            lastArrivalMs = 0L
+            stopLoop()
             invalidate()
         }
 
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            startLoop()
+        }
+
         override fun onDetachedFromWindow() {
-            tweening = false
-            android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
+            stopLoop()
             super.onDetachedFromWindow()
         }
 
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (visibility == View.VISIBLE) startLoop() else stopLoop()
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility == View.VISIBLE) startLoop() else stopLoop()
+        }
+
         private fun pointY(value: Float, h: Float, peak: Float): Float {
-            val topPad = h * 0.06f
-            return (h - topPad - (value / peak) * h * 0.88f)
+            val topPad = h * 0.08f
+            return (h - topPad - (value / peak) * h * 0.84f)
                 .coerceIn(topPad * 0.4f, h - 1f)
         }
 
-        // No per-frame closures or arrays: the path and the
-        // smoothing scratch are the view's own, reused every frame.
-        private fun drawGraphLine(
-            canvas: Canvas, values: FloatArray, paint: Paint,
-            w: Float, h: Float, peak: Float,
-        ) {
+        private fun fillShader(color: Int, h: Float, topAlpha: Int): android.graphics.LinearGradient =
+            android.graphics.LinearGradient(
+                0f, 0f, 0f, h,
+                Color.argb(topAlpha, Color.red(color), Color.green(color), Color.blue(color)),
+                Color.argb(0, Color.red(color), Color.green(color), Color.blue(color)),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+
+        /**
+         * One series on the moving time axis. Sample i sits
+         * (n-1-i) seconds before the newest; the viewport right
+         * edge sits (phase-1) seconds past the newest, so during
+         * the first second after a sample the newest point is
+         * still offscreen right and the head interpolates to it.
+         */
+        private fun drawSeries(
+            canvas: Canvas, values: FloatArray, color: Int,
+            stroke: Paint, fill: Paint, fillAlpha: Int,
+            w: Float, h: Float, peak: Float, phase: Float,
+        ): Float {
             val n = values.size
-            if (n == 0) return
+            if (n == 0) return h - 1f
             val smooth = smoothScratch
             for (i in 0 until n) {
                 val prev = values[(i - 1).coerceAtLeast(0)]
                 val next = values[(i + 1).coerceAtMost(n - 1)]
                 smooth[i] = (prev + 2f * values[i] + next) / 4f
             }
-            val step = w / (capacity - 1)
-            path.reset()
-            path.moveTo(w - (n - 1) * step, pointY(smooth[0], h, peak))
+            val pxPerSecond = w / windowSeconds
+            fun xOf(i: Int): Float = w - ((n - 1 - i) + (phase - 1f)) * pxPerSecond
+            linePath.reset()
             if (n == 1) {
-                path.lineTo(w, pointY(smooth[0], h, peak))
+                linePath.moveTo(0f, pointY(smooth[0], h, peak))
+                linePath.lineTo(w, pointY(smooth[0], h, peak))
             } else {
-                // Catmull-Rom through every point, as cubic
-                // Beziers, the standard soft line join.
+                linePath.moveTo(xOf(0), pointY(smooth[0], h, peak))
                 for (i in 0 until n - 1) {
                     val p0 = smooth[(i - 1).coerceAtLeast(0)]
                     val p1 = smooth[i]
                     val p2 = smooth[i + 1]
                     val p3 = smooth[(i + 2).coerceAtMost(n - 1)]
-                    val x1 = w - (n - 1 - i) * step
-                    val x2 = w - (n - 2 - i) * step
+                    val x1 = xOf(i)
+                    val x2 = xOf(i + 1)
                     val dx = (x2 - x1) / 6f
                     val c1y = pointY(p1 + (p2 - p0) / 6f, h, peak)
                     val c2y = pointY(p2 - (p3 - p1) / 6f, h, peak)
-                    path.cubicTo(x1 + dx, c1y, x2 - dx, c2y, x2, pointY(p2, h, peak))
+                    linePath.cubicTo(x1 + dx, c1y, x2 - dx, c2y, x2, pointY(p2, h, peak))
+                }
+                // Past the newest sample the head holds its value
+                // flat to the right edge while time scrolls on.
+                if (phase > 1f) linePath.lineTo(w, pointY(smooth[n - 1], h, peak))
+            }
+            // Gradient fill under the soft line, clipped to plot.
+            fillPath.reset()
+            fillPath.addPath(linePath)
+            fillPath.lineTo(w, h)
+            fillPath.lineTo(0f, h)
+            fillPath.close()
+            fill.shader = fillShader(color, h, fillAlpha)
+            canvas.drawPath(fillPath, fill)
+            canvas.drawPath(linePath, stroke)
+            // Head value at the right edge, interpolated.
+            val headValue = when {
+                n == 1 -> smooth[0]
+                phase >= 1f -> smooth[n - 1]
+                else -> {
+                    val p0 = smooth[(n - 3).coerceAtLeast(0)]
+                    val p1 = smooth[n - 2]
+                    val p2 = smooth[n - 1]
+                    val t = phase
+                    // Catmull-Rom basis, same curve as the line.
+                    0.5f * ((2f * p1) + (-p0 + p2) * t +
+                        (2f * p0 - 5f * p1 + 4f * p2) * t * t +
+                        (-p0 + 3f * p1 - 3f * p2 + p2) * t * t * t)
                 }
             }
-            canvas.drawPath(path, paint)
+            return pointY(headValue.coerceAtLeast(0f), h, peak)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1671,12 +1727,31 @@ class MainActivity : Activity() {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
+            // Quiet grid: baseline and two hairlines.
+            gridPaint.alpha = 110
             canvas.drawLine(0f, h - 1f, w, h - 1f, gridPaint)
-            canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
-            if (shownDown.isEmpty()) return
+            gridPaint.alpha = 45
+            canvas.drawLine(0f, h * 0.55f, w, h * 0.55f, gridPaint)
+            canvas.drawLine(0f, h * 0.15f, w, h * 0.15f, gridPaint)
+            if (down.isEmpty()) return
             val peak = shownPeak.coerceAtLeast(1f)
-            drawGraphLine(canvas, shownUp, upPaint, w, h, peak)
-            drawGraphLine(canvas, shownDown, downPaint, w, h, peak)
+            val phase = if (ValueAnimator.areAnimatorsEnabled()) phaseSeconds() else 1f
+            canvas.save()
+            canvas.clipRect(0f, 0f, w, h)
+            drawSeries(canvas, up, upColor, upPaint, upFillPaint, if (darkMode) 70 else 45, w, h, peak, phase)
+            val headY = drawSeries(
+                canvas, down, downColor, downPaint, downFillPaint,
+                if (darkMode) 110 else 70, w, h, peak, phase,
+            )
+            canvas.restore()
+            // Glowing live head dot at the right edge.
+            headPaint.color = Color.argb(
+                if (darkMode) 70 else 45,
+                Color.red(downColor), Color.green(downColor), Color.blue(downColor),
+            )
+            canvas.drawCircle(w - dp(3).toFloat(), headY, dp(7).toFloat(), headPaint)
+            headPaint.color = downColor
+            canvas.drawCircle(w - dp(3).toFloat(), headY, dp(3).toFloat(), headPaint)
         }
     }
 
@@ -1884,7 +1959,7 @@ class MainActivity : Activity() {
                         "Traffic graph, last 60 seconds. " +
                             "Download ${trafficDownView.text}, upload ${trafficUpView.text}."
                     val (peak, unit) = formatRate(trafficGraph.peakBps())
-                    setTextIfChanged(trafficPeakView, if (trafficGraph.peakBps() > 0) "$peak $unit" else "")
+                    setTextIfChanged(trafficPeakView, if (trafficGraph.peakBps() > 0) "● Peak $peak $unit" else "")
                 }
             } else if (trafficLastSeq != -1L) {
                 trafficLastSeq = -1L
@@ -3485,24 +3560,16 @@ class MainActivity : Activity() {
                     setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
                 })
                 content.addView(TextView(this).apply {
-                    // The full URI carries the username and password.
-                    // It is never printed or selectable as text; the
-                    // credentials live inside the QR alone.
-                    text = maskShareUri(uri)
+                    // Exact share URI, plain and selectable, as
+                    // ordered: what scans is what reads.
+                    text = uri
                     textSize = DesignTokens.Type.Detail
+                    typeface = Typeface.MONOSPACE
                     gravity = Gravity.CENTER
                     setTextColor(palette.onSurfaceVariant)
+                    setTextIsSelectable(true)
                     setPadding(dp(8), dp(4), dp(8), dp(8))
                 })
-                if (auth && username.isNotBlank() && password.isNotBlank()) {
-                    content.addView(TextView(this).apply {
-                        text = "Username and password are inside the QR."
-                        textSize = DesignTokens.Type.Detail
-                        gravity = Gravity.CENTER
-                        setTextColor(palette.onSurfaceVariant)
-                        setPadding(0, 0, 0, dp(8))
-                    })
-                }
             }
         }
 
@@ -3527,14 +3594,6 @@ class MainActivity : Activity() {
         if (!session.isDismissed && activityStarted) {
             handler.postDelayed(poll, 700)
         }
-    }
-
-    /** The share URI with any credentials masked, safe to print. */
-    private fun maskShareUri(uri: String): String {
-        val schemeEnd = uri.indexOf("://")
-        val at = uri.lastIndexOf('@')
-        if (schemeEnd < 0 || at <= schemeEnd + 3) return uri
-        return uri.substring(0, schemeEnd + 3) + "••••:••••" + uri.substring(at)
     }
 
     // ------------------------------------------------------- about panel
@@ -6351,9 +6410,14 @@ class MainActivity : Activity() {
         // global; closing a sheet must not kill a run another
         // surface owns.
         var ownsRun = false
+        // Legend, gauge and tiles share these three exact
+        // colors per phase. Upload is sky, never palette
+        // primary: in every shipped theme primary equals
+        // connectedGreen, so the upload gauge read as the
+        // same green as download on device.
         val delayColor = toneOf(Color.rgb(0xF5, 0x9E, 0x0B))
         val downloadColor = palette.connectedGreen
-        val uploadColor = palette.primary
+        val uploadColor = toneOf(Color.rgb(0x0E, 0xA5, 0xE9))
 
         // Exit node and test server card, Bettbox's top card.
         val exitCard = cleanCard()
@@ -6380,17 +6444,25 @@ class MainActivity : Activity() {
             exitCard.addView(row)
             return valueView
         }
-        // Exit Node identity, as the Bettbox screenshot shows
-        // it: the serving config's own name. Country is only
-        // the fallback when no name is published.
+        // Exit Node is the proven exit, country and IP from
+        // the trace proof through the serving chain, the same
+        // identity the status card and cleanness show. The
+        // config name is only a label and can claim a country
+        // the exit is not in, a config named UAE exiting in
+        // the Netherlands, so it stands on its own Config row
+        // and never poses as the exit itself.
         fun exitIdentity(): String = when {
+            Engine.exitCountry.isNotEmpty() && Engine.exitIp.isNotEmpty() ->
+                "${Countries.flagOf(Engine.exitCountry)} " +
+                    "${Countries.nameOf(Engine.exitCountry)} · ${Engine.exitIp}".trim()
+            Engine.exitIp.isNotEmpty() -> Engine.exitIp
             Engine.activeName.isNotEmpty() -> Engine.activeName
-            Engine.exitCountry.isNotEmpty() ->
-                "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
             else -> "Current exit"
         }
-        val exitName = exitIdentity()
-        val exitView = infoRow("Exit Node", exitName)
+        fun configIdentity(): String =
+            Engine.activeName.ifEmpty { "Current exit" }
+        val exitView = infoRow("Exit Node", exitIdentity())
+        val configView = infoRow("Config", configIdentity())
         infoRow("Route", "Chained via Aether")
         val serverView = infoRow("Test Server", "Apple")
         content.addView(exitCard, topMarginParams())
@@ -6504,28 +6576,31 @@ class MainActivity : Activity() {
         ).apply { setMargins(pctW(0.06f), pctH(0.014f), pctW(0.06f), 0) })
         content.addView(gaugeCard, topMarginParams())
 
-        // Result tiles, Bettbox's two by two.
-        fun tile(label: String): TextView {
+        // Result tiles, Bettbox's two by two. Label and value
+        // carry the phase color, the same color the legend
+        // dot and gauge arc use for that phase.
+        fun tile(label: String, color: Int): TextView {
             val tileCard = cleanCard()
             tileCard.addView(TextView(this).apply {
                 text = label
                 textSize = DesignTokens.Type.Detail
-                setTextColor(palette.onSurfaceVariant)
+                typeface = rajdhaniBold
+                setTextColor(color)
             })
             val value = TextView(this).apply {
                 text = "-"
                 textSize = DesignTokens.Type.Status
                 typeface = rajdhaniBold
                 maxLines = 1
-                setTextColor(palette.onSurface)
+                setTextColor(color)
                 runCatching { fontFeatureSettings = "tnum" }
             }
             tileCard.addView(value)
             return value
         }
         val tileRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val downloadTile = tile("↓ Download")
-        val uploadTile = tile("↑ Upload")
+        val downloadTile = tile("↓ Download", downloadColor)
+        val uploadTile = tile("↑ Upload", uploadColor)
         tileRow1.addView(downloadTile.parent as View, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = pctW(0.015f)
         })
@@ -6534,8 +6609,8 @@ class MainActivity : Activity() {
         })
         content.addView(tileRow1, topMarginParams())
         val tileRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val delayTile = tile("Delay")
-        val jitterTile = tile("Jitter")
+        val delayTile = tile("Delay", delayColor)
+        val jitterTile = tile("Jitter", delayColor)
         tileRow2.addView(delayTile.parent as View, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = pctW(0.015f)
         })
@@ -6579,6 +6654,7 @@ class MainActivity : Activity() {
             // The exit can switch under an open sheet; the card
             // follows the serving identity, never a stale snapshot.
             exitView.text = exitIdentity()
+            configView.text = configIdentity()
             val serverParts = ArrayList<String>()
             if (state.serverCountry.length == 2) {
                 serverParts.add("${Countries.flagOf(state.serverCountry)} ${state.serverCountry}")
@@ -6680,8 +6756,11 @@ class MainActivity : Activity() {
                     ownsRun = false
                     render(SpeedTest.State())
                 }
-                exitView.text?.toString() != exitIdentity() ->
+                exitView.text?.toString() != exitIdentity() ||
+                    configView.text?.toString() != configIdentity() -> {
                     exitView.text = exitIdentity()
+                    configView.text = configIdentity()
+                }
             }
         }
         session.addOnDismissStarted {
@@ -6778,7 +6857,15 @@ class MainActivity : Activity() {
                 SpeedTest.Phase.UPLOAD -> uploadColor
                 else -> downloadColor
             }
-            val sweep = 240f * fraction(liveBps)
+            // Delay phase carries yellow data: the arc sweeps
+            // the sample progress and the center number is the
+            // running median delay. An empty yellow legend
+            // over a dead gauge read as broken on device.
+            val sweep = if (state.phase == SpeedTest.Phase.LATENCY) {
+                240f * state.progress.coerceIn(0f, 1f)
+            } else {
+                240f * fraction(liveBps)
+            }
             if (sweep > 0f) canvas.drawArc(rect, 150f, sweep, false, valuePaint)
 
             markPaint.textSize = size * 0.052f
@@ -6801,7 +6888,11 @@ class MainActivity : Activity() {
             phasePaint.textSize = size * 0.058f
             canvas.drawText(phaseLabel, cx, cy - size * 0.045f, phasePaint)
             val mbps = liveBps / 1e6
+            val delayPhase = state.phase == SpeedTest.Phase.LATENCY
             val number = when {
+                delayPhase && state.latencyMs > 0 ->
+                    String.format(Locale.US, "%.0f", state.latencyMs)
+                delayPhase -> "-"
                 liveBps <= 0 -> "-"
                 mbps >= 1000 -> String.format(Locale.US, "%.2f", mbps / 1000)
                 else -> String.format(Locale.US, "%.1f", mbps)
@@ -6809,7 +6900,14 @@ class MainActivity : Activity() {
             numberPaint.textSize = size * 0.13f
             canvas.drawText(number, cx, cy + size * 0.085f, numberPaint)
             unitPaint.textSize = size * 0.055f
-            canvas.drawText(if (mbps >= 1000) "Gbps" else "Mbps", cx, cy + size * 0.155f, unitPaint)
+            canvas.drawText(
+                when {
+                    delayPhase -> "ms"
+                    mbps >= 1000 -> "Gbps"
+                    else -> "Mbps"
+                },
+                cx, cy + size * 0.155f, unitPaint,
+            )
         }
     }
 
@@ -6877,7 +6975,11 @@ class MainActivity : Activity() {
             return
         }
 
-        val risk = Engine.exitRisk
+        // A score stands only for the IP it was fetched for.
+        // If it is not the current proven exit IP, it is a
+        // previous exit's score and renders as unscored for
+        // this exit, never as this exit's cleanness.
+        val risk = Engine.exitRisk?.takeIf { it.ip == Engine.exitIp }
         if (risk == null) {
             if (Engine.exitIp.isNotEmpty()) content.addView(ipCard(Engine.exitIp))
             val card = cleanCard()
