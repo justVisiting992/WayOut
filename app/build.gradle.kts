@@ -68,26 +68,18 @@ dependencies {
 // mipmap PNGs are absent (fresh CI checkout), this task regenerates
 // every density from that text before resources merge. Locally the
 // generated PNGs already exist and the task is a no-op.
-tasks.register("generateLauncherIcons") {
+run {
     val densities = mapOf(
         "mdpi" to 48, "hdpi" to 72, "xhdpi" to 96,
         "xxhdpi" to 144, "xxxhdpi" to 192
     )
-    val resDir = layout.buildDirectory.dir("generated/launcherIcons/res").get().asFile
+    val resDir = layout.projectDirectory.dir("src/main/res").asFile
     val masterB64 = layout.projectDirectory.file("icon/ic_launcher_master.jpg.b64").asFile
-    inputs.file(masterB64)
-    outputs.files(densities.flatMap { (name, _) ->
-        listOf(
-            File(resDir, "mipmap-$name/ic_launcher.png"),
-            File(resDir, "mipmap-$name/ic_launcher_round.png"),
-            File(resDir, "mipmap-$name/ic_launcher_foreground.png")
-        )
-    })
-    doLast {
-        val targets = densities.flatMap { (name, _) ->
-            listOf("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png")
-                .map { File(resDir, "mipmap-$name/$it") }
-        }
+    val targetsExist = densities.keys.all { name ->
+        listOf("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png")
+            .all { File(resDir, "mipmap-$name/$it").exists() }
+    }
+    if (!targetsExist) {
         val bytes = java.util.Base64.getMimeDecoder()
             .decode(masterB64.readText())
         val master = javax.imageio.ImageIO.read(bytes.inputStream())
@@ -145,11 +137,4 @@ tasks.register("generateLauncherIcons") {
         }
     }
 }
-tasks.matching {
-    it.name == "preBuild" || it.name.contains("Resource") ||
-        it.name.contains("SourceSet")
-}.configureEach { dependsOn("generateLauncherIcons") }
 
-android.sourceSets.getByName("main").res.srcDir(
-    File(layout.buildDirectory.get().asFile, "generated/launcherIcons/res")
-)
