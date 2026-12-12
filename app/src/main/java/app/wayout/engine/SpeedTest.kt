@@ -35,16 +35,15 @@ import kotlin.math.abs
  * timeout; state pushed every 200 ms; gauge marks 0, 5, 10, 50, 100,
  * 250, 500, 750, 1000 Mbps piecewise.
  *
- * Upload counting follows LibreSpeed (librespeed/speedtest
- * speedtest_worker.js ulTest, read line by line): 3 upload streams
- * staggered 300 ms, 4 MiB upload blobs (its Chrome-mobile size), a
- * 3 second grace time for buffers to fill before measuring, then
- * the counter and clock reset so only steady-state wire rate
- * counts, never the socket-buffer fill spike. Download takes its
- * 1.5 second grace the same way. Bettbox's 8 simultaneous 25 MB
- * uploads counted as written measured the loopback SOCKS and core
- * buffers on device, 1.89 Gbps spike and hundreds of megabytes
- * written that the wire never carried at that rate.
+ * Upload counting is acknowledgement based, a named adaptation
+ * after device proof: counting bytes as written measured local
+ * socket and core buffers, first as a 1.89 Gbps spike, then, with
+ * a grace gate, as zero for a whole phase because both 1 MiB
+ * blobs entered buffers during grace and the workers then waited
+ * for the server. Small 64 KiB blobs are counted only when the
+ * server answers 2xx, so the live gauge and final speed are
+ * bytes the server actually received. Download keeps the
+ * LibreSpeed grace shape: buffers fill first, counting after.
  *
  * Iran data-frugal adaptation (user order, 2026-12-12): metered
  * Iranian data cannot carry Bettbox/LibreSpeed full-size tests
@@ -52,8 +51,8 @@ import kotlin.math.abs
  * every byte actually moved, grace bytes included: download at
  * most 12 MiB, upload at most 6 MiB, one whole test under about
  * 18 MiB plus small latency/config bodies. Streams drop to
- * 4 download / 2 upload, upload blobs to 1 MiB, transfer
- * requests to 4 MB, grace to 0.8 s / 1.0 s, phases to 8 s max,
+ * 4 download / 2 upload, upload blobs to 64 KiB, transfer
+ * requests to 4 MB, download grace 0.8 s, phases to 8 s max,
  * and a phase stops early once it holds enough measured
  * samples (2 s measured with 4 MiB download / 1.5 MiB upload
  * counted, or 4 s measured with 1 MiB counted). Constants
@@ -91,18 +90,15 @@ object SpeedTest {
         val error: String = "",
     )
 
-    // Bettbox constants, unchanged, except the LibreSpeed load
-    // shape below.
-    // LibreSpeed xhr_dlMultistream / xhr_ulMultistream /
-    // xhr_multistreamDelay / time_dlGraceTime / time_ulGraceTime /
-    // xhr_ul_blob_megabytes (Chrome-mobile 4), unchanged.
-    // Iran data-frugal shape, named adaptation above.
+    // Iran data-frugal shape, named adaptations above. Upload
+    // has no grace: acknowledgement counting needs none, and a
+    // grace gate on written bytes is what blanked the gauge.
     private const val DOWNLOAD_STREAMS = 4
     private const val UPLOAD_STREAMS = 2
     private const val STREAM_STAGGER_MS = 300L
     private const val DOWNLOAD_GRACE_MS = 800L
-    private const val UPLOAD_GRACE_MS = 1_000L
-    private const val UPLOAD_BLOB_BYTES = 1L * 1024 * 1024
+    private const val UPLOAD_GRACE_MS = 0L
+    private const val UPLOAD_BLOB_BYTES = 64L * 1024
     private const val DOWNLOAD_CAP_BYTES = 12L * 1024 * 1024
     private const val UPLOAD_CAP_BYTES = 6L * 1024 * 1024
     private const val DOWNLOAD_ENOUGH_BYTES = 4L * 1024 * 1024
@@ -504,14 +500,13 @@ object SpeedTest {
         }
 
         /**
-         * Phase byte counter with the LibreSpeed grace gate:
-         * positive counts land only after the grace instant,
-         * when write rate is wire rate and the buffer-fill
-         * spike is past. Un-counts of rejected requests
-         * always land. addAndGet returns the counted delta,
-         * so a worker un-counts exactly what it counted and
-         * the counter never dives below its true post-grace
-         * total on a rejection.
+         * Phase byte counter. Actual bytes moved enforce the
+         * Iran hard cap. Measured bytes are what speed is
+         * computed from: download bytes as read after the
+         * grace instant, upload bytes only when the server
+         * acknowledges a blob with 2xx. Written upload bytes
+         * are never measured bytes; they may sit in local
+         * buffers the wire has not carried yet.
          */
         /** Thrown when the Iran hard cap is reached: phase done, not failed. */
         private class BudgetReached : IOException("data cap reached")
@@ -525,17 +520,24 @@ object SpeedTest {
             // hard cap is on real data, not measured data.
             private val actual = AtomicLong(0)
 
-            fun addAndGet(delta: Long): Long {
-                if (delta > 0) {
-                    if (actual.addAndGet(delta) > capBytes) throw BudgetReached()
-                    if (System.nanoTime() < graceDoneAtNanos) return 0L
-                } else if (delta < 0) {
-                    // Rejected bytes were still moved on the
-                    // wire, so actual never un-counts; only the
-                    // measured counter backs out.
+            /** Actual moved bytes, cap enforced. Upload writes. */
+            fun addActual(delta: Long) {
+                if (delta > 0 && actual.addAndGet(delta) > capBytes) {
+                    throw BudgetReached()
                 }
+            }
+
+            /** Measured bytes, grace gated. Upload acknowledgements. */
+            fun addMeasured(delta: Long): Long {
+                if (delta <= 0 || System.nanoTime() < graceDoneAtNanos) return 0L
                 value.addAndGet(delta)
                 return delta
+            }
+
+            /** Download read: actual and measured are the same bytes. */
+            fun addAndGet(delta: Long): Long {
+                addActual(delta)
+                return addMeasured(delta)
             }
 
             fun get(): Long = value.get()
@@ -548,12 +550,12 @@ object SpeedTest {
             upload: Boolean,
             worker: (Conn, PhaseCounter) -> Unit,
         ): Double {
-            // LibreSpeed grace: buffers fill first, counting
-            // starts after. The counter the workers feed counts
-            // only bytes moved after the grace instant, gated
-            // here, so the buffer-fill spike never enters a
-            // sample. Total session bytes still count every
-            // byte actually written or read.
+            // Download grace: buffers fill first, counting
+            // starts after, so the fill spike never enters a
+            // sample. Upload grace is zero and its measured
+            // bytes land on server acknowledgement, so the
+            // gauge moves through the whole phase instead of
+            // standing empty and jumping at the tile.
             val graceMs = if (upload) UPLOAD_GRACE_MS else DOWNLOAD_GRACE_MS
             val streamCount = if (upload) UPLOAD_STREAMS else DOWNLOAD_STREAMS
             val phaseUrl = if (upload) target.uploadUrl else target.downloadUrl
@@ -663,7 +665,18 @@ object SpeedTest {
                     val atMs = (now - start) / 1_000_000L
                     if (atMs >= 0) samples.add(atMs to counter.get())
                     state = state.copy(
-                        speedBps = if (atMs < 0) 0.0 else windowSpeed(samples, 1000L),
+                        speedBps = when {
+                            atMs < 0 -> 0.0
+                            // Upload acknowledgements land in
+                            // blob-sized steps; the cumulative
+                            // acknowledged rate is the honest
+                            // live value between them, where a
+                            // 1 second window would fall to
+                            // zero between acknowledgements.
+                            upload && atMs > 0 ->
+                                counter.get() * 8.0 / (atMs / 1000.0)
+                            else -> windowSpeed(samples, 1000L)
+                        },
                         progress = ((now - phaseStart) / 1_000_000L).toFloat()
                             .div(DURATION_MS).coerceIn(0f, 1f),
                     )
@@ -703,9 +716,10 @@ object SpeedTest {
             }
             val stable = stableSpeed(samples)
             if (stable > 0) return stable
-            // Cap reached inside grace on a fast road: counted
-            // samples hold almost nothing, but actual bytes over
-            // elapsed phase time is a true lower-bound rate.
+            // No measured samples (cap inside download grace,
+            // or no upload acknowledgement landed): actual
+            // bytes over elapsed phase time is a true
+            // lower-bound rate, never a blank tile.
             val elapsedSec =
                 ((System.nanoTime() - phaseStart) / 1_000_000L).coerceAtLeast(1L) / 1000.0
             return counter.actualBytes() * 8.0 / elapsedSec
@@ -743,47 +757,30 @@ object SpeedTest {
         }
 
         private fun uploadWorker(conn: Conn, url: String, counter: PhaseCounter) {
-            // LibreSpeed blob size, counted as written after
-            // the grace gate in measureLoad. A rejected upload
-            // un-counts exactly the post-grace bytes it
-            // counted: a 403 or 413 body of zeros is not
-            // upload speed, and un-counting grace bytes that
-            // never counted drove the counter negative and
-            // the final upload tile blank on device.
-            var counted = 0L
+            // Small blobs, counted on acknowledgement only.
+            // Written bytes enforce the data cap as actual
+            // bytes; measured bytes land when the server
+            // answers 2xx, so live speed is received speed.
+            // A rejected or died request counts nothing
+            // measured and needs no un-counting.
             var written = 0L
-            val head = try {
-                conn.request("POST", url, UPLOAD_BLOB_BYTES) { n ->
-                    written += n
-                    counted += counter.addAndGet(n)
-                    totalBytes.addAndGet(n)
-                }
-            } catch (e: BudgetReached) {
-                throw e
-            } catch (e: Exception) {
-                // A write that died mid-request was never
-                // accepted either; un-count it the same way,
-                // unless the phase itself ended under it.
-                if (!isCancelled()) {
-                    counter.addAndGet(-counted)
-                    totalBytes.addAndGet(-written)
-                }
-                throw e
+            val head = conn.request("POST", url, UPLOAD_BLOB_BYTES) { n ->
+                written += n
+                counter.addActual(n)
+                totalBytes.addAndGet(n)
             }
+            val accepted = head.status in 200..299
             try {
                 conn.discardBody(head)
             } catch (e: Exception) {
-                if (head.status !in 200..299) {
-                    counter.addAndGet(-counted)
-                    totalBytes.addAndGet(-written)
-                }
+                // The server acknowledged the blob in its head;
+                // a body-discard failure after that does not
+                // un-receive it.
+                if (accepted) counter.addMeasured(written)
                 throw e
             }
-            if (head.status !in 200..299) {
-                counter.addAndGet(-counted)
-                totalBytes.addAndGet(-written)
-                throw Blocked()
-            }
+            if (!accepted) throw Blocked()
+            counter.addMeasured(written)
         }
 
         private fun windowSpeed(samples: List<Pair<Long, Long>>, windowMs: Long): Double {

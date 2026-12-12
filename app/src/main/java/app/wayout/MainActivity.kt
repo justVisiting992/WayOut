@@ -1468,6 +1468,21 @@ class MainActivity : Activity() {
             alpha = 70
         }
         private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        // Peak value only, value and unit, yellow glow
+        // (user order, 2026-12-13). Nothing else.
+        private val peakColor = toneOf(Color.rgb(0xFA, 0xCC, 0x15))
+        private val peakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = peakColor
+            typeface = rajdhaniBold
+            letterSpacing = 0.04f
+            setShadowLayer(
+                dp(6).toFloat(), 0f, 0f,
+                Color.argb(
+                    if (darkMode) 170 else 80,
+                    Color.red(peakColor), Color.green(peakColor), Color.blue(peakColor),
+                ),
+            )
+        }
 
         fun peakBps(): Long {
             var peak = 0f
@@ -1593,6 +1608,20 @@ class MainActivity : Activity() {
             canvas.drawCircle(w - dp(3).toFloat(), headY, dp(7).toFloat(), headPaint)
             headPaint.color = downColor
             canvas.drawCircle(w - dp(3).toFloat(), headY, dp(3).toFloat(), headPaint)
+            // Peak value at the plot's top start corner, sized
+            // and placed as fractions of the plot itself.
+            val (peakValue, peakUnit) = formatRate(peakBps())
+            val peakText = "$peakValue $peakUnit"
+            peakPaint.textSize = h * 0.14f
+            val peakWidth = peakPaint.measureText(peakText)
+            val peakX = if (layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+                w - w * 0.015f - peakWidth
+            } else {
+                w * 0.015f
+            }
+            // Same place as before: just above the plot's
+            // utmost line, at its start.
+            canvas.drawText(peakText, peakX, h * 0.15f - h * 0.02f, peakPaint)
         }
     }
 
@@ -1783,10 +1812,16 @@ class MainActivity : Activity() {
             setVisibilityIfChanged(trafficCard, if (connected) View.VISIBLE else View.GONE)
             if (connected) {
                 if (Engine.trafficDownRate.isNotEmpty()) {
-                    setTextIfChanged(trafficDownView, Engine.trafficDownRate.removePrefix("↓ ").trim())
-                    setTextIfChanged(trafficUpView, Engine.trafficUpRate.removePrefix("↑ ").trim())
-                    setTextIfChanged(trafficTotalDownView, Engine.trafficDownTotal)
-                    setTextIfChanged(trafficTotalUpView, Engine.trafficUpTotal)
+                    // One sign per line: the rectangle carries the
+                    // arrow, the value is numbers only. Published
+                    // strings wrap in an LTR isolate before the
+                    // arrow, so strip isolate and arrow together.
+                    fun valueOnly(published: String): String =
+                        published.trim('\u2066', '\u2069', '↓', '↑', ' ')
+                    setTextIfChanged(trafficDownView, valueOnly(Engine.trafficDownRate))
+                    setTextIfChanged(trafficUpView, valueOnly(Engine.trafficUpRate))
+                    setTextIfChanged(trafficTotalDownView, valueOnly(Engine.trafficDownTotal))
+                    setTextIfChanged(trafficTotalUpView, valueOnly(Engine.trafficUpTotal))
                 }
                 // The ring lives on Engine, fed by the service, so
                 // a reopened activity restores the whole minute
@@ -6259,22 +6294,30 @@ class MainActivity : Activity() {
 
         // Exit node and test server card, Bettbox's top card.
         val exitCard = cleanCard()
-        fun infoRow(label: String, value: String): TextView {
+        fun infoRow(label: String, value: String, fullRoom: Boolean = false): TextView {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, pctH(0.004f), 0, pctH(0.004f))
             }
+            // Values lean left against their label and take all
+            // the free space after it, no fixed label column
+            // eating the room a long config name needs.
             row.addView(TextView(this).apply {
                 text = label
                 textSize = DesignTokens.Type.Detail
+                maxLines = 1
                 setTextColor(palette.onSurfaceVariant)
-            }, LinearLayout.LayoutParams(pctW(0.30f), LinearLayout.LayoutParams.WRAP_CONTENT))
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = pctW(0.03f) })
             val valueView = TextView(this).apply {
                 text = value
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniSemiBold
-                maxLines = 1
+                gravity = Gravity.START
+                maxLines = if (fullRoom) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(palette.onSurface)
             }
@@ -6300,7 +6343,7 @@ class MainActivity : Activity() {
         fun configIdentity(): String =
             Engine.activeName.ifEmpty { "Current exit" }
         val exitView = infoRow("Exit Node", exitIdentity())
-        val configView = infoRow("Config", configIdentity())
+        val configView = infoRow("Config", configIdentity(), fullRoom = true)
         infoRow("Route", "Chained via Aether")
         val serverView = infoRow("Test Server", "Apple")
         content.addView(exitCard, topMarginParams())
@@ -6503,10 +6546,18 @@ class MainActivity : Activity() {
             serverParts.add(provider.label)
             serverView.text = serverParts.joinToString(" · ")
             gauge.setState(state)
-            // Tiles always reflect this state: a zero is a dash,
-            // never the previous run's number left standing.
-            downloadTile.text = formatSpeed(state.downloadBps)
-            uploadTile.text = formatSpeed(state.uploadBps)
+            // Tiles carry the live phase speed while it runs,
+            // Bettbox's tile shape, then the final value. A
+            // tile that stands empty through its phase and
+            // jumps at the end reads as broken on device.
+            downloadTile.text = formatSpeed(
+                if (state.phase == SpeedTest.Phase.DOWNLOAD) state.speedBps
+                else state.downloadBps,
+            )
+            uploadTile.text = formatSpeed(
+                if (state.phase == SpeedTest.Phase.UPLOAD) state.speedBps
+                else state.uploadBps,
+            )
             if (state.latencyMs > 0) {
                 delayTile.text = "${state.latencyMs.roundToInt()} ms"
                 jitterTile.text = "${state.jitterMs.roundToInt()} ms"
@@ -6623,6 +6674,12 @@ class MainActivity : Activity() {
         private val uploadColor: Int,
     ) : View(this@MainActivity) {
         private var state = SpeedTest.State()
+        // Bettbox tweens the gauge fraction over 450 ms; the
+        // arc and center number ride the tween together, so
+        // phase changes and the Done download summary arrive
+        // as motion, never a jump.
+        private var displayedBps = 0.0
+        private var gaugeAnimator: ValueAnimator? = null
         private val marks = doubleArrayOf(0.0, 5.0, 10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1000.0)
         private val markLabels = arrayOf("0", "5", "10", "50", "100", "250", "500", "750", "1G+")
         private val arcRect = android.graphics.RectF()
@@ -6657,9 +6714,42 @@ class MainActivity : Activity() {
             typeface = rajdhaniSemiBold
         }
 
+        private fun targetBps(): Double = when (state.phase) {
+            SpeedTest.Phase.DOWNLOAD, SpeedTest.Phase.UPLOAD -> state.speedBps
+            // Done shows the download summary, Bettbox's shape,
+            // labelled Download in the center.
+            SpeedTest.Phase.DONE -> maxOf(state.downloadBps, 0.0)
+            else -> 0.0
+        }
+
         fun setState(newState: SpeedTest.State) {
             state = newState
+            val target = targetBps()
+            gaugeAnimator?.cancel()
+            gaugeAnimator = null
+            if (!ValueAnimator.areAnimatorsEnabled() || displayedBps == target) {
+                displayedBps = target
+                invalidate()
+                return
+            }
+            gaugeAnimator = ValueAnimator.ofFloat(
+                displayedBps.toFloat(), target.toFloat(),
+            ).apply {
+                duration = 450L
+                interpolator = DecelerateInterpolator()
+                addUpdateListener {
+                    displayedBps = (it.animatedValue as Float).toDouble()
+                    invalidate()
+                }
+                start()
+            }
             invalidate()
+        }
+
+        override fun onDetachedFromWindow() {
+            gaugeAnimator?.cancel()
+            gaugeAnimator = null
+            super.onDetachedFromWindow()
         }
 
         private fun fraction(bps: Double): Float {
@@ -6685,25 +6775,17 @@ class MainActivity : Activity() {
             valuePaint.strokeWidth = stroke
             val rect = arcRect.apply { set(cx - radius, cy - radius, cx + radius, cy + radius) }
             canvas.drawArc(rect, 150f, 240f, false, trackPaint)
-            val liveBps = when (state.phase) {
-                SpeedTest.Phase.DOWNLOAD, SpeedTest.Phase.UPLOAD -> state.speedBps
-                SpeedTest.Phase.DONE -> maxOf(state.downloadBps, 0.0)
-                else -> 0.0
-            }
+            val liveBps = displayedBps
             valuePaint.color = when (state.phase) {
                 SpeedTest.Phase.LATENCY, SpeedTest.Phase.CONNECTING -> delayColor
                 SpeedTest.Phase.UPLOAD -> uploadColor
                 else -> downloadColor
             }
-            // Delay phase carries yellow data: the arc sweeps
-            // the sample progress and the center number is the
-            // running median delay. An empty yellow legend
-            // over a dead gauge read as broken on device.
-            val sweep = if (state.phase == SpeedTest.Phase.LATENCY) {
-                240f * state.progress.coerceIn(0f, 1f)
-            } else {
-                240f * fraction(liveBps)
-            }
+            // The gauge scale is Mbps. Delay and jitter are
+            // milliseconds and never fill it: the delay phase
+            // shows its median in the center with an empty
+            // arc, Bettbox's latency shape.
+            val sweep = 240f * fraction(liveBps)
             if (sweep > 0f) canvas.drawArc(rect, 150f, sweep, false, valuePaint)
 
             markPaint.textSize = size * 0.052f
