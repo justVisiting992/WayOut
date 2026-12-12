@@ -32,6 +32,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -112,6 +113,17 @@ class MainActivity : Activity() {
     private var pulseAnimator: ObjectAnimator? = null
     private var burstAnimator: ObjectAnimator? = null
     private var lastRingPhase: Engine.Phase = Engine.Phase.OFF
+    // Windscribe copy: ConnectionViewmodel drops the first state, then
+    // a Connected or Disconnected state plays LongPress on the connect
+    // button. Null until the first refresh, so opening the app on an
+    // already connected session stays silent.
+    private var lastHapticPhase: Engine.Phase? = null
+    // Instant decor (user order): a press repaints the key at once,
+    // the engine job runs behind it. The optimistic phase paints
+    // until the real phase catches up or the window lapses, then the
+    // real phase rules again. It never drives the engine.
+    private var optimisticPhase: Engine.Phase? = null
+    private var optimisticAtMs: Long = 0L
     // Line 2's live dot: pulses once per heartbeat update while visible.
     private lateinit var liveDot: View
     private var dotAnimator: ObjectAnimator? = null
@@ -358,7 +370,14 @@ class MainActivity : Activity() {
         }
         heroKey = HeroKeyView(this).apply {
             contentDescription = "Connect"
-            setOnClickListener { toggle() }
+            // Windscribe copy: hapticClickable plays ContextClick, then
+            // runs the click. Named adaptation: Compose
+            // HapticFeedbackType.ContextClick is the platform
+            // CONTEXT_CLICK constant on a View.
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                toggle()
+            }
         }
         keyColumn.addView(
             heroKey,
@@ -1275,6 +1294,19 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val phase = Engine.phase
+        // Windscribe copy: handleConnectionHapticFeedback drops the
+        // first state and plays LongPress when the state lands on
+        // Connected or Disconnected. Named adaptation: WayOut phases
+        // CONNECTED and OFF are those two states, and the View
+        // constant LONG_PRESS is Compose HapticFeedbackType.LongPress.
+        val previousHapticPhase = lastHapticPhase
+        if (previousHapticPhase != null && phase != previousHapticPhase &&
+            (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.OFF) &&
+            ::heroKey.isInitialized
+        ) {
+            heroKey.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+        lastHapticPhase = phase
         val connected = phase == Engine.Phase.CONNECTED
         val connecting = phase == Engine.Phase.ENTRY || phase == Engine.Phase.LIST ||
             phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING
@@ -1317,13 +1349,32 @@ class MainActivity : Activity() {
         }
         updateOpenHistorySheet()
         updateRings()
+        // Instant decor: the key paints the optimistic phase from the
+        // press until the engine phase agrees with it. Agreement for
+        // a connect press is any live phase, for a disconnect press
+        // OFF or FAILED. A lapsed window hands paint back to truth.
+        val optimistic = optimisticPhase
+        if (optimistic != null) {
+            val caughtUp = when (optimistic) {
+                Engine.Phase.OFF -> phase == Engine.Phase.OFF || phase == Engine.Phase.FAILED
+                else -> phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED
+            }
+            if (caughtUp || android.os.SystemClock.elapsedRealtime() - optimisticAtMs > 10_000L) {
+                optimisticPhase = null
+            }
+        }
+        val heroPhase = optimisticPhase ?: phase
+        val heroConnected = heroPhase == Engine.Phase.CONNECTED
+        val heroConnecting = heroPhase == Engine.Phase.ENTRY || heroPhase == Engine.Phase.LIST ||
+            heroPhase == Engine.Phase.TESTING || heroPhase == Engine.Phase.PROVING
+        val heroFailed = heroPhase == Engine.Phase.FAILED
         // The hero key is the M3 primary filled control in every state;
         // the state reads from the ring, the halo and the glow: a
         // luminous primary ring when connected, the determinate connect
         // arc while connecting, an error ring after a failure, a quiet
         // outlineVariant hairline while off.
         when {
-            connected -> {
+            heroConnected -> {
                 heroKey.setLabel("Disconnect")
                 heroKey.contentDescription = "Disconnect"
                 heroKey.setVisual(
@@ -1332,9 +1383,11 @@ class MainActivity : Activity() {
                 )
                 setGlow(palette.connectedGreen, animate = true)
             }
-            connecting -> {
-                heroKey.setLabel("Connecting")
-                heroKey.contentDescription = "Connecting. Tap to cancel."
+            heroConnecting -> {
+                // The key reads the action it now offers, instantly:
+                // a connect press reads Disconnect while connecting.
+                heroKey.setLabel("Disconnect")
+                heroKey.contentDescription = "Connecting. Tap to disconnect."
                 // No progress ring around the key while connecting:
                 // the dedicated gauge carries the percent now. The
                 // ring stays steady, the glow breathes.
@@ -1344,7 +1397,7 @@ class MainActivity : Activity() {
                 )
                 setGlow(palette.primary, animate = true)
             }
-            failed -> {
+            heroFailed -> {
                 heroKey.setLabel("Connect")
                 heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
@@ -3167,6 +3220,24 @@ class MainActivity : Activity() {
             list.addView(countryRow(session, country.code, "${country.flag}  ${country.name}", null))
         }
         val scroll = ScrollView(this).apply { addView(list) }
+        // Windscribe copy: HandleScrollHaptic ticks TextHandleMove
+        // only after the first visible item moves by a threshold of
+        // 3 items, then re-arms from the new index. Named adaptation:
+        // this sheet is a ScrollView of rows, not a LazyColumn, so
+        // the first visible item index is counted from row tops
+        // against scrollY, and TEXT_HANDLE_MOVE is the View constant
+        // for Compose HapticFeedbackType.TextHandleMove.
+        var lastItemIndex = 0
+        scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            var firstVisibleItemIndex = 0
+            for (i in 0 until list.childCount) {
+                if (list.getChildAt(i).top <= scrollY) firstVisibleItemIndex = i else break
+            }
+            if (kotlin.math.abs(firstVisibleItemIndex - lastItemIndex) >= 3) {
+                scroll.performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
+                lastItemIndex = firstVisibleItemIndex
+            }
+        }
         sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         session.show()
     }
@@ -3836,7 +3907,17 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- misc
 
     private fun toggle() {
-        val active = Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED
+        // Decor first, job behind it: the key repaints in this same
+        // press, reading Connect and off after a disconnect press,
+        // Disconnect and connecting after a connect press. The
+        // engine phase catches up in the background, the UI never
+        // waits for it. A second press reads the painted state, so
+        // it reverses instantly too.
+        val shown = optimisticPhase ?: Engine.phase
+        val active = shown != Engine.Phase.OFF && shown != Engine.Phase.FAILED
+        optimisticPhase = if (active) Engine.Phase.OFF else Engine.Phase.ENTRY
+        optimisticAtMs = android.os.SystemClock.elapsedRealtime()
+        refresh()
         if (active) {
             startService(Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_STOP))
             return
@@ -3851,7 +3932,14 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1 && resultCode == RESULT_OK) startEngine()
+        if (requestCode == 1 && resultCode == RESULT_OK) {
+            startEngine()
+        } else if (requestCode == 1) {
+            // Permission refused: the painted connecting state was
+            // never real, hand paint back to the engine phase.
+            optimisticPhase = null
+            refresh()
+        }
     }
 
     private fun startEngine() {
