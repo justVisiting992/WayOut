@@ -4407,16 +4407,8 @@ class MainActivity : Activity() {
                 ).show()
                 return@panelIconButton
             }
-            if (stagedLanSharing && stagedLanAuth &&
-                (stagedLanUsername.isBlank() || stagedLanPassword.isBlank())
-            ) {
-                Toast.makeText(
-                    this@MainActivity,
-                    "Username and password cannot be blank while they are required",
-                    Toast.LENGTH_LONG,
-                ).show()
-                return@panelIconButton
-            }
+            // Blank credentials keep the founded default: sharing
+            // stays open with no password, never refused.
             val lanPortValue = if (stagedLanSharing) {
                 parsedPort!!
             } else {
@@ -4911,6 +4903,7 @@ class MainActivity : Activity() {
         // exactly like Bypass LAN, Rajdhani label, but an action,
         // not a staged option. Tapping dismisses the panel and
         // shares at once.
+        var armedShareSnapshot: String? = null
         val shareCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -4921,8 +4914,40 @@ class MainActivity : Activity() {
             )
             contentDescription = "Share log. Addresses and destinations redacted."
             setOnClickListener {
-                // Direct, as founded: dismiss and share at once.
-                // No staged-edit warning step in between.
+                val stagedSnapshot = listOf(
+                    stagedRoutingEnabled, stagedBypassLan, stagedVpnMode,
+                    stagedLanSharing, stagedLanAuth, stagedLanUsername,
+                    stagedLanPassword, stagedLanPort, stagedTheme.id,
+                    stagedPureBlack, stagedGeoSource, stagedPerAppEnabled,
+                    stagedPerAppBypass, stagedPerAppSet.toSet(),
+                ).toString()
+                val savedSnapshot = listOf(
+                    Engine.routingEnabled(this@MainActivity),
+                    Engine.bypassLan(this@MainActivity),
+                    Engine.isVpnMode(this@MainActivity),
+                    Engine.lanSharing(this@MainActivity),
+                    Engine.lanAuthEnabled(this@MainActivity),
+                    Engine.lanUsername(this@MainActivity),
+                    Engine.lanPassword(this@MainActivity),
+                    Engine.lanPort(this@MainActivity).toString(),
+                    Engine.appThemeId(this@MainActivity),
+                    Engine.pureBlack(this@MainActivity),
+                    Engine.geoSource(this@MainActivity),
+                    Engine.perAppEnabled(this@MainActivity),
+                    Engine.perAppBypass(this@MainActivity),
+                    Engine.perAppSet(this@MainActivity),
+                ).toString()
+                if (stagedSnapshot != savedSnapshot &&
+                    armedShareSnapshot != stagedSnapshot
+                ) {
+                    armedShareSnapshot = stagedSnapshot
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Unsaved settings will be discarded. Tap Share log again to continue.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@setOnClickListener
+                }
                 session.dismiss()
                 shareLog()
             }
@@ -5296,6 +5321,7 @@ class MainActivity : Activity() {
      * the starred configs; the chevron opens and closes the list.
      */
     private fun savedExitsEntry(session: SheetSession): View {
+        var lastRemovedSaved: SavedExits.Saved? = null
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5305,6 +5331,26 @@ class MainActivity : Activity() {
         fun renderBody() {
             body.removeAllViews()
             val saved = SavedExits.all(this)
+            lastRemovedSaved?.let { removed ->
+                body.addView(TextView(this).apply {
+                    text = "Removed saved exit. Undo"
+                    textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniBold
+                    gravity = Gravity.CENTER
+                    minHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setTextColor(palette.primary)
+                    contentDescription = "Undo removing saved exit"
+                    setOnClickListener {
+                        if (!SavedExits.isStarred(this@MainActivity, removed.raw)) {
+                            SavedExits.toggleStar(this@MainActivity, removed)
+                        }
+                        lastRemovedSaved = null
+                        Engine.onFavoritesChanged()
+                        renderBody()
+                        refresh()
+                    }
+                })
+            }
             if (saved.isEmpty()) {
                 body.addView(TextView(this).apply {
                     text = "No saved exits yet. Tap the star on a connected exit to save it."
@@ -5365,7 +5411,7 @@ class MainActivity : Activity() {
                     setTextColor(palette.onSurfaceVariant)
                     contentDescription = "Remove from saved exits"
                     setOnClickListener {
-                        // Direct removal, as founded: no Undo row.
+                        lastRemovedSaved = entry
                         val wasPool =
                             Engine.selectedCountryCode == Engine.SAVED_CODE
                         SavedExits.remove(this@MainActivity, entry.raw)
@@ -5498,6 +5544,7 @@ class MainActivity : Activity() {
      * the end).
      */
     private fun subscriptionsEntry(session: SheetSession): View {
+        var armedRemoveId: String? = null
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5597,16 +5644,24 @@ class MainActivity : Activity() {
                     })
                 }
                 row.addView(TextView(this).apply {
-                    text = "\u2715"
+                    val armed = armedRemoveId == entry.id
+                    text = if (armed) "Remove?" else "\u2715"
                     textSize = DesignTokens.Type.Body
+                    typeface = if (armed) rajdhaniBold else null
                     gravity = Gravity.CENTER
                     minWidth = dp(DesignTokens.Component.MinTouchDp)
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
-                    setTextColor(palette.onSurfaceVariant)
-                    contentDescription = "Remove " + entry.name
+                    setTextColor(if (armed) palette.error else palette.onSurfaceVariant)
+                    contentDescription =
+                        if (armed) "Confirm removing " + entry.name
+                        else "Remove " + entry.name
                     setOnClickListener {
-                        // Direct removal, as founded: no
-                        // arm-to-confirm step.
+                        if (armedRemoveId != entry.id) {
+                            armedRemoveId = entry.id
+                            renderBody()
+                            return@setOnClickListener
+                        }
+                        armedRemoveId = null
                         val wasSelected = Engine.selectedCountryCode == entryCode
                         Subscriptions.remove(this@MainActivity, entry.id)
                         // Founded safe fallback, kept and named:
