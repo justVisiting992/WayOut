@@ -147,5 +147,7 @@ tasks.register("generateLauncherIcons") {
     }
 }
 tasks.matching {
-    it.name.startsWith("merge") && it.name.endsWith("Resources")
+    (it.name.startsWith("merge") || it.name.startsWith("compile") ||
+        it.name.startsWith("process") || it.name.startsWith("package")) &&
+        it.name.endsWith("Resources")
 }.configureEach { dependsOn("generateLauncherIcons") }
