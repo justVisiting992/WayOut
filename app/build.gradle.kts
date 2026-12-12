@@ -154,3 +154,4 @@ tasks.matching {
 android.sourceSets.getByName("main").res.srcDir(
     File(layout.buildDirectory.get().asFile, "generated/launcherIcons/res")
 )
+tasks.named("preBuild").configure { dependsOn("generateLauncherIcons") }
