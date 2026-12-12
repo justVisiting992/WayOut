@@ -104,7 +104,6 @@ run {
             target.writeBytes(bytes)
         }
     }
-        }
 }
 
 dependencies {
