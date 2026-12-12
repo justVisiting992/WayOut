@@ -37,6 +37,7 @@ object SavedExits {
     private var loaded = false
     private var saved: MutableList<Saved> = ArrayList()
     private var pinnedRaw: String? = null
+    private var exactPickRaw: String? = null
 
     /** A corrupt or partial file still waiting for its backup: persist must not replace it until the copy lands. */
     private var corruptPendingBackup = false
@@ -53,6 +54,7 @@ object SavedExits {
         val parsed = runCatching {
             val root = JSONObject(file.readText())
             val parsedPinned = root.optString("pinned").ifEmpty { null }
+            val parsedExactPick = root.optString("exactPick").ifEmpty { null }
             val array = root.optJSONArray("saved") ?: JSONArray()
             val parsedSaved = ArrayList<Saved>()
             val seen = HashSet<String>()
@@ -77,20 +79,22 @@ object SavedExits {
                     ),
                 )
             }
-            Triple(parsedPinned, parsedSaved, skipped)
+            arrayOf(parsedPinned, parsedExactPick, parsedSaved, skipped)
         }
         val result = parsed.getOrNull()
         if (result == null) {
             backupCorrupt(file, "unparseable")
             return
         }
-        pinnedRaw = result.first
-        saved = result.second
-        if (result.third > 0) {
+        pinnedRaw = result[0] as String?
+        exactPickRaw = result[1] as String?
+        @Suppress("UNCHECKED_CAST")
+        saved = result[2] as MutableList<Saved>
+        if ((result[3] as Int) > 0) {
             // Partial parse: the valid entries stand, but the
             // original file is backed up and the loss is logged
             // before any persist may replace it.
-            backupCorrupt(file, "partial, ${result.third} entries skipped")
+            backupCorrupt(file, "partial, ${result[3]} entries skipped")
         }
     }
 
@@ -114,6 +118,7 @@ object SavedExits {
     private fun persist(context: Context) {
         val root = JSONObject()
         root.put("pinned", pinnedRaw ?: "")
+        root.put("exactPick", exactPickRaw ?: "")
         val array = JSONArray()
         for (entry in saved) {
             array.put(
@@ -163,6 +168,7 @@ object SavedExits {
         val existing = saved.firstOrNull { it.raw == entry.raw }
         if (existing != null) {
             saved.remove(existing)
+            if (exactPickRaw == entry.raw) exactPickRaw = null
             persist(context)
             false
         } else {
@@ -179,13 +185,30 @@ object SavedExits {
     fun remove(context: Context, raw: String) {
         synchronized(lock) {
             ensureLoaded(context)
-            if (saved.removeAll { it.raw == raw }) persist(context)
+            val removed = saved.removeAll { it.raw == raw }
+            if (exactPickRaw == raw) exactPickRaw = null
+            if (removed) persist(context)
         }
     }
 
     fun pinned(context: Context): String? = synchronized(lock) {
         ensureLoaded(context)
         pinnedRaw
+    }
+
+    /** Exact starred pick for next connect or live switch; consumed on proven serve, not a pin. */
+    fun exactPick(context: Context): String? = synchronized(lock) {
+        ensureLoaded(context)
+        exactPickRaw
+    }
+
+    fun setExactPick(context: Context, raw: String?) {
+        synchronized(lock) {
+            ensureLoaded(context)
+            if (exactPickRaw == raw) return
+            exactPickRaw = raw
+            persist(context)
+        }
     }
 
     fun setPinned(context: Context, raw: String?) {

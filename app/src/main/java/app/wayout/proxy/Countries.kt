@@ -1,5 +1,8 @@
 package app.wayout.proxy
 
+import android.content.Context
+import java.io.File
+
 /**
  * The 23 selectable exit countries (plan D9): the 16 mihomo countries plus
  * Israel, Italy, Austria, Latvia, UAE, Norway and Ireland, added by the user
@@ -46,7 +49,44 @@ object Countries {
 
     private val byCode = ALL.associateBy { it.code }
 
-    fun of(code: String?): Country? = code?.let { byCode[it.uppercase()] }
+    fun of(code: String?): Country? = code?.let {
+        val upper = it.uppercase()
+        byCode[upper] ?: CountryNames.nameOf(upper)?.let { name -> Country(upper, name) }
+    }
+
+    /**
+     * Selectable countries, dynamic from the cached mixed list:
+     * every country flag found in a cached config name becomes
+     * selectable, with its config count, unioned with the
+     * default 23 so a country the list rotated out stays
+     * pickable. Cache empty or unreadable: the default 23
+     * alone, no counts. Sorted by name. Junk flags with no ISO
+     * name never become countries. Selection, pool and the
+     * country proof gate are code-generic in Engine, so any
+     * country found here rides the same checked road.
+     */
+    fun selectable(context: Context): List<Pair<Country, Int>> {
+        val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
+        val counts = HashMap<String, Int>()
+        if (cache.isFile && cache.length() in 1..(16L * 1024 * 1024)) {
+            val text = runCatching { cache.readText() }.getOrDefault("")
+            for (candidate in ProxyLink.parseAll(text)) {
+                val code = ProxyLink.countryCodeOf(candidate.name) ?: continue
+                if (CountryNames.nameOf(code) == null && byCode[code] == null) continue
+                counts[code] = (counts[code] ?: 0) + 1
+            }
+        }
+        if (counts.isEmpty()) return ALL.map { it to 0 }.sortedBy { it.first.name }
+        val merged = LinkedHashMap<String, Pair<Country, Int>>()
+        for (country in ALL) merged[country.code] = country to (counts[country.code] ?: 0)
+        for ((code, count) in counts) {
+            if (code !in merged) {
+                val country = of(code) ?: continue
+                merged[code] = country to count
+            }
+        }
+        return merged.values.sortedBy { it.first.name }
+    }
 
     /**
      * Display name for a proven exit country code (from the trace): the

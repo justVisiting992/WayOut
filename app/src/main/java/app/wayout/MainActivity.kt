@@ -8,6 +8,9 @@ import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -49,6 +52,7 @@ import android.text.TextUtils
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import app.wayout.engine.AetherSupervisor
 import app.wayout.engine.Cleanness
@@ -58,6 +62,7 @@ import app.wayout.engine.GeoAssets
 import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.SavedExits
+import app.wayout.engine.Subscriptions
 import app.wayout.engine.formatRate
 import app.wayout.engine.StepKind
 import app.wayout.engine.StepTone
@@ -371,11 +376,10 @@ class MainActivity : Activity() {
         heroKey = HeroKeyView(this).apply {
             contentDescription = "Connect"
             // Windscribe copy: hapticClickable plays ContextClick, then
-            // runs the click. Named adaptation: Compose
-            // HapticFeedbackType.ContextClick is the platform
-            // CONTEXT_CLICK constant on a View.
+            // runs the click. Named adaptation, user order 2026-12-12:
+            // one platform step stronger, VIRTUAL_KEY for CONTEXT_CLICK.
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 toggle()
             }
         }
@@ -1297,14 +1301,18 @@ class MainActivity : Activity() {
         // Windscribe copy: handleConnectionHapticFeedback drops the
         // first state and plays LongPress when the state lands on
         // Connected or Disconnected. Named adaptation: WayOut phases
-        // CONNECTED and OFF are those two states, and the View
-        // constant LONG_PRESS is Compose HapticFeedbackType.LongPress.
+        // CONNECTED and OFF are those two states. Named adaptation,
+        // user order 2026-12-12: one platform step stronger than
+        // Windscribe LongPress, CONFIRM on API 30+, LONG_PRESS below.
         val previousHapticPhase = lastHapticPhase
         if (previousHapticPhase != null && phase != previousHapticPhase &&
             (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.OFF) &&
             ::heroKey.isInitialized
         ) {
-            heroKey.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            heroKey.performHapticFeedback(
+                if (android.os.Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
+                else HapticFeedbackConstants.LONG_PRESS
+            )
         }
         lastHapticPhase = phase
         val connected = phase == Engine.Phase.CONNECTED
@@ -1489,6 +1497,7 @@ class MainActivity : Activity() {
                     Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
                     selected != null -> "${selected.flag} ${selected.name}"
                     Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic"
+                    subscriptionLabel() != null -> subscriptionLabel()!!
                     // A saved code the list no longer offers is shown
                     // as itself, never dressed up as Automatic.
                     else -> Engine.selectedCountryCode!!
@@ -1524,6 +1533,7 @@ class MainActivity : Activity() {
             Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
             selected != null -> "${selected.flag} ${selected.name}"
             Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic \u00b7 checked first"
+            subscriptionLabel() != null -> subscriptionLabel()!!
             else -> Engine.selectedCountryCode!!
         }
     }
@@ -1665,7 +1675,14 @@ class MainActivity : Activity() {
      * disappear instantly, as the reduced-motion rule requires.
      */
     @Suppress("DEPRECATION")
-    private inner class SheetSession(heightFraction: Float = 0.78f) {
+    private inner class SheetSession(
+        heightFraction: Float = 0.78f,
+        // Dragging the handle up grows the sheet to this fraction
+        // of the screen height (user order, 2026-12-12, for the
+        // country and status menus); equal to the opening fraction
+        // the sheet does not grow, as before.
+        growToFraction: Float = heightFraction,
+    ) {
         private val dialog: Dialog
         private val scrim: View
         val sheet: LinearLayout
@@ -1673,14 +1690,21 @@ class MainActivity : Activity() {
         var onDismissed: (() -> Unit)? = null
         private val sheetHeightPx: Int =
             (resources.displayMetrics.heightPixels * heightFraction).toInt()
+        private val maxHeightPx: Int =
+            (resources.displayMetrics.heightPixels * growToFraction).toInt()
+                .coerceAtLeast(sheetHeightPx)
+        /** The sheet's live height: the opening height, or grown toward [maxHeightPx] by the handle. */
+        private var currentHeightPx: Int = sheetHeightPx
         /** The card's bottom margin: the exit travel clears height plus margin. */
         private val bottomMarginPx: Int = dp(16)
-        private val travelPx: Int = sheetHeightPx + bottomMarginPx
+        /** Exit travel at the live height, so a grown sheet still clears the screen. */
+        private val travelPx: Int get() = currentHeightPx + bottomMarginPx
         private var dismissing = false
         private var sheetAnimator: ValueAnimator? = null
         private var animGen = 0
         private var dragStartRawY = 0f
         private var dragStartTranslation = 0f
+        private var dragStartHeightPx = sheetHeightPx
         private var velocityTracker: VelocityTracker? = null
 
         init {
@@ -1709,12 +1733,16 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 val pad = DesignTokens.Component.SheetPaddingDp
                 setPadding(dp(pad), 0, dp(pad), dp(DesignTokens.Space.S2))
-                // A floating card now, not a full-bleed sheet: rounded
-                // on all sides, a real elevation shadow, and the
-                // outline clips the shadow to the card's shape.
+                // Edge to edge left and right (user order
+                // 2026-12-12): no side margins, top corners rounded,
+                // bottom corners square against the screen edges.
+                // Inner padding above keeps row content readable.
+                // Settings keeps its side padding: it is the
+                // CenterPanelSession below, not this sheet.
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(DesignTokens.Radius.SheetTop).toFloat()
+                    val r = dp(DesignTokens.Radius.SheetTop).toFloat()
+                    cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
                     setColor(palette.surfaceContainerLow)
                 }
                 elevation = dp(8).toFloat()
@@ -1737,11 +1765,11 @@ class MainActivity : Activity() {
                     sheetHeightPx,
                 ).apply {
                     gravity = Gravity.BOTTOM
-                    // 5% of the screen width on each side, and the
-                    // bottom margin that makes the card float.
-                    val side = (resources.displayMetrics.widthPixels * 0.05f).toInt()
-                    leftMargin = side
-                    rightMargin = side
+                    // Edge to edge: no side margins. The bottom
+                    // margin stays, so the sheet still floats above
+                    // the navigation area.
+                    leftMargin = 0
+                    rightMargin = 0
                     bottomMargin = bottomMarginPx
                 },
             )
@@ -1883,16 +1911,33 @@ class MainActivity : Activity() {
             }
         }
 
-        /** The spring back to rest after a short drag, continuing at the finger's velocity the same way. */
-        private fun springBack(velocityY: Float) {
+        /**
+         * The spring back to rest after a short drag, continuing at
+         * the finger's velocity the same way. Rest is a height as
+         * well as a translation now: the opening height, or the
+         * grown height when the drag carried the sheet nearer it.
+         */
+        private fun springBack(velocityY: Float, targetHeightPx: Int = sheetHeightPx) {
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 sheet.translationY = 0f
+                setSheetHeight(targetHeightPx)
                 scrim.alpha = DesignTokens.ScrimAlpha
                 return
             }
-            val distance = sheet.translationY.coerceAtLeast(0f)
-            val duration = if (velocityY < -1f) {
-                (2f * distance / -velocityY * 1000f).toLong()
+            val distance = maxOf(
+                sheet.translationY.coerceAtLeast(0f),
+                kotlin.math.abs(currentHeightPx - targetHeightPx).toFloat(),
+            )
+            // Finger speed toward the rest being sprung to: up for
+            // growth and for a pulled-down sheet returning, down
+            // for a grown sheet shrinking.
+            val towardTarget = when {
+                targetHeightPx > currentHeightPx -> -velocityY
+                targetHeightPx < currentHeightPx -> velocityY
+                else -> -velocityY
+            }
+            val duration = if (towardTarget > 1f) {
+                (2f * distance / towardTarget * 1000f).toLong()
                     .coerceIn(80L, DesignTokens.Motion.SpringBackMs)
             } else {
                 (DesignTokens.Motion.SpringBackMs *
@@ -1902,8 +1947,16 @@ class MainActivity : Activity() {
                 0f,
                 duration,
                 DecelerateInterpolator(),
+                toHeightPx = targetHeightPx,
                 onEnd = null,
             )
+        }
+
+        /** The live height, applied to the bottom-anchored card so its top edge moves and the scroll inside takes the room. */
+        private fun setSheetHeight(heightPx: Int) {
+            if (heightPx == currentHeightPx) return
+            currentHeightPx = heightPx
+            sheet.layoutParams = sheet.layoutParams.apply { height = heightPx }
         }
 
         /**
@@ -1916,17 +1969,23 @@ class MainActivity : Activity() {
             toY: Float,
             durationMs: Long,
             interpolator: Interpolator,
+            toHeightPx: Int = currentHeightPx,
             onEnd: (() -> Unit)?,
         ) {
             val gen = ++animGen
             sheetAnimator?.cancel()
             val fromY = sheet.translationY
-            sheetAnimator = ValueAnimator.ofFloat(fromY, toY).apply {
+            val fromHeightPx = currentHeightPx
+            sheetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = durationMs
                 this.interpolator = interpolator
                 addUpdateListener { animator ->
-                    val y = animator.animatedValue as Float
+                    val fraction = animator.animatedValue as Float
+                    val y = fromY + (toY - fromY) * fraction
                     sheet.translationY = y
+                    setSheetHeight(
+                        (fromHeightPx + (toHeightPx - fromHeightPx) * fraction).roundToInt(),
+                    )
                     scrim.alpha = DesignTokens.ScrimAlpha *
                         (1f - (y / travelPx).coerceIn(0f, 1f))
                 }
@@ -1951,18 +2010,35 @@ class MainActivity : Activity() {
                     sheetAnimator = null
                     dragStartRawY = event.rawY
                     dragStartTranslation = sheet.translationY
+                    dragStartHeightPx = currentHeightPx
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     velocityTracker?.addMovement(event)
-                    // 1:1 from the first pixel: the raw delta, clamped
-                    // at rest above, no slop, no dead zone.
-                    val newT = (dragStartTranslation + (event.rawY - dragStartRawY))
-                        .coerceAtLeast(0f)
-                    sheet.translationY = newT
+                    // 1:1 from the first pixel, no slop, no dead
+                    // zone, both directions on one lift value: how
+                    // far the top edge sits above the opening rest.
+                    // Positive lift is growth (height toward the
+                    // grown fraction, translation at rest); negative
+                    // lift is the old downward drag (opening height,
+                    // translation following the finger). Dragging a
+                    // grown sheet down therefore shrinks it first,
+                    // then pulls it toward closing, one motion.
+                    val liftStart = (dragStartHeightPx - sheetHeightPx) - dragStartTranslation
+                    val lift = liftStart - (event.rawY - dragStartRawY)
+                    if (lift >= 0f) {
+                        setSheetHeight(
+                            sheetHeightPx + lift.roundToInt()
+                                .coerceAtMost(maxHeightPx - sheetHeightPx),
+                        )
+                        sheet.translationY = 0f
+                    } else {
+                        setSheetHeight(sheetHeightPx)
+                        sheet.translationY = -lift
+                    }
                     scrim.alpha = DesignTokens.ScrimAlpha *
-                        (1f - (newT / travelPx).coerceIn(0f, 1f))
+                        (1f - (sheet.translationY / travelPx).coerceIn(0f, 1f))
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     var velocityY = 0f
@@ -1977,10 +2053,24 @@ class MainActivity : Activity() {
                     // tracked velocity to the one exit / spring path:
                     // no reset of translation, no re-layout at lift.
                     val flickPxPerSec = dp(400).toFloat()
-                    if (sheet.translationY > sheetHeightPx * 0.25f || velocityY > flickPxPerSec) {
-                        dismiss(velocityY)
-                    } else {
-                        springBack(velocityY)
+                    val grown = currentHeightPx > sheetHeightPx
+                    when {
+                        sheet.translationY > sheetHeightPx * 0.25f -> dismiss(velocityY)
+                        // A downward flick on a grown sheet shrinks
+                        // it to the opening height; the same flick
+                        // at the opening height closes, as before.
+                        velocityY > flickPxPerSec && grown ->
+                            springBack(velocityY, sheetHeightPx)
+                        velocityY > flickPxPerSec -> dismiss(velocityY)
+                        // An upward flick grows it the rest of the way.
+                        velocityY < -flickPxPerSec && maxHeightPx > sheetHeightPx ->
+                            springBack(velocityY, maxHeightPx)
+                        // Otherwise it settles at the nearer rest
+                        // height, opening or grown.
+                        grown && currentHeightPx - sheetHeightPx >
+                            (maxHeightPx - sheetHeightPx) / 2 ->
+                            springBack(velocityY, maxHeightPx)
+                        else -> springBack(velocityY, sheetHeightPx)
                     }
                 }
             }
@@ -3196,10 +3286,11 @@ class MainActivity : Activity() {
     }
 
     private fun showCountryDialog() {
-        // The country sheet is capped at 55% of the screen height (the
+        // The country sheet opens at half the screen height (the
         // recording showed it taking about 78%); the list scrolls
-        // inside the cap.
-        val session = SheetSession(0.5f)
+        // inside. Dragging the handle up grows it to the cleanness
+        // sheet's height, dragging down shrinks and then closes.
+        val session = SheetSession(0.5f, 0.78f)
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Exit country"
@@ -3215,9 +3306,15 @@ class MainActivity : Activity() {
         })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         list.addView(savedExitsEntry(session))
-        list.addView(countryRow(session, null, "Automatic", "Any country. Random order, first that answers serves."))
-        for (country in Countries.ALL) {
-            list.addView(countryRow(session, country.code, "${country.flag}  ${country.name}", null))
+        list.addView(subscriptionsEntry(session))
+        list.addView(countryRow(session, null, "\uD83C\uDF10  Automatic", "Any country. Random order, first that answers serves."))
+        for ((country, count) in Countries.selectable(this)) {
+            list.addView(
+                countryRow(
+                    session, country.code, "${country.flag}  ${country.name}",
+                    if (count > 0) "$count configs in cached list" else null,
+                ),
+            )
         }
         val scroll = ScrollView(this).apply { addView(list) }
         // Windscribe copy: HandleScrollHaptic ticks TextHandleMove
@@ -3234,7 +3331,9 @@ class MainActivity : Activity() {
                 if (list.getChildAt(i).top <= scrollY) firstVisibleItemIndex = i else break
             }
             if (kotlin.math.abs(firstVisibleItemIndex - lastItemIndex) >= 3) {
-                scroll.performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
+                // Named adaptation, user order 2026-12-12: one platform
+                // step stronger than Windscribe TextHandleMove.
+                scroll.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 lastItemIndex = firstVisibleItemIndex
             }
         }
@@ -3277,12 +3376,13 @@ class MainActivity : Activity() {
                     states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                     states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                     background = states
-                    contentDescription = "Use saved exits"
-                    // Same choice as the header select area: the
-                    // saved pool serves, checked first. The X keeps
-                    // its own tap for removal.
+                    contentDescription = "Use this saved exit"
+                    // Exact pick: this starred config, checked
+                    // and proven live, or remembered for next
+                    // connect when off. Header still selects
+                    // the whole saved pool. X keeps removal.
                     setOnClickListener {
-                        Engine.setCountry(this@MainActivity, Engine.SAVED_CODE)
+                        Engine.pickSavedExact(this@MainActivity, entry.raw)
                         session.dismiss()
                         refresh()
                     }
@@ -3299,6 +3399,15 @@ class MainActivity : Activity() {
                     },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
+                if (SavedExits.exactPick(this) == entry.raw) {
+                    row.addView(TextView(this).apply {
+                        text = "\u2713"
+                        textSize = 17f
+                        typeface = rajdhaniBold
+                        setTextColor(palette.primary)
+                        setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+                    })
+                }
                 row.addView(TextView(this).apply {
                     text = "\u2715"
                     textSize = 16f
@@ -3375,6 +3484,456 @@ class MainActivity : Activity() {
         container.addView(header)
         container.addView(body)
         return container
+    }
+
+    // ------------------------------------------------------- subscriptions
+
+    // The add dialog's blank, waiting on the scanner's result
+    // (PattNG's SCAN_RESULT contract). Cleared when filled.
+    private var pendingScanTarget: EditText? = null
+    private val reqQrScan = 43
+
+    // Display name of the selected SUB:/ONE: pool, cached by code:
+    // refresh() runs on a cadence and must not re-read the store.
+    private var subLabelCode: String? = null
+    private var subLabelName: String? = null
+
+    /**
+     * The selected subscription or single config's name, when the
+     * pool code is SUB:<id> or ONE:<id>; null for every other pool.
+     * A code whose entry is gone reads as Subscriptions, never as
+     * the raw code and never dressed up as Automatic.
+     */
+    private fun subscriptionLabel(): String? {
+        val code = Engine.selectedCountryCode ?: return null
+        if (!code.startsWith("SUB:") && !code.startsWith("ONE:")) return null
+        if (code == subLabelCode) return subLabelName
+        val id = code.substringAfter(':')
+        val name = Subscriptions.all(this).firstOrNull { it.id == id }?.name
+            ?: "Subscriptions"
+        subLabelCode = code
+        subLabelName = name
+        return name
+    }
+
+    private fun toast(text: String) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * Subscriptions, between Saved exits and Automatic: an openable
+     * entry in the Saved exits shape (header, chevron, indented
+     * rows with X removal and a check on the selected one), holding
+     * the user's own subscription links and single configs. The
+     * plus before the chevron opens the add dialog; the header text
+     * and the chevron both open and close the list, since there is
+     * no one Subscriptions pool for a header tap to select. A
+     * subscription row selects that subscription as the pool, a
+     * single config row picks exactly that config (PattNG's
+     * SubSetting list rows, adapted: name over detail, remove at
+     * the end).
+     */
+    private fun subscriptionsEntry(session: SheetSession): View {
+        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
+        }
+        val headerCheck = TextView(this).apply {
+            text = "\u2713"
+            textSize = 17f
+            typeface = rajdhaniBold
+            setTextColor(palette.primary)
+            setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+            visibility = View.GONE
+        }
+        fun renderBody() {
+            body.removeAllViews()
+            val entries = Subscriptions.all(this)
+            val code = Engine.selectedCountryCode
+            headerCheck.visibility =
+                if (code != null && (code.startsWith("SUB:") || code.startsWith("ONE:"))) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+            if (entries.isEmpty()) {
+                body.addView(TextView(this).apply {
+                    text = "Nothing here yet. Tap + to add a subscription link or a single config."
+                    textSize = DesignTokens.Type.Detail
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                })
+                return
+            }
+            for (entry in entries) {
+                val entryCode = when (entry.kind) {
+                    Subscriptions.Kind.SUB -> "SUB:${entry.id}"
+                    Subscriptions.Kind.SINGLE -> "ONE:${entry.id}"
+                }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                    val states = StateListDrawable()
+                    states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                    states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                    background = states
+                    contentDescription = when (entry.kind) {
+                        Subscriptions.Kind.SUB -> "Use this subscription"
+                        Subscriptions.Kind.SINGLE -> "Use this config"
+                    }
+                    setOnClickListener {
+                        when (entry.kind) {
+                            Subscriptions.Kind.SUB ->
+                                Engine.selectSubscription(this@MainActivity, entry.id)
+                            Subscriptions.Kind.SINGLE ->
+                                Engine.pickSubscriptionConfig(this@MainActivity, entry.id)
+                        }
+                        subLabelCode = null
+                        session.dismiss()
+                        refresh()
+                    }
+                }
+                addPressScale(row)
+                val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                texts.addView(TextView(this).apply {
+                    text = entry.name
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                val detail = when (entry.kind) {
+                    Subscriptions.Kind.SUB -> listOf(
+                        entry.detail,
+                        if (entry.count == 1) "1 config" else "${entry.count} configs",
+                    ).filter { it.isNotEmpty() }.joinToString(" \u00b7 ")
+                    Subscriptions.Kind.SINGLE -> entry.detail
+                }
+                if (detail.isNotEmpty()) {
+                    texts.addView(TextView(this).apply {
+                        text = detail
+                        textSize = DesignTokens.Type.Small
+                        setTextColor(palette.onSurfaceVariant)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                }
+                row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                if (code == entryCode) {
+                    row.addView(TextView(this).apply {
+                        text = "\u2713"
+                        textSize = 17f
+                        typeface = rajdhaniBold
+                        setTextColor(palette.primary)
+                        setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+                    })
+                }
+                row.addView(TextView(this).apply {
+                    text = "\u2715"
+                    textSize = 16f
+                    gravity = Gravity.CENTER
+                    minWidth = dp(DesignTokens.Component.MinTouchDp)
+                    minHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setTextColor(palette.onSurfaceVariant)
+                    contentDescription = "Remove"
+                    setOnClickListener {
+                        Subscriptions.remove(this@MainActivity, entry.id)
+                        subLabelCode = null
+                        renderBody()
+                        refresh()
+                    }
+                })
+                body.addView(row)
+            }
+        }
+        val chevron = ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron)
+            setColorFilter(palette.onSurfaceVariant)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
+            contentDescription = "Show subscriptions"
+        }
+        fun toggle() {
+            val opening = body.visibility != View.VISIBLE
+            if (opening) renderBody()
+            body.visibility = if (opening) View.VISIBLE else View.GONE
+            chevron.animate().rotation(if (opening) 180f else 0f)
+                .setDuration(
+                    if (opening) DesignTokens.Motion.ExpandMs
+                    else DesignTokens.Motion.CollapseMs,
+                )
+                .setInterpolator(DesignTokens.Motion.emphasized()).start()
+        }
+        val plus = FrameLayout(this).apply {
+            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
+            contentDescription = "Add subscription or config"
+            setOnClickListener {
+                showAddSubscriptionDialog {
+                    // The sheet behind refreshes with the new entry
+                    // in view: list open, chevron turned.
+                    renderBody()
+                    if (body.visibility != View.VISIBLE) toggle()
+                    refresh()
+                }
+            }
+        }
+        plus.addView(
+            glyphView(Glyph.PLUS, palette.onSurfaceVariant),
+            FrameLayout.LayoutParams(dp(18), dp(18)).apply { gravity = Gravity.CENTER },
+        )
+        addPressScale(plus)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+            setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+            states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+            background = states
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = "\uD83D\uDCDA  Subscriptions"
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        })
+        texts.addView(TextView(this).apply {
+            text = "Your links and single configs, checked first"
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+        })
+        texts.setOnClickListener { toggle() }
+        header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(headerCheck)
+        header.addView(plus, LinearLayout.LayoutParams(dp(32), dp(32)))
+        chevron.setOnClickListener { toggle() }
+        header.addView(
+            chevron,
+            LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                leftMargin = dp(DesignTokens.Space.S1)
+            },
+        )
+        renderBody()
+        body.visibility = View.GONE
+        container.addView(header)
+        container.addView(body)
+        return container
+    }
+
+    /**
+     * The add dialog: one blank rectangle and three buttons, Paste,
+     * Scan and Add (PattNG's MainImportMenu ImportClipboard and
+     * ImportQRcode actions, in one dialog instead of a menu, plus
+     * the typed link itself). Paste reads the clipboard into the
+     * blank, Scan opens the QR scanner and its result lands in the
+     * blank, Add hands the blank to Subscriptions.add off the UI
+     * thread, since a subscription link is fetched there.
+     */
+    private fun showAddSubscriptionDialog(onAdded: () -> Unit) {
+        val session = SheetSession(0.5f)
+        val sheet = session.sheet
+        sheet.addView(TextView(this).apply {
+            text = "Add subscription"
+            textSize = DesignTokens.Type.SheetTitle
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        })
+        sheet.addView(TextView(this).apply {
+            text = "Paste or scan a subscription link, or a single config link."
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S2))
+        })
+        val blank = EditText(this).apply {
+            hint = "Subscription link or config link"
+            textSize = DesignTokens.Type.Detail
+            gravity = Gravity.TOP or Gravity.START
+            setTextColor(palette.onSurface)
+            setHintTextColor(palette.onSurfaceVariant)
+            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Chip, palette.outlineVariant)
+            setPadding(dp(DesignTokens.Space.S2), dp(12), dp(DesignTokens.Space.S2), dp(12))
+        }
+        sheet.addView(
+            blank,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.14f).toInt(),
+            ),
+        )
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
+        }
+        fun dialogButton(glyph: Glyph, label: String, filled: Boolean, action: () -> Unit): View {
+            val button = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                val states = StateListDrawable()
+                if (filled) {
+                    states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+                    states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+                } else {
+                    states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full))
+                    states.addState(intArrayOf(), rounded(palette.surfaceContainer, DesignTokens.Radius.Full, palette.outlineVariant))
+                }
+                background = states
+                contentDescription = label
+                setOnClickListener { action() }
+            }
+            addPressScale(button)
+            val tint = if (filled) palette.onPrimary else palette.onSurface
+            button.addView(
+                glyphView(glyph, tint),
+                LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                    rightMargin = dp(DesignTokens.Space.S1)
+                },
+            )
+            button.addView(TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Body
+                typeface = rajdhaniSemiBold
+                setTextColor(tint)
+            })
+            return button
+        }
+        val paste = dialogButton(Glyph.PASTE, "Paste", filled = false) {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip: ClipData? = clipboard.primaryClip
+            val text = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+            } else {
+                ""
+            }
+            if (text.isBlank()) {
+                toast("Clipboard is empty.")
+            } else {
+                blank.setText(text.trim())
+                blank.setSelection(blank.text.length)
+            }
+        }
+        val scan = dialogButton(Glyph.QR, "Scan", filled = false) {
+            pendingScanTarget = blank
+            startActivityForResult(Intent(this, QrScanActivity::class.java), reqQrScan)
+        }
+        lateinit var add: View
+        add = dialogButton(Glyph.PLUS, "Add", filled = true) {
+            val input = blank.text.toString().trim()
+            if (input.isEmpty()) {
+                toast("Paste or scan a link first.")
+                return@dialogButton
+            }
+            add.isEnabled = false
+            add.alpha = 0.55f
+            val appContext = applicationContext
+            Thread({
+                try {
+                    val message = Subscriptions.add(appContext, input)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        subLabelCode = null
+                        toast(message)
+                        session.dismiss()
+                        onAdded()
+                    }
+                } catch (e: IllegalArgumentException) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        add.isEnabled = true
+                        add.alpha = 1f
+                        toast(e.message ?: "That link could not be added.")
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        add.isEnabled = true
+                        add.alpha = 1f
+                        toast("That link could not be added.")
+                    }
+                }
+            }, "wayout-sub-add").start()
+        }
+        buttons.addView(paste, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        buttons.addView(
+            scan,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(DesignTokens.Space.S1)
+                rightMargin = dp(DesignTokens.Space.S1)
+            },
+        )
+        buttons.addView(add, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        sheet.addView(buttons)
+        session.show()
+    }
+
+    /** The dialog and header glyphs, drawn unicolor in the close icon's stroke style. */
+    private enum class Glyph { PASTE, QR, PLUS }
+
+    private fun glyphView(glyph: Glyph, tint: Int): View = object : View(this) {
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            style = Paint.Style.FILL
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            fun x(fraction: Float) = w * fraction
+            fun y(fraction: Float) = h * fraction
+            when (glyph) {
+                Glyph.PLUS -> {
+                    canvas.drawLine(x(0.5f), y(0.18f), x(0.5f), y(0.82f), stroke)
+                    canvas.drawLine(x(0.18f), y(0.5f), x(0.82f), y(0.5f), stroke)
+                }
+                Glyph.PASTE -> {
+                    // Clipboard: board with a clip at the top.
+                    canvas.drawRoundRect(
+                        x(0.22f), y(0.14f), x(0.78f), y(0.92f),
+                        x(0.08f), y(0.08f), stroke,
+                    )
+                    canvas.drawRoundRect(
+                        x(0.38f), y(0.06f), x(0.62f), y(0.24f),
+                        x(0.06f), y(0.06f), fill,
+                    )
+                    canvas.drawLine(x(0.36f), y(0.46f), x(0.64f), y(0.46f), stroke)
+                    canvas.drawLine(x(0.36f), y(0.64f), x(0.64f), y(0.64f), stroke)
+                }
+                Glyph.QR -> {
+                    // Three finder squares and loose modules.
+                    fun finder(left: Float, top: Float) {
+                        canvas.drawRoundRect(
+                            x(left), y(top), x(left + 0.34f), y(top + 0.34f),
+                            x(0.06f), y(0.06f), stroke,
+                        )
+                        canvas.drawRect(
+                            x(left + 0.11f), y(top + 0.11f),
+                            x(left + 0.23f), y(top + 0.23f), fill,
+                        )
+                    }
+                    finder(0.08f, 0.08f)
+                    finder(0.58f, 0.08f)
+                    finder(0.08f, 0.58f)
+                    canvas.drawRect(x(0.58f), y(0.58f), x(0.70f), y(0.70f), fill)
+                    canvas.drawRect(x(0.80f), y(0.58f), x(0.92f), y(0.70f), fill)
+                    canvas.drawRect(x(0.58f), y(0.80f), x(0.70f), y(0.92f), fill)
+                    canvas.drawRect(x(0.80f), y(0.80f), x(0.92f), y(0.92f), fill)
+                }
+            }
+        }
     }
 
     private fun countryRow(session: SheetSession, code: String?, label: String, sub: String?): View {
@@ -3559,59 +4118,98 @@ class MainActivity : Activity() {
     // ------------------------------------------------------- cleanness sheet
 
     /**
-     * Bettbox's "More IP Information" sheet, in this app's design
-     * language: the IP card, the safety score card with its gradient bar,
-     * the three check groups as chip flows, the info rows, and the source
-     * line. Not connected: the sheet says so plainly (the honest option).
-     * Connected but unscored: it says so and offers Check now, Bettbox's
+     * Bettbox's IP detail sheet, copied in structure and adapted at the
+     * seams (named adaptations): its panel tiles (sheet.dart
+     * panelTileDecoration: radius 20, surfaceContainerHigh in a sheet,
+     * outlineVariant hairline), its score block (widgets/ip_risk.dart
+     * IpRiskScore: label over a bold number with a muted / 100, the
+     * risk level as a tinted pill at the right, the gradient bar, the
+     * level words at both ends), its checks (IpRiskChecks: one card,
+     * group labels, a wrap of tinted chips, hit bold on a tint, clear
+     * quiet on a 5% wash, the home broadband chip green), its info
+     * cells (_buildRiskInfo: muted label over a semibold value, country
+     * and province/city as two columns, organization and ASN joined,
+     * ISP hidden when it repeats the organization), its stat tile for
+     * the IP (icon in a 12% tinted circle beside label and value), its
+     * right aligned source line (IpRiskSource), and its 300ms fade
+     * switcher, here a staggered fade and rise per card.
+     *
+     * Adaptations: the number is WayOut's safety score (100 minus the
+     * fraud score, the gauge-unity ruling) so the gradient runs red to
+     * green and the fraud score rides small under the risk pill; type
+     * is Rajdhani for headings and metrics; spacing and padding are
+     * screen fractions; chips are full pills with unicolor icon signs
+     * (the app's own check and warning glyphs) instead of Flutter
+     * icons; unknown-check text stays onSurfaceVariant for contrast
+     * where Bettbox uses outline; the score card carries a subtle
+     * radial wash in the score color, theme aware (a whisper on pure
+     * black, so AMOLED stays black); the hero number counts up and
+     * the bar sweeps with it on the M3 emphasized-decelerate curve,
+     * both instant when animators are off.
+     *
+     * Not connected: the sheet says so plainly. Connected but
+     * unscored: it says so and offers Check now, Bettbox's
      * force-refresh through the chain.
      */
     private fun showCleannessSheet() {
-        val session = SheetSession()
+        // Opens at the sheets' 78%; the handle drags up to grow it
+        // toward the top, down to shrink back and then close. The
+        // sheet itself is already edge to edge (SheetSession).
+        val session = SheetSession(0.78f, 0.92f)
         val sheet = session.sheet
-        // This sheet's rectangles run wider than the other sheets'
-        // (user ruling, 2026-12-10): the sheet's float margin plus
-        // the shared sheet padding plus each card's own padding
-        // squeezed the cards to about 70% of the screen width. The
-        // sheet padding drops to S1 here, and sheetCard narrows its
-        // own side padding to match; the other sheets keep theirs.
-        sheet.setPadding(
-            dp(DesignTokens.Space.S1), 0,
-            dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2),
-        )
+        // Fraction padding, wider cards than the other sheets (user
+        // ruling, 2026-12-10): 4% of the width each side.
+        sheet.setPadding(pctW(0.04f), 0, pctW(0.04f), pctH(0.02f))
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         if (Engine.phase != Engine.Phase.CONNECTED) {
             content.addView(sheetTitle("IP information"))
-            content.addView(TextView(this).apply {
+            val card = cleanCard()
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row.addView(iconChip(R.drawable.ic_step_clean, palette.primary))
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pctW(0.035f), 0, 0, 0)
+            }
+            texts.addView(TextView(this).apply {
                 text = "Not connected"
-                textSize = DesignTokens.Type.Body
+                textSize = DesignTokens.Type.Status
+                typeface = rajdhaniBold
                 setTextColor(palette.onSurface)
-                setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
             })
-            content.addView(TextView(this).apply {
+            texts.addView(TextView(this).apply {
                 text = "Connect first. The exit's IP information appears here."
                 textSize = DesignTokens.Type.Detail
                 setTextColor(palette.onSurfaceVariant)
-                setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
+                setLineSpacing(0f, 1.25f)
+                setPadding(0, dp(2), 0, 0)
             })
+            row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            card.addView(row)
+            content.addView(card, topMarginParams())
             finishSheet(session, content)
+            staggerIn(content)
             return
         }
 
         val risk = Engine.exitRisk
         if (risk == null) {
             if (Engine.exitIp.isNotEmpty()) content.addView(ipCard(Engine.exitIp))
+            val card = cleanCard()
             val unscoredNote = TextView(this).apply {
                 text = "This exit has not been scored yet."
                 textSize = DesignTokens.Type.Body
+                typeface = rajdhaniSemiBold
                 setTextColor(palette.onSurface)
-                setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
             }
-            content.addView(unscoredNote)
+            card.addView(unscoredNote)
             val checkNow = Button(this).apply {
                 text = "Check now"
                 textSize = DesignTokens.Type.Body
+                typeface = rajdhaniBold
                 isAllCaps = false
                 setTextColor(palette.onPrimary)
                 val states = StateListDrawable()
@@ -3649,28 +4247,34 @@ class MainActivity : Activity() {
                     handler.postDelayed(poll, 700)
                 }
             }
-            content.addView(
+            addPressScale(checkNow)
+            card.addView(
                 checkNow,
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(DesignTokens.Component.MinTouchDp + 4)).apply {
-                    setMargins(0, dp(DesignTokens.Space.S2), 0, 0)
+                    setMargins(0, pctH(0.016f), 0, 0)
                 },
             )
+            content.addView(card, topMarginParams())
             finishSheet(session, content)
+            staggerIn(content)
             return
         }
 
         content.addView(ipCard(risk.ip))
-        content.addView(scoreCard(risk))
+        content.addView(scoreCard(risk), topMarginParams())
         addCheckGroups(content, risk)
-        content.addView(infoCard(risk))
+        content.addView(infoCard(risk), topMarginParams())
+        // Bettbox's IpRiskSource: right aligned, small, quiet.
         content.addView(TextView(this).apply {
-            text = "Source Scamalytics"
+            text = "Source: Scamalytics"
             textSize = DesignTokens.Type.Small
             gravity = Gravity.END
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+            alpha = 0.8f
+            setPadding(0, pctH(0.012f), pctW(0.01f), 0)
         })
         finishSheet(session, content)
+        staggerIn(content)
     }
 
     private fun finishSheet(session: SheetSession, content: LinearLayout): ScrollView {
@@ -3687,104 +4291,283 @@ class MainActivity : Activity() {
         setTextColor(palette.onSurface)
     }
 
-    private fun sheetCard(): LinearLayout = filledCard().apply {
-        // Narrower side padding than the main screen's cards, so the
-        // cleanness sheet's rectangles use the sheet's width (see
-        // showCleannessSheet). Vertical padding stays the card token.
-        val pad = DesignTokens.Component.CardPaddingDp
-        setPadding(dp(DesignTokens.Space.S1), dp(pad), dp(DesignTokens.Space.S1), dp(pad))
-    }
-
     private fun withTopMargin(view: View, marginDp: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             setMargins(0, dp(marginDp), 0, 0)
         }
 
+    /** Card spacing as a screen fraction, Bettbox's 8 gap grown to the sheet's rhythm. */
+    private fun topMarginParams(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(0, pctH(0.014f), 0, 0)
+        }
+
+    private fun alphaOf(color: Int, alpha: Float): Int =
+        Color.argb((alpha * 255).roundToInt(), Color.red(color), Color.green(color), Color.blue(color))
+
+    /**
+     * Bettbox's _tone: a data color's lightness clamped for the theme.
+     * Bettbox clamps 0.66 dark and 0.38 light; adapted to 0.72 and
+     * 0.24, the values where every point of the green to red gradient
+     * clears 4.5:1 as text on the card and on its own 16% chip tint
+     * in Obsidian, Daylight and AMOLED alike (checked numerically;
+     * Bettbox's light amber sits near 2.4:1 on the tint).
+     */
+    private fun toneOf(color: Int): Int {
+        val r = Color.red(color) / 255f
+        val g = Color.green(color) / 255f
+        val b = Color.blue(color) / 255f
+        val max = maxOf(r, g, b)
+        val min = minOf(r, g, b)
+        var lightness = (max + min) / 2f
+        val delta = max - min
+        val saturation = when {
+            delta == 0f -> 0f
+            lightness > 0.5f -> delta / (2f - max - min)
+            else -> delta / (max + min)
+        }
+        var hue = when {
+            delta == 0f -> 0f
+            max == r -> ((g - b) / delta) % 6f
+            max == g -> (b - r) / delta + 2f
+            else -> (r - g) / delta + 4f
+        } * 60f
+        if (hue < 0f) hue += 360f
+        lightness = if (darkMode) lightness.coerceAtLeast(0.72f) else lightness.coerceAtMost(0.24f)
+        val chroma = (1f - kotlin.math.abs(2f * lightness - 1f)) * saturation
+        val x = chroma * (1f - kotlin.math.abs((hue / 60f) % 2f - 1f))
+        val m = lightness - chroma / 2f
+        val (rr, gg, bb) = when {
+            hue < 60f -> Triple(chroma, x, 0f)
+            hue < 120f -> Triple(x, chroma, 0f)
+            hue < 180f -> Triple(0f, chroma, x)
+            hue < 240f -> Triple(0f, x, chroma)
+            hue < 300f -> Triple(x, 0f, chroma)
+            else -> Triple(chroma, 0f, x)
+        }
+        return Color.rgb(
+            ((rr + m) * 255).roundToInt().coerceIn(0, 255),
+            ((gg + m) * 255).roundToInt().coerceIn(0, 255),
+            ((bb + m) * 255).roundToInt().coerceIn(0, 255),
+        )
+    }
+
+    /** Letterspaced caps eyebrow, the sheet's label voice. */
+    private fun eyebrow(text: String, color: Int = palette.onSurfaceVariant): TextView = TextView(this).apply {
+        this.text = text
+        textSize = DesignTokens.Type.Label
+        typeface = rajdhaniBold
+        letterSpacing = 0.14f
+        setTextColor(color)
+    }
+
+    /**
+     * Bettbox's panel tile in this app's tokens: radius 20,
+     * surfaceContainerHigh (on AMOLED the barely lifted chip tone, so
+     * the card separates from true black), outlineVariant hairline at
+     * Bettbox's alpha (0.4 dark, 0.8 light), fraction padding, a soft
+     * shadow in light only. With [glowColor], a subtle radial wash of
+     * that color from the top corner sits over the tile, clipped to
+     * the corners; pure black gets only a whisper of it.
+     */
+    private fun cleanCard(glowColor: Int? = null): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(pctW(0.042f), pctH(0.017f), pctW(0.042f), pctH(0.017f))
+        val tile = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(20).toFloat()
+            setColor(palette.surfaceContainerHigh)
+            setStroke(dp(1), alphaOf(palette.outlineVariant, if (darkMode) 0.9f else 0.8f))
+        }
+        background = if (glowColor == null) {
+            tile
+        } else {
+            val pureBlack = palette.surface == Color.BLACK
+            val glowAlpha = when {
+                pureBlack -> 30
+                darkMode -> 44
+                else -> 30
+            }
+            val wash = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                gradientType = GradientDrawable.RADIAL_GRADIENT
+                gradientRadius = resources.displayMetrics.widthPixels * 0.85f
+                setGradientCenter(0.16f, 0f)
+                colors = intArrayOf(
+                    Color.argb(glowAlpha, Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor)),
+                    Color.TRANSPARENT,
+                )
+            }
+            android.graphics.drawable.LayerDrawable(arrayOf(tile, wash))
+        }
+        outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: android.graphics.Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, dp(20).toFloat())
+            }
+        }
+        clipToOutline = true
+        elevation = if (darkMode) 0f else dp(2).toFloat()
+    }
+
+    /** Bettbox's stat tile icon: the glyph full strength in its own color at 12% in a circle. */
+    private fun iconChip(iconRes: Int, color: Int): FrameLayout {
+        val chipSize = pctW(0.098f).coerceAtLeast(dp(36))
+        val glyphSize = pctW(0.052f).coerceAtLeast(dp(19))
+        return FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(alphaOf(color, 0.12f))
+                setStroke(dp(1), alphaOf(color, 0.35f))
+            }
+            layoutParams = LinearLayout.LayoutParams(chipSize, chipSize)
+            addView(
+                ImageView(this@MainActivity).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(color)
+                },
+                FrameLayout.LayoutParams(glyphSize, glyphSize, Gravity.CENTER),
+            )
+        }
+    }
+
+    /**
+     * Bettbox's fade switcher as a stagger: each card fades and rises
+     * a short fraction into place, 50ms apart on the M3 ladder, over
+     * the expand duration with the emphasized-decelerate curve.
+     * Instant when animators are off.
+     */
+    private fun staggerIn(content: LinearLayout) {
+        if (!ValueAnimator.areAnimatorsEnabled()) return
+        val risePx = pctH(0.012f).toFloat()
+        content.post {
+            for (i in 0 until content.childCount) {
+                val child = content.getChildAt(i)
+                if (child.visibility == View.GONE) continue
+                child.alpha = 0f
+                child.translationY = risePx
+                child.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setStartDelay(i * 50L)
+                    .setDuration(DesignTokens.Motion.ExpandMs)
+                    .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
+                    .start()
+            }
+        }
+    }
+
+    /** Bettbox's IP stat tile: tinted icon circle, eyebrow, bold value. */
     private fun ipCard(ip: String): View {
-        val card = sheetCard()
-        card.addView(TextView(this).apply {
-            text = "IP ADDRESS"
-            textSize = DesignTokens.Type.Label
-            typeface = rajdhaniBold
-            setTextColor(palette.onSurfaceVariant)
-        })
-        card.addView(TextView(this).apply {
+        val card = cleanCard()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(iconChip(R.drawable.ic_step_clean, palette.primary))
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pctW(0.035f), 0, 0, 0)
+        }
+        texts.addView(eyebrow("IP ADDRESS"))
+        texts.addView(TextView(this).apply {
             text = ip
             textSize = 20f
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
-            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextIsSelectable(true)
+            setPadding(0, dp(1), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
         })
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(row)
         return card
     }
 
     private fun scoreCard(risk: Cleanness.Result): View {
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val card = sheetCard()
         // The SAME safety meter as the main screen's bar (the user's
         // gauge-unity ruling): the safety value, higher is safer, the
         // same reversed gradient (red at the left, green at the
         // right), the marker at the safety percent in the same score
         // color the main bar uses. There is no second, opposite meter.
+        // Bettbox's score block around it: eyebrow over the hero
+        // number, risk pill at the right, bar, level words at the ends.
         val safety = risk.percent
         val scoreColor = Cleanness.scoreColor(risk.fraudScore)
+        val tone = toneOf(scoreColor)
+        val card = cleanCard(glowColor = scoreColor)
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val number = LinearLayout(this).apply {
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        left.addView(eyebrow("SAFETY SCORE"))
+        val numberRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
         }
-        number.addView(TextView(this).apply {
+        val number = TextView(this).apply {
             text = safety.toString()
-            textSize = 40f
+            textSize = 56f
             typeface = rajdhaniBold
-            setTextColor(scoreColor)
+            setTextColor(tone)
+            includeFontPadding = false
             runCatching { fontFeatureSettings = "tnum" }
-        })
-        number.addView(TextView(this).apply {
+        }
+        numberRow.addView(number)
+        numberRow.addView(TextView(this).apply {
             text = " / 100"
             textSize = DesignTokens.Type.Body
+            typeface = rajdhaniSemiBold
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, 0, 0, dp(6))
+            setPadding(0, 0, 0, dp(9))
             runCatching { fontFeatureSettings = "tnum" }
         })
-        head.addView(number, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        // The risk level as a chip tinted with the score color.
-        head.addView(TextView(this).apply {
+        left.addView(numberRow)
+        head.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        // The risk level as Bettbox's tinted pill, popped: tint fill,
+        // hairline of the same color, bold toned text. The fraud
+        // score rides small under it, so both readings are present
+        // and the hero stays the safety number.
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        right.addView(TextView(this).apply {
             text = when (risk.level) {
                 Cleanness.Level.LOW -> "Low risk"
                 Cleanness.Level.MEDIUM -> "Medium risk"
                 Cleanness.Level.HIGH -> "High risk"
                 Cleanness.Level.VERY_HIGH -> "Very high risk"
             }
-            textSize = DesignTokens.Type.Small
+            textSize = DesignTokens.Type.Detail
             typeface = rajdhaniBold
-            setTextColor(DesignTokens.readableOn(scoreColor))
-            setPadding(dp(DesignTokens.Space.S1), dp(5), dp(DesignTokens.Space.S1), dp(5))
-            background = rounded(scoreColor, DesignTokens.Radius.Chip)
+            setTextColor(tone)
+            setPadding(dp(DesignTokens.Space.S1 + 4), dp(6), dp(DesignTokens.Space.S1 + 4), dp(6))
+            background = rounded(alphaOf(scoreColor, 0.16f), DesignTokens.Radius.Full, alphaOf(scoreColor, 0.5f))
         })
-        card.addView(head)
-        card.addView(TextView(this).apply {
-            text = "Safety score"
+        right.addView(TextView(this).apply {
+            text = "Fraud score ${risk.fraudScore}"
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
+            gravity = Gravity.END
+            setPadding(0, dp(6), dp(2), 0)
+            runCatching { fontFeatureSettings = "tnum" }
         })
+        head.addView(right)
+        card.addView(head)
         // The shared gradient bar builder, with the main bar's exact
         // arrangement: the reversed gradient, safety colors at their
         // true positions, clipped at the safety value, ring marker
         // there.
         val bar = GradientBar(Cleanness.gradientColors().reversedArray())
-        bar.setValue(safety / 100f, scoreColor)
         card.addView(
             bar.root,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(DesignTokens.Component.BarHeightDp),
-            ),
+            ).apply { setMargins(0, pctH(0.015f), 0, 0) },
         )
         val ends = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3802,10 +4585,47 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(ends)
-        wrap.addView(card, withTopMargin(card, DesignTokens.Space.S2))
-        return wrap
+        // The hero lands: the number counts up and the bar sweeps to
+        // the safety value together, once, on the sheet's own enter
+        // duration. Reduced motion sets the final state at once.
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            number.text = "0"
+            bar.setValue(0f, scoreColor)
+            card.post {
+                ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = DesignTokens.Motion.SheetEnterMs
+                    startDelay = 100L
+                    interpolator = DesignTokens.Motion.emphasizedDecelerate()
+                    addUpdateListener { animator ->
+                        if (!card.isAttachedToWindow) {
+                            cancel()
+                            return@addUpdateListener
+                        }
+                        val f = animator.animatedValue as Float
+                        number.text = (safety * f).roundToInt().toString()
+                        bar.setValue(safety / 100f * f, scoreColor)
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            number.text = safety.toString()
+                            bar.setValue(safety / 100f, scoreColor)
+                        }
+                    })
+                    start()
+                }
+            }
+        } else {
+            bar.setValue(safety / 100f, scoreColor)
+        }
+        return card
     }
 
+    /**
+     * Bettbox's IpRiskChecks in one card: the three groups stacked,
+     * each an eyebrow with its verdict at the right (flagged count in
+     * the hit tone, Clear quiet, Residential green), then the chip
+     * wrap. Hairlines between groups.
+     */
     private fun addCheckGroups(content: LinearLayout, risk: Cleanness.Result) {
         val groups = listOf(
             "datacenter" to "Hosting or proxy",
@@ -3815,57 +4635,161 @@ class MainActivity : Activity() {
         // Bettbox's hit color: the error color when the score is over 10,
         // else its pinned amber (the gradient's middle stop).
         val hitColor = if (risk.fraudScore > 10) palette.error else Cleanness.gradientColors()[1]
-        for ((group, title) in groups) {
-            val checks = risk.checks.filter { it.group == group }
+        val present = groups.map { (group, title) ->
+            Triple(group, title, risk.checks.filter { it.group == group })
+        }.filter { (group, _, checks) ->
+            checks.isNotEmpty() || (group == "datacenter" && risk.homeBroadband)
+        }
+        if (present.isEmpty()) return
+        val card = cleanCard()
+        for ((index, entry) in present.withIndex()) {
+            val (group, title, checks) = entry
             val isHomeCase = group == "datacenter" && risk.homeBroadband
-            if (checks.isEmpty() && !isHomeCase) continue
-            val card = sheetCard()
-            card.addView(TextView(this).apply {
-                text = title
-                textSize = DesignTokens.Type.Label
+            if (index > 0) {
+                card.addView(
+                    View(this).apply { setBackgroundColor(alphaOf(palette.outlineVariant, 0.7f)) },
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                        setMargins(0, pctH(0.015f), 0, pctH(0.015f))
+                    },
+                )
+            }
+            val headRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            headRow.addView(
+                eyebrow(title.uppercase(Locale.US)),
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val hits = checks.count { it.hit == true }
+            headRow.addView(TextView(this).apply {
+                text = when {
+                    isHomeCase -> "Residential"
+                    hits > 0 -> "$hits flagged"
+                    else -> "Clear"
+                }
+                textSize = DesignTokens.Type.Small
                 typeface = rajdhaniBold
-                setTextColor(palette.onSurfaceVariant)
-                setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
+                setTextColor(
+                    when {
+                        isHomeCase -> toneOf(Cleanness.scoreColor(0))
+                        hits > 0 -> toneOf(hitColor)
+                        else -> palette.onSurfaceVariant
+                    },
+                )
+                runCatching { fontFeatureSettings = "tnum" }
             })
+            card.addView(headRow)
+            // Bettbox's wrap: 6 spacing both ways.
             val flow = FlowLayout(this).apply {
-                horizontalGap = dp(DesignTokens.Space.S1)
-                verticalGap = dp(DesignTokens.Space.S1)
+                horizontalGap = dp(6)
+                verticalGap = dp(6)
+                setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
             }
             if (isHomeCase) {
-                flow.addView(chip("✓ Premium Residential IP", Cleanness.scoreColor(0), filled = true))
+                flow.addView(checkChip("Premium Residential IP", Cleanness.scoreColor(0), hit = true, home = true))
             } else {
                 for (check in checks) {
-                    when (check.hit) {
-                        true -> flow.addView(chip("! ${check.name}", hitColor, filled = false).apply {
-                            typeface = rajdhaniBold
-                        })
-                        false -> flow.addView(chip("○ ${check.name}", palette.onSurfaceVariant, filled = false))
-                        null -> flow.addView(chip("? ${check.name}", palette.onSurfaceVariant, filled = false))
-                    }
+                    flow.addView(checkChip(check.name, hitColor, hit = check.hit))
                 }
             }
             card.addView(flow)
-            content.addView(card, withTopMargin(card, DesignTokens.Space.S2))
         }
+        content.addView(card, topMarginParams())
     }
 
-    private fun chip(label: String, color: Int, filled: Boolean): TextView = TextView(this).apply {
-        text = label
-        textSize = DesignTokens.Type.Small
-        setPadding(dp(DesignTokens.Space.S1), dp(6), dp(DesignTokens.Space.S1), dp(6))
-        if (filled) {
-            typeface = rajdhaniBold
-            setTextColor(DesignTokens.readableOn(color))
-            background = rounded(color, DesignTokens.Radius.Chip)
+    /**
+     * One check chip, Bettbox's tint logic popped to a pill: a hit is
+     * bold toned text on its color at 16% with a hairline of the same
+     * color and the warning sign; clear is quiet variant text on a 5%
+     * wash with the check sign; unknown keeps the wash and a question
+     * sign. Signs are unicolor, tinted with the chip's own color.
+     */
+    private fun checkChip(label: String, hitColor: Int, hit: Boolean?, home: Boolean = false): View {
+        val signColor: Int
+        val textColor: Int
+        val fill: Int
+        val stroke: Int
+        when {
+            home -> {
+                signColor = toneOf(hitColor)
+                textColor = toneOf(hitColor)
+                fill = alphaOf(hitColor, 0.16f)
+                stroke = alphaOf(hitColor, 0.5f)
+            }
+            hit == true -> {
+                signColor = toneOf(hitColor)
+                textColor = toneOf(hitColor)
+                fill = alphaOf(hitColor, 0.16f)
+                stroke = alphaOf(hitColor, 0.5f)
+            }
+            hit == false -> {
+                signColor = palette.onSurfaceVariant
+                textColor = palette.onSurfaceVariant
+                fill = alphaOf(palette.onSurface, 0.05f)
+                stroke = alphaOf(palette.outlineVariant, 0.7f)
+            }
+            else -> {
+                signColor = palette.outline
+                textColor = palette.onSurfaceVariant
+                fill = alphaOf(palette.onSurface, 0.05f)
+                stroke = alphaOf(palette.outlineVariant, 0.7f)
+            }
+        }
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(6), dp(11), dp(6))
+            background = rounded(fill, DesignTokens.Radius.Full, stroke)
+        }
+        if (hit == null && !home) {
+            chip.addView(TextView(this).apply {
+                text = "?"
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniBold
+                setTextColor(signColor)
+                includeFontPadding = false
+            })
         } else {
-            setTextColor(color)
-            background = rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip, color)
+            chip.addView(
+                ImageView(this).apply {
+                    setImageResource(if (hit == true && !home) R.drawable.ic_step_warn else R.drawable.ic_check)
+                    setColorFilter(signColor)
+                },
+                LinearLayout.LayoutParams(dp(14), dp(14)),
+            )
         }
+        chip.addView(TextView(this).apply {
+            text = label
+            textSize = DesignTokens.Type.Detail
+            if (hit == true || home) typeface = rajdhaniBold
+            setTextColor(textColor)
+            setPadding(dp(5), 0, 0, 0)
+        })
+        return chip
     }
 
+    /**
+     * Bettbox's _buildRiskInfo cells: eyebrow label over a semibold
+     * value, country and province/city as two weighted columns, then
+     * organization / ASN, ISP when it differs, and hostname, each
+     * full width under a hairline. No cells, no card.
+     */
     private fun infoCard(risk: Cleanness.Result): View {
-        val card = sheetCard()
-        val rows = ArrayList<Pair<String, String>>()
+        fun cell(label: String, value: String): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(eyebrow(label.uppercase(Locale.US)))
+            addView(TextView(this@MainActivity).apply {
+                text = value
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniSemiBold
+                setTextColor(palette.onSurface)
+                setLineSpacing(0f, 1.2f)
+                setTextIsSelectable(true)
+                setPadding(0, dp(2), 0, 0)
+                runCatching { fontFeatureSettings = "tnum" }
+            })
+        }
         val countryLabel = when {
             risk.countryName != null && risk.countryCode != null ->
                 "${Countries.flagOf(risk.countryCode)} ${risk.countryName}"
@@ -3873,35 +4797,53 @@ class MainActivity : Activity() {
             risk.countryCode != null -> "${Countries.flagOf(risk.countryCode)} ${Countries.nameOf(risk.countryCode)}"
             else -> null
         }
-        if (countryLabel != null) rows.add("Country" to countryLabel)
-        val provinceCity = listOfNotNull(risk.region, risk.city).joinToString(" · ")
-        if (provinceCity.isNotEmpty()) rows.add("Province / City" to provinceCity)
+        val provinceCity = listOfNotNull(risk.region, risk.city)
+            .distinct().joinToString(" · ")
         val orgAsn = listOfNotNull(risk.organization, risk.asn).joinToString(" · ")
-        if (orgAsn.isNotEmpty()) rows.add("Organization / ASN" to orgAsn)
         // Bettbox hides the ISP row when it repeats the organization.
-        if (risk.isp != null && risk.isp != risk.organization) rows.add("ISP" to risk.isp)
-        if (risk.hostname != null) rows.add("Hostname" to risk.hostname)
-        for ((index, row) in rows.withIndex()) {
-            val line = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                if (index > 0) setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
-            }
-            line.addView(TextView(this).apply {
-                text = row.first
-                textSize = DesignTokens.Type.Detail
-                setTextColor(palette.onSurfaceVariant)
-            }, LinearLayout.LayoutParams(dp(140), LinearLayout.LayoutParams.WRAP_CONTENT))
-            line.addView(TextView(this).apply {
-                text = row.second
-                textSize = DesignTokens.Type.Detail
-                setTextColor(palette.onSurface)
-                runCatching { fontFeatureSettings = "tnum" }
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            card.addView(line)
+        val isp = risk.isp?.takeIf { it != risk.organization }
+        val hasAny = countryLabel != null || provinceCity.isNotEmpty() ||
+            orgAsn.isNotEmpty() || isp != null || risk.hostname != null
+        val card = cleanCard()
+        if (!hasAny) {
+            card.visibility = View.GONE
+            return card
         }
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(card, withTopMargin(card, DesignTokens.Space.S2))
-        return wrap
+        var first = true
+        fun addBlock(block: View) {
+            if (!first) {
+                card.addView(
+                    View(this).apply { setBackgroundColor(alphaOf(palette.outlineVariant, 0.7f)) },
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                        setMargins(0, pctH(0.013f), 0, pctH(0.013f))
+                    },
+                )
+            }
+            first = false
+            card.addView(block)
+        }
+        if (countryLabel != null && provinceCity.isNotEmpty()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+            }
+            row.addView(
+                cell("Country", countryLabel),
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            row.addView(
+                cell("Province / City", provinceCity).apply { setPadding(pctW(0.04f), 0, 0, 0) },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            addBlock(row)
+        } else {
+            if (countryLabel != null) addBlock(cell("Country", countryLabel))
+            if (provinceCity.isNotEmpty()) addBlock(cell("Province / City", provinceCity))
+        }
+        if (orgAsn.isNotEmpty()) addBlock(cell("Organization / ASN", orgAsn))
+        if (isp != null) addBlock(cell("ISP", isp))
+        if (risk.hostname != null) addBlock(cell("Hostname", risk.hostname))
+        return card
     }
 
     // ---------------------------------------------------------------- misc
@@ -3932,6 +4874,17 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqQrScan) {
+            // PattNG's SCAN_RESULT lands in the add dialog's blank.
+            val target = pendingScanTarget
+            pendingScanTarget = null
+            val text = data?.getStringExtra("SCAN_RESULT")
+            if (resultCode == RESULT_OK && target != null && !text.isNullOrEmpty()) {
+                target.setText(text.trim())
+                target.setSelection(target.text.length)
+            }
+            return
+        }
         if (requestCode == 1 && resultCode == RESULT_OK) {
             startEngine()
         } else if (requestCode == 1) {

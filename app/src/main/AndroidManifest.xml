@@ -11,6 +11,12 @@
          so the user can choose which ones use WayOut. Nothing else
          reads the package list. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- QR scan only: the scanner activity asks at runtime and
+         nothing else touches the camera. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
 
     <application
         android:label="WayOut"
@@ -26,6 +32,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".QrScanActivity"
+            android:exported="false" />
         <service
             android:name=".WayOutVpnService"
             android:exported="false"

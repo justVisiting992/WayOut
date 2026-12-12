@@ -334,9 +334,13 @@ object Engine {
         synchronized(spareLock) {
             val kept = spares.filter { spare ->
                 when {
-                    pool == null -> true
+                    // Automatic and a picked single rotate over the
+                    // automatic pool, so every spare stays a member.
+                    pool == null || oneIdOf(pool) != null -> true
                     pool == SAVED_CODE -> context != null &&
                         SavedExits.isStarred(context, spare.candidate.raw)
+                    subIdOf(pool) != null -> context != null &&
+                        spare.candidate.raw in Subscriptions.subRawSet(context, subIdOf(pool)!!)
                     // Country pool retention reads the proven
                     // exit country, not the name flag: a spare
                     // kept under Automatic was never country
@@ -375,7 +379,7 @@ object Engine {
      * the ready set. Different data center than current when
      * [differentDataCenter] and one is ready. Null when none.
      */
-    private fun takeSpare(differentDataCenter: Boolean): Picked? {
+    private fun takeSpare(differentDataCenter: Boolean, exactRaw: String? = null): Picked? {
         val current = activeCandidate
         synchronized(spareLock) {
             // Validity at take time (slice 1): age inside the
@@ -420,7 +424,8 @@ object Engine {
             // the switch exit proof validates the spare.
             val required = requiredCountry()
             val usable = spares.filter {
-                it.candidate.raw != current?.raw && it.verifiedAtMs > 0L &&
+                (exactRaw == null || it.candidate.raw == exactRaw) &&
+                    it.candidate.raw != current?.raw && it.verifiedAtMs > 0L &&
                     (required == null ||
                         it.provenCountry?.equals(required, ignoreCase = true) == true)
             }
@@ -871,11 +876,45 @@ object Engine {
     // Selection from a pool is random order, checked first.
 
     fun loadSelection(context: Context) {
+        appContext = context.applicationContext
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         selectedCountryCode = prefs.getString(KEY_COUNTRY, null)
+        // A subscription or single removed while the app was dead
+        // leaves a stored code pointing nowhere; clear it to
+        // Automatic instead of selecting an empty pool.
+        val subId = subIdOf(selectedCountryCode)
+        val oneId = oneIdOf(selectedCountryCode)
+        val stale = (subId != null && Subscriptions.kindOf(context, subId) != Subscriptions.Kind.SUB) ||
+            (oneId != null && Subscriptions.kindOf(context, oneId) != Subscriptions.Kind.SINGLE)
+        if (stale) {
+            LivingLog.log(
+                "POOL", "stored subscription selection gone, cleared to automatic",
+                mapOf("pool" to (selectedCountryCode ?: "automatic")),
+            )
+            selectedCountryCode = null
+            prefs.edit().putString(KEY_COUNTRY, null).apply()
+        }
     }
 
     const val SAVED_CODE: String = "SAVED"
+
+    /** Selected pool code for one subscription: SUB:<id>. */
+    const val SUB_CODE_PREFIX: String = "SUB:"
+
+    /** Selected pool code for one picked single config: ONE:<id>. */
+    const val ONE_CODE_PREFIX: String = "ONE:"
+
+    private fun subIdOf(code: String?): String? =
+        code?.takeIf { it.startsWith(SUB_CODE_PREFIX) }
+            ?.removePrefix(SUB_CODE_PREFIX)?.ifEmpty { null }
+
+    private fun oneIdOf(code: String?): String? =
+        code?.takeIf { it.startsWith(ONE_CODE_PREFIX) }
+            ?.removePrefix(ONE_CODE_PREFIX)?.ifEmpty { null }
+
+    /** Country pool codes are two letters; SAVED, SUB:<id> and ONE:<id> never are. */
+    private fun isCountryCode(code: String?): Boolean =
+        code != null && code.length == 2 && code.all { it in 'A'..'Z' }
 
     fun activeStarred(context: Context): Boolean {
         val raw = activeCandidate?.raw ?: return false
@@ -916,6 +955,151 @@ object Engine {
      * switches to a checked config from the new pool at once.
      */
     fun setCountry(context: Context, code: String?) {
+        // Subscription codes arriving through the country road take
+        // their own roads, so no caller can land in a pool state the
+        // exact pick and refresh logic never armed.
+        subIdOf(code)?.let {
+            selectSubscription(context, it)
+            return
+        }
+        oneIdOf(code)?.let {
+            pickSubscriptionConfig(context, it)
+            return
+        }
+        selectPool(context, code)
+    }
+
+    /**
+     * Subscription pool selection: only that subscription's cached
+     * configs rotate, checked first, spares and watcher included.
+     * A cache stale past the Collector cadence refreshes in the
+     * background through the tunnel, never blocking selection or
+     * connect; offline it waits for connect, after TUN up.
+     */
+    fun selectSubscription(context: Context, id: String) {
+        appContext = context.applicationContext
+        if (Subscriptions.kindOf(context, id) != Subscriptions.Kind.SUB) {
+            LivingLog.log("POOL", "subscription selection refused, unknown subscription")
+            narrate("Subscription not found", StepKind.POOL, StepTone.WARN)
+            return
+        }
+        selectPool(context, SUB_CODE_PREFIX + id)
+        Subscriptions.refreshIfStaleAsync(context, id, SUB_REFRESH_MAX_AGE_MS)
+    }
+
+    /**
+     * Exact single config pick, the starred exact road: checked
+     * before serving, dead fails honest with no silent fallback,
+     * consumed on proven serve, never a pin. The selected code
+     * stays ONE:<id> for display; after consumption the pool is
+     * the automatic pool, so spares, Next exit and the watcher
+     * rotate freely instead of being trapped on one config.
+     */
+    fun pickSubscriptionConfig(context: Context, id: String) {
+        appContext = context.applicationContext
+        val raw = Subscriptions.singleRaw(context, id)
+        if (raw == null) {
+            LivingLog.log("POOL", "single config pick refused, unknown config")
+            narrate("Config not found", StepKind.POOL, StepTone.WARN)
+            return
+        }
+        if (activeCandidate?.raw == raw && servingPhase()) {
+            narrate("Already on this config", StepKind.POOL)
+            return
+        }
+        val code = ONE_CODE_PREFIX + id
+        val poolChanged = selectedCountryCode != code
+        selectedCountryCode = code
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_COUNTRY, code).apply()
+        SavedExits.setExactPick(context, raw)
+        if (SavedExits.pinned(context) != null && SavedExits.pinned(context) != raw) {
+            SavedExits.setPinned(context, null)
+            LivingLog.log("POOL", "pin cleared by exact single config pick")
+        }
+        if (poolChanged) retainSparesForPool()
+        LivingLog.log(
+            "POOL", "exact single config picked",
+            mapOf(
+                "name" to (Subscriptions.entryName(context, id) ?: "config"),
+                "phase" to phase.name,
+                "live" to (phase != Phase.OFF && phase != Phase.FAILED).toString(),
+            ),
+        )
+        if (phase == Phase.OFF || phase == Phase.FAILED) {
+            narrate("Config picked for next connection", StepKind.POOL)
+            return
+        }
+        switchFromPool(reason = "exact single config pick", differentDataCenter = false, exactRaw = raw)
+    }
+
+    /**
+     * A subscription entry was removed in storage. Selection or an
+     * exact pick pointing at it clears to Automatic, switching live
+     * through the one intent road; spares holding removed configs
+     * drop so a removed config is never served from the ready set.
+     */
+    fun onSubscriptionRemoved(context: Context, id: String, raw: String?) {
+        appContext = context.applicationContext
+        if (raw != null && SavedExits.exactPick(context) == raw) {
+            SavedExits.setExactPick(context, null)
+            LivingLog.log("POOL", "exact pick cleared, its config was removed")
+        }
+        if (selectedCountryCode == SUB_CODE_PREFIX + id ||
+            selectedCountryCode == ONE_CODE_PREFIX + id
+        ) {
+            LivingLog.log("POOL", "selected subscription removed, pool cleared to automatic")
+            selectPool(context, null)
+        } else {
+            pruneSparesToPool("subscription removed")
+        }
+    }
+
+    /** A subscription cache refreshed: ready spares outside the current pool drop, serving never moves. */
+    fun onSubscriptionRefreshed(context: Context, id: String) {
+        appContext = context.applicationContext
+        if (selectedCountryCode == null || oneIdOf(selectedCountryCode) != null ||
+            selectedCountryCode == SUB_CODE_PREFIX + id
+        ) {
+            pruneSparesToPool("subscription refreshed")
+        }
+    }
+
+    /**
+     * Drop ready spares whose config left the current pool, retagging
+     * the kept ones under a fresh epoch like retainSparesForPool.
+     * Automatic, ONE and SUB pools only; country spares answer to
+     * their proven country and Saved spares to the star, untouched.
+     */
+    private fun pruneSparesToPool(reason: String) {
+        val pool = selectedCountryCode
+        if (pool != null && oneIdOf(pool) == null && subIdOf(pool) == null) return
+        val context = appContext ?: return
+        val poolRaws = poolCandidates().map { it.raw }.toHashSet()
+        val epoch = spareEpoch.incrementAndGet()
+        synchronized(spareLock) {
+            val kept = spares.filter { it.candidate.raw in poolRaws }
+            val dropped = spares.size - kept.size
+            spares.clear()
+            spares.addAll(kept.map { it.copy(poolCode = pool, epoch = epoch) })
+            LivingLog.log(
+                "POOL", "spares pruned to pool",
+                mapOf(
+                    "reason" to reason, "kept" to kept.size.toString(),
+                    "dropped" to dropped.toString(),
+                    "pool" to (pool ?: "automatic"),
+                ),
+            )
+        }
+        wakeSpares()
+    }
+
+    private fun selectPool(context: Context, code: String?) {
+        // A pool choice supersedes any exact starred pick.
+        if (SavedExits.exactPick(context) != null) {
+            SavedExits.setExactPick(context, null)
+            LivingLog.log("POOL", "exact saved pick cleared by pool choice")
+        }
         val changed = selectedCountryCode != code
         selectedCountryCode = code
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_COUNTRY, code).apply()
@@ -947,6 +1131,42 @@ object Engine {
     fun nextExit() {
         LivingLog.log("APP", "next exit pressed")
         switchFromPool(reason = "next exit", differentDataCenter = true)
+    }
+
+    /**
+     * Exact starred pick from the Saved exits list. Off: stored
+     * for next connect, sole checked candidate then, consumed
+     * on serve, never a pin (watcher stays free). Live: switch
+     * to that exact config, checked then exit-proven, staying
+     * on the current exit when it does not answer or prove.
+     * Pool becomes Saved exits either way. A standing pin on
+     * another exit is cleared: this pick is the newer order.
+     */
+    fun pickSavedExact(context: Context, raw: String) {
+        appContext = context.applicationContext
+        if (activeCandidate?.raw == raw && servingPhase()) {
+            narrate("Already on this saved exit", StepKind.POOL)
+            return
+        }
+        val poolChanged = selectedCountryCode != SAVED_CODE
+        selectedCountryCode = SAVED_CODE
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_COUNTRY, SAVED_CODE).apply()
+        SavedExits.setExactPick(context, raw)
+        if (SavedExits.pinned(context) != null && SavedExits.pinned(context) != raw) {
+            SavedExits.setPinned(context, null)
+            LivingLog.log("POOL", "pin cleared by exact saved pick")
+        }
+        if (poolChanged) retainSparesForPool()
+        LivingLog.log(
+            "POOL", "exact saved exit picked",
+            mapOf("phase" to phase.name, "live" to (phase != Phase.OFF && phase != Phase.FAILED).toString()),
+        )
+        if (phase == Phase.OFF || phase == Phase.FAILED) {
+            narrate("Saved exit picked for next connection", StepKind.POOL)
+            return
+        }
+        switchFromPool(reason = "exact saved pick", differentDataCenter = false, exactRaw = raw)
     }
 
     /** Manual cleanness recheck: forced fetch, cache bypassed. */
@@ -1343,6 +1563,20 @@ object Engine {
         }
     }
 
+    /** True when the selected pool holds configs without the mixed list. */
+    private fun hasPoolWithoutList(context: Context): Boolean {
+        val selected = selectedCountryCode
+        return when {
+            subIdOf(selected) != null ->
+                Subscriptions.subCandidates(context, subIdOf(selected)!!).isNotEmpty()
+            oneIdOf(selected) != null ->
+                Subscriptions.singleRaw(context, oneIdOf(selected)!!) != null
+            selected == SAVED_CODE -> SavedExits.all(context).isNotEmpty()
+            selected == null -> Subscriptions.manualCandidates(context).isNotEmpty()
+            else -> false
+        }
+    }
+
     private fun prepareBody(context: Context, gen: Int): Boolean {
         CoreManager.init(context)
         AetherSupervisor.stageListener = { stage ->
@@ -1387,13 +1621,28 @@ object Engine {
                     narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
                     continue
                 }
+                // A pool that stands on cached configs alone, a
+                // subscription, a picked single, Saved exits, or
+                // Automatic with manual configs, still connects
+                // when the mixed list cannot be fetched; the cache
+                // is always available by design. A country pool
+                // reads the mixed list only and still fails here.
+                if (hasPoolWithoutList(context)) {
+                    LivingLog.log(
+                        "LIST", "mixed list unavailable, connecting on cached pool configs",
+                        mapOf("pool" to (selectedCountryCode ?: "automatic")),
+                    )
+                    narrate("List unavailable, using cached configs", StepKind.LIST, StepTone.WARN)
+                    body = ""
+                    break
+                }
                 setPhase(Phase.FAILED, "No list")
                 AetherSupervisor.stop("connect failed, no list")
                 return false
             }
         }
         narrate("Parsing list", StepKind.LIST)
-        val candidates = ProxyLink.parseAll(body)
+        val candidates = ProxyLink.parseAll(body.orEmpty())
         this.candidates = candidates
         LivingLog.log("LIST", "candidates parsed", mapOf("count" to candidates.size.toString()))
         noteConnectFloor(45)
@@ -1467,11 +1716,19 @@ object Engine {
             if (sessionAlive(gen)) {
                 val emptyFavorites = selectedCountryCode == SAVED_CODE &&
                     appContext?.let { SavedExits.all(it).isEmpty() } == true
+                val emptySubscription = subIdOf(selectedCountryCode)?.let { id ->
+                    appContext?.let { Subscriptions.subCandidates(it, id).isEmpty() } == true
+                } == true
                 val pinnedDead = appContext?.let { SavedExits.pinned(it) } != null
+                val exactDead = appContext?.let { SavedExits.exactPick(it) } != null
                 setPhase(
                     Phase.FAILED,
                     when {
                         emptyFavorites -> "No saved exits"
+                        emptySubscription -> "Subscription has no configs"
+                        exactDead && oneIdOf(selectedCountryCode) != null ->
+                            "Picked config not answering"
+                        exactDead -> "Saved exit not answering"
                         pinnedDead -> "Pinned exit not answering"
                         else -> "No answering config"
                     },
@@ -1501,7 +1758,12 @@ object Engine {
             "serving first answering config, checked before selection",
             mapOf("name" to first.name, "endpoint" to "${first.server}:${first.port}"),
         )
-        if (!startServingForPrepare(gen, listOf(first), routingEnabled(context))) {
+        val servingStarted = startServingForPrepare(gen, listOf(first), routingEnabled(context))
+        if (servingStarted && SavedExits.exactPick(context) == first.raw) {
+            SavedExits.setExactPick(context, null)
+            LivingLog.log("POOL", "exact pick consumed on connect serve", mapOf("name" to first.name))
+        }
+        if (!servingStarted) {
             if (sessionAlive(gen)) {
                 setPhase(Phase.FAILED, "Core failed")
                 AetherSupervisor.stop("connect failed, core failed")
@@ -1608,6 +1870,23 @@ object Engine {
                 if (body != null) {
                     storeCache(context, body)
                     LivingLog.log("LIST", "stale list refreshed in background for next connect")
+                }
+            }
+        }
+        // Selected subscription cache stale past the refresh age:
+        // refresh in background through the tunnel after TUN up,
+        // delayed like the stale list refresh so it never competes
+        // with the first traffic; the cached configs serve connect.
+        subIdOf(selectedCountryCode)?.let { subId ->
+            if (Subscriptions.isStale(context, subId, SUB_REFRESH_MAX_AGE_MS)) {
+                thread(name = "wayout-sub-refresh-delay", isDaemon = true) {
+                    try {
+                        Thread.sleep(30_000)
+                    } catch (e: InterruptedException) {
+                        return@thread
+                    }
+                    if (!sessionAlive(gen) || networkDown) return@thread
+                    Subscriptions.refreshIfStaleAsync(context, subId, SUB_REFRESH_MAX_AGE_MS)
                 }
             }
         }
@@ -1725,7 +2004,7 @@ object Engine {
      */
     private fun narrateCountryMismatch(provenCountry: String) {
         val selected = selectedCountryCode ?: return
-        if (selected == SAVED_CODE || provenCountry.isEmpty()) return
+        if (!isCountryCode(selected) || provenCountry.isEmpty()) return
         if (!selected.equals(provenCountry, ignoreCase = true)) {
             LivingLog.log(
                 "LIST", "proven exit country differs from selection",
@@ -2421,18 +2700,57 @@ object Engine {
     }
 
     /**
+     * Automatic pool: the mixed list plus every manual single and
+     * every subscription cache, deduped by raw link. A picked
+     * single (ONE:<id>) rotates over this same pool once its exact
+     * serve is consumed.
+     */
+    private fun automaticCandidates(logPool: Boolean = true): List<ProxyCandidate> {
+        val manual = appContext?.let { Subscriptions.manualCandidates(it) }.orEmpty()
+        if (manual.isEmpty()) return candidates
+        val merged = (candidates + manual).distinctBy { it.raw }
+        if (logPool) LivingLog.log(
+            "LIST", "automatic pool",
+            mapOf(
+                "mixed" to candidates.size.toString(),
+                "manual" to manual.size.toString(),
+                "candidates" to merged.size.toString(),
+            ),
+        )
+        return merged
+    }
+
+    /**
      * The active pool, a candidate set, never tested spares:
-     * Automatic pool is the full list, Country pool is the chosen
-     * country's flagged configs, Favorites pool is the starred
-     * configs. A country with no flagged config falls back to the
-     * full list. Starred configs absent from the current list are
-     * parsed from their saved links, so Favorites works even when
-     * the list rotated them out.
+     * Automatic pool is the mixed list plus manual configs, Country
+     * pool is the chosen country's flagged configs from the mixed
+     * list only, Favorites pool is the starred configs, a
+     * subscription pool is only that subscription's cached configs
+     * with no silent fallback, and a picked single rotates over
+     * Automatic after its exact serve. A country with no flagged
+     * config falls back to the full mixed list. Starred configs
+     * absent from the current list are parsed from their saved
+     * links, so Favorites works even when the list rotated them out.
      */
     private fun poolCandidates(): List<ProxyCandidate> {
         val selected = selectedCountryCode
         return when {
-            selected == null -> candidates
+            selected == null || oneIdOf(selected) != null -> automaticCandidates()
+            subIdOf(selected) != null -> {
+                val context = appContext ?: return emptyList()
+                val sub = Subscriptions.subCandidates(context, subIdOf(selected)!!)
+                if (sub.isEmpty()) {
+                    LivingLog.log("LIST", "subscription pool empty, no cached configs")
+                    narrate("Subscription has no configs", StepKind.POOL, StepTone.WARN)
+                    emptyList()
+                } else {
+                    LivingLog.log(
+                        "LIST", "subscription pool",
+                        mapOf("candidates" to sub.size.toString()),
+                    )
+                    sub
+                }
+            }
             selected == SAVED_CODE -> {
                 val context = appContext ?: return emptyList()
                 val starred = SavedExits.all(context)
@@ -2503,8 +2821,16 @@ object Engine {
         val selected = selectedCountryCode ?: return true
         val context = appContext
         if (context != null && SavedExits.pinned(context) == candidate.raw) return true
-        return when (selected) {
-            SAVED_CODE -> context != null && SavedExits.isStarred(context, candidate.raw)
+        if (context != null && SavedExits.exactPick(context) == candidate.raw) return true
+        return when {
+            selected == SAVED_CODE ->
+                context != null && SavedExits.isStarred(context, candidate.raw)
+            subIdOf(selected) != null -> context != null &&
+                candidate.raw in Subscriptions.subRawSet(context, subIdOf(selected)!!)
+            // A picked single rotates over Automatic; membership is
+            // the automatic pool, manual configs included.
+            oneIdOf(selected) != null ->
+                automaticCandidates(logPool = false).any { it.raw == candidate.raw }
             else -> ProxyLink.countryCodeOf(candidate.name) == selected ||
                 candidates.none { ProxyLink.countryCodeOf(it.name) == selected }
         }
@@ -2514,6 +2840,7 @@ object Engine {
         exclude: ProxyCandidate?,
         differentDataCenterFrom: ProxyCandidate? = null,
         strictDead: Boolean = false,
+        exactRaw: String? = null,
     ): List<ProxyCandidate> {
         val pool = poolCandidates().distinctBy { it.raw }.filter { it !== exclude && it.raw != exclude?.raw }
         // Audit H4: a pinned config is the connect candidate,
@@ -2521,6 +2848,36 @@ object Engine {
         // the selected pool is still used, parsed from its
         // saved link, and narrated as outside the pool, never
         // silently ignored in favor of a random pool config.
+        // Exact starred pick: sole checked candidate, at
+        // connect from storage, live from the switch intent.
+        // Dead exact fails honestly, no silent pool fallback.
+        val exact = exactRaw ?: if (
+            exclude == null &&
+            (selectedCountryCode == SAVED_CODE || oneIdOf(selectedCountryCode) != null)
+        ) {
+            appContext?.let { SavedExits.exactPick(it) }
+        } else {
+            null
+        }
+        if (exact != null) {
+            val pickedSingle = oneIdOf(selectedCountryCode) != null
+            val candidate = pool.firstOrNull { it.raw == exact }
+                ?: ProxyLink.parseAll(exact).firstOrNull()
+            if (candidate != null) {
+                LivingLog.log(
+                    "LIST", "exact picked config is the checked candidate",
+                    mapOf("name" to candidate.name, "single" to pickedSingle.toString()),
+                )
+                return listOf(candidate)
+            }
+            LivingLog.log("LIST", "exact picked link unparseable, checking pool")
+            narrate(
+                if (pickedSingle) "Picked config unreadable, checking all"
+                else "Saved exit unreadable, checking saved exits",
+                StepKind.POOL, StepTone.WARN,
+            )
+            appContext?.let { SavedExits.setExactPick(it, null) }
+        }
         if (exclude == null) {
             val pinnedRaw = appContext?.let { SavedExits.pinned(it) }
             if (pinnedRaw != null) {
@@ -2910,9 +3267,14 @@ object Engine {
         val provenCountry: String? = null,
     )
 
-    /** Chosen country a candidate must prove before serving; Automatic and Saved require none. */
+    /**
+     * Chosen country a candidate must prove before serving.
+     * Automatic, Saved, subscription and picked-single pools
+     * require none; only a two-letter country code does, so a
+     * SUB:<id> or ONE:<id> code can never enter the proof gate.
+     */
     private fun requiredCountry(): String? =
-        selectedCountryCode?.takeIf { it != SAVED_CODE }
+        selectedCountryCode?.takeIf { isCountryCode(it) }
 
     // Proven exit country per config raw, learned at
     // candidate proof. A config proven outside the chosen
@@ -3082,6 +3444,7 @@ object Engine {
         differentDataCenterFrom: ProxyCandidate? = null,
         excludeRaws: Set<String> = emptySet(),
         budget: ScanBudget = ScanBudget(),
+        exactRaw: String? = null,
     ): Picked? {
         // Global probe budget: spare probing is cancelled and
         // awaited before this batch, so fill concurrency
@@ -3126,7 +3489,7 @@ object Engine {
                 )
                 return null
             }
-            val ordered = orderedCandidates(exclude, differentDataCenterFrom)
+            val ordered = orderedCandidates(exclude, differentDataCenterFrom, exactRaw = exactRaw)
                 .filter { it.raw !in excludeRaws }
                 .take(MAX_TESTED_CANDIDATES - budget.tested)
             if (ordered.isEmpty()) return null
@@ -4943,6 +5306,7 @@ object Engine {
         // last executed one by design, and the drain must
         // still run it once under the new epoch.
         val requeued: Boolean = false,
+        val exactRaw: String? = null,
     )
 
     private val pendingSwitch = java.util.concurrent.atomic.AtomicReference<PendingSwitch?>(null)
@@ -5108,6 +5472,7 @@ object Engine {
             preservePin = pending.preservePin,
             duringConnect = pending.duringConnect,
             seq = pending.seq,
+            exactRaw = pending.exactRaw,
         )
     }
 
@@ -5117,6 +5482,7 @@ object Engine {
         preservePin: Boolean = false,
         duringConnect: Boolean = false,
         seq: Long = 0L,
+        exactRaw: String? = null,
     ) {
         val context = appContext ?: return
         val gen = sessionGen.get()
@@ -5143,6 +5509,7 @@ object Engine {
                 PendingSwitch(
                     reason, differentDataCenter, gen, epoch,
                     seq = seq, preservePin = preservePin, duringConnect = duringConnect,
+                    exactRaw = exactRaw,
                 ),
             )
             return
@@ -5175,7 +5542,14 @@ object Engine {
                         return@thread
                     }
                 }
-                narrate("Finding next exit", StepKind.POOL)
+                narrate(
+                    when {
+                        exactRaw == null -> "Finding next exit"
+                        oneIdOf(selectedCountryCode) != null -> "Finding picked config"
+                        else -> "Finding saved exit"
+                    },
+                    StepKind.POOL,
+                )
                 // Named adaptation: a user Next exit or pool
                 // change does not yield to busy traffic, the
                 // press is the order. Spare probing is
@@ -5202,7 +5576,13 @@ object Engine {
                     // (slice 3), not only Next exit; spares are
                     // pool-tagged, so a wrong-pool spare is
                     // dropped by takeSpare, never served.
-                    val picked = if (differentDataCenter) {
+                    val picked = if (exactRaw != null) {
+                        takeSpare(differentDataCenter = false, exactRaw = exactRaw)
+                            ?: pickChecked(
+                                gen, exclude = current, excludeRaws = tried,
+                                budget = budget, exactRaw = exactRaw,
+                            )
+                    } else if (differentDataCenter) {
                         takeSpare(differentDataCenter = true)
                             ?: pickChecked(
                                 gen, exclude = current,
@@ -5217,7 +5597,15 @@ object Engine {
                     }
                     if (picked == null) {
                         if (sessionAlive(gen)) {
-                            narrate("No answering config, staying", StepKind.POOL, StepTone.WARN)
+                            narrate(
+                                when {
+                                    exactRaw == null -> "No answering config, staying"
+                                    oneIdOf(selectedCountryCode) != null ->
+                                        "Picked config not answering, staying"
+                                    else -> "Saved exit not answering, staying"
+                                },
+                                StepKind.POOL, StepTone.WARN,
+                            )
                         }
                         return@thread
                     }
@@ -5233,6 +5621,7 @@ object Engine {
                                 reason, differentDataCenter, gen, ownershipEpoch.get(),
                                 seq = mySeq, preservePin = preservePin,
                                 duringConnect = duringConnect, requeued = true,
+                                exactRaw = exactRaw,
                             ),
                         )
                         return@thread
@@ -5264,7 +5653,22 @@ object Engine {
                                 narrate("Pin kept for next connection", StepKind.POOL)
                             }
                         }
+                        if (exactRaw != null && SavedExits.exactPick(context) == exactRaw) {
+                            SavedExits.setExactPick(context, null)
+                            LivingLog.log("POOL", "exact pick consumed on proven switch")
+                        }
                         wakeSpares()
+                        return@thread
+                    }
+                    if (exactRaw != null) {
+                        narrate(
+                            if (oneIdOf(selectedCountryCode) != null) {
+                                "Picked config not proven, staying"
+                            } else {
+                                "Saved exit not proven, staying"
+                            },
+                            StepKind.POOL, StepTone.WARN,
+                        )
                         return@thread
                     }
                     LivingLog.log(
@@ -6291,6 +6695,10 @@ object Engine {
     private const val SPARE_EARLY_MARGIN_MS = SPARE_REPROBE_STAGGER_MS * SPARE_TARGET
     // Collector publish cadence, see loadList.
     private const val LIST_CACHE_MAX_AGE_MS = 12L * 60 * 60 * 1000
+    // Subscription refresh age: PattNG SubscriptionItem update
+    // interval defaults to 24 hours; 12 hours here matches the
+    // Collector cadence above, the named adaptation.
+    private const val SUB_REFRESH_MAX_AGE_MS = 12L * 60 * 60 * 1000
     // The SocksHttp text cap: a cache larger than a fetch could
     // ever have produced is junk, not a list.
     private const val LIST_CACHE_MAX_BYTES = 16L * 1024 * 1024
