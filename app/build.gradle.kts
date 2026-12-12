@@ -73,7 +73,7 @@ tasks.register("generateLauncherIcons") {
         "mdpi" to 48, "hdpi" to 72, "xhdpi" to 96,
         "xxhdpi" to 144, "xxxhdpi" to 192
     )
-    val resDir = layout.projectDirectory.dir("src/main/res").asFile
+    val resDir = layout.buildDirectory.dir("generated/launcherIcons/res").get().asFile
     val masterB64 = layout.projectDirectory.file("icon/ic_launcher_master.jpg.b64").asFile
     inputs.file(masterB64)
     outputs.files(densities.flatMap { (name, _) ->
@@ -88,7 +88,6 @@ tasks.register("generateLauncherIcons") {
             listOf("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png")
                 .map { File(resDir, "mipmap-$name/$it") }
         }
-        if (targets.all { it.exists() }) return@doLast
         val bytes = java.util.Base64.getMimeDecoder()
             .decode(masterB64.readText())
         val master = javax.imageio.ImageIO.read(bytes.inputStream())
@@ -151,3 +150,7 @@ tasks.matching {
         it.name.startsWith("process") || it.name.startsWith("package")) &&
         it.name.endsWith("Resources")
 }.configureEach { dependsOn("generateLauncherIcons") }
+
+android.sourceSets.getByName("main").res.srcDir(
+    layout.buildDirectory.dir("generated/launcherIcons/res")
+)
