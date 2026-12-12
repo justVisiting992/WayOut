@@ -31,7 +31,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * servingConfig).
  */
 object CoreManager {
-    const val SOCKS_PORT = 11080
+    // Internal loopback SOCKS: TUN bridge, proofs and cleanness
+    // dial it without auth, so it never carries the LAN
+    // credentials. The shared LAN inbound defaults to 11080.
+    const val SOCKS_PORT = 11079
     // Legacy access log name, deleted wherever found: the access
     // log is off now (see servingConfig), so no file of that name
     // may keep a previous build's destinations on disk.
@@ -99,8 +102,12 @@ object CoreManager {
     @Volatile
     private var lastWarningCheckMs = 0L
 
+    @Volatile
+    private var appContext: Context? = null
+
     @Synchronized
     fun init(context: Context) {
+        appContext = context.applicationContext
         if (inited) return
         coreEnvDir = context.filesDir
         Seq.setContext(context.applicationContext)
@@ -1116,7 +1123,7 @@ object CoreManager {
      *
      * Named limit (slice 3): the SOCKS inbound is loopback
      * no-auth, PattNG's shape, so any local app that knows the
-     * port (11080) can dial it directly and bypass per-app rules
+     * port can dial it directly and bypass per-app rules
      * and routing, and the Aether SOCKS beside it (10819) has
      * the same property and also bypasses the exit config,
      * leaving from the entry alone. Neither leaves the device;
@@ -1245,6 +1252,11 @@ object CoreManager {
                     add(
                         buildJsonObject {
                             put("tag", "socks")
+                            // Internal loopback inbound: the TUN
+                            // bridge and the proofs dial it with no
+                            // auth, so it stays loopback and
+                            // credential free whatever the LAN
+                            // sharing settings say.
                             put("listen", "127.0.0.1")
                             put("port", SOCKS_PORT)
                             put("protocol", "socks")
@@ -1276,6 +1288,68 @@ object CoreManager {
                             )
                         },
                     )
+                    // PattNG proxy sharing copy (configureInbounds):
+                    // sharing on drops the loopback listen so the
+                    // SOCKS inbound binds every interface, the port
+                    // is the user's, and credentials switch auth to
+                    // password with one account. Named adaptations:
+                    // explicit 0.0.0.0, a second inbound beside the
+                    // internal loopback one so auth never locks the
+                    // bridge out, and a credentials switch gates the
+                    // account (off is noauth whatever the fields hold).
+                    val ctx = appContext
+                    if (ctx != null && Engine.lanSharing(ctx)) {
+                        val user = Engine.lanUsername(ctx).trim()
+                        val pass = Engine.lanPassword(ctx).trim()
+                        val auth = Engine.lanAuthEnabled(ctx) &&
+                            user.isNotEmpty() && pass.isNotEmpty()
+                        add(
+                            buildJsonObject {
+                                put("tag", "socks-lan")
+                                put("listen", "0.0.0.0")
+                                put("port", Engine.lanPort(ctx))
+                                put("protocol", "socks")
+                                put(
+                                    "settings",
+                                    buildJsonObject {
+                                        if (auth) {
+                                            put("auth", "password")
+                                            put(
+                                                "accounts",
+                                                buildJsonArray {
+                                                    add(
+                                                        buildJsonObject {
+                                                            put("user", user)
+                                                            put("pass", pass)
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        } else {
+                                            put("auth", "noauth")
+                                        }
+                                        put("udp", true)
+                                    },
+                                )
+                                put(
+                                    "sniffing",
+                                    buildJsonObject {
+                                        put("enabled", true)
+                                        put(
+                                            "destOverride",
+                                            buildJsonArray {
+                                                add(JsonPrimitive("http"))
+                                                add(JsonPrimitive("tls"))
+                                                add(JsonPrimitive("quic"))
+                                                if (routingActive) add(JsonPrimitive("fakedns"))
+                                            },
+                                        )
+                                        put("routeOnly", false)
+                                    },
+                                )
+                            },
+                        )
+                    }
                 },
             )
             put("outbounds", outbounds)

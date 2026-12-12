@@ -324,7 +324,10 @@ class WayOutVpnService : VpnService() {
                     stopAll(gen, preserveFailure = true)
                     return@Thread
                 }
-                when (val tun = raiseTun(gen)) {
+                // PattNG LauncherManager copy: VPN mode starts the VPN
+                // service road, proxy only skips TUN and VPN permission,
+                // entry and exit chain serve the LAN SOCKS alone.
+                if (Engine.isVpnMode(this)) when (val tun = raiseTun(gen)) {
                     is TunResult.Stale -> {
                         LivingLog.log("APP", "tun raise stood down, session no longer current")
                         return@Thread
@@ -348,7 +351,7 @@ class WayOutVpnService : VpnService() {
                     }
                 }
                 if (runNext && isCurrent(gen)) Engine.nextExit()
-                runBridgeProof(gen)
+                if (Engine.isVpnMode(this)) runBridgeProof(gen)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 if (isCurrent(gen)) {

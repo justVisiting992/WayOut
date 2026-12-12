@@ -22,11 +22,17 @@ import kotlinx.serialization.json.put
  * beside the geo data in filesDir.
  */
 object RoutingRules {
+    // LAN SOCKS scoping: private direct rules carry source
+    // 127.0.0.1/32, the TUN bridge road. LAN clients arrive from
+    // their LAN address, so their private destinations never take
+    // the phone direct road; public destinations chain to exit.
+    // Bypass LAN TUN routes and LAN inbound do not interfere.
 
     /** One preset rule: the fields Xray matches on, and where a match goes. Absent fields stay absent. */
     private data class Rule(
         val outboundTag: String,
         val protocol: List<String>? = null,
+        val source: List<String>? = null,
         val port: String? = null,
         val network: String? = null,
         val domain: List<String>? = null,
@@ -41,9 +47,9 @@ object RoutingRules {
         // "Block ads"
         Rule(outboundTag = "block", domain = listOf("geosite:category-ads-all")),
         // "Direct LAN IP"
-        Rule(outboundTag = "direct", ip = listOf("geoip:private")),
+        Rule(outboundTag = "direct", ip = listOf("geoip:private"), source = listOf("127.0.0.1/32")),
         // "Direct LAN domains"
-        Rule(outboundTag = "direct", domain = listOf("geosite:private")),
+        Rule(outboundTag = "direct", domain = listOf("geosite:private"), source = listOf("127.0.0.1/32")),
         // "Bypass Iran domains"
         Rule(outboundTag = "direct", domain = listOf("domain:ir", "geosite:category-ir")),
         // "Bypass Iran IP"
@@ -59,6 +65,7 @@ object RoutingRules {
                     put("type", "field")
                     rule.ip?.let { put("ip", strings(it.map(::rewriteIp))) }
                     rule.domain?.let { put("domain", strings(it)) }
+                    rule.source?.let { put("source", strings(it)) }
                     put("outboundTag", rule.outboundTag)
                     rule.port?.let { put("port", it) }
                     rule.network?.let { put("network", it) }

@@ -1344,6 +1344,151 @@ object Engine {
         LivingLog.log("APP", if (enabled) "routing turned on" else "routing turned off")
     }
 
+    // PattNG SettingsManager.isVpnMode copy: pref_mode, VPN default,
+    // anything else is proxy only. Named adaptation: SharedPreferences
+    // store instead of MMKV, same values.
+    fun isVpnMode(context: Context): Boolean {
+        val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MODE, null)
+        return mode == null || mode == "VPN"
+    }
+
+    fun setVpnMode(context: Context, vpn: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_MODE, if (vpn) "VPN" else "Proxy").apply()
+        LivingLog.log("APP", if (vpn) "mode set to VPN" else "mode set to proxy only")
+    }
+
+    // PattNG proxy sharing copy: PREF_PROXY_SHARING gates the LAN
+    // listen, PREF_SOCKS_PORT, PREF_SOCKS_USERNAME and
+    // PREF_SOCKS_PASSWORD carry the shared inbound's port and
+    // credentials, SettingsManager trims credentials and treats
+    // empty as absent. Named adaptations: SharedPreferences store
+    // instead of MMKV, sharing defaults on per user order (PattNG
+    // defaults off), a credentials switch of its own (off means no
+    // auth whatever the fields hold), and the LAN inbound is its
+    // own inbound beside the loopback one, so credentials never
+    // lock the TUN bridge and the internal proofs out of the
+    // serving SOCKS they dial without auth.
+    fun lanSharing(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_LAN_SHARING, true)
+
+    fun lanAuthEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_LAN_AUTH, false)
+
+    fun lanUsername(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAN_USERNAME, "") ?: ""
+
+    fun lanPassword(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAN_PASSWORD, "") ?: ""
+
+    fun lanPort(context: Context): Int {
+        val port = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_LAN_PORT, DEFAULT_LAN_PORT)
+        return if (port in 1..65535) port else DEFAULT_LAN_PORT
+    }
+
+    fun setLanProxy(
+        context: Context, sharing: Boolean, auth: Boolean,
+        username: String, password: String, port: Int,
+    ) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_LAN_SHARING, sharing)
+            .putBoolean(KEY_LAN_AUTH, auth)
+            .putString(KEY_LAN_USERNAME, username)
+            .putString(KEY_LAN_PASSWORD, password)
+            .putInt(KEY_LAN_PORT, port)
+            .apply()
+        LivingLog.log(
+            "APP", "local network proxy settings saved",
+            mapOf(
+                "sharing" to sharing.toString(), "auth" to auth.toString(),
+                "port" to port.toString(),
+                "credentialsSet" to (username.isNotBlank() && password.isNotBlank()).toString(),
+            ),
+        )
+    }
+
+    /** The address a guest device dials: hotspot gateway or LAN IP. */
+    data class LanShareAddress(val ip: String, val hotspot: Boolean)
+
+    /**
+     * The phone address other devices reach the shared SOCKS at.
+     * Hotspot first: Android tethering raises its own interface
+     * (ap, softap, swlan, a second wlan, rndis for USB) holding the
+     * gateway address guests see as their default gateway, usually
+     * the .1 of its subnet, so a tethering interface address wins
+     * over the Wi-Fi client address. Then the active non-VPN
+     * network's own link address, then any site-local address.
+     * Named limit: Android publishes no hotspot address API, the
+     * interface name and gateway shape are the evidence.
+     */
+    fun lanShareAddress(context: Context): LanShareAddress? {
+        val interfaces = runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        data class Candidate(val name: String, val ip: String)
+        val candidates = ArrayList<Candidate>()
+        for (iface in interfaces) {
+            if (!iface.isUp || iface.isLoopback) continue
+            for (addr in iface.inetAddresses) {
+                if (addr is java.net.Inet4Address && addr.isSiteLocalAddress) {
+                    candidates.add(Candidate(iface.name.lowercase(), addr.hostAddress ?: continue))
+                }
+            }
+        }
+        fun isTethering(name: String): Boolean =
+            name.startsWith("ap") || name.startsWith("softap") || name.startsWith("swlan") ||
+                name.startsWith("rndis") || name.startsWith("ncm") || name.startsWith("bt-pan") ||
+                (name.startsWith("wlan") && name != "wlan0")
+        val tethering = candidates.filter { isTethering(it.name) }
+        if (tethering.isNotEmpty()) {
+            val gateway = tethering.firstOrNull { it.ip.endsWith(".1") } ?: tethering.first()
+            return LanShareAddress(gateway.ip, hotspot = true)
+        }
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) continue
+                val link = cm.getLinkProperties(network) ?: continue
+                for (linkAddress in link.linkAddresses) {
+                    val addr = linkAddress.address
+                    if (addr is java.net.Inet4Address && addr.isSiteLocalAddress) {
+                        return LanShareAddress(addr.hostAddress ?: continue, hotspot = false)
+                    }
+                }
+            }
+        }
+        val any = candidates.firstOrNull { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+            ?: candidates.firstOrNull()
+        return any?.let { LanShareAddress(it.ip, hotspot = false) }
+    }
+
+    /**
+     * PattNG SocksFmt.toUri copy, the v2rayNG family share format:
+     * socks:// plus base64 of user:pass (or a bare colon with no
+     * credentials) as userinfo, host, port and the remark. The
+     * same shape v2rayN parses, plain or base64 userinfo.
+     */
+    fun lanShareUri(ip: String, port: Int, auth: Boolean, username: String, password: String): String {
+        val user = username.trim()
+        val pass = password.trim()
+        val pw = if (auth && user.isNotEmpty() && pass.isNotEmpty()) "$user:$pass" else ":"
+        val userInfo = android.util.Base64.encodeToString(
+            pw.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP,
+        ).trimEnd('=')
+        val encoded = java.net.URLEncoder.encode(userInfo, Charsets.UTF_8.toString())
+            .replace("+", "%20")
+        return "socks://$encoded@$ip:$port#WayOut"
+    }
+
+    /** LAN IPv4 of this phone for the shared SOCKS address, or null off LAN. */
+    fun lanSocksAddress(context: Context): String? =
+        lanShareAddress(context)?.let { "${it.ip}:${lanPort(context)}" }
+
     fun bypassLan(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BYPASS_LAN, true)
 
@@ -6632,6 +6777,13 @@ object Engine {
     private const val KEY_COUNTRY = "country"
     private const val KEY_ROUTING_ENABLED = "routing_enabled"
     private const val KEY_BYPASS_LAN = "bypass_lan"
+    private const val KEY_MODE = "pref_mode"
+    private const val KEY_LAN_SHARING = "pref_proxy_sharing_enabled"
+    private const val KEY_LAN_AUTH = "pref_socks_auth_enabled"
+    private const val KEY_LAN_USERNAME = "pref_socks_username"
+    private const val KEY_LAN_PASSWORD = "pref_socks_password"
+    private const val KEY_LAN_PORT = "pref_socks_port"
+    const val DEFAULT_LAN_PORT = 11080
     private const val KEY_APP_THEME = "app_theme"
     private const val KEY_PURE_BLACK = "pure_black"
     private const val KEY_GEO_SOURCE = "geo_source"

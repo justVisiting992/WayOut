@@ -26,6 +26,7 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -63,6 +64,10 @@ import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.SavedExits
 import app.wayout.engine.Subscriptions
+import app.wayout.engine.UpdateCheckResult
+import app.wayout.engine.UpdateChecker
+import app.wayout.engine.UpdateInfo
+import app.wayout.engine.UpdatePrefs
 import app.wayout.engine.formatRate
 import app.wayout.engine.StepKind
 import app.wayout.engine.StepTone
@@ -307,6 +312,52 @@ class MainActivity : Activity() {
         headerRow.addView(
             titleColumn,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        // Share proxy button, another rounded square at the left
+        // side of the About button (user order 2026-12-12), same
+        // sizing language as the gear. One tap reaches the QR.
+        val shareProxyButton = ImageView(this).apply {
+            setImageResource(R.drawable.ic_share)
+            setColorFilter(palette.onSurface)
+            contentDescription = "Share proxy"
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
+                rounded(Color.WHITE, DesignTokens.Radius.Chip + 4),
+            )
+            setOnClickListener { showShareProxyPanel() }
+        }
+        addPressScale(shareProxyButton)
+        headerRow.addView(
+            shareProxyButton,
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ).apply { rightMargin = dp(DesignTokens.Space.S2) },
+        )
+        // About button, another rounded square at the left side of
+        // the settings button (user order 2026-12-12), same sizing
+        // language as the gear.
+        val aboutButton = ImageView(this).apply {
+            setImageResource(R.drawable.ic_info)
+            setColorFilter(palette.onSurface)
+            contentDescription = "About"
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
+                rounded(Color.WHITE, DesignTokens.Radius.Chip + 4),
+            )
+            setOnClickListener { showAboutPanel() }
+        }
+        addPressScale(aboutButton)
+        headerRow.addView(
+            aboutButton,
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ).apply { rightMargin = dp(DesignTokens.Space.S2) },
         )
         val settingsButton = ImageView(this).apply {
             setImageResource(R.drawable.ic_settings)
@@ -785,6 +836,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
         refresh()
+        maybeAutoUpdateCheck()
     }
 
     override fun onResume() {
@@ -2458,6 +2510,389 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------- share proxy panel
+
+    /**
+     * Share proxy sheet (user order 2026-12-12): the top button
+     * opens the local network QR at once, with a plain guide.
+     * Settings keeps the sharing switch, credentials and port.
+     */
+    private fun showShareProxyPanel() {
+        val session = SheetSession(
+            DesignTokens.Component.SheetDefaultFraction,
+            DesignTokens.Component.SheetMaxFraction,
+        )
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(sheetTitle("Share proxy"))
+
+        val sharing = Engine.lanSharing(this)
+        val address = Engine.lanShareAddress(this)
+        val phase = Engine.phase
+        val guide = when {
+            !sharing -> "Sharing is off.\n" +
+                "Turn on Share on local network in Settings, then reconnect."
+            address == null -> "No local network found.\n" +
+                "Join Wi-Fi or start your hotspot, then reopen this sheet."
+            address.hotspot -> "1. Join this phone's hotspot.\n" +
+                "2. Scan the QR with a proxy app.\n" +
+                "3. Connect in that app."
+            else -> "1. Join the same Wi-Fi as this phone.\n" +
+                "2. Scan the QR with a proxy app.\n" +
+                "3. Connect in that app."
+        }
+        val guideCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        guideCard.addView(TextView(this).apply {
+            text = guide
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setLineSpacing(0f, 1.3f)
+        })
+        if (sharing && address != null) {
+            val status = when (phase) {
+                Engine.Phase.CONNECTED -> "Ready to scan."
+                Engine.Phase.OFF, Engine.Phase.FAILED ->
+                    "WayOut is not connected. Connect first, then scan."
+                else -> "WayOut is connecting. Wait for Connected, then scan."
+            }
+            guideCard.addView(TextView(this).apply {
+                text = status
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniSemiBold
+                setTextColor(
+                    if (phase == Engine.Phase.CONNECTED) palette.connectedGreen
+                    else palette.onSurfaceVariant,
+                )
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        content.addView(guideCard, topMarginParams())
+
+        if (sharing && address != null) {
+            val port = Engine.lanPort(this)
+            val auth = Engine.lanAuthEnabled(this)
+            val uri = Engine.lanShareUri(
+                address.ip, port, auth,
+                Engine.lanUsername(this), Engine.lanPassword(this),
+            )
+            val qrSize = minOf(pctW(0.68f), pctH(0.36f))
+            content.addView(
+                ImageView(this).apply {
+                    contentDescription = "QR code for the local network proxy"
+                    setImageBitmap(createQrBitmap(uri))
+                    setPadding(
+                        dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
+                        dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
+                    )
+                    background = rounded(Color.WHITE, DesignTokens.Radius.Chip)
+                },
+                LinearLayout.LayoutParams(qrSize, qrSize).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    topMargin = pctH(0.018f)
+                },
+            )
+            content.addView(TextView(this).apply {
+                text = (if (address.hotspot) "Hotspot gateway " else "") +
+                    "${address.ip}:$port"
+                textSize = DesignTokens.Type.Body
+                typeface = Typeface.MONOSPACE
+                gravity = Gravity.CENTER
+                setTextColor(palette.onSurface)
+                setTextIsSelectable(true)
+                setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
+            })
+            content.addView(TextView(this).apply {
+                text = uri
+                textSize = DesignTokens.Type.Detail
+                gravity = Gravity.CENTER
+                setTextColor(palette.onSurfaceVariant)
+                setTextIsSelectable(true)
+                setPadding(dp(8), dp(4), dp(8), dp(8))
+            })
+            if (auth && Engine.lanUsername(this).isNotBlank() &&
+                Engine.lanPassword(this).isNotBlank()
+            ) {
+                content.addView(TextView(this).apply {
+                    text = "Username and password are inside the QR."
+                    textSize = DesignTokens.Type.Detail
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(0, 0, 0, dp(8))
+                })
+            }
+        }
+        finishSheet(session, content)
+    }
+
+    // ------------------------------------------------------- about panel
+
+    private var updateChecking = false
+    private var updateStatus: String? = null
+
+    private fun openExternal(url: String) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }
+    }
+
+    /** HWA About row shape adapted to Views: icon badge, title, subtitle, optional end view. */
+    private fun aboutRow(
+        iconRes: Int,
+        title: String,
+        subtitle: String,
+        endView: View? = null,
+        onClick: (() -> Unit)? = null,
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            if (onClick != null) {
+                background = RippleDrawable(
+                    ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                    null,
+                    rounded(Color.WHITE, DesignTokens.Radius.Card),
+                )
+                setOnClickListener { onClick() }
+            }
+        }
+        row.addView(
+            ImageView(this).apply {
+                setImageResource(iconRes)
+                setColorFilter(palette.onPrimaryContainer)
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = rounded(palette.primaryContainer, DesignTokens.Radius.Card)
+                contentDescription = null
+            },
+            LinearLayout.LayoutParams(dp(44), dp(44)),
+        )
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = title
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniSemiBold
+            setTextColor(palette.onSurface)
+        })
+        texts.addView(TextView(this).apply {
+            text = subtitle
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+        })
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(12) },
+        )
+        if (endView != null) row.addView(endView)
+        return row
+    }
+
+    private fun aboutExternalIcon(): ImageView = ImageView(this).apply {
+        setImageResource(R.drawable.ic_open_new)
+        setColorFilter(palette.onSurfaceVariant)
+        contentDescription = null
+    }
+
+    /**
+     * About screen (user order 2026-12-12), HWA Converter About
+     * copied and adapted to a WayOut sheet: explanation section,
+     * then GitHub, Releases, Check for updates and the automatic
+     * update check switch. Share log stays in settings.
+     */
+    private fun showAboutPanel() {
+        val session = SheetSession(
+            DesignTokens.Component.SheetDefaultFraction,
+            DesignTokens.Component.SheetMaxFraction,
+        )
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(sheetTitle("About"))
+        content.addView(TextView(this).apply {
+            text = "WayOut " + BuildConfig.VERSION_NAME
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(2), 0, 0)
+        })
+
+        val explanation = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+        }
+        explanation.addView(TextView(this).apply {
+            text = "WayOut chains your configs through an Aether WARP " +
+                "MASQUE entry, so traffic reaches the exit config " +
+                "through the tunnel and never beside it. Pick a " +
+                "country, a saved exit, your own subscription, or " +
+                "let Automatic choose. The first config that answers " +
+                "and proves its exit serves, spares stay ready, and " +
+                "a stalled exit is switched without dropping the tunnel."
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setLineSpacing(0f, 1.25f)
+        })
+        content.addView(explanation, topMarginParams())
+
+        val links = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        links.addView(
+            aboutRow(
+                R.drawable.ic_code, "GitHub",
+                "Source code, issues and the project page",
+                aboutExternalIcon(),
+            ) { openExternal(UpdateChecker.REPO_URL) },
+        )
+        links.addView(
+            aboutRow(
+                R.drawable.ic_download, "Releases",
+                "Download the latest APKs",
+                aboutExternalIcon(),
+            ) { openExternal(UpdateChecker.RELEASES_URL) },
+        )
+        val checkRow = aboutRow(
+            R.drawable.ic_system_update, "Check for updates",
+            updateStatus ?: "Check GitHub for a newer version",
+        ) { }
+        // Keep a live handle on the subtitle the row built.
+        val checkTexts = checkRow.getChildAt(1) as LinearLayout
+        val builtSubtitle = checkTexts.getChildAt(1) as TextView
+        checkRow.setOnClickListener { checkForUpdates(builtSubtitle) }
+        links.addView(checkRow)
+
+        val networkOff = UpdatePrefs.networkOff(this)
+        val autoSwitch = paletteSwitch(
+            UpdatePrefs.autoCheck(this) && !networkOff,
+        ) { enabled -> UpdatePrefs.setAutoCheck(this, enabled) }
+        autoSwitch.isEnabled = !networkOff
+        links.addView(
+            aboutRow(
+                R.drawable.ic_autorenew, "Automatic update check",
+                if (networkOff) {
+                    "Off. GitHub could not be reached."
+                } else {
+                    "Check on launch for a newer version"
+                },
+                autoSwitch,
+            ),
+        )
+        content.addView(links, topMarginParams())
+        content.addView(TextView(this).apply {
+            text = "Update checks talk only to GitHub. While connected " +
+                "they ride the tunnel, never beside it."
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(dp(4), dp(14), dp(4), dp(8))
+        })
+        finishSheet(session, content)
+    }
+
+    /** HWA checkManually adapted: always runs, always reports back in the row. */
+    private fun checkForUpdates(subtitle: TextView) {
+        if (updateChecking) return
+        updateChecking = true
+        subtitle.text = "Checking..."
+        Thread({
+            val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
+            handler.post {
+                updateChecking = false
+                when (result) {
+                    is UpdateCheckResult.Available -> {
+                        UpdatePrefs.setNetworkOff(this, false)
+                        updateStatus = "Version ${result.info.version} is available"
+                        subtitle.text = updateStatus
+                        showUpdateDialog(result.info)
+                    }
+                    UpdateCheckResult.UpToDate -> {
+                        UpdatePrefs.setNetworkOff(this, false)
+                        updateStatus = "You have the latest version"
+                        subtitle.text = updateStatus
+                    }
+                    is UpdateCheckResult.Failed -> {
+                        if (result.noNetwork) UpdatePrefs.setNetworkOff(this, true)
+                        updateStatus = result.message
+                        subtitle.text = result.message
+                    }
+                }
+            }
+        }, "wayout-update-check").apply { isDaemon = true }.start()
+    }
+
+    /** HWA maybeAutoCheck adapted: quiet launch check, postponed version stays quiet. */
+    private fun maybeAutoUpdateCheck() {
+        if (!UpdatePrefs.autoCheck(this) ||
+            UpdatePrefs.networkOff(this) || updateChecking
+        ) return
+        updateChecking = true
+        Thread({
+            val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
+            handler.post {
+                updateChecking = false
+                when (result) {
+                    is UpdateCheckResult.Available -> {
+                        UpdatePrefs.setNetworkOff(this, false)
+                        if (UpdatePrefs.dismissedVersion(this) != result.info.version) {
+                            showUpdateDialog(result.info)
+                        }
+                    }
+                    UpdateCheckResult.UpToDate ->
+                        UpdatePrefs.setNetworkOff(this, false)
+                    is UpdateCheckResult.Failed -> {
+                        if (result.noNetwork) UpdatePrefs.setNetworkOff(this, true)
+                    }
+                }
+            }
+        }, "wayout-update-auto").apply { isDaemon = true }.start()
+    }
+
+    private fun showUpdateDialog(info: UpdateInfo) {
+        val session = SheetSession(
+            DesignTokens.Component.SheetDefaultFraction,
+            DesignTokens.Component.SheetMaxFraction,
+        )
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(sheetTitle("Update available"))
+        content.addView(TextView(this).apply {
+            text = "WayOut ${info.version} is on GitHub. " +
+                "You have ${BuildConfig.VERSION_NAME}."
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(8), 0, 0)
+        })
+        if (info.notes.isNotEmpty()) {
+            content.addView(TextView(this).apply {
+                text = info.notes
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurfaceVariant)
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        buttons.addView(Button(this).apply {
+            text = "Later"
+            setOnClickListener {
+                UpdatePrefs.setDismissedVersion(this@MainActivity, info.version)
+                session.dismiss()
+            }
+        })
+        buttons.addView(Button(this).apply {
+            text = if (info.apkUrl.isNotEmpty()) "Download" else "Open release"
+            setOnClickListener {
+                openExternal(info.apkUrl.ifEmpty { info.releaseUrl })
+                session.dismiss()
+            }
+        })
+        content.addView(buttons, topMarginParams())
+        finishSheet(session, content)
+    }
+
     // ------------------------------------------------------- settings panel
 
     /**
@@ -2482,6 +2917,23 @@ class MainActivity : Activity() {
         addPressScale(button)
         return button
     }
+
+    /**
+     * PattNG QRCodeDecoder.createQRCode copy: ZXing QRCodeWriter,
+     * UTF-8 hint, black on white pixels.
+     */
+    private fun createQrBitmap(text: String, size: Int = 800): android.graphics.Bitmap? =
+        runCatching {
+            val hints = mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to Charsets.UTF_8)
+            val bitMatrix = com.google.zxing.qrcode.QRCodeWriter()
+                .encode(text, com.google.zxing.BarcodeFormat.QR_CODE, size, size, hints)
+            val pixels = IntArray(size * size) { i ->
+                if (bitMatrix.get(i % size, i / size)) 0xff000000.toInt() else 0xffffffff.toInt()
+            }
+            android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, size, 0, 0, size, size)
+            }
+        }.getOrNull()
 
     /** A settings switch in the palette's M3 colors: primary track and onPrimary thumb on, container track and outline thumb off. */
     private fun paletteSwitch(checked: Boolean, onChange: (Boolean) -> Unit): Switch = Switch(this).apply {
@@ -2611,6 +3063,12 @@ class MainActivity : Activity() {
         // these; the header's tick is the single write back.
         var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
         var stagedBypassLan = Engine.bypassLan(this@MainActivity)
+        var stagedVpnMode = Engine.isVpnMode(this@MainActivity)
+        var stagedLanSharing = Engine.lanSharing(this@MainActivity)
+        var stagedLanAuth = Engine.lanAuthEnabled(this@MainActivity)
+        var stagedLanUsername = Engine.lanUsername(this@MainActivity)
+        var stagedLanPassword = Engine.lanPassword(this@MainActivity)
+        var stagedLanPort = Engine.lanPort(this@MainActivity).toString()
         var stagedTheme = DesignTokens.themeModeById(Engine.appThemeId(this@MainActivity))
         var stagedPureBlack = Engine.pureBlack(this@MainActivity)
         var stagedGeoSource = Engine.geoSource(this@MainActivity)
@@ -2849,15 +3307,37 @@ class MainActivity : Activity() {
             ),
         )
         val saveButton = panelIconButton(R.drawable.ic_check, "Save settings") {
+            val lanPortValue = stagedLanPort.trim().toIntOrNull()
+            if (lanPortValue == null || lanPortValue !in 1..65535 ||
+                lanPortValue == CoreManager.SOCKS_PORT || lanPortValue == AetherSupervisor.PORT
+            ) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Port must be 1 to 65535, not ${CoreManager.SOCKS_PORT} or ${AetherSupervisor.PORT}",
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@panelIconButton
+            }
             val networkSettingsChanged =
                 stagedRoutingEnabled != Engine.routingEnabled(this@MainActivity) ||
                     stagedBypassLan != Engine.bypassLan(this@MainActivity) ||
                     stagedGeoSource != Engine.geoSource(this@MainActivity) ||
                     stagedPerAppEnabled != Engine.perAppEnabled(this@MainActivity) ||
                     stagedPerAppBypass != Engine.perAppBypass(this@MainActivity) ||
-                    stagedPerAppSet.toSet() != Engine.perAppSet(this@MainActivity)
+                    stagedPerAppSet.toSet() != Engine.perAppSet(this@MainActivity) ||
+                    stagedVpnMode != Engine.isVpnMode(this@MainActivity) ||
+                    stagedLanSharing != Engine.lanSharing(this@MainActivity) ||
+                    stagedLanAuth != Engine.lanAuthEnabled(this@MainActivity) ||
+                    stagedLanUsername != Engine.lanUsername(this@MainActivity) ||
+                    stagedLanPassword != Engine.lanPassword(this@MainActivity) ||
+                    lanPortValue != Engine.lanPort(this@MainActivity)
             Engine.setRoutingEnabled(this@MainActivity, stagedRoutingEnabled)
             Engine.setBypassLan(this@MainActivity, stagedBypassLan)
+            Engine.setVpnMode(this@MainActivity, stagedVpnMode)
+            Engine.setLanProxy(
+                this@MainActivity, stagedLanSharing, stagedLanAuth,
+                stagedLanUsername, stagedLanPassword, lanPortValue,
+            )
             Engine.setGeoSource(this@MainActivity, stagedGeoSource)
             Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
             Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
@@ -3037,6 +3517,110 @@ class MainActivity : Activity() {
             sectionChevrons.add(chevron)
             return body
         }
+        val modeBody = section(
+            "Connection mode",
+            "VPN covers the whole phone. Proxy only serves the SOCKS proxy, no VPN. " +
+                "Both can share the SOCKS proxy on your local network while " +
+                "connected, set below. Applies on the next connection.",
+        )
+        val modeMarks = ArrayList<TextView>()
+        fun markModes() {
+            modeMarks[0].text = if (stagedVpnMode) "\u25cf" else "\u25cb"
+            modeMarks[1].text = if (stagedVpnMode) "\u25cb" else "\u25cf"
+        }
+        for ((label, vpn) in listOf("VPN" to true, "Proxy only" to false)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                setOnClickListener { stagedVpnMode = vpn; markModes() }
+            }
+            addPressScale(row)
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val mark = TextView(this).apply { textSize = 15f; setTextColor(palette.primary) }
+            modeMarks.add(mark)
+            row.addView(mark)
+            modeBody.addView(row)
+        }
+        markModes()
+        // Local network proxy: PattNG proxy sharing settings.
+        // Settings keeps the switch, credentials and port. The
+        // QR lives behind the top Share proxy button.
+        val lanBody = section(
+            "Local network proxy",
+            "Other devices on this network, or on your hotspot, can use " +
+                "WayOut as their SOCKS proxy while connected. Tap the share " +
+                "button at the top for the QR. Applies on the next connection.",
+        )
+        fun lanField(hint: String, initial: String, password: Boolean, numeric: Boolean, onChange: (String) -> Unit): EditText =
+            EditText(this).apply {
+                this.hint = hint
+                setText(initial)
+                textSize = DesignTokens.Type.Body
+                setSingleLine(true)
+                setTextColor(palette.onSurface)
+                setHintTextColor(palette.onSurfaceVariant)
+                background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip, palette.outlineVariant)
+                setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
+                inputType = when {
+                    password -> android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    numeric -> android.text.InputType.TYPE_CLASS_NUMBER
+                    else -> android.text.InputType.TYPE_CLASS_TEXT
+                }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        onChange(s?.toString().orEmpty())
+                    }
+                })
+            }
+        val lanSharingSwitch = paletteSwitch(stagedLanSharing) { isChecked ->
+            stagedLanSharing = isChecked
+        }
+        lanBody.addView(switchRow("Share on local network", lanSharingSwitch))
+        val lanUsernameField = lanField("Username", stagedLanUsername, password = false, numeric = false) {
+            stagedLanUsername = it
+        }
+        val lanPasswordField = lanField("Password", stagedLanPassword, password = true, numeric = false) {
+            stagedLanPassword = it
+        }
+        fun markLanAuthFields() {
+            for (field in listOf(lanUsernameField, lanPasswordField)) {
+                field.isEnabled = stagedLanAuth
+                field.alpha = if (stagedLanAuth) 1f else 0.45f
+            }
+        }
+        val lanAuthSwitch = paletteSwitch(stagedLanAuth) { isChecked ->
+            stagedLanAuth = isChecked
+            markLanAuthFields()
+        }
+        lanBody.addView(switchRow("Require username and password", lanAuthSwitch))
+        lanBody.addView(lanUsernameField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(DesignTokens.Space.S1) })
+        lanBody.addView(lanPasswordField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(DesignTokens.Space.S1) })
+        markLanAuthFields()
+        val lanPortField = lanField("Port", stagedLanPort, password = false, numeric = true) {
+            stagedLanPort = it
+        }
+        lanBody.addView(TextView(this).apply {
+            text = "Port"
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(DesignTokens.Space.S1), 0, dp(4))
+        })
+        lanBody.addView(lanPortField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
         val appearanceBody = section(
             "Appearance",
             "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline.",
@@ -5030,7 +5614,8 @@ class MainActivity : Activity() {
             startService(Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_STOP))
             return
         }
-        val prepare = VpnService.prepare(this)
+        // Proxy only needs no VPN permission, PattNG mode road.
+        val prepare = if (Engine.isVpnMode(this)) VpnService.prepare(this) else null
         if (prepare != null) {
             startActivityForResult(prepare, 1)
         } else {
