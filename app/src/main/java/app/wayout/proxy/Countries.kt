@@ -80,6 +80,12 @@ object Countries {
     private var countedStamp: Pair<Long, Long>? = null
     private var counted: List<Pair<Country, Int>>? = null
     private var countingStamp: Pair<Long, Long>? = null
+    // A failed count retries on a later open, with a backoff so
+    // a persistently unreadable cache is not reparsed on every
+    // menu open.
+    private var failedStamp: Pair<Long, Long>? = null
+    private var failedAtMs = 0L
+    private const val COUNT_RETRY_MS = 30_000L
     private val countExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "wayout-countries").apply { isDaemon = true }
     }
@@ -94,27 +100,48 @@ object Countries {
         selectable(context)
     }
 
+    private val defaultSorted: List<Pair<Country, Int>> =
+        ALL.map { it to 0 }.sortedBy { it.first.name }
+
     fun selectable(context: Context): List<Pair<Country, Int>> {
         val appContext = context.applicationContext
         val stamp = cacheStamp(appContext)
         synchronized(countLock) {
             if (countedStamp == stamp) counted?.let { return it }
-            if (countingStamp != stamp) {
+            val failedRecently = failedStamp == stamp &&
+                System.currentTimeMillis() - failedAtMs < COUNT_RETRY_MS
+            if (countingStamp != stamp && !failedRecently) {
                 countingStamp = stamp
                 countExecutor.execute {
-                    val result = computeSelectable(appContext)
+                    // A stamp already superseded while queued
+                    // never pays for a full parse.
+                    val stillWanted = synchronized(countLock) { countingStamp == stamp }
+                    val result = if (stillWanted) {
+                        runCatching { computeSelectable(appContext) }.getOrNull()
+                    } else {
+                        null
+                    }
                     synchronized(countLock) {
                         // A newer stamp may have started counting
                         // while this ran; only the newest lands.
+                        // A failed count clears its stamp so the
+                        // next menu open retries instead of serving
+                        // the stale list forever.
                         if (countingStamp == stamp) {
-                            counted = result
-                            countedStamp = stamp
+                            if (result != null) {
+                                counted = result
+                                countedStamp = stamp
+                                failedStamp = null
+                            } else if (stillWanted) {
+                                failedStamp = stamp
+                                failedAtMs = System.currentTimeMillis()
+                            }
                             countingStamp = null
                         }
                     }
                 }
             }
-            return counted ?: ALL.map { it to 0 }.sortedBy { it.first.name }
+            return counted ?: defaultSorted
         }
     }
 
@@ -122,14 +149,22 @@ object Countries {
         val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
         val counts = HashMap<String, Int>()
         if (cache.isFile && cache.length() in 1..(16L * 1024 * 1024)) {
-            val text = runCatching { cache.readText() }.getOrDefault("")
+            // A read failure throws, so the count retries later
+            // instead of caching the default list under this
+            // stamp forever. An absent or empty cache is not a
+            // failure: the default 23 stand.
+            val text = cache.readText()
             for (candidate in ProxyLink.parseAll(text)) {
                 val code = ProxyLink.countryCodeOf(candidate.name) ?: continue
+                // EU is a display name for a proven exit, never a
+                // selectable country: no trace ever proves EU, so
+                // the pick could never pass the country gate.
+                if (code == "EU") continue
                 if (CountryNames.nameOf(code) == null && byCode[code] == null) continue
                 counts[code] = (counts[code] ?: 0) + 1
             }
         }
-        if (counts.isEmpty()) return ALL.map { it to 0 }.sortedBy { it.first.name }
+        if (counts.isEmpty()) return defaultSorted
         val merged = LinkedHashMap<String, Pair<Country, Int>>()
         for (country in ALL) merged[country.code] = country to (counts[country.code] ?: 0)
         for ((code, count) in counts) {
@@ -147,7 +182,10 @@ object Countries {
      * and only then the bare code. A proven exit can land anywhere, so
      * display is not limited to what can be selected.
      */
-    fun nameOf(code: String): String = of(code)?.name ?: CountryNames.nameOf(code) ?: code
+    fun nameOf(code: String): String {
+        val upper = code.uppercase()
+        return byCode[upper]?.name ?: CountryNames.nameOf(upper) ?: code
+    }
 
     /**
      * The regional-indicator flag for ANY two-letter code, selectable

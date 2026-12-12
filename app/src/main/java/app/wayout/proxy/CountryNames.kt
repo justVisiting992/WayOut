@@ -255,6 +255,7 @@ object CountryNames {
         "VU" to "Vanuatu",
         "WF" to "Wallis and Futuna",
         "WS" to "Samoa",
+        "XK" to "Kosovo",
         "YE" to "Yemen",
         "YT" to "Mayotte",
         "ZA" to "South Africa",

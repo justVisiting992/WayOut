@@ -3,10 +3,9 @@ package app.wayout.engine
 import android.content.Context
 import android.os.Build
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URL
 
 /**
@@ -21,7 +20,10 @@ import java.net.URL
  *   serving SOCKS, while only the entry runs it rides the Aether
  *   SOCKS, and direct is used only while the engine is off or
  *   failed. A live engine with no SOCKS ready refuses the check
- *   instead of leaking.
+ *   instead of leaking. The tunnel roads ride SocksHttp, the
+ *   app's domain-target SOCKS road, never HttpURLConnection over
+ *   a SOCKS proxy: that road may resolve the GitHub host on the
+ *   phone first, leaking the query beside the tunnel.
  * - Result carries the release page and the APK asset that fits
  *   this phone (HWA asset choice copied: ABI match, then
  *   universal, then first APK). Opening or downloading is the
@@ -47,24 +49,35 @@ sealed interface UpdateCheckResult {
 object UpdateChecker {
     const val REPO_URL = "https://github.com/justVisiting992/WayOut"
     const val RELEASES_URL = "$REPO_URL/releases"
-    private const val LATEST_URL =
-        "https://api.github.com/repos/justVisiting992/WayOut/releases/latest"
+    private const val LATEST_PATH =
+        "/repos/justVisiting992/WayOut/releases/latest"
+    private const val MAX_BODY_BYTES = 1024 * 1024
+    private val KNOWN_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+
+    // One check at a time: parallel callers queue instead of
+    // spending the unauthenticated GitHub rate budget twice.
+    private val checkLock = Any()
 
     /** Blocking. Run on a background thread. */
-    fun check(currentVersion: String): UpdateCheckResult {
-        return try {
-            val connection = open(LATEST_URL)
-                ?: return UpdateCheckResult.Failed(
+    fun check(currentVersion: String): UpdateCheckResult = synchronized(checkLock) {
+        var tunnelRoad = false
+        val phaseAtStart = Engine.phase
+        try {
+            val fetched = fetchLatest { tunnelRoad = it }
+                ?: return@synchronized UpdateCheckResult.Failed(
                     "Connect first, then check again.",
                 )
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                return UpdateCheckResult.Failed("Update check failed.")
+            if (fetched.first != HttpURLConnection.HTTP_OK) {
+                return@synchronized UpdateCheckResult.Failed("Update check failed.")
             }
-            val body = connection.inputStream.bufferedReader().readText()
-            val json = JSONObject(body)
-            val remote = json.optString("tag_name").removePrefix("v")
+            val json = JSONObject(fetched.second)
+            if (json.optBoolean("draft") || json.optBoolean("prerelease")) {
+                return@synchronized UpdateCheckResult.UpToDate
+            }
+            val remote = json.optString("tag_name").trim()
+                .removePrefix("v").removePrefix("V")
             if (remote.isEmpty() || !isNewer(remote, currentVersion)) {
-                return UpdateCheckResult.UpToDate
+                return@synchronized UpdateCheckResult.UpToDate
             }
             val assets = json.optJSONArray("assets")
             val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
@@ -73,12 +86,18 @@ object UpdateChecker {
             var firstApk: JSONObject? = null
             if (assets != null) {
                 for (i in 0 until assets.length()) {
-                    val asset = assets.getJSONObject(i)
+                    val asset = assets.optJSONObject(i) ?: continue
                     val name = asset.optString("name")
-                    if (!name.endsWith(".apk")) continue
-                    if (firstApk == null) firstApk = asset
-                    if (abi.isNotEmpty() && name.contains(abi)) byAbi = asset
-                    if (name.contains("universal")) universal = asset
+                    val lower = name.lowercase()
+                    if (!lower.endsWith(".apk")) continue
+                    // First match wins per seat, as HWA's loop
+                    // intends: a later debug or duplicate asset
+                    // never replaces the release asset. An APK
+                    // named for another ABI is never the fallback.
+                    val namedAbis = namedAbisOf(lower)
+                    if (byAbi == null && abi.isNotEmpty() && abi in namedAbis) byAbi = asset
+                    if (universal == null && lower.contains("universal")) universal = asset
+                    if (firstApk == null && namedAbis.isEmpty()) firstApk = asset
                 }
             }
             val chosen = byAbi ?: universal ?: firstApk
@@ -86,61 +105,156 @@ object UpdateChecker {
                 UpdateInfo(
                     version = remote,
                     notes = json.optString("body")
-                        .replace("\r\n", "\n").trim().take(2000),
+                        .replace("\r\n", "\n")
+                        .replace(Regex("[\\p{Cf}]"), "")
+                        .trim().take(2000),
                     releaseUrl = json.optString("html_url")
-                        .ifEmpty { RELEASES_URL },
+                        .takeIf { isGithubHttps(it) } ?: RELEASES_URL,
                     apkName = chosen?.optString("name").orEmpty(),
-                    apkUrl = chosen?.optString("browser_download_url").orEmpty(),
-                    sizeBytes = chosen?.optLong("size") ?: 0L,
+                    apkUrl = chosen?.optString("browser_download_url")
+                        ?.takeIf { isGithubHttps(it) }.orEmpty(),
+                    sizeBytes = (chosen?.optLong("size") ?: 0L).coerceAtLeast(0L),
                 ),
             )
         } catch (e: IOException) {
-            UpdateCheckResult.Failed(
-                "GitHub could not be reached.", noNetwork = true,
-            )
+            // A tunnel road that died mid-check is not proof the
+            // phone has no network: it must not switch the
+            // feature off through the network-off memory. That
+            // holds even when the death lands the engine in
+            // FAILED, and when the phase moved at all during the
+            // check: only a failure on the same road and phase
+            // it started on reads as no network.
+            if (tunnelRoad || Engine.phase != phaseAtStart) {
+                UpdateCheckResult.Failed("Connect first, then check again.")
+            } else {
+                UpdateCheckResult.Failed(
+                    "GitHub could not be reached.", noNetwork = true,
+                )
+            }
         } catch (e: Exception) {
             UpdateCheckResult.Failed("Update check failed.")
         }
     }
 
-    /** Null when a live engine has no tunnel road ready: refuse, never leak direct. */
-    private fun open(url: String): HttpURLConnection? {
-        val proxy: Proxy? = when {
-            CoreManager.isServingRunning() -> Proxy(
-                Proxy.Type.SOCKS,
-                InetSocketAddress("127.0.0.1", CoreManager.SOCKS_PORT),
-            )
-            AetherSupervisor.isRunning() -> Proxy(
-                Proxy.Type.SOCKS,
-                InetSocketAddress("127.0.0.1", AetherSupervisor.PORT),
-            )
+    private fun isGithubHttps(url: String): Boolean = runCatching {
+        val parsed = URL(url)
+        val host = parsed.host.lowercase()
+        parsed.protocol == "https" && parsed.userInfo == null &&
+            (parsed.port == -1 || parsed.port == 443) &&
+            (host == "github.com" || host.endsWith(".github.com") ||
+                host.endsWith(".githubusercontent.com"))
+    }.getOrDefault(false)
+
+    /**
+     * ABI names an asset carries, longest first with matched
+     * spans masked out: x86_64 must not also read as x86, or an
+     * x86 phone would be handed the x86_64 APK.
+     */
+    private fun namedAbisOf(lowerName: String): List<String> {
+        var masked = lowerName
+        val found = ArrayList<String>()
+        for (abi in KNOWN_ABIS.sortedByDescending { it.length }) {
+            val at = masked.indexOf(abi)
+            if (at >= 0) {
+                found.add(abi)
+                masked = masked.substring(0, at) + " ".repeat(abi.length) +
+                    masked.substring(at + abi.length)
+            }
+        }
+        return found
+    }
+
+    /**
+     * Status to body, or null when a live engine has no tunnel
+     * road ready: refuse, never leak direct. [onRoad] reports
+     * whether a tunnel road was taken.
+     */
+    private fun fetchLatest(onRoad: (Boolean) -> Unit): Pair<Int, String>? {
+        val socksPort = when {
+            CoreManager.isServingRunning() -> CoreManager.SOCKS_PORT
+            AetherSupervisor.isRunning() -> AetherSupervisor.PORT
             Engine.phase == Engine.Phase.OFF ||
                 Engine.phase == Engine.Phase.FAILED -> null
             else -> return null
         }
-        val connection = if (proxy == null) {
-            URL(url).openConnection()
-        } else {
-            URL(url).openConnection(proxy)
+        if (socksPort != null) {
+            onRoad(true)
+            val response = SocksHttp.get(
+                socksPort, "api.github.com", LATEST_PATH, 30_000,
+                userAgent = "WayOut", connectTimeoutMs = 10_000,
+            )
+            if (response.body.length > MAX_BODY_BYTES) throw IOException("body too large")
+            return response.status to response.body
         }
-        return (connection as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 30_000
-            setRequestProperty("User-Agent", "WayOut")
-            setRequestProperty("Accept", "application/vnd.github+json")
+        onRoad(false)
+        val connection = URL("https://api.github.com$LATEST_PATH")
+            .openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 30_000
+            connection.setRequestProperty("User-Agent", "WayOut")
+            connection.setRequestProperty("Accept", "application/vnd.github+json")
+            // The engine may have started while this check was
+            // being set up: re-ask before any byte goes direct.
+            if (Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED) {
+                return null
+            }
+            val status = connection.responseCode
+            if (status != HttpURLConnection.HTTP_OK) return status to ""
+            if (Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED) {
+                return null
+            }
+            val out = ByteArrayOutputStream()
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (out.size() + n > MAX_BODY_BYTES) throw IOException("body too large")
+                    out.write(buffer, 0, n)
+                }
+            }
+            return status to out.toByteArray().toString(Charsets.UTF_8)
+        } finally {
+            connection.disconnect()
         }
     }
 
-    /** Copied from HWA: "0.2.10" is newer than "0.2.9", number by number. */
+    /**
+     * Copied from HWA, number by number: "0.2.10" is newer than
+     * "0.2.9". Named adaptation: a prerelease suffix orders below
+     * its release, and only the leading number of a component
+     * counts, so "1.0a1" never reads as 1.1.
+     */
     fun isNewer(remote: String, current: String): Boolean {
-        fun parts(v: String) = v.split(".")
-            .map { part -> part.filter { it.isDigit() }.toIntOrNull() ?: 0 }
-        val r = parts(remote)
-        val c = parts(current)
+        fun core(v: String): List<Long> = v.trim().removePrefix("v").removePrefix("V")
+            .substringBefore('-').substringBefore('+').split(".")
+            .map { part -> part.takeWhile { it.isDigit() }.toLongOrNull() ?: 0L }
+        fun prerelease(v: String): List<String>? =
+            v.substringBefore('+').substringAfter('-', "")
+                .takeIf { it.isNotEmpty() }?.split(".")
+        val r = core(remote)
+        val c = core(current)
         for (i in 0 until maxOf(r.size, c.size)) {
-            val rv = r.getOrElse(i) { 0 }
-            val cv = c.getOrElse(i) { 0 }
+            val rv = r.getOrElse(i) { 0L }
+            val cv = c.getOrElse(i) { 0L }
             if (rv != cv) return rv > cv
+        }
+        val rp = prerelease(remote)
+        val cp = prerelease(current)
+        if (rp == null || cp == null) return rp == null && cp != null
+        for (i in 0 until maxOf(rp.size, cp.size)) {
+            val rv = rp.getOrNull(i) ?: return false
+            val cv = cp.getOrNull(i) ?: return true
+            val rn = rv.toLongOrNull()
+            val cn = cv.toLongOrNull()
+            val cmp = when {
+                rn != null && cn != null -> rn.compareTo(cn)
+                rn != null -> -1
+                cn != null -> 1
+                else -> rv.compareTo(cv)
+            }
+            if (cmp != 0) return cmp > 0
         }
         return false
     }
@@ -160,20 +274,22 @@ object UpdatePrefs {
         prefs(context).getBoolean(KEY_AUTO, true)
 
     fun setAutoCheck(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_AUTO, enabled).apply()
+        // commit, not apply: a postponement or switch flip must
+        // survive the process being killed right after it.
+        prefs(context).edit().putBoolean(KEY_AUTO, enabled).commit()
     }
 
     fun dismissedVersion(context: Context): String? =
         prefs(context).getString(KEY_DISMISSED, null)
 
     fun setDismissedVersion(context: Context, version: String) {
-        prefs(context).edit().putString(KEY_DISMISSED, version).apply()
+        prefs(context).edit().putString(KEY_DISMISSED, version.trim().take(64)).commit()
     }
 
     fun networkOff(context: Context): Boolean =
         prefs(context).getBoolean(KEY_NETWORK_OFF, false)
 
     fun setNetworkOff(context: Context, off: Boolean) {
-        prefs(context).edit().putBoolean(KEY_NETWORK_OFF, off).apply()
+        prefs(context).edit().putBoolean(KEY_NETWORK_OFF, off).commit()
     }
 }

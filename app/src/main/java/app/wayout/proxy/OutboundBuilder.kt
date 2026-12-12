@@ -1,6 +1,8 @@
 package app.wayout.proxy
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -79,6 +81,9 @@ object OutboundBuilder {
         includeMux: Boolean = true,
     ): Result {
         return try {
+            if (!ProxyLink.isValidHost(candidate.server) || candidate.port !in 1..65535) {
+                reject("server endpoint does not parse")
+            }
             val parts = partsOf(candidate) ?: reject("link does not parse")
             rejectUnsupported(parts)
             val outbound =
@@ -187,6 +192,14 @@ object OutboundBuilder {
         candidate: ProxyCandidate,
         parts: Parts,
     ): JsonObject {
+        if (parts.userinfo.isEmpty()) reject("vless id missing")
+        val encryption = parts.params["encryption"]?.takeIf { it.isNotEmpty() } ?: "none"
+        if (encryption != "none" &&
+            !(encryption.startsWith("mlkem768x25519plus") && encryption.length <= 1024 &&
+                encryption.none { it.code <= 32 || it.code == 127 })
+        ) {
+            reject("vless encryption $encryption not supported")
+        }
         val stream = streamSettings(candidate, parts, networkParam(parts, "tcp"))
         return buildJsonObject {
             put("tag", "proxy")
@@ -197,12 +210,21 @@ object OutboundBuilder {
                     put("address", candidate.server)
                     put("port", candidate.port)
                     put("id", parts.userinfo)
-                    put("encryption", parts.params["encryption"] ?: "none")
-                    parts.params["flow"]?.takeIf { it.isNotEmpty() }?.let { put("flow", it) }
+                    put("encryption", encryption)
+                    flow(parts)?.let { put("flow", it) }
                 },
             )
             put("streamSettings", stream)
         }
+    }
+
+    /** The flows the core speaks; an unknown flow rejects plainly instead of failing the core load. */
+    private fun flow(parts: Parts): String? {
+        val flow = parts.params["flow"]?.takeIf { it.isNotEmpty() } ?: return null
+        if (flow !in setOf("xtls-rprx-vision", "xtls-rprx-vision-udp443")) {
+            reject("flow $flow not supported")
+        }
+        return flow
     }
 
     private fun vmess(
@@ -226,7 +248,11 @@ object OutboundBuilder {
                     put("address", candidate.server)
                     put("port", candidate.port)
                     put("id", fields["id"]?.takeIf { it.isNotEmpty() } ?: reject("vmess id missing"))
-                    put("security", fields["scy"]?.takeIf { it.isNotEmpty() } ?: "auto")
+                    val scy = fields["scy"]?.takeIf { it.isNotEmpty() }?.lowercase() ?: "auto"
+                    if (scy !in setOf("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero")) {
+                        reject("vmess security $scy not supported")
+                    }
+                    put("security", scy)
                 },
             )
             put("streamSettings", stream)
@@ -237,6 +263,7 @@ object OutboundBuilder {
         candidate: ProxyCandidate,
         parts: Parts,
     ): JsonObject {
+        if (parts.userinfo.isEmpty()) reject("trojan password missing")
         val stream = streamSettings(candidate, parts, networkParam(parts, "tcp"))
         return buildJsonObject {
             put("tag", "proxy")
@@ -248,7 +275,7 @@ object OutboundBuilder {
                     put("port", candidate.port)
                     put("password", parts.userinfo)
                     // PattNG's trojan settings carry flow too.
-                    parts.params["flow"]?.takeIf { it.isNotEmpty() }?.let { put("flow", it) }
+                    flow(parts)?.let { put("flow", it) }
                 },
             )
             put("streamSettings", stream)
@@ -260,7 +287,9 @@ object OutboundBuilder {
         parts: Parts,
     ): JsonObject {
         val colon = parts.userinfo.indexOf(':')
-        if (colon <= 0) reject("shadowsocks credentials do not parse")
+        if (colon <= 0 || colon == parts.userinfo.lastIndex) {
+            reject("shadowsocks credentials do not parse")
+        }
         // PattNG's ShadowsocksFmt: the one plugin it honors is
         // obfs=http, which becomes a tcp http header with the
         // plugin's obfs-host and path. Any other plugin rejects.
@@ -268,14 +297,36 @@ object OutboundBuilder {
         var pluginHost: String? = null
         var pluginPath: String? = null
         if (plugin != null) {
-            if (!plugin.contains("obfs=http")) reject("shadowsocks plugin not supported")
-            for (pair in plugin.split(';')) {
+            // Exact SIP003 shape: the plugin name first, then
+            // key=value pairs, obfs exactly http, no unknown or
+            // duplicated keys. A substring match would let
+            // plugin=evil;obfs=http or obfs=httpx through.
+            val segments = plugin.split(';')
+            if (segments.first() !in setOf("obfs-local", "obfs")) {
+                reject("shadowsocks plugin not supported")
+            }
+            var obfsMode: String? = null
+            val seenKeys = HashSet<String>()
+            for (pair in segments.drop(1)) {
                 val eq = pair.indexOf('=')
-                if (eq <= 0) continue
-                when (pair.substring(0, eq)) {
+                if (eq <= 0) reject("shadowsocks plugin not supported")
+                val key = pair.substring(0, eq)
+                if (!seenKeys.add(key)) reject("shadowsocks plugin not supported")
+                when (key) {
+                    "obfs" -> obfsMode = pair.substring(eq + 1)
                     "obfs-host" -> pluginHost = pair.substring(eq + 1)
                     "path" -> pluginPath = pair.substring(eq + 1)
+                    else -> reject("shadowsocks plugin not supported")
                 }
+            }
+            if (obfsMode != "http") reject("shadowsocks plugin not supported")
+            if (pluginHost != null && !ProxyLink.isValidHost(pluginHost.lowercase())) {
+                reject("shadowsocks plugin obfs-host not supported")
+            }
+            if (pluginPath != null && (pluginPath.any { it.code < 32 || it.code == 127 } ||
+                    !pluginPath.startsWith("/"))
+            ) {
+                reject("shadowsocks plugin path not supported")
             }
         }
         // A transport or security in the link is honored through
@@ -291,7 +342,9 @@ object OutboundBuilder {
                 buildJsonObject {
                     put("address", candidate.server)
                     put("port", candidate.port)
-                    put("method", parts.userinfo.substring(0, colon))
+                    val method = parts.userinfo.substring(0, colon).lowercase()
+                    if (method !in SS_METHODS) reject("shadowsocks method $method not supported")
+                    put("method", method)
                     put("password", parts.userinfo.substring(colon + 1))
                 },
             )
@@ -315,6 +368,15 @@ object OutboundBuilder {
         }
     }
 
+    private val SS_METHODS = setOf(
+        "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "xchacha20-poly1305",
+        "aes-128-ctr", "aes-256-ctr", "aes-128-cfb", "aes-256-cfb",
+        "chacha20", "chacha20-ietf", "chacha20-ietf-poly1305", "rc4-md5",
+        "plain", "none",
+        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+    )
+
     private val TRANSPORT_PARAMS = setOf(
         "type", "network", "security", "headerType", "host", "path", "sni", "fp",
         "alpn", "serviceName", "authority", "mode", "extra", "pbk", "sid", "spx",
@@ -326,7 +388,8 @@ object OutboundBuilder {
         parts: Parts,
     ): JsonObject {
         val params = parts.params
-        val security = (params["security"] ?: "tls").lowercase()
+        if (parts.userinfo.isEmpty()) reject("hysteria2 auth missing")
+        val security = params["security"]?.takeIf { it.isNotEmpty() }?.lowercase() ?: "tls"
         if (security != "tls") reject("hysteria2 security $security not supported")
         // PattNG Hysteria2Fmt plus populateTransportSettings: obfs
         // salamander or gecko with its password becomes a
@@ -350,8 +413,15 @@ object OutboundBuilder {
                             buildJsonObject {
                                 put("password", obfsPassword)
                                 if (obfs.equals("gecko", ignoreCase = true)) {
-                                    val min = params["minPacketSize"]?.toIntOrNull() ?: 512
-                                    val max = params["maxPacketSize"]?.toIntOrNull() ?: 1200
+                                    val min = params["minPacketSize"]?.let {
+                                        it.toIntOrNull() ?: reject("hysteria2 gecko packet size not supported")
+                                    } ?: 512
+                                    val max = params["maxPacketSize"]?.let {
+                                        it.toIntOrNull() ?: reject("hysteria2 gecko packet size not supported")
+                                    } ?: 1200
+                                    if (min !in 1..65535 || max !in 1..65535 || min > max) {
+                                        reject("hysteria2 gecko packet size $min-$max not supported")
+                                    }
                                     put("packetSize", "$min-$max")
                                 }
                             },
@@ -360,6 +430,7 @@ object OutboundBuilder {
                 )
             }
             params["mport"]?.takeIf { it.isNotEmpty() }?.let { mport ->
+                if (!isValidPortHopping(mport)) reject("hysteria2 mport $mport not supported")
                 add(
                     buildJsonObject {
                         put("type", "udphop")
@@ -411,6 +482,21 @@ object OutboundBuilder {
         }
     }
 
+    /** mport is a comma list of ports and port ranges; anything else would fail the core load whole. */
+    private fun isValidPortHopping(mport: String): Boolean =
+        mport.split(',').all { item ->
+            val bounds = item.trim().split('-')
+            when (bounds.size) {
+                1 -> bounds[0].trim().toIntOrNull()?.let { it in 1..65535 } == true
+                2 -> {
+                    val start = bounds[0].trim().toIntOrNull()
+                    val end = bounds[1].trim().toIntOrNull()
+                    start != null && end != null && start in 1..65535 && end in start..65535
+                }
+                else -> false
+            }
+        }
+
     /** PattNG's port hopping interval rule: a single value under 5 or an unreadable range falls back to 30. */
     private fun hopInterval(raw: String?): String {
         val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return "30"
@@ -432,7 +518,10 @@ object OutboundBuilder {
     private fun networkParam(
         parts: Parts,
         fallback: String,
-    ): String = parts.vmess?.get("net") ?: parts.params["type"] ?: parts.params["network"] ?: fallback
+    ): String = parts.vmess?.get("net")?.takeIf { it.isNotEmpty() }
+        ?: parts.params["type"]?.takeIf { it.isNotEmpty() }
+        ?: parts.params["network"]?.takeIf { it.isNotEmpty() }
+        ?: fallback
 
     /**
      * PattNG's insecure reading (FmtBase.getItemFormQuery): the
@@ -464,40 +553,114 @@ object OutboundBuilder {
      * only while no pin is present, PattNG's condition. An
      * explicit vcn always lands as verifyPeerCertByName.
      */
+    private val FINGERPRINTS = setOf(
+        "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq",
+        "random", "randomized", "chrome_psk", "chrome_psk_shuffle",
+        "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk",
+    )
+
+    /** A fingerprint the core speaks, exact: a junk value fails the core load whole. */
+    private fun fingerprint(parts: Parts): String? {
+        val fp = parts.field("fp") ?: return null
+        val lower = fp.lowercase()
+        if (lower !in FINGERPRINTS) reject("fingerprint $fp not supported")
+        return lower
+    }
+
+    /** An SNI or verify name: a real hostname or IP literal, no wildcard, no controls. */
+    private fun serverNameValue(raw: String, what: String): String {
+        val value = raw.trim().lowercase()
+        if (value.isEmpty() || value.startsWith("*.") || !ProxyLink.isValidHost(value)) {
+            reject("$what $raw not supported")
+        }
+        return value
+    }
+
+    /** ALPN tokens, exact framing: short printable tokens, a few at most. */
+    private fun alpnList(raw: String): List<String> {
+        val tokens = raw.split(',').map { it.trim() }
+        if (tokens.isEmpty() || tokens.size > 8 || tokens.any { token ->
+                token.isEmpty() || token.length > 32 ||
+                    token.any { it.code <= 32 || it.code >= 127 || it in ",;\"" }
+            }
+        ) {
+            reject("alpn $raw not supported")
+        }
+        return tokens
+    }
+
+    /** A certificate pin: 64 hex digits (colons allowed) or base64 of 32 bytes. */
+    private fun pinValue(raw: String): String {
+        val compact = raw.replace(":", "").trim()
+        if (compact.length == 64 && compact.all { it in "0123456789abcdefABCDEF" }) {
+            return raw.trim()
+        }
+        val decoded = ProxyLink.decodeBase64(raw.trim())
+        if (decoded != null && decoded.size == 32) return raw.trim()
+        reject("certificate pin not supported")
+    }
+
     private fun tlsSettings(
         candidate: ProxyCandidate,
         parts: Parts,
         sniExt: String? = null,
         forceAlpn: String? = null,
     ): JsonObject {
-        val sni = parts.field("sni") ?: sniExt?.takeIf { it.isNotEmpty() }
-        val pinned = pin(parts)
+        // PattNG populateTlsSettings: the SNI falls back to the
+        // transport host, then to the server itself when it is a
+        // domain, never to a bare IP.
+        val sni = (parts.field("sni") ?: sniExt?.takeIf { it.isNotEmpty() }
+            ?: candidate.server.takeIf { !candidate.serverIsIp })
+            ?.let { serverNameValue(it, "sni") }
+        val pinned = pin(parts)?.let { pinValue(it) }
         return buildJsonObject {
             sni?.let { put("serverName", it) }
-            parts.field("fp")?.let { put("fingerprint", it) }
+            fingerprint(parts)?.let { put("fingerprint", it) }
             val alpn = forceAlpn ?: parts.field("alpn")
             alpn?.let {
                 put(
                     "alpn",
                     buildJsonArray {
-                        it.split(',').map { a -> a.trim() }.filter { a -> a.isNotEmpty() }
-                            .forEach { a -> add(JsonPrimitive(a)) }
+                        alpnList(it).forEach { a -> add(JsonPrimitive(a)) }
                     },
                 )
             }
-            parts.field("cs")?.let { put("cipherSuites", it) }
+            parts.field("cs")?.let { cs ->
+                if (cs.length > 512 || cs.any { c -> c.code < 32 || c.code == 127 }) {
+                    reject("cipherSuites not supported")
+                }
+                put("cipherSuites", cs)
+            }
             parts.field("cp")?.let { cp ->
+                val curves = cp.split(',').map { a -> a.trim() }
+                if (curves.isEmpty() || curves.size > 16 || curves.any { curve ->
+                        curve.isEmpty() || curve.any { c -> !c.isLetterOrDigit() && c !in "-_" }
+                    }
+                ) {
+                    reject("curvePreferences not supported")
+                }
                 put(
                     "curvePreferences",
                     buildJsonArray {
-                        cp.split(',').map { a -> a.trim() }.filter { a -> a.isNotEmpty() }
-                            .forEach { a -> add(JsonPrimitive(a)) }
+                        curves.forEach { a -> add(JsonPrimitive(a)) }
                     },
                 )
             }
-            if (parts.field("esr") == "1") put("enableSessionResumption", true)
-            parts.field("ech")?.let { put("echConfigList", it) }
-            val verifyByName = parts.field("vcn")
+            when (parts.field("esr")?.lowercase()) {
+                null, "0", "false" -> Unit
+                "1", "true" -> put("enableSessionResumption", true)
+                else -> reject("esr ${parts.field("esr")} not supported")
+            }
+            parts.field("ech")?.let { ech ->
+                // An ECH config list is base64; junk here would
+                // fail the core or silently disable ECH.
+                val decoded = ProxyLink.decodeBase64(ech.trim())
+                if (ech.length > 8192 || decoded == null || decoded.isEmpty()) {
+                    reject("ech config list not supported")
+                }
+                put("echConfigList", ech.trim())
+            }
+            val verifyByName = parts.field("vcn")?.let { serverNameValue(it, "vcn") }
                 ?: if (insecure(parts) && pinned == null) sni ?: candidate.server else null
             verifyByName?.let { put("verifyPeerCertByName", it) }
             pinned?.let { put("pinnedPeerCertSha256", it) }
@@ -524,11 +687,49 @@ object OutboundBuilder {
         val security =
             when {
                 candidate.protocol == ProxyProtocol.VMESS ->
-                    if (fields?.get("tls") == "tls") "tls" else "none"
-                else -> (params["security"] ?: "none").lowercase()
+                    when (fields?.get("tls")?.trim()?.lowercase()) {
+                        null, "", "none", "false", "0" -> "none"
+                        // Panel spellings of the same TLS road.
+                        "tls", "ssl", "true", "1" -> "tls"
+                        else -> reject("vmess tls ${fields?.get("tls")} not supported")
+                    }
+                // PattNG TrojanFmt: a trojan link without a
+                // security parameter is TLS, its implicit road.
+                candidate.protocol == ProxyProtocol.TROJAN ->
+                    params["security"]?.takeIf { it.isNotEmpty() }?.lowercase() ?: "tls"
+                else -> params["security"]?.takeIf { it.isNotEmpty() }?.lowercase() ?: "none"
             }
         if (security != "none" && security != "tls" && security != "reality") {
             reject("security $security not supported")
+        }
+        // Fields of the other security road are never silently
+        // dropped: a pin or ECH list under reality, or a reality
+        // key under TLS, would build a weaker outbound than the
+        // link asks for.
+        if (security == "reality") {
+            for (key in listOf("alpn", "cs", "cp", "ech", "vcn", "pcs", "pinSHA256", "esr")) {
+                if (!parts.field(key).isNullOrEmpty()) reject("$key with reality not supported")
+            }
+            if (insecure(parts)) reject("insecure with reality not supported")
+        } else {
+            for (key in listOf("pbk", "sid", "spx", "pqv")) {
+                if (!parts.field(key).isNullOrEmpty()) reject("$key without reality not supported")
+            }
+        }
+        if (security == "none") {
+            // A pin, ECH list, verify name or insecure flag
+            // under security=none would be silently dropped,
+            // building a weaker outbound than the link asks
+            // for. Refuse by name instead.
+            for (key in listOf("pcs", "pinSHA256", "ech", "vcn", "cs", "cp", "esr")) {
+                if (!parts.field(key).isNullOrEmpty()) reject("$key with security none not supported")
+            }
+            if (insecure(parts)) reject("insecure with security none not supported")
+        }
+        if (!parts.params["flow"].isNullOrEmpty() &&
+            (security == "none" || network != "tcp")
+        ) {
+            reject("flow needs tls or reality over tcp")
         }
 
         val host = fields?.get("host")?.takeIf { it.isNotEmpty() } ?: params["host"]?.takeIf { it.isNotEmpty() }
@@ -539,8 +740,8 @@ object OutboundBuilder {
             put("network", network)
             when (network) {
                 "tcp" -> {
-                    val headerType = fields?.get("type")?.takeIf { it.isNotEmpty() }
-                        ?: params["headerType"]?.takeIf { it.isNotEmpty() } ?: "none"
+                    val headerType = (fields?.get("type")?.takeIf { it.isNotEmpty() }
+                        ?: params["headerType"]?.takeIf { it.isNotEmpty() } ?: "none").lowercase()
                     if (headerType != "none" && headerType != "http") {
                         reject("tcp headerType $headerType not supported")
                     }
@@ -648,7 +849,12 @@ object OutboundBuilder {
                         buildJsonObject {
                             val service = params["serviceName"]?.takeIf { it.isNotEmpty() }
                                 ?: path?.removePrefix("/") ?: ""
-                            put("multiMode", params["mode"] == "multi" || fields?.get("type") == "multi")
+                            val grpcMode = params["mode"]?.takeIf { it.isNotEmpty() }?.lowercase()
+                                ?: fields?.get("type")?.takeIf { it.isNotEmpty() }?.lowercase()
+                            if (grpcMode != null && grpcMode !in setOf("multi", "gun")) {
+                                reject("grpc mode $grpcMode not supported")
+                            }
+                            put("multiMode", grpcMode == "multi")
                             put("serviceName", service)
                             put("authority", authority ?: "")
                             put("idle_timeout", 60)
@@ -663,7 +869,12 @@ object OutboundBuilder {
                         buildJsonObject {
                             put("host", host ?: "")
                             put("path", path ?: "/")
-                            params["mode"]?.takeIf { it.isNotEmpty() }?.let { put("mode", it) }
+                            params["mode"]?.takeIf { it.isNotEmpty() }?.let { mode ->
+                                if (mode.lowercase() !in setOf("auto", "stream-one", "stream-up", "packet-up")) {
+                                    reject("xhttp mode $mode not supported")
+                                }
+                                put("mode", mode.lowercase())
+                            }
                             // PattNG parses extra as a JSON object
                             // (JsonUtil.parseString). An extra that
                             // is not one rejects the candidate
@@ -672,6 +883,15 @@ object OutboundBuilder {
                                 val parsed = runCatching {
                                     Json.parseToJsonElement(extra) as? JsonObject
                                 }.getOrNull() ?: reject("xhttp extra is not a JSON object")
+                                // WayOut chaining axiom: an xhttp
+                                // downloadSettings block dials its
+                                // own address, and a sockopt or
+                                // dialerProxy inside extra could
+                                // route around the Aether entry.
+                                // Neither is honored; both reject.
+                                if (containsForbiddenExtraKey(parsed)) {
+                                    reject("xhttp extra downloadSettings or sockopt not supported")
+                                }
                                 put("extra", parsed)
                             }
                         },
@@ -702,26 +922,62 @@ object OutboundBuilder {
                     put(
                         "realitySettings",
                         buildJsonObject {
-                            val sni = parts.field("sni") ?: sniExt?.takeIf { it.isNotEmpty() }
+                            val sni = (parts.field("sni") ?: sniExt?.takeIf { it.isNotEmpty() }
+                                ?: candidate.server.takeIf { !candidate.serverIsIp })
+                                ?.let { serverNameValue(it, "sni") }
                             sni?.let { put("serverName", it) }
-                            parts.field("fp")?.let { put("fingerprint", it) }
+                            fingerprint(parts)?.let { put("fingerprint", it) }
                             // A reality link without its public key
                             // cannot connect; refuse it by name
                             // instead of building a dead outbound.
-                            put("publicKey", params["pbk"]?.takeIf { it.isNotEmpty() }
-                                ?: reject("reality publicKey (pbk) missing"))
-                            params["sid"]?.takeIf { it.isNotEmpty() }?.let { put("shortId", it) }
+                            // The key is base64url of 32 bytes,
+                            // exact: anything else fails the core.
+                            val pbk = params["pbk"]?.takeIf { it.isNotEmpty() }
+                                ?: reject("reality publicKey (pbk) missing")
+                            val pbkBytes = ProxyLink.decodeBase64(pbk.trim())
+                            if (pbkBytes == null || pbkBytes.size != 32) {
+                                reject("reality publicKey (pbk) not supported")
+                            }
+                            put("publicKey", pbk.trim())
+                            params["sid"]?.takeIf { it.isNotEmpty() }?.let { sid ->
+                                // Short ID is hex, at most 8 bytes.
+                                if (sid.length > 16 || sid.length % 2 != 0 ||
+                                    sid.any { it !in "0123456789abcdefABCDEF" }
+                                ) {
+                                    reject("reality shortId (sid) not supported")
+                                }
+                                put("shortId", sid.lowercase())
+                            }
                             // Query values arrive percent-decoded
                             // once, PattNG's decodeURIComponent in
                             // getQueryParam; spiderX is written as
                             // decoded, never decoded twice.
-                            params["spx"]?.takeIf { it.isNotEmpty() }?.let { put("spiderX", it) }
-                            params["pqv"]?.takeIf { it.isNotEmpty() }?.let { put("mldsa65Verify", it) }
+                            params["spx"]?.takeIf { it.isNotEmpty() }?.let { spx ->
+                                if (spx.length > 512 || spx.any { it.code < 32 || it.code == 127 }) {
+                                    reject("reality spiderX (spx) not supported")
+                                }
+                                put("spiderX", spx)
+                            }
+                            params["pqv"]?.takeIf { it.isNotEmpty() }?.let { pqv ->
+                                if (pqv.length > 8192 || ProxyLink.decodeBase64(pqv.trim()) == null) {
+                                    reject("reality mldsa65Verify (pqv) not supported")
+                                }
+                                put("mldsa65Verify", pqv.trim())
+                            }
                         },
                     )
                 }
             }
         }
+    }
+
+    private fun containsForbiddenExtraKey(element: JsonElement): Boolean = when (element) {
+        is JsonObject -> element.any { (key, value) ->
+            key in setOf("downloadSettings", "sockopt", "dialerProxy") ||
+                containsForbiddenExtraKey(value)
+        }
+        is JsonArray -> element.any { containsForbiddenExtraKey(it) }
+        else -> false
     }
 
     private fun partsOf(candidate: ProxyCandidate): Parts? {
@@ -731,11 +987,11 @@ object OutboundBuilder {
         val rest = raw.substring(schemeEnd + 3)
         if (candidate.protocol == ProxyProtocol.VMESS) {
             val payload = rest.substringBefore('#').trim()
-            val json = ProxyLink.decodeBase64(payload)?.decodeToString() ?: return null
+            val json = ProxyLink.decodeBase64(payload)?.let { ProxyLink.decodeUtf8Strict(it) } ?: return null
             val keys = listOf(
                 "v", "ps", "add", "port", "id", "aid", "scy", "net", "type", "host",
                 "path", "tls", "sni", "alpn", "fp", "cs", "cp", "esr", "insecure",
-                "vcn", "pcs", "dialMode", "tut",
+                "allowInsecure", "allow_insecure", "ech", "vcn", "pcs", "dialMode", "tut",
             )
             val map = HashMap<String, String>()
             for (key in keys) ProxyLink.jsonField(json, key)?.let { map[key] = it }
@@ -748,37 +1004,38 @@ object OutboundBuilder {
             for (pair in query.split('&')) {
                 if (pair.isEmpty()) continue
                 val eq = pair.indexOf('=')
-                if (eq < 0) {
-                    params[ProxyLink.percentDecode(pair)] = ""
-                } else {
-                    params[ProxyLink.percentDecode(pair.substring(0, eq))] =
-                        ProxyLink.percentDecode(pair.substring(eq + 1))
-                }
+                val key = ProxyLink.percentDecode(if (eq < 0) pair else pair.substring(0, eq))
+                // A duplicated key is ambiguous: security=tls
+                // beside security=none must not silently pick
+                // the weaker road by position.
+                if (key in params) reject("duplicate query key $key not supported")
+                params[key] = if (eq < 0) "" else ProxyLink.percentDecode(pair.substring(eq + 1))
             }
         }
-        val authority =
-            noFragment.substringBefore('?').let { auth ->
-                val slash = auth.indexOf('/')
-                if (slash >= 0) auth.substring(0, slash) else auth
-            }
+        val authority = ProxyLink.authorityOf(noFragment)
         val userinfo: String =
             if (candidate.protocol == ProxyProtocol.SHADOWSOCKS) {
-                val at = authority.lastIndexOf('@')
-                when {
-                    at > 0 -> {
-                        val rawUserinfo = authority.substring(0, at)
-                        if (rawUserinfo.contains(':')) {
-                            ProxyLink.percentDecode(rawUserinfo)
-                        } else {
-                            ProxyLink.decodeBase64(rawUserinfo)?.decodeToString() ?: return null
-                        }
+                val head = noFragment.substringBefore('?')
+                if (head.contains('@')) {
+                    val at = authority.lastIndexOf('@')
+                    if (at <= 0) return null
+                    val rawUserinfo = authority.substring(0, at)
+                    if (rawUserinfo.contains(':')) {
+                        ProxyLink.percentDecode(rawUserinfo)
+                    } else {
+                        ProxyLink.decodeBase64(rawUserinfo)?.let { ProxyLink.decodeUtf8Strict(it) }
+                            ?: return null
                     }
-                    else -> {
-                        val decoded = ProxyLink.decodeBase64(authority)?.decodeToString() ?: return null
-                        val innerAt = decoded.lastIndexOf('@')
-                        if (innerAt <= 0) return null
-                        decoded.substring(0, innerAt)
-                    }
+                } else {
+                    // Legacy base64 may carry a slash; the head
+                    // stands whole, as in ProxyLink.
+                    val decoded = ProxyLink.decodeBase64(head)?.let { ProxyLink.decodeUtf8Strict(it) }
+                        ?: head.removeSuffix("/").takeIf { it != head }
+                            ?.let { ProxyLink.decodeBase64(it) }?.let { ProxyLink.decodeUtf8Strict(it) }
+                        ?: return null
+                    val innerAt = decoded.lastIndexOf('@')
+                    if (innerAt <= 0) return null
+                    decoded.substring(0, innerAt)
                 }
             } else {
                 val at = authority.lastIndexOf('@')

@@ -397,6 +397,10 @@ object DesignTokens {
         // 2026-12-12. Not higher, not lower, for any of the three.
         const val SheetDefaultFraction = 0.55f
         const val SheetMaxFraction = 0.78f
+        // Tablet cap: sheets and centered panels stop growing at
+        // this width and center, instead of stretching edge to edge.
+        const val MaxSheetWidthDp = 640
+        const val MaxPanelWidthDp = 600
     }
 
     /** M3 motion: emphasized easings and the sheet durations. */
@@ -413,19 +417,35 @@ object DesignTokens {
         const val SheetExitMs = 300L
         const val SpringBackMs = 300L
 
+        // Cached: PathInterpolator is stateless, and these are asked
+        // for on every animation start. One instance each, no churn.
+        private val emphasizedInterpolator: Interpolator = PathInterpolator(0.2f, 0.0f, 0.0f, 1.0f)
+        private val emphasizedDecelerateInterpolator: Interpolator =
+            PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
+        private val emphasizedAccelerateInterpolator: Interpolator =
+            PathInterpolator(0.3f, 0.0f, 0.8f, 0.15f)
+
         /** Emphasized: the standard M3 curve for large transitions. */
-        fun emphasized(): Interpolator = PathInterpolator(0.2f, 0.0f, 0.0f, 1.0f)
+        fun emphasized(): Interpolator = emphasizedInterpolator
 
         /** Emphasized decelerate: entrances and spring-backs land softly. */
-        fun emphasizedDecelerate(): Interpolator = PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
+        fun emphasizedDecelerate(): Interpolator = emphasizedDecelerateInterpolator
 
         /** Emphasized accelerate: exits leave quickly. */
-        fun emphasizedAccelerate(): Interpolator = PathInterpolator(0.3f, 0.0f, 0.8f, 0.15f)
+        fun emphasizedAccelerate(): Interpolator = emphasizedAccelerateInterpolator
     }
 
     /** Readable text color on an arbitrary fill (the risk chip sits on Bettbox's data colors). */
     fun readableOn(fill: Int): Int {
-        val luminance = 0.2126 * Color.red(fill) + 0.7152 * Color.green(fill) + 0.0722 * Color.blue(fill)
-        return if (luminance > 150) Seed.N10 else Color.WHITE
+        // WCAG relative luminance: channels linearized first, so a
+        // saturated mid color is judged by the light it emits, not
+        // by its raw byte values.
+        fun linear(channel: Int): Double {
+            val v = channel / 255.0
+            return if (v <= 0.03928) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)
+        }
+        val luminance = 0.2126 * linear(Color.red(fill)) +
+            0.7152 * linear(Color.green(fill)) + 0.0722 * linear(Color.blue(fill))
+        return if (luminance > 0.35) Seed.N10 else Color.WHITE
     }
 }

@@ -49,6 +49,44 @@ import kotlinx.serialization.json.put
  * The hosts map is PattNG's hardcoded one, verbatim: it pins the
  * well-known DNS provider hostnames to their addresses so resolving
  * them never depends on a resolver that is not up yet.
+ *
+ * Named limits and adaptations:
+ * - The port-53 hijack covers the internal SOCKS inbound
+ *   only. A LAN client's plain DNS chains to the exit like
+ *   its other traffic (adaptation: PattNG has one SOCKS
+ *   inbound), so an Iranian-domain query from a guest is
+ *   never answered by the phone's domestic localhost
+ *   resolver and never reaches a LAN resolver from the phone.
+ *   The dns section cannot scope a server by inbound, which
+ *   is why the guest road is the chain instead of dns-out.
+ *   Named limit: an exit that does not relay UDP leaves guest
+ *   plain DNS unanswered, while guest DNS over TCP and HTTPS
+ *   still chain. The private
+ *   domain scope (geosite:private) is left out of the fakedns
+ *   and domestic scopes for the same reason: the dns section
+ *   cannot scope by inbound, so scoping private names to the
+ *   phone's domestic resolver would answer LAN clients with
+ *   the phone's local names and addresses. Internal traffic
+ *   still reaches private names through the preset's direct
+ *   domain rule, resolved by the direct outbound.
+ * - Private DNS (DNS over TLS, port 853) is not port 53 and
+ *   is not hijacked: from the TUN it rides the routing rules
+ *   like any TCP connection, chained to the exit unless a
+ *   direct rule matches its resolver, and from a LAN client it
+ *   chains or is blocked by the LAN guard, never direct. The
+ *   resolver then sees the exit address, not the phone, but
+ *   the core resolver and its domestic scoping are bypassed.
+ *   DNS over HTTPS from an app is ordinary HTTPS and has the
+ *   same property. Neither can be told apart from other TLS
+ *   by port alone beyond 853, and blocking 853 outright would
+ *   break Private DNS instead of rerouting it, so it is named
+ *   here rather than silently assumed hijacked.
+ * - IPv6: the dns section sets no queryStrategy, PattNG's
+ *   shape, so AAAA answers ride as the resolvers give them,
+ *   fakedns answers from its default pools, and the LAN
+ *   inbound listens on IPv4 only (CoreManager), so LAN sharing
+ *   has no IPv6 road at all. Whether an AAAA answer is usable
+ *   depends on the TUN capture and the exit, outside this file.
  */
 object DnsConfig {
 
@@ -67,8 +105,24 @@ object DnsConfig {
      * and no domestic server, only the remote default: PattNG's
      * fakeDNS-off shape (see the class doc).
      */
-    fun buildDnsSection(routingActive: Boolean): JsonObject = buildJsonObject {
-        val directDomains = if (routingActive) RoutingRules.directDomains() else emptyList()
+    // Both shapes are constants; built once and reused, the
+    // JSON elements are immutable.
+    private val dnsSectionActive: JsonObject by lazy { buildDnsSectionUncached(true) }
+    private val dnsSectionOff: JsonObject by lazy { buildDnsSectionUncached(false) }
+    private val rulesActive: JsonArray by lazy { buildRulesUncached(true) }
+    private val rulesOff: JsonArray by lazy { buildRulesUncached(false) }
+
+    fun buildDnsSection(routingActive: Boolean): JsonObject =
+        if (routingActive) dnsSectionActive else dnsSectionOff
+
+    private fun buildDnsSectionUncached(routingActive: Boolean): JsonObject = buildJsonObject {
+        // geosite:private stays out of both scopes: see the
+        // class doc's LAN adaptation.
+        val directDomains = if (routingActive) {
+            RoutingRules.directDomains().filter { it != "geosite:private" }
+        } else {
+            emptyList()
+        }
         put(
             "servers",
             buildJsonArray {
@@ -84,6 +138,8 @@ object DnsConfig {
                     // PattNG: one domestic server object per direct
                     // domain rule, finalQuery only on the last.
                     val ruleDomains = RoutingRules.directRuleDomains()
+                        .map { domains -> domains.filter { it != "geosite:private" } }
+                        .filter { it.isNotEmpty() }
                     ruleDomains.forEachIndexed { index, domains ->
                         add(
                             buildJsonObject {
@@ -119,12 +175,31 @@ object DnsConfig {
     }
 
     /**
-     * The DNS routing rules, in the order they ride at the top of the
-     * serving rule list: the port-53 hijack into dns-out, the domestic
+     * The DNS routing rules, in the order they ride near the top of
+     * the serving rule list, behind the LAN guard: guest port-53
+     * chained to the exit, the internal port-53 hijack into
+     * dns-out, the domestic
      * resolver's queries out direct (routing active only), and the
      * resolver module's upstream queries through the serving outbound.
      */
-    fun buildRules(routingActive: Boolean): JsonArray = buildJsonArray {
+    fun buildRules(routingActive: Boolean): JsonArray =
+        if (routingActive) rulesActive else rulesOff
+
+    private fun buildRulesUncached(routingActive: Boolean): JsonArray = buildJsonArray {
+        // LAN guest DNS first: chained to the exit, never into
+        // dns-out, so the domestic localhost scope for Iranian
+        // domains can never answer a guest from the phone. The
+        // LAN guard rides ahead of these rules in CoreManager,
+        // so guest DNS to a loopback or reserved resolver is
+        // blocked before this rule can chain it.
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "proxy")
+                put("port", "53")
+                put("inboundTag", strings(listOf("socks-lan")))
+            },
+        )
         add(
             buildJsonObject {
                 put("type", "field")

@@ -60,9 +60,42 @@ object Cleanness {
     private val panelRiskReg = Regex("""class="panel_title[^"]*"[^>]*>([^<]+)<""")
     private val rowReg = Regex("""<th\s+class="title[^"]*"[^>]*>([\s\S]*?)</th>|<th>([\s\S]*?)</th>\s*<td[^>]*>([\s\S]*?)</td>""")
     private val tagReg = Regex("""<[^>]+>""")
+    private val whitespaceReg = Regex("\\s+")
+
+    private const val MAX_CACHE_FILE_BYTES = 8L * 1024 * 1024
+    private const val MAX_CHECKS = 256
+    private const val MAX_FIELD_CHARS = 512
+    private const val MAX_HTML_CHARS = 4 * 1024 * 1024
 
     private var cacheFile: File? = null
     private var cache: LinkedHashMap<String, Result>? = null
+    private var corruptPendingBackup = false
+    private var mainKnownGood = false
+    // Cache saves are batched: the cache is display-only, so a
+    // store or an expiry marks it dirty and the file rewrites at
+    // most once per interval (or every 16 changes), with no
+    // fsync. A process death loses only recent scores, which
+    // refetch; the battery cost of a full rewrite per exit goes.
+    private var cacheDirty = false
+    private var dirtyChanges = 0
+    private var lastSaveMs = 0L
+    private const val SAVE_INTERVAL_MS = 30_000L
+    private const val SAVE_EVERY_CHANGES = 16
+    // One fetch per IP at a time: concurrent callers for the same
+    // exit coalesce instead of stampeding the scrape road. The
+    // lock table is reference-counted and entries leave with
+    // their last user, so it cannot grow one entry per exit IP
+    // for the life of the process.
+    private class FetchLock {
+        var users = 0
+    }
+    private val fetchLocks = HashMap<String, FetchLock>()
+    private val fetchLocksGuard = Any()
+    // Last failure per IP, bounded: callers that were already
+    // waiting when a fetch failed take that failure instead of
+    // each retrying the scrape in turn. A caller arriving after
+    // the failure may retry at once, force included.
+    private val failureStamps = LinkedHashMap<String, Long>()
     // Audit medium: cache map and file are lock-guarded; saves are
     // atomic tmp-plus-rename so a torn JSON can never be read back.
     private val cacheLock = Any()
@@ -80,6 +113,20 @@ object Cleanness {
         if (value.isEmpty() || value.length > 45) return false
         if (value.contains(':')) {
             if (value.any { it !in "0123456789abcdefABCDEF:." }) return false
+            if (value.contains('.')) {
+                // An embedded IPv4 tail obeys the same strict
+                // quad rule, leading zeros included, so no reader
+                // downstream can reinterpret the address.
+                val tail = value.substringAfterLast(':')
+                val parts = tail.split('.')
+                if (parts.size != 4 || parts.any { part ->
+                        part.isEmpty() || part.length > 3 || !part.all { it.isDigit() } ||
+                            (part.length > 1 && part[0] == '0') || part.toInt() > 255
+                    }
+                ) {
+                    return false
+                }
+            }
             return runCatching {
                 val address = java.net.InetAddress.getByName(value)
                 address is java.net.Inet6Address
@@ -100,27 +147,62 @@ object Cleanness {
             LivingLog.log("CLEAN", "cleanness refused, exit address is not an IP literal")
             return null
         }
-        if (!force) {
-            cached(context, ip)?.let {
-                LivingLog.log(
-                    "CLEAN",
-                    "cleanness cache hit",
-                    mapOf("ip" to ip, "score" to it.fraudScore.toString(), "level" to it.level.name),
-                )
-                return it
+        val callStartedAt = System.currentTimeMillis()
+        val previous = cached(context, ip)
+        if (!force && previous != null) {
+            LivingLog.log(
+                "CLEAN",
+                "cleanness cache hit",
+                mapOf("ip" to ip, "score" to previous.fraudScore.toString(), "level" to previous.level.name),
+            )
+            return previous
+        }
+        val fetchLock = synchronized(fetchLocksGuard) {
+            fetchLocks.getOrPut(ip) { FetchLock() }.also { it.users++ }
+        }
+        try {
+            synchronized(fetchLock) {
+                // A caller that waited here while another fetched
+                // the same IP takes that fresh result, force
+                // included: the stampede collapses to one scrape.
+                val fresh = cached(context, ip)
+                if (fresh != null && fresh.fetchedAtMs >= callStartedAt) return fresh
+                val failedAt = synchronized(fetchLocksGuard) { failureStamps[ip] }
+                if (failedAt != null && failedAt >= callStartedAt) {
+                    // The fetch this caller waited behind failed:
+                    // share the failure, keep any cached score.
+                    return previous
+                }
+                val fetched = fetch(ip, socksPort)
+                if (fetched == null) {
+                    synchronized(fetchLocksGuard) {
+                        failureStamps[ip] = System.currentTimeMillis()
+                        while (failureStamps.size > 256) {
+                            failureStamps.remove(failureStamps.keys.first())
+                        }
+                    }
+                    // A failed forced refresh keeps the still-fresh
+                    // cached score instead of blanking the card.
+                    return previous
+                }
+                synchronized(fetchLocksGuard) { failureStamps.remove(ip) }
+                store(context, fetched)
+                return fetched
+            }
+        } finally {
+            synchronized(fetchLocksGuard) {
+                if (--fetchLock.users <= 0) fetchLocks.remove(ip)
             }
         }
-        val fetched = fetch(ip, socksPort) ?: return null
-        store(context, fetched)
-        return fetched
     }
 
     fun cached(context: Context, ip: String): Result? = synchronized(cacheLock) {
         val all = loadCache(context)
         val hit = all[ip] ?: return null
-        if (System.currentTimeMillis() - hit.fetchedAtMs > TTL_MS) {
+        val age = System.currentTimeMillis() - hit.fetchedAtMs
+        if (age < 0 || age > TTL_MS) {
             all.remove(ip)
-            saveCache(context)
+            markDirty(context)
             return@synchronized null
         }
         hit
@@ -187,6 +269,7 @@ object Cleanness {
 
     /** Bettbox's parser, step for step. Null when the page carries no fraud score. */
     fun parse(ip: String, htmlRaw: String, nowMs: Long = System.currentTimeMillis()): Result? {
+        if (htmlRaw.length > MAX_HTML_CHARS) return null
         val html = htmlRaw.replace(commentReg, "")
         val scoreText = scoreReg.find(html)?.groupValues?.get(1) ?: jsonScoreReg.find(html)?.groupValues?.get(1) ?: return null
         var score = scoreText.toIntOrNull()?.coerceIn(0, 100) ?: return null
@@ -211,13 +294,22 @@ object Cleanness {
                 value.equals("no", ignoreCase = true) -> false
                 else -> null
             }
+            if (checks.size >= MAX_CHECKS && section in
+                setOf("datacenter", "external blacklists", "proxies", "residential proxy")
+            ) {
+                continue
+            }
             when (section) {
                 "datacenter" -> checks.add(Check(name, "datacenter", hit))
                 "external blacklists" -> checks.add(Check(name, "blacklist", hit))
                 "proxies" -> checks.add(Check(name, "proxy", hit))
                 "residential proxy" -> if (name == "Residential Proxy") checks.add(Check(name, "datacenter", hit))
                 else -> {
-                    if (!info.containsKey(name) && !value.equals("n/a", ignoreCase = true)) info[name] = value
+                    if (info.size < 64 && !info.containsKey(name) &&
+                        !value.equals("n/a", ignoreCase = true)
+                    ) {
+                        info[name] = value
+                    }
                 }
             }
         }
@@ -244,7 +336,8 @@ object Cleanness {
             ip = ip,
             fraudScore = score,
             level = level,
-            countryCode = info["Country Code"]?.uppercase(),
+            countryCode = info["Country Code"]?.uppercase()
+                ?.takeIf { it.length == 2 && it.all { c -> c in 'A'..'Z' } },
             homeBroadband = homeBroadband,
             checks = checks,
             fetchedAtMs = nowMs,
@@ -279,7 +372,7 @@ object Cleanness {
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
             .replace("&rsquo;", "'")
-        return text.replace(Regex("\\s+"), " ").trim()
+        return text.replace(whitespaceReg, " ").trim().take(MAX_FIELD_CHARS)
     }
 
     /** The three stops of Bettbox's score gradient: Flutter's Material green, its pinned amber, Material red. */
@@ -313,80 +406,136 @@ object Cleanness {
         cache?.let { return it }
         val file = File(context.filesDir, "clean_cache.json")
         cacheFile = file
-        val map = LinkedHashMap<String, Result>()
-        if (file.exists()) {
-            val root = runCatching { JSONObject(file.readText()) }.getOrNull()
-            if (root == null) {
-                // Corrupt cache: backed up under a fresh name and
-                // logged, never silently overwritten by the next
-                // save. The cache is a cache, so starting empty is
-                // safe once the original is preserved.
-                var backup = File(file.parentFile, "clean_cache.json.corrupt")
-                var suffix = 1
-                while (backup.exists()) {
-                    suffix++
-                    backup = File(file.parentFile, "clean_cache.json.corrupt-$suffix")
-                }
-                runCatching { file.copyTo(backup, overwrite = false) }
-                LivingLog.log("CLEAN", "cleanness cache corrupt, backed up", mapOf("backup" to backup.name))
-            } else {
-                // Per-entry parse: one torn entry skips itself, it
-                // does not discard every other cached score.
-                var skipped = 0
-                val keys = root.keys()
-                while (keys.hasNext()) {
-                    val ip = keys.next()
-                    val entry = root.optJSONObject(ip)
-                    val parsed = entry?.let { e ->
-                        runCatching {
-                            val checks = ArrayList<Check>()
-                            val checkArray = e.optJSONArray("checks")
-                            if (checkArray != null) {
-                                for (i in 0 until checkArray.length()) {
-                                    val c = checkArray.optJSONObject(i) ?: continue
-                                    checks.add(
-                                        Check(
-                                            name = c.optString("n"),
-                                            group = c.optString("g"),
-                                            hit = when (c.optInt("h", -1)) {
-                                                1 -> true
-                                                0 -> false
-                                                else -> null
-                                            },
-                                        ),
-                                    )
-                                }
-                            }
-                            Result(
-                                ip = ip,
-                                fraudScore = e.getInt("score").coerceIn(0, 100),
-                                level = Level.valueOf(e.getString("level")),
-                                countryCode = e.optString("country").ifEmpty { null },
-                                homeBroadband = e.optBoolean("home"),
-                                checks = checks,
-                                fetchedAtMs = e.getLong("at"),
-                                hostname = e.optString("hostname").ifEmpty { null },
-                                asn = e.optString("asn").ifEmpty { null },
-                                isp = e.optString("isp").ifEmpty { null },
-                                organization = e.optString("org").ifEmpty { null },
-                                countryName = e.optString("countryName").ifEmpty { null },
-                                region = e.optString("region").ifEmpty { null },
-                                city = e.optString("city").ifEmpty { null },
-                            )
-                        }.getOrNull()
-                    }
-                    if (parsed == null || !isValidIpLiteral(ip)) skipped++ else map[ip] = parsed
-                }
-                if (skipped > 0) {
-                    LivingLog.log(
-                        "CLEAN", "cleanness cache entries skipped",
-                        mapOf("skipped" to skipped.toString()),
-                    )
-                }
+        val backup = File(context.filesDir, "clean_cache.json.bak")
+        var map = if (file.exists()) parseCacheFile(file) else null
+        if (map != null) mainKnownGood = true
+        if (map == null && file.exists()) {
+            backupCorruptCache(
+                file,
+                if (file.length() > MAX_CACHE_FILE_BYTES) "oversized" else "unparseable",
+            )
+        }
+        if (map == null && backup.exists()) {
+            map = parseCacheFile(backup)
+            if (map != null) {
+                LivingLog.log(
+                    "CLEAN", "cleanness cache recovered from backup",
+                    mapOf("entries" to map.size.toString()),
+                )
             }
         }
-        cache = map
+        val loaded = map ?: LinkedHashMap()
+        cache = loaded
+        return loaded
+    }
+
+    /** Parsed cache, or null when the file cannot be read whole. Partial loss is backed up by the caller road. */
+    private fun parseCacheFile(file: File): LinkedHashMap<String, Result>? {
+        if (file.length() > MAX_CACHE_FILE_BYTES) return null
+        val root = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return null
+        val map = LinkedHashMap<String, Result>()
+        // Per-entry parse: one torn entry skips itself, it does
+        // not discard every other cached score.
+        var skipped = 0
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val ip = keys.next()
+            val entry = root.optJSONObject(ip)
+            val parsed = entry?.let { e ->
+                runCatching {
+                    val checks = ArrayList<Check>()
+                    val checkArray = e.optJSONArray("checks")
+                    if (checkArray != null) {
+                        if (checkArray.length() > MAX_CHECKS) skipped++
+                        for (i in 0 until minOf(checkArray.length(), MAX_CHECKS)) {
+                            val c = checkArray.optJSONObject(i)
+                            if (c == null) {
+                                skipped++
+                                continue
+                            }
+                            val name = c.optString("n")
+                            val group = c.optString("g")
+                            if (name.length > MAX_FIELD_CHARS || group.length > 64) skipped++
+                            checks.add(
+                                Check(
+                                    name = name.take(MAX_FIELD_CHARS),
+                                    group = group.take(64),
+                                    hit = when (c.optInt("h", -1)) {
+                                        1 -> true
+                                        0 -> false
+                                        else -> null
+                                    },
+                                ),
+                            )
+                        }
+                    }
+                    val fetchedAt = e.getLong("at")
+                    val age = System.currentTimeMillis() - fetchedAt
+                    if (age < 0 || age > TTL_MS) {
+                        // Expired or future-stamped entries prune
+                        // at load, not only when their IP is asked
+                        // for again. Expiry is not corruption.
+                        null
+                    } else {
+                        Result(
+                            ip = ip,
+                            fraudScore = e.getInt("score").coerceIn(0, 100),
+                            level = Level.valueOf(e.getString("level")),
+                            countryCode = e.optString("country").uppercase()
+                                .takeIf { it.length == 2 && it.all { c -> c in 'A'..'Z' } },
+                            homeBroadband = e.optBoolean("home"),
+                            checks = checks,
+                            fetchedAtMs = fetchedAt,
+                            hostname = e.optString("hostname").take(MAX_FIELD_CHARS).ifEmpty { null },
+                            asn = e.optString("asn").take(MAX_FIELD_CHARS).ifEmpty { null },
+                            isp = e.optString("isp").take(MAX_FIELD_CHARS).ifEmpty { null },
+                            organization = e.optString("org").take(MAX_FIELD_CHARS).ifEmpty { null },
+                            countryName = e.optString("countryName").take(MAX_FIELD_CHARS).ifEmpty { null },
+                            region = e.optString("region").take(MAX_FIELD_CHARS).ifEmpty { null },
+                            city = e.optString("city").take(MAX_FIELD_CHARS).ifEmpty { null },
+                        )
+                    }
+                }.getOrNull()
+            }
+            if (parsed == null || !isValidIpLiteral(ip)) {
+                // An expired entry parses to null by design; only
+                // count it as loss when it was meant to be fresh.
+                val at = entry?.optLong("at", 0L) ?: 0L
+                val age = System.currentTimeMillis() - at
+                if (entry == null || !isValidIpLiteral(ip) || age in 0..TTL_MS) skipped++
+            } else if (map.size < MAX_ENTRIES) {
+                map[ip] = parsed
+            } else {
+                skipped++
+            }
+        }
+        if (skipped > 0) {
+            LivingLog.log(
+                "CLEAN", "cleanness cache entries skipped",
+                mapOf("skipped" to skipped.toString()),
+            )
+            if (file.name == "clean_cache.json") {
+                backupCorruptCache(file, "partial, $skipped items skipped or trimmed")
+            }
+        }
         return map
+    }
+
+    /** SavedExits backup discipline: a fresh name, never overwriting, and persist waits for the copy. */
+    private fun backupCorruptCache(file: File, reason: String) {
+        var backup = File(file.parentFile, "clean_cache.json.corrupt")
+        var suffix = 1
+        while (backup.exists()) {
+            suffix++
+            backup = File(file.parentFile, "clean_cache.json.corrupt-$suffix")
+        }
+        val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
+        if (!copied) runCatching { backup.delete() }
+        corruptPendingBackup = !copied
+        LivingLog.log(
+            "CLEAN", "cleanness cache corrupt, backed up",
+            mapOf("reason" to reason, "backup" to if (copied) backup.name else "failed"),
+        )
     }
 
     private fun store(context: Context, result: Result) = synchronized(cacheLock) {
@@ -397,52 +546,138 @@ object Cleanness {
             val eldest = all.keys.firstOrNull() ?: break
             all.remove(eldest)
         }
-        saveCache(context)
+        markDirty(context)
+    }
+
+    /** Caller holds cacheLock. Flushes when the batch is due. */
+    private fun markDirty(context: Context) {
+        cacheDirty = true
+        dirtyChanges++
+        val now = System.currentTimeMillis()
+        if (dirtyChanges >= SAVE_EVERY_CHANGES || now - lastSaveMs >= SAVE_INTERVAL_MS) {
+            saveCache(context)
+        }
     }
 
     private fun saveCache(context: Context) {
         // Caller holds cacheLock.
         val all = cache ?: return
+        if (!cacheDirty) return
         val file = cacheFile ?: File(context.filesDir, "clean_cache.json").also { cacheFile = it }
-        runCatching {
-            val root = JSONObject()
-            for ((ip, result) in all) {
-                val entry = JSONObject()
-                entry.put("score", result.fraudScore)
-                entry.put("level", result.level.name)
-                entry.put("country", result.countryCode ?: "")
-                entry.put("home", result.homeBroadband)
-                entry.put("at", result.fetchedAtMs)
-                entry.put("hostname", result.hostname ?: "")
-                entry.put("asn", result.asn ?: "")
-                entry.put("isp", result.isp ?: "")
-                entry.put("org", result.organization ?: "")
-                entry.put("countryName", result.countryName ?: "")
-                entry.put("region", result.region ?: "")
-                entry.put("city", result.city ?: "")
-                val checkArray = JSONArray()
-                for (check in result.checks) {
-                    val c = JSONObject()
-                    c.put("n", check.name)
-                    c.put("g", check.group)
-                    c.put("h", when (check.hit) {
-                        true -> 1
-                        false -> 0
-                        null -> -1
-                    })
-                    checkArray.put(c)
-                }
-                entry.put("checks", checkArray)
-                root.put(ip, entry)
-            }
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(root.toString())
-            if (!tmp.renameTo(file)) {
-                // Keep the previous cache whole; a direct write
-                // over it could tear the JSON mid-save.
-                tmp.delete()
-                LivingLog.log("CLEAN", "cleanness cache save failed, previous cache kept")
+        if (corruptPendingBackup && file.isFile) {
+            backupCorruptCache(file, "retry before persist")
+            if (corruptPendingBackup) {
+                LivingLog.log("CLEAN", "cleanness cache save refused, corrupt file not yet backed up")
+                return
             }
         }
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        val backup = File(file.parentFile, file.name + ".bak")
+        runCatching {
+            // Serialize, then prune eldest entries until the file
+            // fits the same cap load enforces: the write side
+            // never produces a cache the load side refuses whole.
+            // Approximate size first, so pruning is one pass
+            // instead of a full serialize per dropped entry.
+            fun approxBytes(result: Result): Long {
+                var bytes = 256L
+                for (field in listOf(
+                    result.hostname, result.asn, result.isp, result.organization,
+                    result.countryName, result.region, result.city,
+                )) {
+                    bytes += (field?.length ?: 0) * 3L
+                }
+                for (check in result.checks) {
+                    bytes += (check.name.length + check.group.length) * 3L + 24
+                }
+                return bytes
+            }
+            var approx = all.values.sumOf { approxBytes(it) }
+            while (approx > MAX_CACHE_FILE_BYTES && all.size > 1) {
+                val eldest = all.keys.firstOrNull() ?: break
+                approx -= approxBytes(all.remove(eldest) ?: break)
+            }
+            var text = serializeCache(all)
+            while (utf8Length(text) > MAX_CACHE_FILE_BYTES && all.size > 1) {
+                val eldest = all.keys.firstOrNull() ?: break
+                all.remove(eldest)
+                text = serializeCache(all)
+            }
+            if (utf8Length(text) > MAX_CACHE_FILE_BYTES) {
+                LivingLog.log("CLEAN", "cleanness cache save refused, size cap reached")
+                return
+            }
+            tmp.writeText(text)
+            // No fsync: display-only cache, rename atomicity is
+            // enough and the sync cost per rewrite is not.
+            if (file.isFile && mainKnownGood) {
+                runCatching { backup.delete() }
+                if (!file.renameTo(backup)) {
+                    tmp.delete()
+                    LivingLog.log("CLEAN", "cleanness cache save failed, previous cache kept")
+                    return
+                }
+            }
+            if (!tmp.renameTo(file)) {
+                if (backup.isFile && !file.isFile) backup.renameTo(file)
+                tmp.delete()
+                LivingLog.log("CLEAN", "cleanness cache save failed, previous cache kept")
+                return
+            }
+            cacheDirty = false
+            mainKnownGood = true
+            dirtyChanges = 0
+            lastSaveMs = System.currentTimeMillis()
+        }.onFailure {
+            runCatching { tmp.delete() }
+            LivingLog.log("CLEAN", "cleanness cache save failed, previous cache kept")
+        }
+    }
+
+    private fun utf8Length(text: String): Long {
+        var bytes = 0L
+        for (ch in text) {
+            bytes += when {
+                ch.code < 0x80 -> 1
+                ch.code < 0x800 -> 2
+                ch.isSurrogate() -> 2
+                else -> 3
+            }
+        }
+        return bytes
+    }
+
+    private fun serializeCache(all: Map<String, Result>): String {
+        val root = JSONObject()
+        for ((ip, result) in all) {
+            val entry = JSONObject()
+            entry.put("score", result.fraudScore)
+            entry.put("level", result.level.name)
+            entry.put("country", result.countryCode ?: "")
+            entry.put("home", result.homeBroadband)
+            entry.put("at", result.fetchedAtMs)
+            entry.put("hostname", result.hostname ?: "")
+            entry.put("asn", result.asn ?: "")
+            entry.put("isp", result.isp ?: "")
+            entry.put("org", result.organization ?: "")
+            entry.put("countryName", result.countryName ?: "")
+            entry.put("region", result.region ?: "")
+            entry.put("city", result.city ?: "")
+            val checkArray = JSONArray()
+            for (check in result.checks.take(MAX_CHECKS)) {
+                val c = JSONObject()
+                c.put("n", check.name.take(MAX_FIELD_CHARS))
+                c.put("g", check.group.take(64))
+                c.put("h", when (check.hit) {
+                    true -> 1
+                    false -> 0
+                    null -> -1
+                })
+                checkArray.put(c)
+            }
+            entry.put("checks", checkArray)
+            root.put(ip, entry)
+        }
+        return root.toString()
     }
 }

@@ -31,7 +31,16 @@ import javax.net.ssl.HttpsURLConnection
  * pinned version, and the update log and settings line say so.
  * A present but corrupt file is re-fetched like a missing one, and
  * when it cannot be replaced the routing preset stays off for the
- * session instead of bricking the connect (CoreManager).
+ * session instead of bricking the connect (CoreManager). Applying
+ * a set is journalled before any live file moves, so a crash
+ * mid-apply is recovered whole at the next geo touch, completed
+ * forward when every staged file still validates and rolled back
+ * otherwise, and no backup or staged file outlives that recovery.
+ * Downloads run outside the geo lock, each to its own staged
+ * names, so a two minute download never blocks a validity check
+ * or a serving build; only recovery and the apply itself, both
+ * short, hold the lock. Manual updates are single-flight with
+ * coalesced callbacks.
  */
 object GeoAssets {
 
@@ -56,20 +65,39 @@ object GeoAssets {
     private const val MAX_FILE_BYTES = 64L * 1024 * 1024
 
     /**
-     * One geo operation at a time: the connect-time ensure and a
-     * settings update share the same temp names and the same live
-     * set, so they serialize instead of renaming each other's
-     * half-downloaded files.
+     * The geo lock guards only recovery and applying a set, the
+     * short moments where live files move. Downloads run
+     * outside it to per-operation staged names, so the connect
+     * ensure and a settings update can download beside each
+     * other and only their applies serialize.
      */
     private val geoLock = Any()
+
+    // Manual update single-flight: one download set at a time,
+    // later callers coalesce onto its result instead of
+    // stacking threads behind the same files.
+    private val updateGate = Any()
+    private var updateRunning = false
+    private val updateCallbacks = ArrayList<(Boolean) -> Unit>()
+    private val operationSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    private const val JOURNAL = "geo-apply.journal"
 
     val FILE_NAMES: List<String> = listOf("geosite.dat", "geoip.dat", SMALL_FILE)
 
     private fun isPresent(file: File): Boolean = file.isFile && file.length() > 0L
 
     /** True when all three geo files exist and pass [isValid]. Routing rides only on this. */
-    fun allValid(dir: File?): Boolean =
-        dir != null && FILE_NAMES.all { name -> isValid(File(dir, name)) }
+    fun allValid(dir: File?): Boolean {
+        if (dir == null) return false
+        // A crashed apply is recovered before the verdict, so a
+        // live name missing beside its backup is restored or
+        // completed instead of reading as corrupt forever. The
+        // lock is held only for that recovery, never for a
+        // download, and the common case is one journal stat.
+        synchronized(geoLock) { recoverLocked(dir) }
+        return FILE_NAMES.all { name -> isValid(File(dir, name)) }
+    }
 
     /**
      * Geo data validation (slice 3). The .dat files are protobuf
@@ -83,10 +111,17 @@ object GeoAssets {
      * That catches truncation, an HTML or JSON error body saved
      * as .dat, a torn write, and the wrong or swapped file
      * (geosite bytes under the geoip name and the reverse), which
-     * framing alone cannot see. Named limit: entries past the
-     * sampled head are framed, not decoded; the core remains the
-     * judge of those, and CoreManager retries a serving build
-     * routing-off if the core still refuses.
+     * framing alone cannot see. The framing scan also collects
+     * every entry code and requires the categories the routing
+     * preset actually names, so a well-framed file from a source
+     * without them is invalid here instead of failing the core
+     * start later. Named limit: entries past the sampled head
+     * are framed and their codes read, not fully decoded; the
+     * core remains the judge of their inner lists, and
+     * CoreManager retries a serving build routing-off if the
+     * core still refuses. No checksum or signature exists for
+     * these mutable latest-release files to check against, so
+     * shape plus required categories is the whole validation.
      */
     // Validation cache keyed by path, length and mtime: a
     // serving rebuild beside live traffic must not re-read
@@ -123,6 +158,19 @@ object GeoAssets {
         // is not geo data. The small file is genuinely small.
         val minBytes = if (kind == Kind.SMALL) 64L else 1024L
         if (file.length() < minBytes || file.length() > MAX_FILE_BYTES) return false
+        // Categories the preset names, per file kind. Codes in
+        // the .dat files are uppercase; compare normalized.
+        val requiredCodes = when (kind) {
+            Kind.GEOSITE -> setOf("PRIVATE", "CATEGORY-ADS-ALL", "CATEGORY-IR")
+            Kind.GEOIP -> setOf("IR")
+            Kind.SMALL -> setOf("PRIVATE")
+        }
+        // Only the required codes are tracked: collecting every
+        // code in the file allocated a set of thousands of
+        // strings per validation for a three-code question.
+        val seenCodes = HashSet<String>(4)
+        val head = ByteArray(128)
+        val skipBuffer = ByteArray(16 * 1024)
         val entries = runCatching {
             file.inputStream().buffered().use { input ->
                 var count = 0
@@ -132,7 +180,31 @@ object GeoAssets {
                     if (tag != 0x0AL) return@use -1
                     val len = readVarint(input) ?: return@use -1
                     if (len < 0 || len > MAX_FILE_BYTES) return@use -1
-                    if (!skipFully(input, len)) return@use -1
+                    // Read the entry head for its code (field 1),
+                    // then skip the rest unread. The head bound
+                    // covers a 64-byte code plus its varints; an
+                    // entry whose code does not fit that shape is
+                    // not geo data.
+                    val headSize = minOf(len, 128L).toInt()
+                    var headRead = 0
+                    while (headRead < headSize) {
+                        val n = input.read(head, headRead, headSize - headRead)
+                        if (n < 0) return@use -1
+                        headRead += n
+                    }
+                    val code = entryCode(head, headSize)
+                    if (code == null || code.length > 64 ||
+                        code.any { it < '!' || it > '~' }
+                    ) {
+                        return@use -1
+                    }
+                    if (code in requiredCodes) {
+                        seenCodes.add(code)
+                    } else {
+                        val upper = code.uppercase()
+                        if (upper in requiredCodes) seenCodes.add(upper)
+                    }
+                    if (!skipFully(input, len - headSize, skipBuffer)) return@use -1
                     count++
                 }
                 count
@@ -140,7 +212,38 @@ object GeoAssets {
         }.getOrDefault(-1)
         val minEntries = if (kind == Kind.SMALL) 1 else 5
         if (entries < minEntries) return false
+        if (!seenCodes.containsAll(requiredCodes)) {
+            LivingLog.log(
+                "APP", "geo file missing a category the routing preset names",
+                mapOf(
+                    "file" to file.name,
+                    "missing" to (requiredCodes - seenCodes).joinToString(","),
+                ),
+            )
+            return false
+        }
         return headShapeMatches(file, kind)
+    }
+
+    /** The code (field 1 string) at the head of one entry, or null when the head is not that shape. */
+    private fun entryCode(head: ByteArray, headSize: Int = head.size): String? {
+        var pos = 0
+        fun varint(): Long? {
+            var value = 0L
+            var shift = 0
+            while (shift < 64) {
+                if (pos >= headSize) return null
+                val b = head[pos++].toInt() and 0xFF
+                value = value or ((b and 0x7F).toLong() shl shift)
+                if (b and 0x80 == 0) return value
+                shift += 7
+            }
+            return null
+        }
+        if (varint() != 0x0AL) return null
+        val len = varint() ?: return null
+        if (len <= 0 || len > 64 || pos + len > headSize) return null
+        return head.copyOfRange(pos, pos + len.toInt()).decodeToString()
     }
 
     /**
@@ -200,16 +303,33 @@ object GeoAssets {
                         shaped = when (kind) {
                             Kind.GEOSITE -> {
                                 // Domain: field 1 varint type, then
-                                // field 2 string.
+                                // field 2 string of printable length.
                                 val innerTag = varint()
                                 val type = if (innerTag == 0x08L) varint() else null
-                                type != null && type in 0..3 && varint() == 0x12L
+                                val domainTag = if (type != null && type in 0..3) varint() else null
+                                val domainLen = if (domainTag == 0x12L) varint() else null
+                                domainLen != null && domainLen in 1..253 &&
+                                    pos + domainLen <= prefix.size
                             }
                             else -> {
-                                // CIDR: field 1 bytes, 4 or 16 long.
+                                // CIDR: field 1 bytes, 4 or 16 long,
+                                // then field 2 prefix within the
+                                // address length when it is present
+                                // in the sampled prefix.
                                 val innerTag = varint()
                                 val ipLen = if (innerTag == 0x0AL) varint() else null
-                                ipLen == 4L || ipLen == 16L
+                                if (ipLen != 4L && ipLen != 16L) {
+                                    false
+                                } else if (pos + ipLen > prefix.size) {
+                                    true
+                                } else {
+                                    pos += ipLen.toInt()
+                                    val prefixTag = varint()
+                                    val prefixLen = if (prefixTag == 0x10L) varint() else null
+                                    prefixTag == null ||
+                                        (prefixLen != null &&
+                                            prefixLen in 0..(ipLen * 8))
+                                }
                             }
                         }
                         pos = entryEnd
@@ -249,9 +369,11 @@ object GeoAssets {
      * reports bytes past the end of file as skipped, which would
      * let a truncated file pass framing.
      */
-    private fun skipFully(input: java.io.InputStream, count: Long): Boolean {
+    private fun skipFully(
+        input: java.io.InputStream, count: Long,
+        buffer: ByteArray = ByteArray(16 * 1024),
+    ): Boolean {
         var remaining = count
-        val buffer = ByteArray(16 * 1024)
         while (remaining > 0) {
             val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
             if (n < 0) return false
@@ -277,59 +399,80 @@ object GeoAssets {
      * Makes sure the three geo files are present in filesDir, for the
      * connect flow. Missing or corrupt files are downloaded through
      * the running Aether entry (this runs after the entry is up and
-     * before any serving build), each to a temp file, validated, and
-     * the fetched set is applied atomically: every download lands
-     * and validates before any live file is replaced, and a failed
-     * apply rolls the previous set back, so the live set is never
-     * half old and half new. Files already present and valid are
-     * never touched. Synchronous: the caller runs it on its worker
-     * thread. The result names the files fetched and whether all
-     * three are valid at the end.
+     * before any serving build), each to its own staged file,
+     * validated, and the fetched set is applied atomically under
+     * the geo lock: every download lands and validates before any
+     * live file is replaced, and a failed apply rolls the previous
+     * set back, so the live set is never half old and half new.
+     * The downloads themselves hold no lock. Files already present
+     * and valid are never touched. Synchronous: the caller runs it
+     * on its worker thread. The result names the files fetched and
+     * whether all three are valid at the end.
      */
-    fun ensure(context: Context, onProgress: (String) -> Unit = {}): EnsureResult =
-        synchronized(geoLock) {
-            val appContext = context.applicationContext
-            val dir = appContext.filesDir
-            val needed = downloadsFor(Engine.geoSource(appContext))
-                .filter { (name, _) -> !isValid(File(dir, name)) }
-            if (needed.isEmpty()) return@synchronized EnsureResult(emptyList(), true)
-            for ((name, _) in needed) {
-                if (isPresent(File(dir, name))) {
-                    LivingLog.log("APP", "geo file corrupt, re-fetching", mapOf("file" to name))
-                }
+    fun ensure(context: Context, onProgress: (String) -> Unit = {}): EnsureResult {
+        val appContext = context.applicationContext
+        val dir = appContext.filesDir
+        synchronized(geoLock) { recoverLocked(dir) }
+        val needed = downloadsFor(Engine.geoSource(appContext))
+            .filter { (name, _) -> !isValid(File(dir, name)) }
+        if (needed.isEmpty()) return EnsureResult(emptyList(), true)
+        for ((name, _) in needed) {
+            if (isPresent(File(dir, name))) {
+                LivingLog.log("APP", "geo file corrupt, re-fetching", mapOf("file" to name))
             }
-            val staged = ArrayList<String>()
-            var ok = true
-            for ((name, url) in needed) {
-                onProgress(name)
-                val temp = File(dir, "$name.download")
-                temp.delete()
-                val downloaded = SocksHttp.download(
-                    AetherSupervisor.PORT, url, temp, ENTRY_DOWNLOAD_TIMEOUT_MS,
-                ) && isValid(temp)
-                if (!downloaded) {
-                    LivingLog.log(
-                        "APP", "geo download failed or invalid, keeping what is on disk",
-                        mapOf("file" to name),
-                    )
-                    temp.delete()
-                    ok = false
-                    break
-                }
-                staged.add(name)
-            }
-            if (!ok || !applySet(dir, staged)) {
-                for (name in staged) File(dir, "$name.download").delete()
-                return@synchronized EnsureResult(emptyList(), allValid(dir))
-            }
-            EnsureResult(staged, allValid(dir))
         }
+        val tag = "ensure-" + operationSeq.incrementAndGet()
+        val staged = LinkedHashMap<String, File>()
+        var ok = true
+        for ((name, url) in needed) {
+            onProgress(name)
+            val temp = File(dir, "$name.$tag.download")
+            temp.delete()
+            val downloaded = SocksHttp.download(
+                AetherSupervisor.PORT, url, temp, ENTRY_DOWNLOAD_TIMEOUT_MS,
+            ) && isValid(temp)
+            if (!downloaded) {
+                LivingLog.log(
+                    "APP", "geo download failed or invalid, keeping what is on disk",
+                    mapOf("file" to name),
+                )
+                temp.delete()
+                ok = false
+                break
+            }
+            staged[name] = temp
+        }
+        if (!ok) {
+            staged.values.forEach { it.delete() }
+            return EnsureResult(emptyList(), allValid(dir))
+        }
+        val applied = synchronized(geoLock) {
+            recoverLocked(dir)
+            // A settings update may have applied a whole valid
+            // set while this ensure downloaded: then nothing
+            // here needs to move.
+            if (needed.all { (name, _) -> isValid(File(dir, name)) }) {
+                staged.values.forEach { it.delete() }
+                return@synchronized emptyList<String>()
+            }
+            if (applySetLocked(dir, staged)) staged.keys.toList() else null
+        }
+        if (applied == null) {
+            staged.values.forEach { it.delete() }
+            return EnsureResult(emptyList(), allValid(dir))
+        }
+        return EnsureResult(applied, allValid(dir))
+    }
 
     /**
      * Downloads the three files for the saved source on a background
      * thread and reports through [onDone], which fires on that thread:
      * true when the live files were replaced and the update time saved,
      * false when anything failed and the old files were kept.
+     * Single-flight: a second call while one update runs coalesces
+     * onto the running update and its callback fires with the same
+     * result, instead of stacking a thread and a second download
+     * set behind the first.
      *
      * Leak rule: while a session is connecting or connected, the
      * update rides the tunnel only. A direct download is allowed
@@ -344,33 +487,69 @@ object GeoAssets {
      */
     fun update(context: Context, onDone: (Boolean) -> Unit) {
         val appContext = context.applicationContext
+        synchronized(updateGate) {
+            if (updateRunning) {
+                updateCallbacks.add(onDone)
+                LivingLog.log("APP", "routing data update already running, callback coalesced")
+                return
+            }
+            updateRunning = true
+            updateCallbacks.add(onDone)
+        }
         Thread({
             var ok = false
             try {
-                ok = synchronized(geoLock) { updateLocked(appContext) }
+                ok = updateDownload(appContext)
             } catch (e: Throwable) {
                 LivingLog.log(
                     "APP", "routing data update error",
                     mapOf("error" to (e.message ?: e.javaClass.simpleName)),
                 )
             }
-            onDone(ok)
-        }, "wayout-geo-update").start()
+            val callbacks = synchronized(updateGate) {
+                updateRunning = false
+                val copy = ArrayList(updateCallbacks)
+                updateCallbacks.clear()
+                copy
+            }
+            for (callback in callbacks) runCatching { callback(ok) }
+        }, "wayout-geo-update").apply {
+            try {
+                start()
+            } catch (e: Throwable) {
+                LivingLog.log(
+                    "APP", "routing data update could not start",
+                    mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+                )
+                val callbacks = synchronized(updateGate) {
+                    updateRunning = false
+                    val copy = ArrayList(updateCallbacks)
+                    updateCallbacks.clear()
+                    copy
+                }
+                for (callback in callbacks) runCatching { callback(false) }
+            }
+        }
     }
 
-    private fun updateLocked(appContext: Context): Boolean {
+    /** The update download set, outside the geo lock; only the apply takes it. */
+    private fun updateDownload(appContext: Context): Boolean {
         val source = Engine.geoSource(appContext)
         val dir = appContext.filesDir
+        synchronized(geoLock) { recoverLocked(dir) }
         val downloads = downloadsFor(source)
+        val tag = "update-" + operationSeq.incrementAndGet()
+        val staged = LinkedHashMap<String, File>()
         val paths = ArrayList<String>()
         var usedDirect = false
         for ((name, url) in downloads) {
-            val dest = File(dir, "$name.download")
+            val dest = File(dir, "$name.$tag.download")
             dest.delete()
             val viaTunnel = SocksHttp.download(
                 AetherSupervisor.PORT, url, dest, ENTRY_DOWNLOAD_TIMEOUT_MS,
             ) && isValid(dest)
             if (viaTunnel) {
+                staged[name] = dest
                 paths.add("$name:tunnel")
                 continue
             }
@@ -381,23 +560,24 @@ object GeoAssets {
                     "geo update tunnel download failed while connected, no direct fallback",
                     mapOf("file" to name),
                 )
-                cleanupStaged(dir, downloads)
+                staged.values.forEach { it.delete() }
                 LivingLog.log("APP", "routing data update failed", mapOf("source" to source))
                 return false
             }
             if (!downloadDirect(url, dest) || !isValid(dest)) {
                 dest.delete()
-                cleanupStaged(dir, downloads)
+                staged.values.forEach { it.delete() }
                 LivingLog.log("APP", "routing data update failed", mapOf("source" to source))
                 return false
             }
             usedDirect = true
+            staged[name] = dest
             paths.add("$name:direct-off")
         }
         if (usedDirect && !directAllowedNow()) {
             // A session began while direct downloads ran: discard
             // the set rather than apply it beside the tunnel.
-            cleanupStaged(dir, downloads)
+            staged.values.forEach { it.delete() }
             LivingLog.log(
                 "APP",
                 "geo update discarded, session began during direct download",
@@ -405,9 +585,12 @@ object GeoAssets {
             )
             return false
         }
-        val names = downloads.map { it.first }
-        if (!applySet(dir, names)) {
-            cleanupStaged(dir, downloads)
+        val applied = synchronized(geoLock) {
+            recoverLocked(dir)
+            applySetLocked(dir, staged)
+        }
+        if (!applied) {
+            staged.values.forEach { it.delete() }
             LivingLog.log("APP", "routing data update failed", mapOf("source" to source))
             return false
         }
@@ -434,45 +617,159 @@ object GeoAssets {
     private fun directAllowedNow(): Boolean =
         Engine.phase == Engine.Phase.OFF
 
-    private fun cleanupStaged(dir: File, downloads: List<Pair<String, String>>) {
-        for ((name, _) in downloads) File(dir, "$name.download").delete()
+    private fun syncFile(file: File): Boolean = runCatching {
+        java.io.RandomAccessFile(file, "rw").use { it.fd.sync() }
+    }.isSuccess
+
+    private fun syncDir(dir: File) {
+        runCatching {
+            java.io.RandomAccessFile(dir, "r").use { it.fd.sync() }
+        }
     }
 
     /**
-     * Applies staged temp files as one set: every temp is validated
-     * before any live file moves, live files are first renamed to
-     * backups, temps renamed in, and any failure rolls the backups
-     * back. The live set is therefore always one whole generation,
-     * never a mix, and a corrupt staged file is never renamed in.
+     * Crash recovery for an interrupted apply, run under the geo
+     * lock at every geo touch. The journal names the set that was
+     * being applied and the staged file for each name. When every
+     * name is either already applied or still has a valid staged
+     * file, the apply completes forward; otherwise the backups
+     * roll the whole set back. Either way the journal, backups
+     * and staged files are gone afterwards, so nothing stray
+     * accumulates. A backup or staged file with no journal, left
+     * by a build before the journal existed, is restored when
+     * the live file is missing or invalid and deleted otherwise.
      */
-    private fun applySet(dir: File, names: List<String>): Boolean {
-        for (name in names) {
-            val staged = File(dir, "$name.download")
-            if (!isValid(staged)) {
+    private fun recoverLocked(dir: File) {
+        val journal = File(dir, JOURNAL)
+        if (!journal.isFile) {
+            for (name in FILE_NAMES) {
+                val backup = File(dir, "$name.bak")
+                if (backup.isFile) {
+                    val live = File(dir, name)
+                    if (!isValid(live) && isValid(backup)) {
+                        live.delete()
+                        backup.renameTo(live)
+                        LivingLog.log(
+                            "APP", "geo backup restored, no journal",
+                            mapOf("file" to name),
+                        )
+                    } else {
+                        backup.delete()
+                    }
+                }
+                val legacyStaged = File(dir, "$name.download")
+                if (legacyStaged.exists()) legacyStaged.delete()
+            }
+            return
+        }
+        val entries = runCatching {
+            journal.readLines().mapNotNull { line ->
+                val tab = line.indexOf('\t')
+                if (tab <= 0) null else line.substring(0, tab) to line.substring(tab + 1)
+            }.filter { (name, stagedName) ->
+                // The journal is ours, but a torn or foreign one
+                // must never name a path outside this directory.
+                name in FILE_NAMES && stagedName.startsWith("$name.") &&
+                    stagedName.endsWith(".download") && '/' !in stagedName
+            }
+        }.getOrDefault(emptyList())
+        if (entries.isEmpty()) {
+            journal.delete()
+            return
+        }
+        val canComplete = entries.all { (name, stagedName) ->
+            val staged = File(dir, stagedName)
+            (staged.isFile && isValid(staged)) ||
+                (!staged.exists() && isValid(File(dir, name)))
+        }
+        if (canComplete) {
+            for ((name, stagedName) in entries) {
+                val staged = File(dir, stagedName)
+                val live = File(dir, name)
+                val backup = File(dir, "$name.bak")
+                if (staged.isFile) {
+                    if (live.exists() && !backup.exists()) live.renameTo(backup)
+                    live.delete()
+                    staged.renameTo(live)
+                }
+                backup.delete()
+            }
+            LivingLog.log("APP", "geo apply recovered forward after interruption")
+        } else {
+            for ((name, stagedName) in entries) {
+                val live = File(dir, name)
+                val backup = File(dir, "$name.bak")
+                File(dir, stagedName).delete()
+                if (backup.isFile) {
+                    live.delete()
+                    backup.renameTo(live)
+                } else if (!isValid(live)) {
+                    // Applied with no previous file to restore:
+                    // a half set is worse than a missing file,
+                    // which the ensure re-fetches.
+                    live.delete()
+                }
+            }
+            LivingLog.log("APP", "geo apply rolled back after interruption")
+        }
+        journal.delete()
+        syncDir(dir)
+    }
+
+    /**
+     * Applies staged files as one set under the geo lock: every
+     * staged file is validated and fsynced before any live file
+     * moves, the journal naming the set is written and synced
+     * next, live files are renamed to backups, staged files
+     * renamed in, and any failure rolls the backups back. A
+     * crash anywhere after the journal is recovered by
+     * recoverLocked at the next geo touch. The live set is
+     * therefore always one whole generation, never a mix, and a
+     * corrupt staged file is never renamed in.
+     */
+    private fun applySetLocked(dir: File, staged: Map<String, File>): Boolean {
+        if (staged.isEmpty()) return true
+        for ((name, file) in staged) {
+            if (!isValid(file)) {
                 LivingLog.log("APP", "geo staged file invalid, set not applied", mapOf("file" to name))
                 return false
             }
-            // Fsync before the rename: a power loss after the
-            // rename must not leave a live name pointing at
-            // unwritten blocks.
-            val synced = runCatching {
-                java.io.RandomAccessFile(staged, "rw").use { it.fd.sync() }
-            }.isSuccess
-            if (!synced) {
+            if (!syncFile(file)) {
                 LivingLog.log("APP", "geo staged file fsync failed, set not applied", mapOf("file" to name))
                 return false
             }
         }
+        val journal = File(dir, JOURNAL)
+        val journalTemp = File(dir, "$JOURNAL.tmp")
+        val journalWritten = runCatching {
+            journalTemp.writeText(
+                staged.entries.joinToString("\n") { (name, file) -> name + "\t" + file.name } + "\n",
+            )
+            syncFile(journalTemp) && journalTemp.renameTo(journal)
+        }.getOrDefault(false)
+        if (!journalWritten) {
+            journalTemp.delete()
+            LivingLog.log("APP", "geo apply journal failed, set not applied")
+            return false
+        }
+        syncDir(dir)
         val backedUp = ArrayList<String>()
         val applied = ArrayList<String>()
         fun rollback() {
             for (name in applied) File(dir, name).delete()
             for (name in backedUp) {
                 val backup = File(dir, "$name.bak")
-                if (backup.exists()) backup.renameTo(File(dir, name))
+                if (backup.exists() && !backup.renameTo(File(dir, name))) {
+                    LivingLog.log(
+                        "APP", "geo rollback could not restore a file",
+                        mapOf("file" to name),
+                    )
+                }
             }
+            journal.delete()
+            syncDir(dir)
         }
-        for (name in names) {
+        for (name in staged.keys) {
             val live = File(dir, name)
             val backup = File(dir, "$name.bak")
             backup.delete()
@@ -484,19 +781,16 @@ object GeoAssets {
                 backedUp.add(name)
             }
         }
-        for (name in names) {
-            if (!File(dir, "$name.download").renameTo(File(dir, name))) {
+        for ((name, file) in staged) {
+            if (!file.renameTo(File(dir, name))) {
                 rollback()
                 return false
             }
             applied.add(name)
         }
         for (name in backedUp) File(dir, "$name.bak").delete()
-        // The renames themselves are directory entries; sync the
-        // directory where the platform allows it.
-        runCatching {
-            java.io.RandomAccessFile(dir, "r").use { it.fd.sync() }
-        }
+        journal.delete()
+        syncDir(dir)
         return true
     }
 
@@ -516,6 +810,10 @@ object GeoAssets {
                 instanceFollowRedirects = true
             }
             if (connection.responseCode != HttpsURLConnection.HTTP_OK) return false
+            // Redirects are followed by the connection; the
+            // landing URL must still be HTTPS, never a downgrade
+            // a redirect slipped in.
+            if (connection.url.protocol != "https") return false
             val declared = connection.contentLengthLong
             if (declared > MAX_FILE_BYTES) return false
             var total = 0L
@@ -523,7 +821,11 @@ object GeoAssets {
                 dest.outputStream().use { output ->
                     val buffer = ByteArray(16 * 1024)
                     while (true) {
-                        if (System.currentTimeMillis() > deadlineMs) return false
+                        val remainingMs = deadlineMs - System.currentTimeMillis()
+                        if (remainingMs <= 0) return false
+                        // One read may not outlive the deadline:
+                        // the read timeout shrinks to what remains.
+                        connection.readTimeout = remainingMs.coerceAtMost(30_000L).toInt()
                         val n = input.read(buffer)
                         if (n < 0) break
                         total += n
@@ -532,7 +834,9 @@ object GeoAssets {
                     }
                 }
             }
-            dest.length() > 0
+            // A declared length that did not arrive whole is a
+            // truncation, however clean the stream end looked.
+            dest.length() > 0 && (declared < 0 || total == declared)
         } catch (e: Exception) {
             false
         } finally {

@@ -25,21 +25,59 @@ import app.wayout.proxy.Countries
  * Tile state is read from the Engine at listening time. When the
  * process is dead the tile binds a fresh process whose engine is off,
  * which is truthful: the VPN died with the old process.
+ *
+ * Failure discipline follows ZedSecure's ZedTileService: every tap
+ * step is guarded, a failed start opens the app instead of crashing
+ * SystemUI's binding or stranding the tile, a locked device must
+ * unlock before a stop and opens the app to start, and the subtitle
+ * names no exit country while the device is secure. Named
+ * adaptation: ZedSecure collects a state flow while listening;
+ * WayOut has no flow here, so listening repaints on a short cadence
+ * for a bounded window only, and the service's requestListeningState
+ * on phase changes covers the rest. An unbounded 2 s poll for as
+ * long as the panel happened to stay bound was a leak, not a watch.
+ * The loop also stops itself once the phase is stable (off,
+ * connected or failed) and a repaint whose display key matches the
+ * last painted one never reaches SystemUI, so a bound panel costs
+ * no repeated icon builds or tile updates, and nothing re-arms the
+ * loop except a fresh listening window, a tap, or the service's
+ * phase-change request.
  */
 class WayOutTileService : TileService() {
 
     private val handler = Handler(Looper.getMainLooper())
 
-    // A tap only asks the service to start or stop; the phase
-    // changes a moment later, in another component. Repainting
-    // only at listening time left the tile showing Connected
-    // after a stop tap until SystemUI happened to rebind it, so
-    // a tap schedules its own repaints and reads the phase fresh
-    // each time. The service also asks for a re-listen on phase
-    // changes; this covers the gap before that lands.
+    // Bounded repaint: at most LISTENING_REPAINTS ticks per listening
+    // window or tap, then the loop stops itself. One runnable, always
+    // removed before it is rescheduled, so taps and re-listens can
+    // never stack parallel loops.
+    private var repaintsLeft = 0
+
+    /** True while the bounded window belongs to a tap, whose phase may still be settling from a stable one. */
+    private var tapWindow = false
+
+    /** Last display key actually painted; a matching repaint is skipped whole. */
+    private var lastPaintedKey: String? = null
+
+    private val repaint = object : Runnable {
+        override fun run() {
+            val phase = updateTile()
+            repaintsLeft--
+            val transitional = phase == Engine.Phase.ENTRY || phase == Engine.Phase.LIST ||
+                phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING
+            if (repaintsLeft > 0 && (transitional || tapWindow)) {
+                handler.postDelayed(this, REPAINT_MS)
+            } else {
+                tapWindow = false
+            }
+        }
+    }
+
     private fun repaintSoon() {
-        handler.postDelayed({ updateTile() }, 500)
-        handler.postDelayed({ updateTile() }, 2000)
+        handler.removeCallbacks(repaint)
+        repaintsLeft = TAP_REPAINTS
+        tapWindow = true
+        handler.postDelayed(repaint, 500)
     }
 
     override fun onDestroy() {
@@ -49,90 +87,154 @@ class WayOutTileService : TileService() {
 
     override fun onTileAdded() {
         super.onTileAdded()
+        // A fresh binding may hold a default tile; never dedupe
+        // the first paint of a binding against the last one.
+        lastPaintedKey = null
         updateTile()
-    }
-
-    // While the panel is open the tile re-reads the phase on a
-    // short cadence, so it cannot sit stale on a state the
-    // engine left behind when no service listener is alive to
-    // ask SystemUI for a re-listen (service destroyed, process
-    // restarted). Listening is the panel being open, so this
-    // costs nothing the rest of the time.
-    private val listeningRepaint = object : Runnable {
-        override fun run() {
-            updateTile()
-            handler.postDelayed(this, 2_000)
-        }
     }
 
     override fun onStartListening() {
         super.onStartListening()
-        handler.removeCallbacks(listeningRepaint)
-        handler.post(listeningRepaint)
+        handler.removeCallbacks(repaint)
+        lastPaintedKey = null
+        tapWindow = false
+        repaintsLeft = LISTENING_REPAINTS
+        handler.post(repaint)
     }
 
     override fun onStopListening() {
-        handler.removeCallbacks(listeningRepaint)
+        handler.removeCallbacks(repaint)
+        repaintsLeft = 0
+        tapWindow = false
         super.onStopListening()
     }
 
     override fun onClick() {
         super.onClick()
-        val phase = Engine.phase
-        if (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.ENTRY ||
-            phase == Engine.Phase.LIST || phase == Engine.Phase.TESTING ||
-            phase == Engine.Phase.PROVING
-        ) {
-            startService(Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_STOP))
+        // A tap must never crash: prepare, startService and
+        // startForegroundService can all throw (consent state,
+        // background-start refusal, a dead binding), and an
+        // uncaught throw here kills the tile and reads as the
+        // app crashing. ZedSecure guards the same steps and
+        // opens the app when a start does not land.
+        runCatching {
+            val phase = Engine.phase
+            if (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.ENTRY ||
+                phase == Engine.Phase.LIST || phase == Engine.Phase.TESTING ||
+                phase == Engine.Phase.PROVING
+            ) {
+                // ZedSecure's runSafely: stopping the VPN from a
+                // locked panel takes an unlock first.
+                if (isLocked) {
+                    unlockAndRun { stopFromTile() }
+                } else {
+                    stopFromTile()
+                }
+                return
+            }
+            if (isLocked) {
+                openApp()
+                return
+            }
+            val consent = VpnService.prepare(this)
+            if (consent != null) {
+                openApp()
+                return
+            }
+            val started = runCatching {
+                startForegroundService(
+                    Intent(this, WayOutVpnService::class.java)
+                        .setAction(WayOutVpnService.ACTION_START),
+                )
+            }.isSuccess
+            if (!started) {
+                openApp()
+                return
+            }
             repaintSoon()
-            return
+        }.onFailure {
+            runCatching { openApp() }
+            repaintSoon()
         }
-        val consent = VpnService.prepare(this)
-        if (consent != null) {
-            openApp()
-            return
+    }
+
+    private fun stopFromTile() {
+        runCatching {
+            startService(
+                Intent(this, WayOutVpnService::class.java)
+                    .setAction(WayOutVpnService.ACTION_STOP),
+            )
         }
-        startForegroundService(
-            Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_START),
-        )
         repaintSoon()
     }
 
     private fun openApp() {
-        val intent = Intent(this, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (Build.VERSION.SDK_INT >= 34) {
-            val pending = PendingIntent.getActivity(
-                this, 0, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            startActivityAndCollapse(pending)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+        runCatching {
+            val intent = Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (Build.VERSION.SDK_INT >= 34) {
+                val pending = PendingIntent.getActivity(
+                    this, 0, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                startActivityAndCollapse(pending)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
         }
     }
 
-    private fun updateTile() {
-        val tile = qsTile ?: return
-        val connected = Engine.phase == Engine.Phase.CONNECTED
-        // Connecting counts as on: a tap in that state stops, so
-        // the tile must not read as off while it is coming up.
-        val on = Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED
-        tile.state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.icon = Icon.createWithResource(this, R.drawable.ic_stat_power)
-        tile.label = "WayOut"
-        if (Build.VERSION.SDK_INT >= 30) {
-            tile.subtitle = when {
-                connected && Engine.exitCountry.isNotEmpty() -> Countries.nameOf(Engine.exitCountry)
+    /** Paints the tile if its display changed; returns the phase judged, for the repaint loop. */
+    private fun updateTile(): Engine.Phase {
+        val phase = Engine.phase
+        runCatching {
+            val tile = qsTile ?: return phase
+            val connected = phase == Engine.Phase.CONNECTED
+            // Connecting counts as on: a tap in that state stops, so
+            // the tile must not read as off while it is coming up.
+            val on = phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED
+            val state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            val subtitle = when {
+                // ZedSecure's secure rule: no exit country on a
+                // locked panel, the phase word only.
+                connected && isSecure -> "Connected"
+                connected && Engine.exitCountry.isNotEmpty() ->
+                    Countries.nameOf(Engine.exitCountry)
                 connected -> "Connected"
-                Engine.phase == Engine.Phase.OFF -> "Off"
+                phase == Engine.Phase.OFF -> "Off"
                 // FAILED carries its retained reason; connecting
                 // phases carry their honest status, never
                 // Connected before TUN plus proof (slice 3).
                 else -> Engine.statusLine
             }
+            // Dedupe before building anything: an unchanged
+            // repaint costs no icon, no tile mutation and no
+            // updateTile binder call into SystemUI.
+            val key = "$state|$subtitle|${if (Build.VERSION.SDK_INT >= 30) 1 else 0}"
+            if (key == lastPaintedKey) return phase
+            lastPaintedKey = key
+            tile.state = state
+            tile.icon = Icon.createWithResource(this, R.drawable.ic_stat_power)
+            tile.label = "WayOut"
+            if (Build.VERSION.SDK_INT >= 30) {
+                tile.subtitle = subtitle
+            }
+            tile.updateTile()
         }
-        tile.updateTile()
+        return phase
+    }
+
+    private companion object {
+        const val REPAINT_MS = 2_000L
+
+        // 15 ticks at 2 s: a 30 s listening window, then quiet.
+        // Phase changes re-listen through the service, which
+        // starts a fresh bounded window.
+        const val LISTENING_REPAINTS = 15
+
+        // A tap repaints for 10 s, long enough for the phase to
+        // land, then stops.
+        const val TAP_REPAINTS = 5
     }
 }

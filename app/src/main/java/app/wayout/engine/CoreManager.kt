@@ -67,9 +67,10 @@ object CoreManager {
     /**
      * The last config that started and stayed running, kept so a
      * failed restart can roll back to the exit that was serving
-     * instead of leaving the TUN pointing at a dead SOCKS. Guarded
-     * by the CoreManager monitor (startServing and stopServing are
-     * synchronized).
+     * instead of leaving the TUN pointing at a dead SOCKS. Guarded by the lifecycle lock below, and it holds
+     * the LAN credentials in plaintext when sharing auth is on, because
+     * the core config itself must: it lives in memory only,
+     * is never logged, and is dropped on a confirmed stop.
      */
     private var lastGoodConfig: String? = null
     private var lastGoodName: String? = null
@@ -115,10 +116,94 @@ object CoreManager {
         // they hold dial errors with destinations, so they do not
         // survive into the next process.
         deleteCoreLogs(context.filesDir)
-        Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
+        try {
+            Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
+        } catch (e: Exception) {
+            LivingLog.log(
+                "CHAIN", "core init failed",
+                mapOf("error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512))),
+            )
+            throw e
+        }
         inited = true
         LivingLog.log("CHAIN", "core ready", mapOf("version" to Libv2ray.checkVersionX()))
     }
+
+    // One lifecycle lock serializes serving starts and stops,
+    // PattNG's startLock shape, instead of the object monitor:
+    // init and the traffic and measure readers never queue
+    // behind a native start, and the native calls themselves
+    // run on bounded workers below, so even this lock is never
+    // held through an unbounded native call.
+    private val lifecycleLock = java.util.concurrent.locks.ReentrantLock(true)
+
+    // Abandoned native start and stop workers (finding 2): a
+    // start abandoned at its join keeps its worker named here,
+    // and the next start or stop joins that worker, bounded,
+    // instead of stacking a second native start beside a hung
+    // one. Stop workers are named per controller for the same
+    // reason: a second stop joins the first stop's worker
+    // instead of calling stopLoop twice at once. Both maps are
+    // guarded by workerLock and entries leave when their
+    // worker finishes.
+    private val workerLock = Any()
+    private var abandonedStartWorker: Thread? = null
+    private var abandonedStartController: CoreController? = null
+    private val stopWorkers = java.util.IdentityHashMap<CoreController, Thread>()
+    private var cancelWorker: Thread? = null
+
+    /**
+     * Joins an abandoned start worker, bounded by the measure
+     * budget. True when no abandoned start is outstanding, so
+     * a new native start may proceed; false when one is still
+     * hung, in which case the caller must not stack another.
+     * An interrupt during the join is restored before return.
+     */
+    private fun joinAbandonedStart(reason: String): Boolean {
+        val worker = synchronized(workerLock) { abandonedStartWorker } ?: return true
+        if (!worker.isAlive) {
+            synchronized(workerLock) {
+                if (abandonedStartWorker === worker) {
+                    abandonedStartWorker = null
+                    abandonedStartController = null
+                }
+            }
+            return true
+        }
+        var interrupted = false
+        try {
+            worker.join(MEASURE_BUDGET_MS)
+        } catch (e: InterruptedException) {
+            interrupted = true
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        if (worker.isAlive) {
+            LivingLog.log(
+                "CHAIN", "abandoned serving start still hung, not stacking another",
+                mapOf("reason" to reason),
+            )
+            return false
+        }
+        synchronized(workerLock) {
+            if (abandonedStartWorker === worker) {
+                abandonedStartWorker = null
+                abandonedStartController = null
+            }
+        }
+        return true
+    }
+
+    /** True when a TCP port on [host] is held by a listener right now. */
+    private fun portOccupied(host: String, port: Int): Boolean =
+        try {
+            java.net.ServerSocket().use { probe ->
+                probe.reuseAddress = true
+                probe.bind(java.net.InetSocketAddress(host, port))
+            }
+            false
+        } catch (e: Exception) {
+            true
+        }
 
     /**
      * Starts (or restarts) the serving instance on the active config.
@@ -129,16 +214,37 @@ object CoreManager {
      * pool membership changes alone never restart this instance (the
      * Engine's awake-set callback holds that rule).
      */
-    @Synchronized
     fun startServing(
         awake: List<ProxyCandidate>, routingEnabled: Boolean, reason: String = "unspecified",
     ): Boolean {
+        lifecycleLock.lock()
+        try {
+            return startServingLocked(awake, routingEnabled, reason)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    private fun startServingLocked(
+        awake: List<ProxyCandidate>, routingEnabled: Boolean, reason: String,
+    ): Boolean {
         val callerFn = LivingLog.callerName(1)
+        // Snapshot first: the caller's list can move under us,
+        // and no awake.first() below may throw on a list that
+        // emptied after the config built.
+        val snapshot = awake.toList()
+        val activeName = snapshot.firstOrNull()?.name ?: run {
+            LivingLog.log(
+                "CHAIN", "serving start refused, no candidate",
+                mapOf("reason" to reason, "callerFn" to callerFn),
+            )
+            return false
+        }
         LivingLog.log(
             "CHAIN", "serving start requested",
             mapOf(
-                "candidate" to (awake.firstOrNull()?.name ?: "none"),
-                "awakeCount" to awake.size.toString(),
+                "candidate" to activeName,
+                "awakeCount" to snapshot.size.toString(),
                 "routingEnabled" to routingEnabled.toString(),
                 "reason" to reason, "callerFn" to callerFn,
                 "previousControllerSeq" to controllerId.toString(),
@@ -146,6 +252,13 @@ object CoreManager {
                 "wasRunning" to (controller != null).toString(),
             ),
         )
+        if (!joinAbandonedStart("serving start: $reason")) {
+            LivingLog.log(
+                "CHAIN", "serving start refused, abandoned start still hung",
+                mapOf("reason" to reason, "callerFn" to callerFn),
+            )
+            return false
+        }
         // Build first, stop after: a config that cannot build must
         // never destroy the exit already serving (audit H2/H7).
         // Routing rides only when its geo files are really on disk in
@@ -161,53 +274,152 @@ object CoreManager {
             routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing or corrupt")
             else -> LivingLog.log("CHAIN", "routing off")
         }
-        val config = servingConfig(awake, routingActive) ?: run {
+        var firstBuild = servingConfig(snapshot, routingActive, includeLan = true) ?: run {
             LivingLog.log(
                 "CHAIN", "serving config build failed",
                 mapOf("reason" to reason, "callerFn" to callerFn),
             )
             return false
         }
-        logConfigShape("serving", config)
+        logConfigShape("serving", firstBuild.text)
         val previousConfig = lastGoodConfig
         val previousName = lastGoodName
-        stopServing("serving restart: $reason")
+        if (!stopServingLocked("serving restart: $reason", callerFn)) {
+            // The old controller is still running and still
+            // ours: starting a second one would collide on the
+            // SOCKS port and lose the handle to the first.
+            LivingLog.log(
+                "CHAIN", "serving restart aborted, previous core did not stop",
+                mapOf("reason" to reason, "callerFn" to callerFn) + controllerFields(),
+            )
+            return false
+        }
+        // LAN port collision, detected by the port itself and
+        // not by error wording: with the old core stopped, a
+        // LAN port still held is another app's. Sharing gives
+        // way for this session and serving continues without
+        // it, said plainly in the log, never a killed session.
+        if (firstBuild.lanIncluded && firstBuild.lanPort in 1..65535 &&
+            portOccupied("0.0.0.0", firstBuild.lanPort)
+        ) {
+            LivingLog.log(
+                "CHAIN",
+                "LAN sharing off this session, its port is held by another app, serving continues without sharing",
+                mapOf("lanPort" to firstBuild.lanPort.toString(), "reason" to reason),
+            )
+            servingConfig(snapshot, routingActive, includeLan = false)?.let { noLan ->
+                firstBuild = noLan
+                logConfigShape("serving-no-lan-port-held", noLan.text)
+            }
+        }
         // Each serving run starts with clean core logs, so the tail
         // read at stop belongs to this run alone. Deleted, not
         // truncated in place: nothing of the last run remains.
         coreEnvDir?.let { dir -> deleteCoreLogs(dir) }
-        if (tryStart(config, reason)) {
-            lastGoodConfig = config
-            lastGoodName = awake.first().name
-            LivingLog.log(
-                "CHAIN",
-                "serving started",
-                mapOf(
-                    "serving" to awake.first().name,
-                    "awake" to awake.joinToString(", ") { it.name },
-                    "socks" to SOCKS_PORT.toString(),
-                    "reason" to reason, "callerFn" to callerFn,
-                ) + controllerFields(),
-            )
-            return true
-        }
-        // Slice 3: corrupt geo the framing check cannot see must
-        // not brick the connect. One retry with the routing preset
-        // off, named in the log; the session connects unrouted
-        // instead of not at all.
-        if (routingActive) {
-            LivingLog.log("CHAIN", "serving retry with routing off, geo data refused by core")
-            val retryConfig = servingConfig(awake, routingActive = false)
-            if (retryConfig != null && tryStart(retryConfig, "routing-off retry: $reason")) {
-                lastGoodConfig = retryConfig
-                lastGoodName = awake.first().name
+
+        // Fallback shapes, tried in order, each named in the log.
+        // A bind failure with the LAN inbound present retries
+        // without sharing: a LAN port another app holds must not
+        // kill the session, and the internal port cannot move
+        // (its dialers are fixed, see the servingConfig limit),
+        // so sharing is the part that gives way. A failure with
+        // routing active retries routing-off: corrupt geo the
+        // framing check cannot see must not brick the connect.
+        // Both fallbacks can chain, so the last shape can be
+        // routing-off without sharing.
+        data class Shape(val routing: Boolean, val lan: Boolean, val label: String)
+        val shapes = mutableListOf(Shape(routingActive, true, "serving"))
+        var shapeIndex = 0
+        while (shapeIndex < shapes.size) {
+            val shape = shapes[shapeIndex]
+            val build = if (shapeIndex == 0) {
+                firstBuild
+            } else {
+                servingConfig(snapshot, shape.routing, includeLan = shape.lan)?.also {
+                    logConfigShape(shape.label, it.text)
+                }
+            }
+            if (build == null) {
                 LivingLog.log(
-                    "CHAIN", "serving started routing-off after geo refusal",
-                    mapOf("reason" to reason, "callerFn" to callerFn) + controllerFields(),
+                    "CHAIN", "serving fallback config build failed",
+                    mapOf("shape" to shape.label, "reason" to reason),
+                )
+                shapeIndex++
+                continue
+            }
+            val outcome = tryStart(build.text, "${shape.label}: $reason")
+            if (outcome == StartOutcome.STARTED) {
+                lastGoodConfig = build.text
+                lastGoodName = activeName
+                LivingLog.log(
+                    "CHAIN",
+                    if (shapeIndex == 0) "serving started" else "serving started on fallback shape",
+                    mapOf(
+                        "serving" to activeName,
+                        "awake" to snapshot.joinToString(", ") { it.name },
+                        "socks" to SOCKS_PORT.toString(),
+                        "shape" to shape.label,
+                        "routing" to shape.routing.toString(),
+                        "lanSharing" to build.lanIncluded.toString(),
+                        "reason" to reason, "callerFn" to callerFn,
+                    ) + controllerFields(),
                 )
                 return true
             }
-            LivingLog.log("CHAIN", "serving routing-off retry failed")
+            if (outcome == StartOutcome.TIMED_OUT || outcome == StartOutcome.INTERRUPTED) {
+                // No fallback shape and no rollback: both would
+                // stack a second native start on the abandoned
+                // or interrupted one, whose controller stops
+                // itself when its native call returns.
+                LivingLog.log(
+                    "CHAIN", "serving start abandoned, no fallback stacked on it",
+                    mapOf(
+                        "shape" to shape.label, "outcome" to outcome.name.lowercase(),
+                        "reason" to reason, "callerFn" to callerFn,
+                    ),
+                )
+                return false
+            }
+            LivingLog.log(
+                "CHAIN", "serving shape failed",
+                mapOf(
+                    "shape" to shape.label, "outcome" to outcome.name.lowercase(),
+                    "lanIncluded" to build.lanIncluded.toString(),
+                    "reason" to reason, "callerFn" to callerFn,
+                ),
+            )
+            // The no-LAN fallback is decided by port state
+            // where it can be: the LAN port held while the
+            // internal port is free names the collision
+            // exactly, whatever the core's error wording was.
+            // A bind-worded failure with the LAN inbound in
+            // also retries without sharing, for the race where
+            // the holder released the port between the failure
+            // and this check.
+            val lanPortHeld = build.lanIncluded && build.lanPort in 1..65535 &&
+                portOccupied("0.0.0.0", build.lanPort) &&
+                !portOccupied("127.0.0.1", SOCKS_PORT)
+            if ((outcome == StartOutcome.BIND_FAILED || lanPortHeld) && build.lanIncluded &&
+                shapes.none { it.routing == shape.routing && !it.lan }
+            ) {
+                LivingLog.log(
+                    "CHAIN",
+                    "LAN sharing off this session, its port is held by another app, serving continues without sharing",
+                    mapOf("lanPort" to build.lanPort.toString()),
+                )
+                shapes.add(Shape(shape.routing, false, "no-lan after bind failure"))
+            }
+            if (shape.routing && shapes.none { !it.routing }) {
+                LivingLog.log("CHAIN", "serving retry with routing off, geo data refused by core")
+                shapes.add(
+                    Shape(
+                        routing = false,
+                        lan = shape.lan && outcome != StartOutcome.BIND_FAILED,
+                        label = "routing-off retry",
+                    ),
+                )
+            }
+            shapeIndex++
         }
         // The new exit did not start. Where this manager controls
         // the outcome, the previous exit is restored rather than
@@ -220,7 +432,7 @@ object CoreManager {
                 "CHAIN", "serving start failed, restoring previous exit",
                 mapOf("serving" to (previousName ?: "unknown")),
             )
-            if (tryStart(previousConfig, "rollback to previous exit: $reason")) {
+            if (tryStart(previousConfig, "rollback to previous exit: $reason") == StartOutcome.STARTED) {
                 lastGoodConfig = previousConfig
                 lastGoodName = previousName
                 LivingLog.log(
@@ -236,6 +448,8 @@ object CoreManager {
         return false
     }
 
+    private enum class StartOutcome { STARTED, BIND_FAILED, FAILED, TIMED_OUT, INTERRUPTED }
+
     /**
      * One controller start attempt with port-collision retry: a
      * just-stopped core can hold the SOCKS port for a moment, so a
@@ -245,9 +459,14 @@ object CoreManager {
      * returns without the core running counts as failed, PattNG's
      * isRunning check after startLoop (CoreServiceManager). An
      * interrupt during the retry wait stops the retries, restores
-     * the flag, and still leaves no controller half-started.
+     * the flag, and still leaves no controller half-started. The
+     * native start itself runs on a bounded worker
+     * (startLoopBounded): a hung startLoop releases the lifecycle
+     * lock at the budget instead of holding every later stop
+     * behind it forever, and is not retried, since stacking a
+     * second native start on a hung one helps nothing.
      */
-    private fun tryStart(config: String, reason: String = "unspecified"): Boolean {
+    private fun tryStart(config: String, reason: String = "unspecified"): StartOutcome {
         var interrupted = false
         try {
             for (attempt in 1..3) {
@@ -269,9 +488,36 @@ object CoreManager {
                     }
                 })
                 var retryable = false
+                var bindFailed = false
                 val attemptStartedAt = System.currentTimeMillis()
-                try {
-                    ctrl.startLoop(config, 0)
+                val native = startLoopBounded(ctrl, config)
+                if (native.interrupted) {
+                    interrupted = true
+                    // The interrupt may have landed after the
+                    // native start finished: that controller is
+                    // running and nobody owns it, so it is
+                    // stopped here, bounded, before the refusal
+                    // returns. A start still hung is abandoned
+                    // and stops itself on return.
+                    if (native.finished) {
+                        stopLoopBounded(ctrl, 3_000L, "interrupted serving start cleanup")
+                    }
+                    return StartOutcome.INTERRUPTED
+                }
+                if (native.timedOut) {
+                    LivingLog.log(
+                        "CHAIN", "serving start timed out in native core, not retrying",
+                        mapOf(
+                            "attempt" to attempt.toString(),
+                            "controllerSeq" to ctrlSeq.toString(),
+                            "reason" to reason,
+                            "budgetMs" to MEASURE_BUDGET_MS.toString(),
+                        ),
+                    )
+                    return StartOutcome.TIMED_OUT
+                }
+                val error = native.error
+                if (error == null) {
                     if (runCatching { ctrl.isRunning }.getOrDefault(false)) {
                         controller = ctrl
                         controllerId = ctrlSeq
@@ -284,7 +530,7 @@ object CoreManager {
                                 "startMs" to (System.currentTimeMillis() - attemptStartedAt).toString(),
                             ) + controllerFields(),
                         )
-                        return true
+                        return StartOutcome.STARTED
                     }
                     retryable = true
                     LivingLog.log(
@@ -296,10 +542,17 @@ object CoreManager {
                             "reason" to reason,
                         ),
                     )
-                } catch (e: Exception) {
-                    val message = (e.message ?: "").lowercase()
-                    retryable = "bind" in message || "address already in use" in message ||
-                        "port" in message
+                } else {
+                    val message = (error.message ?: "").lowercase()
+                    // Bind wording only, never the bare word
+                    // port: a config error mentioning a port is
+                    // not a collision and must not drop LAN
+                    // sharing. The port-state check in the
+                    // caller is the primary detector.
+                    bindFailed = "address already in use" in message ||
+                        "failed to bind" in message || "bind:" in message ||
+                        ("listen" in message && "bind" in message)
+                    retryable = bindFailed
                     LivingLog.log(
                         "CHAIN", "serving start failed",
                         mapOf(
@@ -308,31 +561,243 @@ object CoreManager {
                             "controllerHash" to System.identityHashCode(ctrl).toString(16),
                             "retryable" to retryable.toString(),
                             "reason" to reason,
-                            "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                            "error" to LivingLog.redact((error.message ?: error.javaClass.simpleName).take(512)),
                         ),
                     )
                 }
-                // Failed controller cleanup: stopped, never leaked.
-                runCatching { ctrl.stopLoop() }
-                if (!retryable) return false
+                // Failed controller cleanup: stopped, bounded,
+                // never leaked and never a second unbounded wait.
+                stopLoopBounded(ctrl, 3_000L, "failed serving controller cleanup")
+                if (!retryable) {
+                    return if (bindFailed) StartOutcome.BIND_FAILED else StartOutcome.FAILED
+                }
                 if (attempt < 3) {
                     try {
                         Thread.sleep(300L * attempt)
                     } catch (e: InterruptedException) {
                         interrupted = true
-                        return false
+                        return StartOutcome.INTERRUPTED
                     }
+                } else {
+                    // Retries exhausted on a bind message or on
+                    // a core that returns not running, which is
+                    // how a port collision can also present with
+                    // no message at all: either way the no-LAN
+                    // fallback shape is the next honest try.
+                    return StartOutcome.BIND_FAILED
                 }
             }
-            return false
+            return StartOutcome.FAILED
         } finally {
             if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
-    @Synchronized
-    fun stopServing(reason: String = "unspecified") {
+    private class NativeStartResult(
+        val error: Exception?,
+        val timedOut: Boolean,
+        val interrupted: Boolean,
+        val finished: Boolean = false,
+    )
+
+    /**
+     * startLoop on a daemon worker, joined for PattNG's test
+     * budget (MEASURE_BUDGET_MS, the same named adaptation the
+     * measures use). On timeout or caller interrupt the start is
+     * abandoned: the worker, when the native call finally
+     * returns, stops its own controller, so a late start cannot
+     * bind the SOCKS port beside a successor. Named limit: the
+     * stop runs after startLoop returns, so a controller that
+     * comes up in that instant can hold the port briefly; the
+     * successor's bind retry and no-LAN fallback ride over it,
+     * and the abandonment is logged, never silent.
+     */
+    private fun startLoopBounded(ctrl: CoreController, config: String): NativeStartResult {
+        val stateLock = Any()
+        var finished = false
+        var abandoned = false
+        var error: Exception? = null
+        val worker = Thread({
+            var failure: Exception? = null
+            try {
+                ctrl.startLoop(config, 0)
+            } catch (e: Exception) {
+                failure = e
+            } catch (e: Throwable) {
+                // A linkage error is a failed start, not a dead
+                // worker the join reads as a timeout.
+                failure = Exception(e.javaClass.simpleName + ": " + (e.message ?: ""))
+            }
+            val stopSelf = synchronized(stateLock) {
+                error = failure
+                finished = true
+                abandoned
+            }
+            if (stopSelf) {
+                LivingLog.log("CHAIN", "abandoned serving start returned, stopping its controller")
+                runCatching { ctrl.stopLoop() }
+            }
+            synchronized(workerLock) {
+                if (abandonedStartController === ctrl) {
+                    abandonedStartWorker = null
+                    abandonedStartController = null
+                }
+            }
+        }, "wayout-core-start")
+        worker.isDaemon = true
+        try {
+            worker.start()
+        } catch (e: Throwable) {
+            return NativeStartResult(
+                Exception(e.javaClass.simpleName + ": " + (e.message ?: "")),
+                timedOut = false, interrupted = false, finished = true,
+            )
+        }
+        var interrupted = false
+        try {
+            worker.join(MEASURE_BUDGET_MS)
+        } catch (e: InterruptedException) {
+            interrupted = true
+        }
+        val wasFinished = synchronized(stateLock) {
+            if (!finished) abandoned = true
+            finished
+        }
+        if (!wasFinished) {
+            // Named for the next start and stop to join: a hung
+            // start is one worker, never a stack.
+            synchronized(workerLock) {
+                abandonedStartWorker = worker
+                abandonedStartController = ctrl
+            }
+        }
+        return NativeStartResult(
+            error = synchronized(stateLock) { error },
+            timedOut = !wasFinished && !interrupted,
+            interrupted = interrupted,
+            finished = wasFinished,
+        )
+    }
+
+    /**
+     * stopLoop on a daemon worker, joined for [timeoutMs],
+     * PattNG's async stopCoreLoop with a bounded wait because a
+     * restart here needs the port back. True only when the core
+     * is confirmed not running afterwards. A failure, a timeout
+     * and a still-running core are all logged with the reason;
+     * the worker keeps stopping in the background on timeout,
+     * named per controller so a later stop joins the same
+     * worker instead of stacking a second native stop, and the
+     * caller keeps the controller handle so a later stop can
+     * retry instead of losing it.
+     */
+    private fun stopLoopBounded(ctrl: CoreController, timeoutMs: Long, what: String): Boolean {
+        val existing = synchronized(workerLock) { stopWorkers[ctrl] }
+        if (existing != null && existing.isAlive) {
+            var interrupted = false
+            try {
+                existing.join(timeoutMs)
+            } catch (e: InterruptedException) {
+                interrupted = true
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+            if (existing.isAlive) {
+                LivingLog.log(
+                    "CHAIN", "core stop already running, joined it instead of stacking",
+                    mapOf("what" to what, "budgetMs" to timeoutMs.toString()),
+                )
+                return false
+            }
+            synchronized(workerLock) {
+                if (stopWorkers[ctrl] === existing) stopWorkers.remove(ctrl)
+            }
+            val stillRunning = runCatching { ctrl.isRunning }.getOrDefault(true)
+            if (stillRunning) {
+                LivingLog.log("CHAIN", "core still running after stop", mapOf("what" to what))
+            }
+            return !stillRunning
+        }
+        var error: Exception? = null
+        val worker = Thread({
+            try {
+                ctrl.stopLoop()
+            } catch (e: Exception) {
+                error = e
+            } catch (e: Throwable) {
+                error = Exception(e.javaClass.simpleName + ": " + (e.message ?: ""))
+            }
+        }, "wayout-core-stop")
+        worker.isDaemon = true
+        synchronized(workerLock) { stopWorkers[ctrl] = worker }
+        try {
+            worker.start()
+        } catch (e: Throwable) {
+            synchronized(workerLock) {
+                if (stopWorkers[ctrl] === worker) stopWorkers.remove(ctrl)
+            }
+            LivingLog.log(
+                "CHAIN", "core stop worker could not start",
+                mapOf(
+                    "what" to what,
+                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                ),
+            )
+            return false
+        }
+        var interrupted = false
+        try {
+            worker.join(timeoutMs)
+        } catch (e: InterruptedException) {
+            interrupted = true
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        if (worker.isAlive) {
+            // Kept in stopWorkers: the next stop for this
+            // controller joins this worker, never stacks.
+            LivingLog.log(
+                "CHAIN", "core stop still running after its budget",
+                mapOf("what" to what, "budgetMs" to timeoutMs.toString()),
+            )
+            return false
+        }
+        synchronized(workerLock) {
+            if (stopWorkers[ctrl] === worker) stopWorkers.remove(ctrl)
+        }
+        error?.let {
+            LivingLog.log(
+                "CHAIN", "core stop failed",
+                mapOf(
+                    "what" to what,
+                    "error" to LivingLog.redact((it.message ?: it.javaClass.simpleName).take(512)),
+                ),
+            )
+        }
+        val stillRunning = runCatching { ctrl.isRunning }.getOrDefault(true)
+        if (stillRunning) {
+            LivingLog.log("CHAIN", "core still running after stop", mapOf("what" to what))
+        }
+        return !stillRunning
+    }
+
+    /**
+     * Stops the serving core. True when no core is running
+     * afterwards, false when the stop failed, timed out, or the
+     * core is still running: the failure is logged and the
+     * controller handle is kept, so the caller can retry and a
+     * restart does not collide with a core it lost track of.
+     * Callers that ignore the result keep the old contract.
+     */
+    fun stopServing(reason: String = "unspecified"): Boolean {
         val callerFn = LivingLog.callerName(1)
+        lifecycleLock.lock()
+        try {
+            return stopServingLocked(reason, callerFn)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    private fun stopServingLocked(reason: String, callerFn: String): Boolean {
         val stopStartedAt = System.currentTimeMillis()
         LivingLog.log(
             "CHAIN", "serving stop requested",
@@ -342,6 +807,17 @@ object CoreManager {
             ) + controllerFields(),
         )
         val ctrl = controller ?: run {
+            // No serving controller, but an abandoned start may
+            // still come up ownerless: join it, bounded, so
+            // this stop is not a no-op beside it. Its worker
+            // stops its own controller on return.
+            if (!joinAbandonedStart("serving stop: $reason")) {
+                LivingLog.log(
+                    "CHAIN", "serving stop waiting on abandoned start, still hung",
+                    mapOf("reason" to reason, "callerFn" to callerFn),
+                )
+                return false
+            }
             lastGoodConfig = null
             lastGoodName = null
             // The warnings tail is owed on every stop, even one
@@ -355,12 +831,25 @@ object CoreManager {
                 "CHAIN", "serving stop no-op, no controller",
                 mapOf("reason" to reason, "callerFn" to callerFn),
             )
-            return
+            return true
+        }
+        val stopped = stopLoopBounded(ctrl, MEASURE_BUDGET_MS, "serving stop: $reason")
+        if (!stopped) {
+            // Keep controller and lastGoodConfig: the core may
+            // still be serving, its error log is still being
+            // written, and a later stop must be able to retry.
+            LivingLog.log(
+                "CHAIN", "serving stop did not confirm, controller kept for retry",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "stopMs" to (System.currentTimeMillis() - stopStartedAt).toString(),
+                ) + controllerFields(),
+            )
+            return false
         }
         controller = null
         lastGoodConfig = null
         lastGoodName = null
-        runCatching { ctrl.stopLoop() }
         LivingLog.log(
             "CHAIN", "serving stopped",
             mapOf(
@@ -377,6 +866,7 @@ object CoreManager {
             tailIntoLog(File(dir, ERROR_LOG), "core error tail on stop", reason)
             deleteCoreLogs(dir)
         }
+        return true
     }
 
     private fun deleteCoreLogs(dir: File) {
@@ -502,20 +992,40 @@ object CoreManager {
         val ctrl = controller ?: return null
         val raw = runCatching { ctrl.queryAllOutboundTrafficStats() }.getOrNull() ?: return null
         if (raw.isEmpty()) return 0L to 0L
+        // Parsed by index, no split lists: this runs on the
+        // traffic poll beside live traffic.
         var down = 0L
         var up = 0L
         var entries = 0
-        for (entry in raw.split(';')) {
-            if (entry.isEmpty()) continue
-            val parts = entry.split(',')
-            if (parts.size != 3) continue
-            val value = parts[2].toLongOrNull() ?: continue
-            entries++
-            if (parts[0] != "proxy") continue
-            when (parts[1]) {
-                "downlink" -> down += value
-                "uplink" -> up += value
+        var start = 0
+        while (start <= raw.length) {
+            val semi = raw.indexOf(';', start)
+            val end = if (semi < 0) raw.length else semi
+            if (end > start) {
+                val firstComma = raw.indexOf(',', start)
+                val secondComma = if (firstComma in start until end) {
+                    raw.indexOf(',', firstComma + 1)
+                } else {
+                    -1
+                }
+                if (firstComma in start until end && secondComma in start until end &&
+                    raw.indexOf(',', secondComma + 1).let { it < 0 || it >= end }
+                ) {
+                    val value = raw.substring(secondComma + 1, end).toLongOrNull()
+                    if (value != null) {
+                        entries++
+                        val tag = raw.substring(start, firstComma)
+                        if (tag == "proxy") {
+                            when (raw.substring(firstComma + 1, secondComma)) {
+                                "downlink" -> down += value
+                                "uplink" -> up += value
+                            }
+                        }
+                    }
+                }
             }
+            if (semi < 0) break
+            start = semi + 1
         }
         return if (entries == 0) null else down to up
     }
@@ -853,21 +1363,90 @@ object CoreManager {
                 "candidatePermitsWaiting" to candidateMeasurePermits.queueLength.toString(),
             ) + controllerFields(),
         )
-        try {
-            Libv2ray.cancelOutboundDelays(batch)
-            LivingLog.log(
-                "CHAIN", "candidate batch cancel done",
-                mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
-            )
-        } catch (e: Exception) {
-            LivingLog.log(
-                "CHAIN", "cancel candidate delays failed",
-                mapOf(
-                    "batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn,
-                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
-                ),
-            )
+        // The native cancel runs on a bounded worker, one at a
+        // time: a hung cancel releases its caller, and a later
+        // cancel joins that worker first and only then runs its
+        // own, never stacking and never silently dropping its
+        // batch. If the earlier cancel is still hung at the
+        // join bound, this cancel is named as not run.
+        val deadline = System.currentTimeMillis() + 3_000L
+        var interrupted = false
+        while (true) {
+            val existing = synchronized(workerLock) { cancelWorker }
+            if (existing != null && existing.isAlive) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) {
+                    LivingLog.log(
+                        "CHAIN", "candidate batch cancel not run, earlier cancel still hung",
+                        mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
+                    )
+                    break
+                }
+                try {
+                    existing.join(remaining)
+                } catch (e: InterruptedException) {
+                    interrupted = true
+                    break
+                }
+                continue
+            }
+            val worker = Thread({
+                try {
+                    Libv2ray.cancelOutboundDelays(batch)
+                    LivingLog.log(
+                        "CHAIN", "candidate batch cancel done",
+                        mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
+                    )
+                } catch (e: Throwable) {
+                    LivingLog.log(
+                        "CHAIN", "cancel candidate delays failed",
+                        mapOf(
+                            "batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn,
+                            "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        ),
+                    )
+                }
+            }, "wayout-cancel-delays")
+            worker.isDaemon = true
+            val claimed = synchronized(workerLock) {
+                val current = cancelWorker
+                if (current != null && current.isAlive) {
+                    false
+                } else {
+                    cancelWorker = worker
+                    true
+                }
+            }
+            if (!claimed) continue
+            try {
+                worker.start()
+            } catch (e: Throwable) {
+                synchronized(workerLock) {
+                    if (cancelWorker === worker) cancelWorker = null
+                }
+                LivingLog.log(
+                    "CHAIN", "candidate batch cancel worker could not start",
+                    mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
+                )
+                break
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining > 0) {
+                try {
+                    worker.join(remaining)
+                } catch (e: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (worker.isAlive) {
+                LivingLog.log(
+                    "CHAIN", "candidate batch cancel still running natively",
+                    mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
+                )
+            }
+            break
         }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     /**
@@ -929,10 +1508,20 @@ object CoreManager {
         // the session. Each host gets an equal share of the
         // budget, and every failure reason is logged, never
         // swallowed.
+        // timeoutMs is the total budget across every host, not a
+        // per-host allowance with a floor: three hosts at a
+        // 2 second floor overran a small budget threefold, and
+        // a slow first host left the others their full share
+        // past the deadline the caller set. Each host gets an
+        // equal share of what actually remains.
+        if (timeoutMs <= 0) return null
         val hosts = listOf(TRACE_HOST, "cp.cloudflare.com", "one.one.one.one")
-        val perHostMs = maxOf(2_000, timeoutMs / hosts.size)
-        for (host in hosts) {
-            val proof = fetchTraceHost(socksPort, host, perHostMs)
+        val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+        for ((index, host) in hosts.withIndex()) {
+            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0) break
+            val shareMs = (remainingMs / (hosts.size - index)).toInt().coerceAtLeast(1)
+            val proof = fetchTraceHost(socksPort, host, shareMs)
             if (proof != null) return proof
         }
         return null
@@ -974,8 +1563,15 @@ object CoreManager {
     }
 
     // PattNG exitTurns: the exit takes one core at a time, so
-    // candidate country proofs take turns on this lock.
-    private val exitLock = Any()
+    // candidate country proofs take turns. The turn is a gate,
+    // not a lock held through native calls: openExit and
+    // closeExit run on bounded workers, and a hung native call
+    // keeps the gate closed, so later proofs fail fast instead
+    // of wedging behind a lock forever or stacking a second
+    // open beside the hung one. The worker that owns a phase
+    // releases the gate when its native call finally returns,
+    // after closing whatever it opened.
+    private val exitGate = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * Country proof for one candidate before it serves:
@@ -987,9 +1583,10 @@ object CoreManager {
      * its port, the trace fetch through that port proves
      * where the candidate chain exits, closeExit ends it.
      * Each successful open is followed by close, however the
-     * fetch ends. Null when the exit does not open or the
-     * trace does not land; the caller rejects the candidate
-     * for a chosen country and continues its batch.
+     * fetch ends. Null when the exit does not open, the trace
+     * does not land, or a previous proof's native call is
+     * still hung; the caller rejects the candidate for a
+     * chosen country and continues its batch.
      */
     fun proveCandidateExit(candidate: ProxyCandidate, timeoutMs: Int): ExitProof? {
         val built = OutboundBuilder.buildOutboundChecked(candidate, tag = "exit-node", includeMux = false)
@@ -1021,54 +1618,175 @@ object CoreManager {
         }
         val config = json.toString()
         logConfigShape("candidate-proof", config)
-        synchronized(exitLock) {
-            val startedAt = System.currentTimeMillis()
-            var opened = false
+        if (!exitGate.compareAndSet(false, true)) {
+            LivingLog.log(
+                "CHAIN", "candidate country proof refused, previous exit call still running",
+                mapOf("name" to candidate.name),
+            )
+            return null
+        }
+        val startedAt = System.currentTimeMillis()
+        // openExit on a bounded worker. Attempted is set before
+        // the call, not after it returns: an openExit that
+        // partially opens and then throws must still meet its
+        // closeExit, or the exit instance and its inbound leak
+        // for the process. The gate serializes our proofs, so
+        // the close can only ever close our own attempt.
+        val openStateLock = Any()
+        var openFinished = false
+        var openAbandoned = false
+        var openPort = -1
+        var openError: Throwable? = null
+        val openWorker = Thread({
+            var port = -1
+            var error: Throwable? = null
             try {
-                val port = Libv2ray.openExit(config).toInt()
-                opened = true
+                port = Libv2ray.openExit(config).toInt()
+            } catch (e: Throwable) {
+                error = e
+            }
+            val cleanup = synchronized(openStateLock) {
+                openPort = port
+                openError = error
+                openFinished = true
+                openAbandoned
+            }
+            if (cleanup) {
+                // The caller gave up on this open: close
+                // whatever it opened, then release the gate.
                 LivingLog.log(
-                    "CHAIN", "candidate exit opened for country proof",
-                    mapOf(
-                        "name" to candidate.name, "port" to port.toString(),
-                        "timeoutMs" to timeoutMs.toString(),
-                    ) + controllerFields(),
+                    "CHAIN", "abandoned candidate exit open returned, closing it",
+                    mapOf("name" to candidate.name),
                 )
-                val proof = fetchTrace(port, timeoutMs)
-                LivingLog.log(
-                    "CHAIN", "candidate country proof finished",
-                    mapOf(
-                        "name" to candidate.name,
-                        "loc" to (proof?.country ?: "none"),
-                        "ip" to (proof?.ip ?: "none"),
-                        "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
-                    ),
-                )
-                return proof
-            } catch (e: Exception) {
+                runCatching { Libv2ray.closeExit() }
+                exitGate.set(false)
+            }
+        }, "wayout-exit-open")
+        openWorker.isDaemon = true
+        try {
+            openWorker.start()
+        } catch (e: Throwable) {
+            exitGate.set(false)
+            LivingLog.log(
+                "CHAIN", "candidate exit open worker could not start",
+                mapOf("name" to candidate.name),
+            )
+            return null
+        }
+        var interrupted = false
+        try {
+            openWorker.join(MEASURE_BUDGET_MS)
+        } catch (e: InterruptedException) {
+            interrupted = true
+        }
+        val wasFinished = synchronized(openStateLock) {
+            if (!openFinished) openAbandoned = true
+            openFinished
+        }
+        if (!wasFinished) {
+            // The gate stays closed until the worker returns
+            // and closes its exit; later proofs fail fast
+            // above instead of wedging or stacking.
+            LivingLog.log(
+                "CHAIN", "candidate exit open still running natively, proof abandoned",
+                mapOf(
+                    "name" to candidate.name,
+                    "interrupted" to interrupted.toString(),
+                    "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
+                ),
+            )
+            if (interrupted) Thread.currentThread().interrupt()
+            return null
+        }
+        val port = synchronized(openStateLock) { openPort }
+        val error = synchronized(openStateLock) { openError }
+        var proof: ExitProof? = null
+        try {
+            if (error != null) {
                 LivingLog.log(
                     "CHAIN", "candidate exit did not open for country proof",
                     mapOf(
                         "name" to candidate.name,
-                        "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        "error" to LivingLog.redact((error.message ?: error.javaClass.simpleName).take(512)),
                         "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
                     ),
                 )
                 return null
-            } finally {
-                if (opened) {
-                    try {
-                        Libv2ray.closeExit()
-                    } catch (e: Exception) {
-                        LivingLog.log(
-                            "CHAIN", "candidate exit close failed",
-                            mapOf(
-                                "name" to candidate.name,
-                                "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
-                            ),
-                        )
-                    }
+            }
+            if (port !in 1..65535) {
+                LivingLog.log(
+                    "CHAIN", "candidate exit opened on an impossible port",
+                    mapOf("name" to candidate.name, "port" to port.toString()),
+                )
+                return null
+            }
+            LivingLog.log(
+                "CHAIN", "candidate exit opened for country proof",
+                mapOf(
+                    "name" to candidate.name, "port" to port.toString(),
+                    "timeoutMs" to timeoutMs.toString(),
+                ) + controllerFields(),
+            )
+            if (interrupted) {
+                LivingLog.log(
+                    "CHAIN", "candidate country proof interrupted after open, closing",
+                    mapOf("name" to candidate.name),
+                )
+                return null
+            }
+            proof = fetchTrace(port, timeoutMs)
+            LivingLog.log(
+                "CHAIN", "candidate country proof finished",
+                mapOf(
+                    "name" to candidate.name,
+                    "loc" to (proof?.country ?: "none"),
+                    "ip" to (proof?.ip ?: "none"),
+                    "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
+                ),
+            )
+            return proof
+        } finally {
+            // closeExit on its own bounded worker, attempted
+            // however the open and fetch ended. A hung close
+            // keeps the gate closed until it returns; the
+            // proof already earned still returns to the caller.
+            val closeWorker = Thread({
+                try {
+                    Libv2ray.closeExit()
+                } catch (e: Throwable) {
+                    LivingLog.log(
+                        "CHAIN", "candidate exit close failed",
+                        mapOf(
+                            "name" to candidate.name,
+                            "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                        ),
+                    )
+                } finally {
+                    exitGate.set(false)
                 }
+            }, "wayout-exit-close")
+            closeWorker.isDaemon = true
+            try {
+                closeWorker.start()
+                var closeInterrupted = false
+                try {
+                    closeWorker.join(3_000L)
+                } catch (e: InterruptedException) {
+                    closeInterrupted = true
+                }
+                if (closeWorker.isAlive) {
+                    LivingLog.log(
+                        "CHAIN", "candidate exit close still running natively, gate kept",
+                        mapOf("name" to candidate.name),
+                    )
+                }
+                if (closeInterrupted || interrupted) Thread.currentThread().interrupt()
+            } catch (e: Throwable) {
+                exitGate.set(false)
+                LivingLog.log(
+                    "CHAIN", "candidate exit close worker could not start",
+                    mapOf("name" to candidate.name),
+                )
             }
         }
     }
@@ -1081,16 +1799,27 @@ object CoreManager {
      * answers; dead only when every witness fails, so one
      * blocked trace host cannot condemn a living entry. Each
      * witness gets [timeoutMs]; witnesses run only until the
-     * first answer.
+     * first answer, all inside the one total budget.
      */
     fun entryAlive(timeoutMs: Int): Boolean {
-        if (fetchTrace(AetherSupervisor.PORT, timeoutMs) != null) return true
-        for ((host, path) in listOf(
+        // timeoutMs is the total across all witnesses, split
+        // like fetchTrace: trace first with half, then each
+        // delay URL with an equal share of what remains.
+        if (timeoutMs <= 0) return false
+        val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+        fun remainingMs(): Long = (deadlineNanos - System.nanoTime()) / 1_000_000L
+        val traceShare = (remainingMs() / 2).toInt().coerceAtLeast(1)
+        if (fetchTrace(AetherSupervisor.PORT, traceShare) != null) return true
+        val witnesses = listOf(
             "www.gstatic.com" to "/generate_204",
             "www.google.com" to "/generate_204",
-        )) {
+        )
+        for ((index, witness) in witnesses.withIndex()) {
+            val remaining = remainingMs()
+            if (remaining <= 0) break
+            val shareMs = (remaining / (witnesses.size - index)).toInt().coerceAtLeast(1)
             val answered = runCatching {
-                SocksHttp.get(AetherSupervisor.PORT, host, path, timeoutMs).status == 204
+                SocksHttp.get(AetherSupervisor.PORT, witness.first, witness.second, shareMs).status == 204
             }.getOrDefault(false)
             if (answered) return true
         }
@@ -1121,15 +1850,27 @@ object CoreManager {
      * DNS queries would fall through to the exit outbound and out the exit
      * config as raw UDP, which an exit server may not relay at all.
      *
-     * Named limit (slice 3): the SOCKS inbound is loopback
-     * no-auth, PattNG's shape, so any local app that knows the
-     * port can dial it directly and bypass per-app rules
-     * and routing, and the Aether SOCKS beside it (10819) has
-     * the same property and also bypasses the exit config,
-     * leaving from the entry alone. Neither leaves the device;
-     * closing them needs auth both bridges speak, which Hev's
-     * config does not offer. The settings UI and the README say
-     * the same beside the split and routing choices.
+     * Named limit: the internal SOCKS inbound (11079) and the
+     * Aether SOCKS beside it (10819) are loopback no-auth,
+     * PattNG's shape, so any local app that knows a port can
+     * dial it directly: 11079 bypasses per-app rules, 10819
+     * also bypasses the exit config and leaves from the entry
+     * alone. Neither leaves the device. A random per-session
+     * credential on the internal inbound was considered and
+     * cannot land from this file alone: its dialers outside
+     * the core files all speak no-auth today, the VPN service's
+     * Zeptun and Hev bridges, Engine's proofs, SpeedTest,
+     * Subscriptions and UpdateChecker, and adding auth here
+     * would break every one of them. Hev's config does carry
+     * username and password fields (PattNG's TProxyService
+     * writes them) and SocksHttp now speaks SOCKS auth, so the
+     * remaining blockers are the Zeptun bridge config and the
+     * no-auth dialers, which need a coordinated change outside
+     * these files. Aether's bind takes no auth option in
+     * PattNG's session command, and inventing a flag for it is
+     * not a copy of anything, so 10819 stays no-auth until the
+     * core offers one. The settings UI and the README say the
+     * same beside the split and routing choices.
      *
      * With routing active, PattNG's Iran preset (RoutingRules) rides
      * behind the DNS rules and in front of the catch-all rule, and its
@@ -1142,6 +1883,18 @@ object CoreManager {
      * traffic that cannot use the chain does not leave the phone.
      */
     private fun logConfigShape(kind: String, config: String) {
+        // Candidate configs are built per probe in batches:
+        // parsing each whole config back to log its shape was
+        // pure allocation beside live traffic. Their shape is
+        // fixed by construction here; the byte count is the
+        // diagnostic. Serving configs keep the full shape.
+        if (kind == "speedtest" || kind == "candidate-proof") {
+            LivingLog.log(
+                "CHAIN", "config shape",
+                mapOf("kind" to kind, "bytes" to config.length.toString()),
+            )
+            return
+        }
         val root = runCatching {
             kotlinx.serialization.json.Json.parseToJsonElement(config) as kotlinx.serialization.json.JsonObject
         }.getOrNull() ?: run {
@@ -1173,7 +1926,15 @@ object CoreManager {
         )
     }
 
-    private fun servingConfig(awake: List<ProxyCandidate>, routingActive: Boolean): String? {
+    private data class ServingBuild(
+        val text: String,
+        val lanIncluded: Boolean,
+        val lanPort: Int = 0,
+    )
+
+    private fun servingConfig(
+        awake: List<ProxyCandidate>, routingActive: Boolean, includeLan: Boolean,
+    ): ServingBuild? {
         // One serving outbound: the active config, first in the awake
         // set's serving order. PattNG serves one profile, never a
         // balanced set. Balancing all five awake configs let the core
@@ -1206,6 +1967,8 @@ object CoreManager {
             add(RoutingRules.blockOutbound())
             add(DnsConfig.dnsOutbound())
         }
+        var lanIncluded = false
+        var lanPortUsed = 0
         val json = buildJsonObject {
             put("remarks", active.name)
             put("stats", buildJsonObject { })
@@ -1293,62 +2056,149 @@ object CoreManager {
                     // SOCKS inbound binds every interface, the port
                     // is the user's, and credentials switch auth to
                     // password with one account. Named adaptations:
-                    // explicit 0.0.0.0, a second inbound beside the
-                    // internal loopback one so auth never locks the
-                    // bridge out, and a credentials switch gates the
-                    // account (off is noauth whatever the fields hold).
+                    // explicit 0.0.0.0 (IPv4 only, no IPv6 LAN
+                    // road), a second inbound beside the internal
+                    // loopback one so auth never locks the bridge
+                    // out, and a credentials switch gates the
+                    // account. PattNG's credential rule copied
+                    // exactly: auth runs only when the switch is
+                    // on and both fields are non-blank after trim,
+                    // SettingsManager's empty-is-absent rule.
+                    // Blank or default credentials therefore work
+                    // as no-auth sharing, user ordered: the switch
+                    // on with a blank field never refuses or kills
+                    // sharing, it shares without authentication
+                    // and the log says so plainly. Credentials are
+                    // trimmed as PattNG trims them, so the guest
+                    // types what the share address carries. Two
+                    // fail-closed rules remain: a LAN port that
+                    // collides with the internal or Aether port
+                    // refuses sharing instead of killing the whole
+                    // core start, and credentials outside the
+                    // SOCKS shape (1 to 255 bytes each, no NUL)
+                    // refuse sharing instead of failing the core
+                    // build. SOCKS5 username/password auth is
+                    // cleartext on the wire (RFC 1929 has no
+                    // encryption): anyone on the LAN path can read
+                    // it, which the log line below says every
+                    // build, and the stored fields are plaintext
+                    // in the app preferences, Engine's side.
+                    //
+                    // The five preferences are read as one
+                    // snapshot generation: read, then re-read and
+                    // compare, retrying a bounded few times, so a
+                    // settings save landing mid-build can never
+                    // mix a new port with old credentials in one
+                    // inbound.
                     val ctx = appContext
-                    if (ctx != null && Engine.lanSharing(ctx)) {
-                        val user = Engine.lanUsername(ctx).trim()
-                        val pass = Engine.lanPassword(ctx).trim()
-                        val auth = Engine.lanAuthEnabled(ctx) &&
-                            user.isNotEmpty() && pass.isNotEmpty()
-                        add(
-                            buildJsonObject {
-                                put("tag", "socks-lan")
-                                put("listen", "0.0.0.0")
-                                put("port", Engine.lanPort(ctx))
-                                put("protocol", "socks")
-                                put(
-                                    "settings",
-                                    buildJsonObject {
-                                        if (auth) {
-                                            put("auth", "password")
+                    if (includeLan && ctx != null) {
+                        data class LanPrefs(
+                            val sharing: Boolean, val port: Int,
+                            val user: String, val pass: String, val auth: Boolean,
+                        )
+                        fun readLanPrefs() = LanPrefs(
+                            Engine.lanSharing(ctx), Engine.lanPort(ctx),
+                            Engine.lanUsername(ctx), Engine.lanPassword(ctx),
+                            Engine.lanAuthEnabled(ctx),
+                        )
+                        var prefs = readLanPrefs()
+                        var snapshotTries = 0
+                        while (snapshotTries < 3) {
+                            val again = readLanPrefs()
+                            if (again == prefs) break
+                            prefs = again
+                            snapshotTries++
+                        }
+                        if (prefs.sharing) {
+                            val lanPort = prefs.port
+                            val user = prefs.user.trim()
+                            val pass = prefs.pass.trim()
+                            // PattNG both-required: switch on and
+                            // both fields non-blank, or no-auth.
+                            val authEffective = prefs.auth && user.isNotEmpty() && pass.isNotEmpty()
+                            val credentialShapeOk =
+                                user.toByteArray(Charsets.UTF_8).size in 1..255 &&
+                                    pass.toByteArray(Charsets.UTF_8).size in 1..255 &&
+                                    '\u0000' !in user && '\u0000' !in pass
+                            when {
+                                lanPort !in 1..65535 || lanPort == SOCKS_PORT ||
+                                    lanPort == AetherSupervisor.PORT -> {
+                                    LivingLog.log(
+                                        "CHAIN",
+                                        "LAN sharing refused, port collides with an internal port",
+                                        mapOf("lanPort" to lanPort.toString()),
+                                    )
+                                }
+                                authEffective && !credentialShapeOk -> {
+                                    LivingLog.log(
+                                        "CHAIN",
+                                        "LAN sharing refused, credential outside the SOCKS shape",
+                                    )
+                                }
+                                else -> {
+                                    lanIncluded = true
+                                    lanPortUsed = lanPort
+                                    LivingLog.log(
+                                        "CHAIN",
+                                        when {
+                                            authEffective ->
+                                                "LAN sharing on, password auth, cleartext on the LAN wire"
+                                            prefs.auth ->
+                                                "LAN sharing on, auth switch on but a credential is blank, sharing without authentication, anyone on the LAN can use it"
+                                            else ->
+                                                "LAN sharing on, no authentication, anyone on the LAN can use it"
+                                        },
+                                        mapOf("lanPort" to lanPort.toString()),
+                                    )
+                                    add(
+                                        buildJsonObject {
+                                            put("tag", "socks-lan")
+                                            put("listen", "0.0.0.0")
+                                            put("port", lanPort)
+                                            put("protocol", "socks")
                                             put(
-                                                "accounts",
-                                                buildJsonArray {
-                                                    add(
-                                                        buildJsonObject {
-                                                            put("user", user)
-                                                            put("pass", pass)
-                                                        },
-                                                    )
+                                                "settings",
+                                                buildJsonObject {
+                                                    if (authEffective) {
+                                                        put("auth", "password")
+                                                        put(
+                                                            "accounts",
+                                                            buildJsonArray {
+                                                                add(
+                                                                    buildJsonObject {
+                                                                        put("user", user)
+                                                                        put("pass", pass)
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                    } else {
+                                                        put("auth", "noauth")
+                                                    }
+                                                    put("udp", true)
                                                 },
                                             )
-                                        } else {
-                                            put("auth", "noauth")
-                                        }
-                                        put("udp", true)
-                                    },
-                                )
-                                put(
-                                    "sniffing",
-                                    buildJsonObject {
-                                        put("enabled", true)
-                                        put(
-                                            "destOverride",
-                                            buildJsonArray {
-                                                add(JsonPrimitive("http"))
-                                                add(JsonPrimitive("tls"))
-                                                add(JsonPrimitive("quic"))
-                                                if (routingActive) add(JsonPrimitive("fakedns"))
-                                            },
-                                        )
-                                        put("routeOnly", false)
-                                    },
-                                )
-                            },
-                        )
+                                            put(
+                                                "sniffing",
+                                                buildJsonObject {
+                                                    put("enabled", true)
+                                                    put(
+                                                        "destOverride",
+                                                        buildJsonArray {
+                                                            add(JsonPrimitive("http"))
+                                                            add(JsonPrimitive("tls"))
+                                                            add(JsonPrimitive("quic"))
+                                                            if (routingActive) add(JsonPrimitive("fakedns"))
+                                                        },
+                                                    )
+                                                    put("routeOnly", false)
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 },
             )
@@ -1361,6 +2211,15 @@ object CoreManager {
                     put(
                         "rules",
                         buildJsonArray {
+                            // LAN guard first, ahead of the DNS
+                            // rules and the preset, present
+                            // routing-off too: guest traffic to
+                            // loopback, link-local and reserved
+                            // destinations, DNS included, is
+                            // blocked before any rule can chain
+                            // it, while private LAN destinations
+                            // chain to the exit (RoutingRules).
+                            for (rule in RoutingRules.lanGuardRules()) add(rule)
                             for (rule in DnsConfig.buildRules(routingActive)) add(rule)
                             if (routingActive) {
                                 for (rule in RoutingRules.buildRules()) add(rule)
@@ -1370,7 +2229,7 @@ object CoreManager {
                 },
             )
         }
-        return json.toString()
+        return ServingBuild(json.toString(), lanIncluded, lanPortUsed)
     }
 
     private fun aetherOutbound(includeMux: Boolean = true) = buildJsonObject {

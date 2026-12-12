@@ -41,6 +41,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
@@ -63,6 +64,7 @@ import app.wayout.engine.GeoAssets
 import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.SavedExits
+import app.wayout.engine.SpeedTest
 import app.wayout.engine.Subscriptions
 import app.wayout.engine.UpdateCheckResult
 import app.wayout.engine.UpdateChecker
@@ -88,10 +90,10 @@ import kotlin.math.roundToLong
  * opens Bettbox's IP information sheet. Share log lives in the
  * settings menu; the living log itself is export-only.
  *
- * The serving config's identity is never displayed anywhere on this
- * screen: the user's traffic goes through the MASQUE entry and the exit
- * config is internal plumbing, so the user sees the exit's country, IP,
- * latency and cleanness only.
+ * The serving config's identity is not displayed on this screen:
+ * the user sees the exit's country, IP, latency and cleanness. The
+ * one exception is the speed test sheet's Exit Node row, which
+ * shows the serving config's name as Bettbox's sheet does.
  *
  * All styling comes from DesignTokens, rebuilt on Material 3 with
  * Material You dynamic color (item 4): roles, type scale, shape scale,
@@ -134,6 +136,13 @@ class MainActivity : Activity() {
     // real phase rules again. It never drives the engine.
     private var optimisticPhase: Engine.Phase? = null
     private var optimisticAtMs: Long = 0L
+    private var optimisticFrom: Engine.Phase? = null
+    private var activityStarted: Boolean = false
+    private var sharePoll: Runnable? = null
+    private var speedSheetSync: (() -> Unit)? = null
+    private var cleannessSheetSync: (() -> Unit)? = null
+    private var lastStarred: Boolean? = null
+    private var lastPinned: Boolean? = null
     // Line 2's live dot: pulses once per heartbeat update while visible.
     private lateinit var liveDot: View
     private var dotAnimator: ObjectAnimator? = null
@@ -163,7 +172,8 @@ class MainActivity : Activity() {
     private lateinit var trafficCard: LinearLayout
     private lateinit var trafficDownView: TextView
     private lateinit var trafficUpView: TextView
-    private lateinit var trafficTotalView: TextView
+    private lateinit var trafficTotalDownView: TextView
+    private lateinit var trafficTotalUpView: TextView
     private lateinit var trafficPeakView: TextView
     private lateinit var trafficGraph: TrafficGraphView
     private var trafficLastSeq: Long = -1L
@@ -177,6 +187,50 @@ class MainActivity : Activity() {
     private val historyTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private lateinit var countryValueView: TextView
     private val handler = Handler(Looper.getMainLooper())
+    // Live overlays, so onDestroy can take every dialog window down
+    // with the activity instead of leaking it across recreation, and
+    // so a background result (an update check) knows a panel is up
+    // and does not stack a sheet over it uninvited.
+    private val liveSheets = HashSet<SheetSession>()
+    private val livePanels = HashSet<CenterPanelSession>()
+    private var openOverlayCount = 0
+    private var updateDialogOpen = false
+    private var settingsPanelOpen = false
+    private var sharePanelOpen = false
+    private var aboutPanelOpen = false
+    private var countrySheetOpen = false
+    private var historySheetOpen = false
+    private var speedSheetOpen = false
+    private var cleannessSheetOpen = false
+    private var addSubscriptionOpen = false
+
+    /** False once this instance is leaving: late callbacks check it before touching views or dialogs. */
+    private fun alive(): Boolean = !isFinishing && !isDestroyed
+
+    /** System bar + cutout insets as left, top, right, bottom. API 29 safe. */
+    @Suppress("DEPRECATION")
+    private fun barInsets(insets: WindowInsets): IntArray =
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or
+                    WindowInsets.Type.displayCutout(),
+            )
+            intArrayOf(bars.left, bars.top, bars.right, bars.bottom)
+        } else {
+            intArrayOf(
+                insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+            )
+        }
+
+    /** Assign text only on change: refresh runs on a cadence and unchanged text must not relayout. */
+    private fun setTextIfChanged(view: TextView, text: String) {
+        if (view.text?.toString() != text) view.text = text
+    }
+
+    private fun setVisibilityIfChanged(view: View, visibility: Int) {
+        if (view.visibility != visibility) view.visibility = visibility
+    }
 
     /** One row of the split tunneling app list: an installed app the user can pick, loaded off the UI thread. */
     private data class AppEntry(
@@ -195,7 +249,14 @@ class MainActivity : Activity() {
     private val ticker = object : Runnable {
         override fun run() {
             refresh()
-            handler.postDelayed(this, 700)
+            // Off and static (no overlay, no optimistic paint):
+            // nothing on screen can change at 700 ms cadence, so
+            // the poll that only watches for an outside start
+            // (tile, notification) slows down. Any live phase,
+            // overlay or painted press restores the full cadence.
+            val staticOff = Engine.phase == Engine.Phase.OFF &&
+                optimisticPhase == null && openOverlayCount == 0
+            handler.postDelayed(this, if (staticOff) 2500L else 700L)
         }
     }
 
@@ -205,7 +266,11 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int {
         val metrics = resources.displayMetrics
         if (value <= 1) return (value * metrics.density).toInt()
-        val widthDp = metrics.widthPixels / metrics.density
+        // Window width, not full display width: in split screen the
+        // app gets half the display and every length must scale to
+        // the half it actually has.
+        val widthDp = resources.configuration.screenWidthDp.toFloat()
+            .takeIf { it > 0f } ?: (metrics.widthPixels / metrics.density)
         val scale = (widthDp / 411f).coerceIn(0.85f, 1.15f)
         val scaled = (value * metrics.density * scale).toInt()
         return if (value >= DesignTokens.Component.MinTouchDp) {
@@ -213,15 +278,48 @@ class MainActivity : Activity() {
         } else scaled
     }
 
-    // Responsive main layout (user ruling, 2026-12-11): main-screen
-    // distances are fractions of the screen, never absolute lengths,
-    // so the whole stack fits tall and short phones alike. Touch
-    // targets keep their 48dp floor regardless.
-    private fun pctH(fraction: Float): Int =
-        (resources.displayMetrics.heightPixels * fraction).toInt()
+    // Responsive main layout (user ruling, 2026-12-11, hardened
+    // 2026-12-12 after the country rectangle ran off the bottom):
+    // every main-screen distance is a fraction of the WINDOW the
+    // app actually gets (configuration screen size), never of the
+    // full display and never an absolute length. The old fractions
+    // read displayMetrics, which includes the system bars the
+    // content never sees, so the connected stack summed past the
+    // real height and the country card fell off the screen.
+    private fun windowHeightPx(): Int {
+        val dp = resources.configuration.screenHeightDp
+        return if (dp > 0) (dp * resources.displayMetrics.density).toInt()
+        else resources.displayMetrics.heightPixels
+    }
 
-    private fun pctW(fraction: Float): Int =
-        (resources.displayMetrics.widthPixels * fraction).toInt()
+    private fun windowWidthPx(): Int {
+        val dp = resources.configuration.screenWidthDp
+        return if (dp > 0) (dp * resources.displayMetrics.density).toInt()
+        else resources.displayMetrics.widthPixels
+    }
+
+    private fun pctH(fraction: Float): Int = (windowHeightPx() * fraction).toInt()
+
+    private fun pctW(fraction: Float): Int = (windowWidthPx() * fraction).toInt()
+
+    // One height scale for the whole main stack: type and touch
+    // boxes shrink with the window height, so header, key, status,
+    // traffic and country always sum inside the screen, short or
+    // tall, with the weighted spacer absorbing only the surplus.
+    private val mainScale: Float
+        get() {
+            val hDp = resources.configuration.screenHeightDp
+            return if (hDp > 0) (hDp / 820f).coerceIn(0.70f, 1.05f) else 1f
+        }
+
+    /** Main-screen text size, scaled by the window height. */
+    private fun ts(base: Float): Float = base * mainScale
+
+    /** Main-screen touch box: a height fraction, capped, never fixed. */
+    // 48dp touch floor, always: a shorter box on a short screen made
+    // the header, star and pin targets smaller than a fingertip.
+    // The middle of the stack scrolls instead of shrinking targets.
+    private fun mainBox(): Int = pctH(0.06f).coerceIn(dp(DesignTokens.Component.MinTouchDp), dp(56))
 
     /** The hero key's laid-out size in px, fraction-derived in onCreate. */
     private var keySizePx: Int = 0
@@ -265,18 +363,33 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Fractions of the screen: the wordmark top sits about
-            // 6 percent of the height down, breathing below the
-            // status bar, neither stuck to the ceiling nor under
-            // the old 10 percent dead band. Side padding from the
-            // width. The bottom inset is the same 6 percent
-            // fraction (user order 2026-12-12): the country
-            // rectangle's distance from the bottom equals the
-            // wordmark's distance from the top, never stuck to
-            // the bottom edge. The weighted spacer further down
-            // absorbs the free space, so the country card stays
-            // at that bottom distance and always fully on screen.
-            setPadding(pctW(0.055f), pctH(0.06f), pctW(0.055f), pctH(0.06f))
+            // Fractions of the window: the wordmark top sits 5
+            // percent of the height down, and the bottom inset is
+            // the same fraction, so the country rectangle's
+            // distance from the bottom equals the wordmark's from
+            // the top and it is always fully on screen. Side
+            // padding from the width. The weighted spacer further
+            // down absorbs only surplus height.
+            // Tablet cap: past the panel width the side padding
+            // grows so the stack centers at a readable width
+            // instead of stretching across the whole display.
+            val sidePad = maxOf(
+                pctW(0.055f),
+                (windowWidthPx() - dp(DesignTokens.Component.MaxPanelWidthDp)) / 2,
+            )
+            setPadding(sidePad, pctH(0.05f), sidePad, pctH(0.05f))
+            // Target 35 draws edge to edge: system bars and the
+            // cutout add to the fraction padding instead of
+            // covering the wordmark or the country card, in
+            // landscape and split screen as in portrait.
+            setOnApplyWindowInsetsListener { view, insets ->
+                val bars = barInsets(insets)
+                view.setPadding(
+                    sidePad + bars[0], pctH(0.05f) + bars[1],
+                    sidePad + bars[2], pctH(0.05f) + bars[3],
+                )
+                insets
+            }
             background = ambientBackground()
             // The ambient glow overflows its section on purpose.
             clipChildren = false
@@ -294,20 +407,22 @@ class MainActivity : Activity() {
         titleColumn.addView(
             TextView(this).apply {
                 text = "WayOut"
-                textSize = DesignTokens.Type.Wordmark
+                textSize = ts(DesignTokens.Type.Wordmark)
                 typeface = rajdhaniBold
                 letterSpacing = DesignTokens.Type.WordmarkSpacing
                 gravity = Gravity.START
+                maxLines = 1
                 setTextColor(palette.onSurface)
                 setLineSpacing(0f, 1.15f)
             },
         )
         titleColumn.addView(TextView(this).apply {
             text = "SEAMLESS CONNECTION"
-            textSize = DesignTokens.Type.Label
+            textSize = ts(DesignTokens.Type.Label)
+            maxLines = 1
             letterSpacing = 0.18f
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(2), 0, 0)
+            setPadding(0, pctH(0.002f), 0, 0)
         })
         headerRow.addView(
             titleColumn,
@@ -320,7 +435,7 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.ic_share)
             setColorFilter(palette.onSurface)
             contentDescription = "Share proxy"
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
@@ -331,10 +446,8 @@ class MainActivity : Activity() {
         addPressScale(shareProxyButton)
         headerRow.addView(
             shareProxyButton,
-            LinearLayout.LayoutParams(
-                dp(DesignTokens.Component.MinTouchDp),
-                dp(DesignTokens.Component.MinTouchDp),
-            ).apply { rightMargin = dp(DesignTokens.Space.S2) },
+            LinearLayout.LayoutParams(mainBox(), mainBox())
+                .apply { marginEnd = pctW(0.02f) },
         )
         // About button, another rounded square at the left side of
         // the settings button (user order 2026-12-12), same sizing
@@ -343,7 +456,7 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.ic_info)
             setColorFilter(palette.onSurface)
             contentDescription = "About"
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
@@ -354,17 +467,15 @@ class MainActivity : Activity() {
         addPressScale(aboutButton)
         headerRow.addView(
             aboutButton,
-            LinearLayout.LayoutParams(
-                dp(DesignTokens.Component.MinTouchDp),
-                dp(DesignTokens.Component.MinTouchDp),
-            ).apply { rightMargin = dp(DesignTokens.Space.S2) },
+            LinearLayout.LayoutParams(mainBox(), mainBox())
+                .apply { marginEnd = pctW(0.02f) },
         )
         val settingsButton = ImageView(this).apply {
             setImageResource(R.drawable.ic_settings)
             setColorFilter(palette.onSurface)
             contentDescription = "Settings"
-            // A 48dp touch target around the 24dp gear.
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            // A height-fraction touch box around the gear.
+            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
@@ -375,10 +486,7 @@ class MainActivity : Activity() {
         addPressScale(settingsButton)
         headerRow.addView(
             settingsButton,
-            LinearLayout.LayoutParams(
-                dp(DesignTokens.Component.MinTouchDp),
-                dp(DesignTokens.Component.MinTouchDp),
-            ),
+            LinearLayout.LayoutParams(mainBox(), mainBox()),
         )
         root.addView(headerRow)
 
@@ -391,16 +499,13 @@ class MainActivity : Activity() {
         // One vertical rhythm for the main stack, as a fraction of
         // the screen height, capped so tall phones stay calm and
         // floored so short phones keep breathing room.
-        val mainGap = pctH(0.022f).coerceIn(dp(10), dp(24))
+        val mainGap = pctH(0.018f).coerceIn(dp(6), dp(20))
         // The key is a fraction of the width and of the height,
         // whichever is smaller, capped at its design size: it
         // shrinks on short screens instead of pushing the country
         // card off the bottom.
-        val keySize = minOf(
-            pctW(0.44f),
-            pctH(0.21f),
-            dp(DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp),
-        )
+        val keySize = minOf(pctW(0.46f), pctH(0.20f), dp(200))
+            .coerceAtLeast(dp(DesignTokens.Component.MinTouchDp))
         keySizePx = keySize
         glowBack = View(this)
         glowFront = View(this)
@@ -409,7 +514,7 @@ class MainActivity : Activity() {
                 (DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
             glow.scaleY = glow.scaleX
             // Center the wash on the disc, above the section's middle.
-            glow.translationY = -pctH(0.035f).toFloat()
+            glow.translationY = -pctH(0.03f).toFloat()
             keySection.addView(
                 glow,
                 FrameLayout.LayoutParams(keySize, keySize).apply { gravity = Gravity.CENTER },
@@ -477,18 +582,18 @@ class MainActivity : Activity() {
         // entry events. One line in the row; a long caption ellipsizes
         // instead of pushing the button off the row.
         statusView = TextView(this).apply {
-            textSize = DesignTokens.Type.Detail
+            textSize = ts(DesignTokens.Type.Detail)
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.2f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minHeight = mainBox()
             // The status line is a pill: a tinted rounded surface with
             // comfortable padding, one calm object. It is also the tap
             // target for the session steps sheet, and the ripple plus
             // press scale make that visible.
-            setPadding(dp(space.S3), dp(6), dp(space.S3), dp(6))
+            setPadding(pctW(0.05f), pctH(0.006f), pctW(0.05f), pctH(0.006f))
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Full, palette.outlineVariant),
@@ -500,20 +605,21 @@ class MainActivity : Activity() {
         addPressScale(statusView)
         statusRow.addView(
             statusView,
-            LinearLayout.LayoutParams(0, dp(DesignTokens.Component.MinTouchDp), 1f),
+            LinearLayout.LayoutParams(0, mainBox(), 1f),
         )
         // Next exit: an M3 tonal button, secondaryContainer fill,
         // onSecondaryContainer text, full-round shape, sized to the
         // status pill so the row is one height throughout.
         nextExitButton = Button(this).apply {
             text = "Next exit"
-            textSize = DesignTokens.Type.Detail
+            textSize = ts(DesignTokens.Type.Detail)
+            maxLines = 1
             typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onSecondaryContainer)
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minHeight = mainBox()
             minWidth = 0
-            setPadding(dp(space.S3), 0, dp(space.S3), 0)
+            setPadding(pctW(0.045f), 0, pctW(0.045f), 0)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
@@ -526,8 +632,8 @@ class MainActivity : Activity() {
                 setTint(palette.onSecondaryContainer)
             }
             if (nextIcon != null) {
-                setCompoundDrawablesWithIntrinsicBounds(nextIcon, null, null, null)
-                compoundDrawablePadding = dp(4)
+                setCompoundDrawablesRelativeWithIntrinsicBounds(nextIcon, null, null, null)
+                compoundDrawablePadding = pctW(0.01f)
             }
         }
         addPressScale(nextExitButton)
@@ -535,8 +641,8 @@ class MainActivity : Activity() {
             nextExitButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(DesignTokens.Component.MinTouchDp),
-            ).apply { marginStart = dp(space.S2) },
+                mainBox(),
+            ).apply { marginStart = pctW(0.025f) },
         )
         keyColumn.addView(
             statusRow,
@@ -557,12 +663,16 @@ class MainActivity : Activity() {
         // settings when the system will not ask anymore.
         notifNote = TextView(this).apply {
             text = "Notifications are off, so the persistent notification cannot show. Tap to allow."
-            textSize = DesignTokens.Type.Small
+            textSize = ts(DesignTokens.Type.Small)
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.25f)
-            setPadding(dp(space.S2), dp(4), dp(space.S2), 0)
+            setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), 0)
             visibility = View.GONE
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            gravity = Gravity.CENTER
+            contentDescription =
+                "Notifications are off. Tap to allow the persistent notification."
             setOnClickListener { askNotificationsAgain() }
         }
         keyColumn.addView(
@@ -572,7 +682,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, dp(space.S1 / 2), 0, 0)
+                setMargins(0, pctH(0.006f), 0, 0)
             },
         )
         keySection.addView(
@@ -582,7 +692,31 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        root.addView(
+        // The middle of the stack scrolls: header and country card
+        // stay pinned, and a short window (landscape, split screen)
+        // or a large font scale scrolls the key, status and traffic
+        // instead of pushing the country card off the bottom or
+        // clipping it. On a normal phone nothing scrolls and the
+        // weighted scroll area is exactly the old spacer.
+        val middleScroll = ScrollView(this).apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
+        val middle = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+        }
+        middleScroll.addView(
+            middle,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        middle.addView(
             keySection,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -597,11 +731,13 @@ class MainActivity : Activity() {
         // the level word. The whole rectangle opens the cleanness
         // sheet, as the old cleanness card did.
         statusCard = filledCard().apply {
-            setPadding(pctW(0.045f), pctH(0.014f), pctW(0.045f), pctH(0.014f))
+            setPadding(pctW(0.045f), pctH(0.013f), pctW(0.045f), pctH(0.013f))
         }
         statusCard.contentDescription = "Connection status. Tap for full IP information."
         line1View = TextView(this).apply {
-            textSize = DesignTokens.Type.Status
+            textSize = ts(DesignTokens.Type.Status)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.2f)
@@ -618,9 +754,11 @@ class MainActivity : Activity() {
         // Unicolor vector signs, tinted by state. Never emoji.
         starView = ImageView(this).apply {
             setImageResource(R.drawable.ic_star)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            minimumWidth = dp(DesignTokens.Component.MinTouchDp)
-            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+            setColorFilter(palette.onSurfaceVariant)
+            alpha = 0.45f
+            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
+            minimumWidth = mainBox()
+            minimumHeight = mainBox()
             contentDescription = "Save this exit"
             visibility = View.GONE
             setOnClickListener {
@@ -630,9 +768,11 @@ class MainActivity : Activity() {
         }
         pinView = ImageView(this).apply {
             setImageResource(R.drawable.ic_pin)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            minimumWidth = dp(DesignTokens.Component.MinTouchDp)
-            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+            setColorFilter(palette.onSurfaceVariant)
+            alpha = 0.45f
+            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
+            minimumWidth = mainBox()
+            minimumHeight = mainBox()
             contentDescription = "Pin this exit"
             visibility = View.GONE
             setOnClickListener {
@@ -646,8 +786,8 @@ class MainActivity : Activity() {
             line1View,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
-        line1Row.addView(starView)
-        line1Row.addView(pinView)
+        line1Row.addView(starView, LinearLayout.LayoutParams(mainBox(), mainBox()))
+        line1Row.addView(pinView, LinearLayout.LayoutParams(mainBox(), mainBox()))
         statusCard.addView(line1Row)
         // Line 2 rides in a row with the live dot: the dot sits beside
         // the latency and pulses once per heartbeat update while
@@ -655,7 +795,7 @@ class MainActivity : Activity() {
         val line2Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(space.S1 / 2), 0, 0)
+            setPadding(0, pctH(0.006f), 0, 0)
         }
         liveDot = View(this).apply {
             background = GradientDrawable().apply {
@@ -666,10 +806,12 @@ class MainActivity : Activity() {
         }
         line2Row.addView(
             liveDot,
-            LinearLayout.LayoutParams(dp(8), dp(8)).apply { setMargins(0, 0, dp(6), 0) },
+            LinearLayout.LayoutParams(pctW(0.02f), pctW(0.02f)).apply { marginEnd = pctW(0.015f) },
         )
         line2View = TextView(this).apply {
-            textSize = DesignTokens.Type.Detail
+            textSize = ts(DesignTokens.Type.Detail)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.25f)
             runCatching { fontFeatureSettings = "tnum" }
@@ -679,19 +821,23 @@ class MainActivity : Activity() {
         line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(space.S1), 0, 0)
+            clipChildren = false
+            clipToPadding = false
+            setPadding(0, pctH(0.008f), 0, 0)
         }
         percentView = TextView(this).apply {
-            textSize = DesignTokens.Type.Detail
+            textSize = ts(DesignTokens.Type.Detail)
+            maxLines = 1
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             runCatching { fontFeatureSettings = "tnum" }
         }
         line3Row.addView(percentView)
         levelView = TextView(this).apply {
-            textSize = DesignTokens.Type.Detail
+            textSize = ts(DesignTokens.Type.Detail)
+            maxLines = 1
             setTextColor(palette.onSurfaceVariant)
-            setPadding(dp(space.S1), 0, 0, 0)
+            setPaddingRelative(pctW(0.02f), 0, 0, 0)
         }
         line3Row.addView(levelView)
         // The gauge's gradient runs red to green: the filled part is
@@ -699,13 +845,19 @@ class MainActivity : Activity() {
         gaugeBar = GradientBar(Cleanness.gradientColors().reversedArray())
         line3Row.addView(
             gaugeBar.root,
-            LinearLayout.LayoutParams(0, dp(DesignTokens.Component.BarHeightDp), 1f).apply {
-                setMargins(dp(space.S2), 0, 0, 0)
+            // Height at least the marker, so the ring is never
+            // clipped by the bar's own row.
+            LinearLayout.LayoutParams(
+                0,
+                maxOf(pctH(0.012f), dp(DesignTokens.Component.BarMarkerDp)),
+                1f,
+            ).apply {
+                marginStart = pctW(0.03f)
             },
         )
         statusCard.addView(line3Row)
         statusCard.setOnClickListener { showCleannessSheet() }
-        root.addView(
+        middle.addView(
             statusCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(0, mainGap, 0, 0)
@@ -716,12 +868,18 @@ class MainActivity : Activity() {
         // 2026-12-12, replacing the two speed and total widgets):
         // Traffic title with Last 60 seconds, download and upload
         // current rates, a live two-line graph of the last 60
-        // seconds, and the session total shown only by numbers.
+        // seconds, session total numbers at the top beside the
+        // current rates.
         // Samples come from the service stats poll on Engine, one
         // per second; this screen only reads them.
         trafficCard = filledCard().apply {
-            setPadding(pctW(0.045f), pctH(0.014f), pctW(0.045f), pctH(0.014f))
+            setPadding(pctW(0.045f), pctH(0.013f), pctW(0.045f), pctH(0.013f))
             visibility = View.GONE
+            // Tap opens the Bettbox speed test sheet (user order,
+            // 2026-12-12).
+            isClickable = true
+            contentDescription = "Traffic. Tap for speed test."
+            setOnClickListener { showSpeedTestSheet() }
         }
         val trafficHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -729,13 +887,15 @@ class MainActivity : Activity() {
         }
         trafficHeader.addView(TextView(this).apply {
             text = "Traffic"
-            textSize = DesignTokens.Type.Detail
+            textSize = ts(DesignTokens.Type.Detail)
+            maxLines = 1
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         trafficHeader.addView(TextView(this).apply {
             text = "Last 60 seconds"
-            textSize = DesignTokens.Type.Label
+            textSize = ts(DesignTokens.Type.Label)
+            maxLines = 1
             setTextColor(palette.onSurfaceVariant)
         })
         trafficCard.addView(trafficHeader)
@@ -747,15 +907,17 @@ class MainActivity : Activity() {
             val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             column.addView(TextView(this).apply {
                 text = label
-                textSize = DesignTokens.Type.Label
+                textSize = ts(DesignTokens.Type.Label)
+                maxLines = 1
                 setTextColor(palette.onSurfaceVariant)
             })
             val value = TextView(this).apply {
                 text = "0 B/s"
-                textSize = DesignTokens.Type.Status
+                textSize = ts(DesignTokens.Type.Status)
+                maxLines = 1
                 typeface = rajdhaniBold
                 setTextColor(palette.onSurface)
-                setPadding(0, dp(2), 0, 0)
+                setPadding(0, pctH(0.002f), 0, 0)
                 runCatching { fontFeatureSettings = "tnum" }
             }
             column.addView(value)
@@ -767,44 +929,70 @@ class MainActivity : Activity() {
         }
         trafficDownView = rateColumn("↓ Download")
         trafficUpView = rateColumn("↑ Upload")
+        // Session total at the top, next to the current speed
+        // counters (user order, 2026-12-12), not under the graph.
+        val totalColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        totalColumn.addView(TextView(this).apply {
+            text = "Total"
+            textSize = ts(DesignTokens.Type.Label)
+            maxLines = 1
+            setTextColor(palette.onSurfaceVariant)
+        })
+        fun totalLine(): TextView = TextView(this).apply {
+            text = "0 B"
+            textSize = ts(DesignTokens.Type.Detail)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+            setPadding(0, pctH(0.002f), 0, 0)
+            runCatching { fontFeatureSettings = "tnum" }
+        }
+        trafficTotalDownView = totalLine()
+        trafficTotalUpView = totalLine()
+        totalColumn.addView(trafficTotalDownView)
+        totalColumn.addView(trafficTotalUpView)
+        trafficRates.addView(
+            totalColumn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
         trafficCard.addView(trafficRates)
         trafficPeakView = TextView(this).apply {
             text = ""
-            textSize = DesignTokens.Type.Label
+            textSize = ts(DesignTokens.Type.Label)
+            maxLines = 1
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, pctH(0.006f), 0, 0)
+            setPadding(0, pctH(0.005f), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
         }
         trafficCard.addView(trafficPeakView)
-        trafficGraph = TrafficGraphView(palette.connectedGreen, palette.outline, palette.outlineVariant)
+        trafficGraph = TrafficGraphView(palette.connectedGreen, palette.outline, palette.outlineVariant).apply {
+            contentDescription = "Traffic graph, last 60 seconds"
+        }
         trafficCard.addView(
             trafficGraph,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                pctH(0.085f).coerceAtLeast(dp(56)),
+                pctH(0.075f).coerceIn(dp(36), dp(84)),
             ),
         )
-        trafficTotalView = TextView(this).apply {
-            text = ""
-            textSize = DesignTokens.Type.Detail
-            setTextColor(palette.onSurfaceVariant)
-            setPadding(0, pctH(0.008f), 0, 0)
-            runCatching { fontFeatureSettings = "tnum" }
-        }
-        trafficCard.addView(trafficTotalView)
-        root.addView(
+        middle.addView(
             trafficCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 setMargins(0, mainGap, 0, 0)
             },
         )
 
-        // Flexible space pushes the bottom block down.
-        root.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        // The scroll area takes every leftover pixel, pushing the
+        // country card to the bottom exactly as the old spacer did.
+        root.addView(
+            middleScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
 
         // Country card at the very bottom: an M3 outlined card.
         val countryCard = outlinedCard().apply {
-            setPadding(pctW(0.045f), pctH(0.014f), pctW(0.045f), pctH(0.014f))
+            setPadding(pctW(0.045f), pctH(0.013f), pctW(0.045f), pctH(0.013f))
         }
         countryCard.orientation = LinearLayout.HORIZONTAL
         countryCard.gravity = Gravity.CENTER_VERTICAL
@@ -814,21 +1002,28 @@ class MainActivity : Activity() {
         }
         countryTexts.addView(TextView(this).apply {
             text = "EXIT COUNTRY"
-            textSize = DesignTokens.Type.Label
+            textSize = ts(DesignTokens.Type.Label)
+            maxLines = 1
             typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
         })
         countryValueView = TextView(this).apply {
-            textSize = DesignTokens.Type.Body
+            textSize = ts(DesignTokens.Type.Body)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setTextColor(palette.onSurface)
-            setPadding(0, dp(2), 0, 0)
+            setPadding(0, pctH(0.002f), 0, 0)
         }
         countryTexts.addView(countryValueView)
         countryCard.addView(countryTexts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         countryCard.addView(TextView(this).apply {
-            text = "›"
-            textSize = 26f
+            text = if (resources.configuration.layoutDirection ==
+                View.LAYOUT_DIRECTION_RTL
+            ) "‹" else "›"
+            textSize = ts(26f)
             setTextColor(palette.onSurfaceVariant)
+            // Decorative: the card itself carries the label.
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         })
         countryCard.setOnClickListener { showCountryDialog() }
         addPressScale(countryCard)
@@ -847,13 +1042,51 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        activityStarted = true
+        sharePoll?.let { poll ->
+            handler.removeCallbacks(poll)
+            handler.postDelayed(poll, 700)
+        }
+        // Returning to the app is not a state landing: drop the
+        // haptic comparison and the ring entry edge, so reopening
+        // on a connected session plays no haptic and no burst for a
+        // transition that happened while away.
+        lastHapticPhase = null
+        lastRingPhase = Engine.phase
         if (::heroKey.isInitialized) heroKey.setMotionEnabled(true)
+        handler.removeCallbacks(ticker)
         handler.post(ticker)
         if (::pulseRing.isInitialized) updateRings(force = true)
     }
 
+    override fun onDestroy() {
+        // Every dialog window goes down with the activity. A sheet
+        // left showing across recreation leaks its window and its
+        // dismiss later throws BadToken on the dead token.
+        handler.removeCallbacksAndMessages(null)
+        sharePoll = null
+        speedSheetSync = null
+        cleannessSheetSync = null
+        for (sheet in liveSheets.toList()) sheet.dismissNow()
+        for (panel in livePanels.toList()) panel.dismissNow()
+        liveSheets.clear()
+        livePanels.clear()
+        pendingScanTarget = null
+        pulseAnimator?.cancel()
+        burstAnimator?.cancel()
+        dotAnimator?.cancel()
+        glowAnimator?.cancel()
+        pingAnimator?.cancel()
+        connectAnimator?.cancel()
+        super.onDestroy()
+    }
+
     override fun onStop() {
+        activityStarted = false
         handler.removeCallbacks(ticker)
+        // The share panel poll renders a QR nobody can see while
+        // stopped; it resumes from onStart if the panel is open.
+        sharePoll?.let { handler.removeCallbacks(it) }
         // The rings run only while the activity is started.
         pulseAnimator?.cancel()
         pulseAnimator = null
@@ -873,6 +1106,11 @@ class MainActivity : Activity() {
             hiddenGlow.alpha = 0f
         }
         pingAnimator?.cancel()
+        // The connect creep paints through its animator; stopped
+        // means still, and refresh restarts it on return.
+        connectAnimator?.cancel()
+        connectAnimator = null
+        connectTarget = -1f
         super.onStop()
     }
 
@@ -986,7 +1224,8 @@ class MainActivity : Activity() {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN ->
                         v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(DesignTokens.Motion.PressMs).setInterpolator(DesignTokens.Motion.emphasized()).start()
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL,
+                    MotionEvent.ACTION_POINTER_UP ->
                         v.animate().scaleX(1f).scaleY(1f).setDuration(DesignTokens.Motion.PressReleaseMs).setInterpolator(DesignTokens.Motion.emphasizedDecelerate()).start()
                 }
             }
@@ -1115,7 +1354,7 @@ class MainActivity : Activity() {
             GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 gradientType = GradientDrawable.RADIAL_GRADIENT
-                gradientRadius = resources.displayMetrics.widthPixels * 0.95f
+                gradientRadius = windowWidthPx() * 0.95f
                 setGradientCenter(centerX, centerY)
                 colors = intArrayOf(
                     Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color)),
@@ -1193,19 +1432,47 @@ class MainActivity : Activity() {
      * correct at any width.
      */
     /**
-     * Live traffic graph: two lines, download and upload, one point
-     * per second over the last 60 seconds. Ring buffers of 60, no
-     * allocation in onDraw beyond the paths reused each frame.
+     * Live traffic graph: two soft lines, download and upload, one
+     * point per second over the last 60 seconds, newest at the
+     * right edge. Samples come from the Engine ring, which the
+     * service keeps feeding while the app is backgrounded, so the
+     * plot holds its data across reopen (user order, 2026-12-12).
+     *
+     * Fluidity: each new sample tweens the whole line from where it
+     * is drawn to the new shape over about 700 ms, so the plot
+     * glides left and the new point grows in instead of ticking.
+     * Frames run on Choreographer, throttled to about 30 fps, and
+     * only while a tween is live and the view is attached and
+     * visible, so the cost is one small redraw per frame for part
+     * of each second, nothing at rest. Reduced motion snaps.
+     *
+     * Softness: points pass through a light 1-2-1 smoothing and
+     * are joined with Catmull-Rom curves converted to cubic
+     * Beziers, clamped to the plot area, so no sharp edges and no
+     * overshoot under the baseline.
      */
     private inner class TrafficGraphView(
         private val downColor: Int,
         private val upColor: Int,
         private val gridColor: Int,
     ) : View(this@MainActivity) {
-        private val down = LongArray(60)
-        private val up = LongArray(60)
-        private var count = 0
-        private var head = 0
+        private val capacity = 60
+        // Target shape (latest snapshot) and drawn shape (tweened).
+        private var targetDown = FloatArray(0)
+        private var targetUp = FloatArray(0)
+        private var shownDown = FloatArray(0)
+        private var shownUp = FloatArray(0)
+        private var fromDown = FloatArray(0)
+        private var fromUp = FloatArray(0)
+        private var shownPeak = 1f
+        private var fromPeak = 1f
+        private var targetPeakValue = 1f
+        // Smoothing scratch, reused every frame instead of a fresh
+        // array per line per frame.
+        private val smoothScratch = FloatArray(capacity)
+        private var tweenStartMs = 0L
+        private var tweening = false
+        private var lastFrameNanos = 0L
         private val downPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = downColor
             style = Paint.Style.STROKE
@@ -1227,28 +1494,176 @@ class MainActivity : Activity() {
             alpha = 90
         }
         private val path = Path()
-
-        fun addSample(downBps: Long, upBps: Long) {
-            down[head] = downBps.coerceAtLeast(0L)
-            up[head] = upBps.coerceAtLeast(0L)
-            head = (head + 1) % 60
-            if (count < 60) count++
-            invalidate()
+        private val frameCallback: android.view.Choreographer.FrameCallback =
+            android.view.Choreographer.FrameCallback { frameTimeNanos ->
+            if (!tweening) return@FrameCallback
+            // Choreographer hands nanoseconds, not milliseconds:
+            // comparing against 33 made the throttle a no-op and
+            // the graph redrew at full refresh rate. About 30 fps
+            // is plenty for a one second glide.
+            if (frameTimeNanos - lastFrameNanos >= 33_333_333L) {
+                lastFrameNanos = frameTimeNanos
+                val elapsed = android.os.SystemClock.uptimeMillis() - tweenStartMs
+                val t = (elapsed / 700f).coerceIn(0f, 1f)
+                // Ease out cubic: fast settle, gentle landing.
+                val eased = 1f - (1f - t) * (1f - t) * (1f - t)
+                blend(fromDown, targetDown, shownDown, eased)
+                blend(fromUp, targetUp, shownUp, eased)
+                shownPeak = fromPeak + (targetPeakValue - fromPeak) * eased
+                invalidate()
+                if (t >= 1f) {
+                    tweening = false
+                    return@FrameCallback
+                }
+            }
+            android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
         }
 
-        fun clear() {
-            count = 0
-            head = 0
-            invalidate()
+        private fun blend(from: FloatArray, target: FloatArray, out: FloatArray, t: Float) {
+            for (i in out.indices) {
+                val a = if (i < from.size) from[i] else 0f
+                val b = if (i < target.size) target[i] else 0f
+                out[i] = a + (b - a) * t
+            }
+        }
+
+        private fun targetPeak(): Float {
+            var peak = 1f
+            for (v in targetDown) if (v > peak) peak = v
+            for (v in targetUp) if (v > peak) peak = v
+            return peak
         }
 
         fun peakBps(): Long {
-            var peak = 0L
-            for (i in 0 until count) {
-                if (down[i] > peak) peak = down[i]
-                if (up[i] > peak) peak = up[i]
+            var peak = 0f
+            for (v in targetDown) if (v > peak) peak = v
+            for (v in targetUp) if (v > peak) peak = v
+            return peak.toLong()
+        }
+
+        /**
+         * New snapshot from the Engine ring. Restore (activity
+         * reopen) snaps to the held minute; a live sample glides.
+         */
+        fun setSamples(down: LongArray, up: LongArray, animate: Boolean) {
+            // Buffers are reused when the size holds (the steady
+            // state is a full 60 point ring): a sample a second must
+            // not allocate six arrays a second.
+            fun fill(reuse: FloatArray, values: LongArray): FloatArray {
+                val out = if (reuse.size == values.size) reuse else FloatArray(values.size)
+                for (i in values.indices) out[i] = values[i].toFloat()
+                return out
             }
-            return peak
+            val newDown = fill(targetDown, down)
+            val newUp = fill(targetUp, up)
+            val canAnimate = animate && ValueAnimator.areAnimatorsEnabled() &&
+                isAttachedToWindow && visibility == View.VISIBLE &&
+                shownDown.isNotEmpty()
+            targetDown = newDown
+            targetUp = newUp
+            targetPeakValue = targetPeak()
+            if (!canAnimate) {
+                shownDown = fill(shownDown, down)
+                shownUp = fill(shownUp, up)
+                shownPeak = targetPeakValue
+                tweening = false
+                invalidate()
+                return
+            }
+            // Align by recency: the drawn line's newest point stays
+            // the newest while older points glide one step left.
+            // Padding the from-shape at the front with its oldest
+            // value makes a growing line unfold instead of jump.
+            fromDown = alignTo(shownDown, newDown.size, fromDown)
+            fromUp = alignTo(shownUp, newUp.size, fromUp)
+            shownDown = alignTo(fromDown, fromDown.size, shownDown)
+            shownUp = alignTo(fromUp, fromUp.size, shownUp)
+            fromPeak = shownPeak
+            tweenStartMs = android.os.SystemClock.uptimeMillis()
+            lastFrameNanos = 0L
+            if (!tweening) {
+                tweening = true
+                android.view.Choreographer.getInstance().postFrameCallback(frameCallback)
+            }
+        }
+
+        private fun alignTo(values: FloatArray, size: Int, reuse: FloatArray): FloatArray {
+            val out = if (reuse.size == size && reuse !== values) reuse else FloatArray(size)
+            if (values.size == size) {
+                values.copyInto(out)
+                return out
+            }
+            val offset = size - values.size
+            for (i in 0 until size) {
+                out[i] = when {
+                    values.isEmpty() -> 0f
+                    i < offset -> values[0]
+                    else -> values[i - offset]
+                }
+            }
+            return out
+        }
+
+        fun clear() {
+            targetDown = FloatArray(0)
+            targetUp = FloatArray(0)
+            shownDown = FloatArray(0)
+            shownUp = FloatArray(0)
+            shownPeak = 1f
+            targetPeakValue = 1f
+            tweening = false
+            android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
+            invalidate()
+        }
+
+        override fun onDetachedFromWindow() {
+            tweening = false
+            android.view.Choreographer.getInstance().removeFrameCallback(frameCallback)
+            super.onDetachedFromWindow()
+        }
+
+        private fun pointY(value: Float, h: Float, peak: Float): Float {
+            val topPad = h * 0.06f
+            return (h - topPad - (value / peak) * h * 0.88f)
+                .coerceIn(topPad * 0.4f, h - 1f)
+        }
+
+        // No per-frame closures or arrays: the path and the
+        // smoothing scratch are the view's own, reused every frame.
+        private fun drawGraphLine(
+            canvas: Canvas, values: FloatArray, paint: Paint,
+            w: Float, h: Float, peak: Float,
+        ) {
+            val n = values.size
+            if (n == 0) return
+            val smooth = smoothScratch
+            for (i in 0 until n) {
+                val prev = values[(i - 1).coerceAtLeast(0)]
+                val next = values[(i + 1).coerceAtMost(n - 1)]
+                smooth[i] = (prev + 2f * values[i] + next) / 4f
+            }
+            val step = w / (capacity - 1)
+            path.reset()
+            path.moveTo(w - (n - 1) * step, pointY(smooth[0], h, peak))
+            if (n == 1) {
+                path.lineTo(w, pointY(smooth[0], h, peak))
+            } else {
+                // Catmull-Rom through every point, as cubic
+                // Beziers, the standard soft line join.
+                for (i in 0 until n - 1) {
+                    val p0 = smooth[(i - 1).coerceAtLeast(0)]
+                    val p1 = smooth[i]
+                    val p2 = smooth[i + 1]
+                    val p3 = smooth[(i + 2).coerceAtMost(n - 1)]
+                    val x1 = w - (n - 1 - i) * step
+                    val x2 = w - (n - 2 - i) * step
+                    val dx = (x2 - x1) / 6f
+                    val c1y = pointY(p1 + (p2 - p0) / 6f, h, peak)
+                    val c2y = pointY(p2 - (p3 - p1) / 6f, h, peak)
+                    path.cubicTo(x1 + dx, c1y, x2 - dx, c2y, x2, pointY(p2, h, peak))
+                }
+            }
+            canvas.drawPath(path, paint)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1256,23 +1671,12 @@ class MainActivity : Activity() {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            // Baseline and one mid grid line, hairlines only.
             canvas.drawLine(0f, h - 1f, w, h - 1f, gridPaint)
             canvas.drawLine(0f, h / 2f, w, h / 2f, gridPaint)
-            if (count == 0) return
-            val peak = peakBps().coerceAtLeast(1L).toFloat()
-            fun drawLine(values: LongArray, paint: Paint) {
-                path.reset()
-                for (i in 0 until count) {
-                    val index = (head - count + i + 60) % 60
-                    val x = if (count == 1) w else w * i / 59f
-                    val y = h - (values[index] / peak) * (h * 0.92f) - h * 0.04f
-                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                }
-                canvas.drawPath(path, paint)
-            }
-            drawLine(up, upPaint)
-            drawLine(down, downPaint)
+            if (shownDown.isEmpty()) return
+            val peak = shownPeak.coerceAtLeast(1f)
+            drawGraphLine(canvas, shownUp, upPaint, w, h, peak)
+            drawGraphLine(canvas, shownDown, downPaint, w, h, peak)
         }
     }
 
@@ -1284,19 +1688,49 @@ class MainActivity : Activity() {
         private val marker: View = View(this@MainActivity)
         private var fraction: Float = 0f
         private var markerColor: Int = Color.TRANSPARENT
+        // Background cache: setValue and setProgress run on the
+        // refresh cadence and on every gauge animation frame, and
+        // rebuilding three GradientDrawables each time was the
+        // churn. A background is rebuilt only when its mode or
+        // colors actually change.
+        private var gradientApplied = false
+        private var progressColor: Int = Int.MIN_VALUE
+        private var progressTrackColor: Int = Int.MIN_VALUE
+        private var markerAppliedColor: Int = Int.MIN_VALUE
+        private var gradientRtl: Boolean? = null
+        private val clipRect = android.graphics.Rect()
+        private val barRtl: Boolean
+            get() = root.layoutDirection == View.LAYOUT_DIRECTION_RTL ||
+                (root.layoutDirection == View.LAYOUT_DIRECTION_INHERIT &&
+                    resources.configuration.layoutDirection ==
+                    View.LAYOUT_DIRECTION_RTL)
 
         init {
             val h = dp(DesignTokens.Component.BarHeightDp)
+            // The marker is taller than the bar: the root never
+            // clips it, and the bar centers in the marker's height.
+            root.clipChildren = false
+            root.clipToPadding = false
+            root.minimumHeight = dp(DesignTokens.Component.BarMarkerDp)
             applyGradient()
-            root.addView(track, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h))
+            root.addView(
+                track,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h)
+                    .apply { gravity = Gravity.CENTER_VERTICAL },
+            )
             fillClip.addView(fillView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h))
-            root.addView(fillClip, FrameLayout.LayoutParams(0, h))
+            root.addView(
+                fillClip,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, h,
+                ).apply { gravity = Gravity.CENTER_VERTICAL },
+            )
             root.addView(
                 marker,
                 FrameLayout.LayoutParams(
                     dp(DesignTokens.Component.BarMarkerDp),
                     dp(DesignTokens.Component.BarMarkerDp),
-                ),
+                ).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START },
             )
             root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyFraction() }
         }
@@ -1315,32 +1749,48 @@ class MainActivity : Activity() {
          * alone. The glow is the fill's own shadow in the same color.
          */
         fun setProgress(fraction: Float, color: Int, trackColor: Int) {
-            track.background = GradientDrawable().apply {
-                cornerRadius = dp(5).toFloat()
-                setColor(trackColor)
+            if (gradientApplied || color != progressColor || trackColor != progressTrackColor) {
+                gradientApplied = false
+                gradientRtl = null
+                progressColor = color
+                progressTrackColor = trackColor
+                track.background = GradientDrawable().apply {
+                    cornerRadius = dp(5).toFloat()
+                    setColor(trackColor)
+                }
+                track.alpha = 1f
+                fillView.background = GradientDrawable().apply {
+                    cornerRadius = dp(5).toFloat()
+                    setColor(color)
+                }
+                fillClip.elevation = dp(6).toFloat()
+                fillClip.outlineAmbientShadowColor = color
+                fillClip.outlineSpotShadowColor = color
+                marker.elevation = dp(6).toFloat()
+                marker.outlineAmbientShadowColor = color
+                marker.outlineSpotShadowColor = color
             }
-            track.alpha = 1f
-            fillView.background = GradientDrawable().apply {
-                cornerRadius = dp(5).toFloat()
-                setColor(color)
-            }
-            fillClip.elevation = dp(6).toFloat()
-            fillClip.outlineAmbientShadowColor = color
-            fillClip.outlineSpotShadowColor = color
-            marker.elevation = dp(6).toFloat()
-            marker.outlineAmbientShadowColor = color
-            marker.outlineSpotShadowColor = color
             this.fraction = fraction.coerceIn(0f, 1f)
             this.markerColor = color
             applyFraction()
         }
 
         private fun applyGradient() {
-            track.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+            if (gradientApplied && gradientRtl == barRtl) return
+            gradientApplied = true
+            gradientRtl = barRtl
+            val orientation = if (barRtl) {
+                GradientDrawable.Orientation.RIGHT_LEFT
+            } else {
+                GradientDrawable.Orientation.LEFT_RIGHT
+            }
+            progressColor = Int.MIN_VALUE
+            progressTrackColor = Int.MIN_VALUE
+            track.background = GradientDrawable(orientation, colors).apply {
                 cornerRadius = dp(5).toFloat()
             }
             track.alpha = 0.22f
-            fillView.background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors).apply {
+            fillView.background = GradientDrawable(orientation, colors).apply {
                 cornerRadius = dp(5).toFloat()
             }
             fillClip.elevation = 0f
@@ -1351,20 +1801,32 @@ class MainActivity : Activity() {
             val w = root.width
             if (w <= 0) return
             val h = dp(DesignTokens.Component.BarHeightDp)
-            // The fill keeps the bar's full width inside the clip, so
-            // the gradient is clipped at the value, not stretched.
-            fillView.layoutParams = FrameLayout.LayoutParams(w, h)
-            fillClip.layoutParams = FrameLayout.LayoutParams((w * fraction).toInt(), h)
-            marker.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(markerColor)
-                setStroke(dp(2), palette.surfaceContainer)
+            // Clip bounds and translation, never layout params:
+            // the gauge animator paints per frame and a layout
+            // pass per frame is the cost this bar must not pay.
+            // The fill keeps the bar's full width inside the clip,
+            // so the gradient is clipped at the value, not
+            // stretched. Fill runs from the reading start: left in
+            // LTR, right in RTL, marker riding the same edge.
+            val clipWidth = (w * fraction).toInt()
+            if (barRtl) {
+                clipRect.set(w - clipWidth, 0, w, h)
+            } else {
+                clipRect.set(0, 0, clipWidth, h)
+            }
+            fillClip.clipBounds = clipRect
+            if (markerColor != markerAppliedColor) {
+                markerAppliedColor = markerColor
+                marker.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(markerColor)
+                    setStroke(dp(2), palette.surfaceContainer)
+                }
             }
             val markerSize = dp(DesignTokens.Component.BarMarkerDp)
-            marker.layoutParams = (marker.layoutParams as FrameLayout.LayoutParams).apply {
-                leftMargin = ((w * fraction).toInt() - markerSize / 2).coerceIn(0, w - markerSize)
-                topMargin = (h - markerSize) / 2
-            }
+            val start = ((w * fraction).toInt() - markerSize / 2)
+                .coerceIn(0, (w - markerSize).coerceAtLeast(0))
+            marker.translationX = if (barRtl) -start.toFloat() else start.toFloat()
         }
     }
 
@@ -1395,41 +1857,52 @@ class MainActivity : Activity() {
         val failed = phase == Engine.Phase.FAILED
         // The status line narrates the engine's current action at all
         // times; it is hidden only while Off.
-        statusView.text = Engine.displayStatus
-        statusRow.visibility = if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE
+        setTextIfChanged(statusView, Engine.displayStatus)
+        setVisibilityIfChanged(statusRow, if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE)
         // The traffic widget lives only while connected, the one
         // state where the stats samples exist. Sampling stops with
         // the service stats thread on disconnect; here a fresh
         // sample sequence adds exactly one graph point.
         if (::trafficCard.isInitialized) {
-            trafficCard.visibility = if (connected) View.VISIBLE else View.GONE
+            setVisibilityIfChanged(trafficCard, if (connected) View.VISIBLE else View.GONE)
             if (connected) {
                 if (Engine.trafficDownRate.isNotEmpty()) {
-                    trafficDownView.text = Engine.trafficDownRate.removePrefix("↓ ").trim()
-                    trafficUpView.text = Engine.trafficUpRate.removePrefix("↑ ").trim()
-                    trafficTotalView.text =
-                        "Total  ${Engine.trafficDownTotal}   ${Engine.trafficUpTotal}"
+                    setTextIfChanged(trafficDownView, Engine.trafficDownRate.removePrefix("↓ ").trim())
+                    setTextIfChanged(trafficUpView, Engine.trafficUpRate.removePrefix("↑ ").trim())
+                    setTextIfChanged(trafficTotalDownView, Engine.trafficDownTotal)
+                    setTextIfChanged(trafficTotalUpView, Engine.trafficUpTotal)
                 }
-                val seq = Engine.trafficSampleSeq
+                // The ring lives on Engine, fed by the service, so
+                // a reopened activity restores the whole minute
+                // and only genuinely new samples animate in.
+                val (snapDown, snapUp, seq) = Engine.trafficSnapshot()
                 if (seq != trafficLastSeq) {
+                    val restoring = trafficLastSeq == -1L
                     trafficLastSeq = seq
-                    trafficGraph.addSample(Engine.trafficDownBps, Engine.trafficUpBps)
+                    trafficGraph.setSamples(snapDown, snapUp, animate = !restoring)
+                    trafficGraph.contentDescription =
+                        "Traffic graph, last 60 seconds. " +
+                            "Download ${trafficDownView.text}, upload ${trafficUpView.text}."
                     val (peak, unit) = formatRate(trafficGraph.peakBps())
-                    trafficPeakView.text = if (trafficGraph.peakBps() > 0) "$peak $unit" else ""
+                    setTextIfChanged(trafficPeakView, if (trafficGraph.peakBps() > 0) "$peak $unit" else "")
                 }
             } else if (trafficLastSeq != -1L) {
                 trafficLastSeq = -1L
                 trafficGraph.clear()
-                trafficPeakView.text = ""
+                setTextIfChanged(trafficPeakView, "")
             }
         }
         // The notification note lives only while connecting or
         // connected with the permission denied (issue 2).
         if (::notifNote.isInitialized) {
-            notifNote.visibility =
-                if ((connecting || connected) && !notificationsGranted()) View.VISIBLE else View.GONE
+            setVisibilityIfChanged(
+                notifNote,
+                if ((connecting || connected) && !notificationsGranted()) View.VISIBLE else View.GONE,
+            )
         }
         updateOpenHistorySheet()
+        speedSheetSync?.invoke()
+        cleannessSheetSync?.invoke()
         updateRings()
         // Instant decor: the key paints the optimistic phase from the
         // press until the engine phase agrees with it. Agreement for
@@ -1437,12 +1910,25 @@ class MainActivity : Activity() {
         // OFF or FAILED. A lapsed window hands paint back to truth.
         val optimistic = optimisticPhase
         if (optimistic != null) {
+            // A failure is truth the moment it lands: the painted
+            // connecting key must not contradict it for the rest of
+            // the optimistic window.
+            // FAILED clears a connect paint only when the failure
+            // is new. A reconnect press from FAILED paints ENTRY
+            // while the phase still reads FAILED until the engine
+            // moves; clearing on that same FAILED snapped the key
+            // straight back to Connect and the next tap read the
+            // wrong direction.
             val caughtUp = when (optimistic) {
-                Engine.Phase.OFF -> phase == Engine.Phase.OFF || phase == Engine.Phase.FAILED
-                else -> phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED
+                Engine.Phase.OFF -> phase == Engine.Phase.OFF ||
+                    phase == Engine.Phase.FAILED
+                else -> phase != Engine.Phase.OFF &&
+                    !(phase == Engine.Phase.FAILED &&
+                        optimisticFrom == Engine.Phase.FAILED)
             }
             if (caughtUp || android.os.SystemClock.elapsedRealtime() - optimisticAtMs > 10_000L) {
                 optimisticPhase = null
+                optimisticFrom = null
             }
         }
         val heroPhase = optimisticPhase ?: phase
@@ -1458,7 +1944,7 @@ class MainActivity : Activity() {
         when {
             heroConnected -> {
                 heroKey.setLabel("Disconnect")
-                heroKey.contentDescription = "Disconnect"
+                if (heroKey.contentDescription != "Disconnect") heroKey.contentDescription = "Disconnect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
@@ -1469,7 +1955,7 @@ class MainActivity : Activity() {
                 // The key reads the action it now offers, instantly:
                 // a connect press reads Disconnect while connecting.
                 heroKey.setLabel("Disconnect")
-                heroKey.contentDescription = "Connecting. Tap to disconnect."
+                if (heroKey.contentDescription != "Connecting. Tap to disconnect.") heroKey.contentDescription = "Connecting. Tap to disconnect."
                 // No progress ring around the key while connecting:
                 // the dedicated gauge carries the percent now. The
                 // ring stays steady, the glow breathes.
@@ -1481,7 +1967,7 @@ class MainActivity : Activity() {
             }
             heroFailed -> {
                 heroKey.setLabel("Connect")
-                heroKey.contentDescription = "Connect"
+                if (heroKey.contentDescription != "Connect") heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.error, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
@@ -1490,7 +1976,7 @@ class MainActivity : Activity() {
             }
             else -> {
                 heroKey.setLabel("Connect")
-                heroKey.contentDescription = "Connect"
+                if (heroKey.contentDescription != "Connect") heroKey.contentDescription = "Connect"
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.outlineVariant, palette.outlineVariant, HeroKeyView.RingMode.HAIRLINE, animate = true,
@@ -1500,31 +1986,46 @@ class MainActivity : Activity() {
         }
         // The status rectangle, one state at a time.
         if (!(connected && Engine.exitIp.isNotEmpty())) {
-            starView.visibility = View.GONE
-            pinView.visibility = View.GONE
+            setVisibilityIfChanged(starView, View.GONE)
+            setVisibilityIfChanged(pinView, View.GONE)
         }
         when {
             connected && Engine.exitIp.isNotEmpty() -> {
-                starView.visibility = View.VISIBLE
-                pinView.visibility = View.VISIBLE
-                starView.setColorFilter(
-                    if (Engine.activeStarred(this)) palette.primary else palette.onSurfaceVariant,
-                )
-                starView.alpha = if (Engine.activeStarred(this)) 1f else 0.45f
-                pinView.setColorFilter(
-                    if (Engine.activePinned(this)) palette.primary else palette.onSurfaceVariant,
-                )
-                pinView.alpha = if (Engine.activePinned(this)) 1f else 0.45f
-                line1View.text = if (Engine.exitCountry.isEmpty()) {
-                    "Connected \u00b7 country unknown"
-                } else {
-                    "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
+                setVisibilityIfChanged(starView, View.VISIBLE)
+                setVisibilityIfChanged(pinView, View.VISIBLE)
+                val starred = Engine.activeStarred(this)
+                if (lastStarred != starred) {
+                    lastStarred = starred
+                    starView.alpha = if (starred) 1f else 0.45f
+                    starView.setColorFilter(
+                        if (starred) palette.primary else palette.onSurfaceVariant,
+                    )
+                    starView.contentDescription =
+                        if (starred) "Saved exit. Tap to unsave." else "Save this exit"
                 }
+                val pinned = Engine.activePinned(this)
+                if (lastPinned != pinned) {
+                    lastPinned = pinned
+                    pinView.alpha = if (pinned) 1f else 0.45f
+                    pinView.setColorFilter(
+                        if (pinned) palette.primary else palette.onSurfaceVariant,
+                    )
+                    pinView.contentDescription =
+                        if (pinned) "Pinned exit. Tap to unpin." else "Pin this exit"
+                }
+                setTextIfChanged(
+                    line1View,
+                    if (Engine.exitCountry.isEmpty()) {
+                        "Connected \u00b7 country unknown"
+                    } else {
+                        "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
+                    },
+                )
                 line1View.setTextColor(palette.onSurface)
                 // Line 2's latency follows the heartbeat: Engine.pingMs
                 // is written on every beat pass, and the number tweens
                 // to each new measurement instead of snapping.
-                liveDot.visibility = View.VISIBLE
+                setVisibilityIfChanged(liveDot, View.VISIBLE)
                 val target = Engine.pingMs
                 if (target > 0 && target != pingTarget) {
                     // A new heartbeat measurement landed on line 2:
@@ -1542,13 +2043,13 @@ class MainActivity : Activity() {
                             interpolator = DecelerateInterpolator()
                             addUpdateListener { animator ->
                                 pingShown = (animator.animatedValue as Float).roundToLong()
-                                line2View.text = composeLine2()
+                                setTextIfChanged(line2View, composeLine2())
                             }
                             start()
                         }
                     }
                 }
-                line2View.text = composeLine2()
+                setTextIfChanged(line2View, composeLine2())
                 renderGauge()
             }
             connected -> {
@@ -1557,42 +2058,45 @@ class MainActivity : Activity() {
                 // and heartbeat latency rather than a bare
                 // Connected over an empty line. Initial CONNECTED
                 // itself waits for TUN plus proof (slice 3).
-                line1View.text = Engine.displayStatus
+                setTextIfChanged(line1View, Engine.displayStatus)
                 line1View.setTextColor(palette.onSurface)
-                liveDot.visibility = if (Engine.pingMs > 0) View.VISIBLE else View.GONE
-                line2View.text = if (Engine.pingMs > 0) "${Engine.pingMs} ms" else ""
+                setVisibilityIfChanged(liveDot, if (Engine.pingMs > 0) View.VISIBLE else View.GONE)
+                setTextIfChanged(line2View, if (Engine.pingMs > 0) "${Engine.pingMs} ms" else "")
                 renderGauge()
             }
             connecting -> {
                 stopPingTween()
-                liveDot.visibility = View.GONE
+                setVisibilityIfChanged(liveDot, View.GONE)
                 val selected = Countries.of(Engine.selectedCountryCode)
-                line1View.text = when {
-                    Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
-                    selected != null -> "${selected.flag} ${selected.name}"
-                    Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic"
-                    subscriptionLabel() != null -> subscriptionLabel()!!
-                    // A saved code the list no longer offers is shown
-                    // as itself, never dressed up as Automatic.
-                    else -> Engine.selectedCountryCode!!
-                }
+                setTextIfChanged(
+                    line1View,
+                    when {
+                        Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
+                        selected != null -> "${selected.flag} ${selected.name}"
+                        Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic"
+                        subscriptionLabel() != null -> subscriptionLabel()!!
+                        // A saved code the list no longer offers is shown
+                        // as itself, never dressed up as Automatic.
+                        else -> Engine.selectedCountryCode!!
+                    },
+                )
                 line1View.setTextColor(palette.onSurface)
                 renderConnectGauge()
             }
             failed -> {
                 stopPingTween()
-                liveDot.visibility = View.GONE
-                line1View.text = Engine.statusLine
+                setVisibilityIfChanged(liveDot, View.GONE)
+                setTextIfChanged(line1View, Engine.statusLine)
                 line1View.setTextColor(palette.error)
-                line2View.text = ""
+                setTextIfChanged(line2View, "")
                 dimGauge()
             }
             else -> {
                 stopPingTween()
-                liveDot.visibility = View.GONE
-                line1View.text = "Not connected"
+                setVisibilityIfChanged(liveDot, View.GONE)
+                setTextIfChanged(line1View, "Not connected")
                 line1View.setTextColor(palette.onSurfaceVariant)
-                line2View.text = ""
+                setTextIfChanged(line2View, "")
                 dimGauge()
             }
         }
@@ -1603,13 +2107,16 @@ class MainActivity : Activity() {
         }
         // Country card.
         val selected = Countries.of(Engine.selectedCountryCode)
-        countryValueView.text = when {
-            Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
-            selected != null -> "${selected.flag} ${selected.name}"
-            Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic \u00b7 checked first"
-            subscriptionLabel() != null -> subscriptionLabel()!!
-            else -> Engine.selectedCountryCode!!
-        }
+        setTextIfChanged(
+            countryValueView,
+            when {
+                Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
+                selected != null -> "${selected.flag} ${selected.name}"
+                Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic \u00b7 checked first"
+                subscriptionLabel() != null -> subscriptionLabel()!!
+                else -> Engine.selectedCountryCode!!
+            },
+        )
     }
 
     private fun stopPingTween() {
@@ -1647,7 +2154,13 @@ class MainActivity : Activity() {
             connectTarget = target
             connectAnimator?.cancel()
             val from = connectShown
-            if (from >= target || !ValueAnimator.areAnimatorsEnabled()) {
+            if (from >= target) {
+                // Never backward: a lower ceiling after a phase
+                // change holds the shown percent until the real
+                // floor passes it. Snapping down read as the
+                // connection losing ground it never lost.
+                connectAnimator = null
+            } else if (!ValueAnimator.areAnimatorsEnabled()) {
                 connectShown = target
                 connectAnimator = null
             } else {
@@ -1659,8 +2172,18 @@ class MainActivity : Activity() {
                     duration = durationMs
                     interpolator = DecelerateInterpolator(1.6f)
                     addUpdateListener { animator ->
-                        connectShown = animator.animatedValue as Float
-                        paintConnectGauge()
+                        val value = animator.animatedValue as Float
+                        // Paint at percent granularity, not every
+                        // vsync of a creep that can run two
+                        // minutes: at most 100 paints a connect.
+                        if (value.toInt() != connectShown.toInt() ||
+                            value >= target
+                        ) {
+                            connectShown = value
+                            paintConnectGauge()
+                        } else {
+                            connectShown = value
+                        }
                     }
                     start()
                 }
@@ -1673,11 +2196,11 @@ class MainActivity : Activity() {
         val percent = connectShown.toInt().coerceIn(0, 100)
         // The percent lives beside the bar on line 3 alone. Line 2
         // carried it too and the card showed it twice (2026-12-11).
-        line2View.text = ""
+        setTextIfChanged(line2View, "")
         line3Row.alpha = 1f
-        percentView.text = "$percent%"
+        setTextIfChanged(percentView, "$percent%")
         percentView.setTextColor(palette.primary)
-        levelView.text = ""
+        setTextIfChanged(levelView, "")
         gaugeBar.setProgress(connectShown / 100f, palette.primary, palette.surfaceContainerHigh)
     }
 
@@ -1694,20 +2217,20 @@ class MainActivity : Activity() {
         val percent = Engine.cleanPercent
         line3Row.alpha = 1f
         if (percent >= 0) {
-            percentView.text = "$percent%"
+            setTextIfChanged(percentView, "$percent%")
             percentView.setTextColor(palette.onSurface)
-            levelView.text = when (Engine.cleanLevel) {
+            setTextIfChanged(levelView, when (Engine.cleanLevel) {
                 "LOW" -> "Low risk"
                 "MEDIUM" -> "Medium risk"
                 "HIGH" -> "High risk"
                 "VERY_HIGH" -> "Very high risk"
                 else -> ""
-            }
+            })
             gaugeBar.setValue(percent / 100f, Cleanness.scoreColor(100 - percent))
         } else {
-            percentView.text = ""
+            setTextIfChanged(percentView, "")
             percentView.setTextColor(palette.onSurfaceVariant)
-            levelView.text = "Not scored yet"
+            setTextIfChanged(levelView, "Not scored yet")
             gaugeBar.setValue(0f, palette.outlineVariant)
         }
     }
@@ -1716,8 +2239,8 @@ class MainActivity : Activity() {
     private fun dimGauge() {
         stopConnectGauge()
         line3Row.alpha = 0.45f
-        percentView.text = ""
-        levelView.text = ""
+        setTextIfChanged(percentView, "")
+        setTextIfChanged(levelView, "")
         gaugeBar.setValue(0f, palette.outlineVariant)
     }
 
@@ -1760,19 +2283,54 @@ class MainActivity : Activity() {
         private val dialog: Dialog
         private val scrim: View
         val sheet: LinearLayout
-        /** Fires once when dismissal begins, from every dismissal path. */
+        /**
+         * Fires once when dismissal has finished and the dialog
+         * window is gone. Duplicate guards clear here, never at
+         * exit start, so no sheet can reopen over its own exit
+         * animation and orphan the leaving window.
+         */
         var onDismissed: (() -> Unit)? = null
+        private val dismissCallbacks = ArrayList<() -> Unit>()
+        private val dismissStartedCallbacks = ArrayList<() -> Unit>()
+        private var dismissStartedFired = false
+        private var finished = false
+
+        /** Adds a finished-dismissal callback without replacing earlier ones. */
+        fun addOnDismissed(callback: () -> Unit) {
+            dismissCallbacks.add(callback)
+        }
+
+        /** Cleanup that must run the moment leaving begins: polls, runs, sync hooks. */
+        fun addOnDismissStarted(callback: () -> Unit) {
+            dismissStartedCallbacks.add(callback)
+        }
+
+        private fun noteDismissStarted() {
+            if (dismissStartedFired) return
+            dismissStartedFired = true
+            for (callback in dismissStartedCallbacks.toList()) callback()
+            dismissStartedCallbacks.clear()
+        }
+
+        /** True once dismissal has begun; late callbacks check it before touching the sheet. */
+        val isDismissed: Boolean get() = dismissing
+
+        // Fractions of the window, never the full display: display
+        // metrics include system bars and the other half of a split
+        // screen, so a 78% sheet overflowed the window it was in.
         private val sheetHeightPx: Int =
-            (resources.displayMetrics.heightPixels * heightFraction).toInt()
+            (windowHeightPx() * heightFraction).toInt()
         private val maxHeightPx: Int =
-            (resources.displayMetrics.heightPixels * growToFraction).toInt()
+            (windowHeightPx() * growToFraction).toInt()
                 .coerceAtLeast(sheetHeightPx)
         /** The sheet's live height: the opening height, or grown toward [maxHeightPx] by the handle. */
         private var currentHeightPx: Int = sheetHeightPx
         /** The card's bottom margin: the exit travel clears height plus margin. */
         private val bottomMarginPx: Int = dp(16)
+        private var insetBottomPx: Int = 0
         /** Exit travel at the live height, so a grown sheet still clears the screen. */
-        private val travelPx: Int get() = currentHeightPx + bottomMarginPx
+        private val travelPx: Int
+            get() = currentHeightPx + bottomMarginPx + insetBottomPx
         private var dismissing = false
         private var sheetAnimator: ValueAnimator? = null
         private var animGen = 0
@@ -1780,6 +2338,8 @@ class MainActivity : Activity() {
         private var dragStartTranslation = 0f
         private var dragStartHeightPx = sheetHeightPx
         private var velocityTracker: VelocityTracker? = null
+        private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+        private var countedOpen = false
 
         init {
             val root = FrameLayout(this@MainActivity)
@@ -1835,10 +2395,12 @@ class MainActivity : Activity() {
             root.addView(
                 sheet,
                 FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    // Edge to edge on a phone; capped and centered
+                    // on a tablet instead of stretching full width.
+                    minOf(windowWidthPx(), dp(DesignTokens.Component.MaxSheetWidthDp)),
                     sheetHeightPx,
                 ).apply {
-                    gravity = Gravity.BOTTOM
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                     // Edge to edge: no side margins. The bottom
                     // margin stays, so the sheet still floats above
                     // the navigation area.
@@ -1847,6 +2409,19 @@ class MainActivity : Activity() {
                     bottomMargin = bottomMarginPx
                 },
             )
+            // The dialog window is edge to edge: the sheet floats
+            // above the navigation bar and clear of a side cutout
+            // instead of sliding under them in landscape.
+            root.setOnApplyWindowInsetsListener { _, insets ->
+                val bars = barInsets(insets)
+                insetBottomPx = bars[3]
+                val params = sheet.layoutParams as FrameLayout.LayoutParams
+                params.bottomMargin = bottomMarginPx + bars[3]
+                params.leftMargin = bars[0]
+                params.rightMargin = bars[2]
+                sheet.layoutParams = params
+                insets
+            }
             // No top edge border line (user order 2026-12-12):
             // the sheet edge is clean, the handle below stays.
             // The drag zone: the M3 handle (32dp, outlineVariant)
@@ -1869,6 +2444,13 @@ class MainActivity : Activity() {
                 },
             )
             dragZone.setOnTouchListener { _, event -> onDragTouch(event) }
+            // TalkBack path: the handle is a close control, not a
+            // dead strip. A double tap dismisses; touch drags still
+            // run through the touch listener above.
+            dragZone.isClickable = true
+            dragZone.isFocusable = true
+            dragZone.contentDescription = "Close sheet"
+            dragZone.setOnClickListener { dismiss() }
             sheet.addView(
                 dragZone,
                 LinearLayout.LayoutParams(
@@ -1914,12 +2496,34 @@ class MainActivity : Activity() {
             }
         }
 
-        fun show() {
-            dialog.show()
+        /** True when the dialog window actually opened. */
+        fun show(): Boolean {
+            if (!alive() || dialog.isShowing || dismissing || finished) {
+                // A failed show must not wedge the caller's
+                // duplicate guard or leave a poll running over a
+                // sheet nobody can see: finish the dismissal
+                // bookkeeping so every guard clears.
+                if (!dialog.isShowing) {
+                    dismissing = true
+                    noteDismissStarted()
+                    noteDismissed()
+                }
+                return false
+            }
+            if (runCatching { dialog.show() }.isFailure) {
+                dismissing = true
+                noteDismissStarted()
+                noteDismissed()
+                return false
+            }
+            liveSheets.add(this)
+            sheet.rootView.requestApplyInsets()
+            countedOpen = true
+            openOverlayCount++
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 sheet.translationY = 0f
                 scrim.alpha = DesignTokens.ScrimAlpha
-                return
+                return true
             }
             animateSheet(
                 0f,
@@ -1927,38 +2531,71 @@ class MainActivity : Activity() {
                 DesignTokens.Motion.emphasizedDecelerate(),
                 onEnd = null,
             )
+            return true
+        }
+
+        private fun noteDismissed() {
+            if (finished) return
+            finished = true
+            if (countedOpen) {
+                countedOpen = false
+                openOverlayCount = (openOverlayCount - 1).coerceAtLeast(0)
+            }
+            liveSheets.remove(this)
+            onDismissed?.invoke()
+            for (callback in dismissCallbacks.toList()) callback()
+            dismissCallbacks.clear()
+        }
+
+        /**
+         * Instant exit for recreation and onDestroy, including
+         * mid exit-animation: cancelling the animator and taking
+         * the window down now is what keeps a leaving sheet from
+         * leaking its window across recreation.
+         */
+        fun dismissNow() {
+            if (finished) return
+            dismissing = true
+            animGen++
+            sheetAnimator?.cancel()
+            sheetAnimator = null
+            velocityTracker?.recycle()
+            velocityTracker = null
+            noteDismissStarted()
+            runCatching { dialog.dismiss() }
+            noteDismissed()
         }
 
         /** The one and only way a sheet leaves. Safe to call twice. */
         fun dismiss() = dismiss(0f)
 
-        /**
-         * The exit, shared by every dismissal path. It always starts
-         * at the sheet's exact current translation: nothing resets the
-         * position at release, nothing re-lays out. When the release
-         * carries a tracked finger velocity, the duration is derived
-         * from it (a decelerate curve's initial slope is twice its
-         * average, so 2 x remaining / velocity leaves the finger at
-         * the finger's own speed) and the curve starts fast: the sheet
-         * continues the motion the finger had, instead of stopping
-         * and restarting, which was the visible hiccup at lift.
-         */
         private fun dismiss(velocityY: Float) {
-            if (dismissing || !dialog.isShowing) return
+            if (dismissing || finished) return
+            if (!dialog.isShowing) {
+                dismissing = true
+                noteDismissStarted()
+                noteDismissed()
+                return
+            }
             dismissing = true
-            onDismissed?.invoke()
+            noteDismissStarted()
             if (!ValueAnimator.areAnimatorsEnabled()) {
-                dialog.dismiss()
+                runCatching { dialog.dismiss() }
+                noteDismissed()
                 return
             }
             val remaining = (travelPx - sheet.translationY).coerceAtLeast(0f)
+            val finishExit = {
+                runCatching { dialog.dismiss() }
+                noteDismissed()
+            }
             if (velocityY > 1f) {
                 val byVelocity = (2f * remaining / velocityY * 1000f).toLong()
                 animateSheet(
                     travelPx.toFloat(),
                     byVelocity.coerceIn(80L, 500L),
                     DecelerateInterpolator(),
-                    onEnd = { dialog.dismiss() },
+                    onEnd = finishExit,
                 )
             } else {
                 val scaled = (DesignTokens.Motion.SheetExitMs *
@@ -1967,7 +2604,7 @@ class MainActivity : Activity() {
                     travelPx.toFloat(),
                     scaled.coerceAtLeast(80L),
                     DesignTokens.Motion.emphasizedAccelerate(),
-                    onEnd = { dialog.dismiss() },
+                    onEnd = finishExit,
                 )
             }
         }
@@ -2054,9 +2691,27 @@ class MainActivity : Activity() {
                     override fun onAnimationEnd(animation: Animator) {
                         if (gen == animGen) onEnd?.invoke()
                     }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        // A cancel that no newer animation replaced
+                        // still completes the exit bookkeeping.
+                        if (gen == animGen) onEnd?.invoke()
+                    }
                 })
                 start()
             }
+        }
+
+        /** Ends a drag without closing: cancel and extra fingers land here. */
+        fun cancelDrag() {
+            velocityTracker?.recycle()
+            velocityTracker = null
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            if (dismissing) return
+            val grown = currentHeightPx > sheetHeightPx
+            val nearerMax = grown &&
+                currentHeightPx - sheetHeightPx > (maxHeightPx - sheetHeightPx) / 2
+            springBack(0f, if (nearerMax) maxHeightPx else sheetHeightPx)
         }
 
         private fun onDragTouch(event: MotionEvent): Boolean {
@@ -2069,13 +2724,45 @@ class MainActivity : Activity() {
                     animGen++
                     sheetAnimator?.cancel()
                     sheetAnimator = null
+                    activePointerId = event.getPointerId(0)
                     dragStartRawY = event.rawY
                     dragStartTranslation = sheet.translationY
                     dragStartHeightPx = currentHeightPx
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // Switch to the new finger without a jump: the
+                    // drag origin moves by exactly the offset
+                    // between the fingers, so lift is unchanged.
+                    val newIndex = event.actionIndex
+                    val oldIndex = event.findPointerIndex(activePointerId)
+                    if (oldIndex >= 0) {
+                        dragStartRawY += event.getRawY(newIndex) -
+                            event.getRawY(oldIndex)
+                    } else {
+                        dragStartRawY = event.getRawY(newIndex)
+                        dragStartTranslation = sheet.translationY
+                        dragStartHeightPx = currentHeightPx
+                    }
+                    activePointerId = event.getPointerId(newIndex)
+                    velocityTracker?.clear()
+                    velocityTracker?.addMovement(event)
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.getPointerId(event.actionIndex) ==
+                        activePointerId && event.pointerCount > 1
+                    ) {
+                        val newIndex = if (event.actionIndex == 0) 1 else 0
+                        dragStartRawY += event.getRawY(newIndex) -
+                            event.getRawY(event.actionIndex)
+                        activePointerId = event.getPointerId(newIndex)
+                        velocityTracker?.clear()
+                        velocityTracker?.addMovement(event)
+                    }
+                }
                 MotionEvent.ACTION_MOVE -> {
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) return true
                     velocityTracker?.addMovement(event)
                     // 1:1 from the first pixel, no slop, no dead
                     // zone, both directions on one lift value: how
@@ -2086,8 +2773,10 @@ class MainActivity : Activity() {
                     // translation following the finger). Dragging a
                     // grown sheet down therefore shrinks it first,
                     // then pulls it toward closing, one motion.
+                    val pointerIndex = event.findPointerIndex(activePointerId)
+                    if (pointerIndex < 0) return true
                     val liftStart = (dragStartHeightPx - sheetHeightPx) - dragStartTranslation
-                    val lift = liftStart - (event.rawY - dragStartRawY)
+                    val lift = liftStart - (event.getRawY(pointerIndex) - dragStartRawY)
                     if (lift >= 0f) {
                         setSheetHeight(
                             sheetHeightPx + lift.roundToInt()
@@ -2101,7 +2790,8 @@ class MainActivity : Activity() {
                     scrim.alpha = DesignTokens.ScrimAlpha *
                         (1f - (sheet.translationY / travelPx).coerceIn(0f, 1f))
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
+                    if (event.getPointerId(event.actionIndex) != activePointerId) return true
                     var velocityY = 0f
                     velocityTracker?.let { tracker ->
                         tracker.addMovement(event)
@@ -2110,10 +2800,16 @@ class MainActivity : Activity() {
                         tracker.recycle()
                     }
                     velocityTracker = null
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     // The release hands the exact lift position and the
                     // tracked velocity to the one exit / spring path:
                     // no reset of translation, no re-layout at lift.
                     settleRelease(velocityY)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    // A system cancel is not a flick: the sheet
+                    // springs back, it never closes on a cancel.
+                    cancelDrag()
                 }
             }
             return true
@@ -2175,6 +2871,7 @@ class MainActivity : Activity() {
          * downward delta is consumed, leftover is zero.
          */
         fun applyNestedDelta(deltaPx: Float): Int {
+            if (dismissing) return 0
             animGen++
             sheetAnimator?.cancel()
             sheetAnimator = null
@@ -2220,31 +2917,61 @@ class MainActivity : Activity() {
     private inner class SheetScrollView(
         private val session: SheetSession,
     ) : ScrollView(this@MainActivity) {
-        private var downRawY = 0f
         private var lastRawY = 0f
+        private var totalDrag = 0f
         private var takingOver = false
         private var tracker: VelocityTracker? = null
+        private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
         private val slopPx: Int =
             android.view.ViewConfiguration.get(this@MainActivity).scaledTouchSlop
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downRawY = event.rawY
+                    activePointerId = event.getPointerId(0)
                     lastRawY = event.rawY
+                    totalDrag = 0f
                     takingOver = false
                     tracker?.recycle()
                     tracker = VelocityTracker.obtain().also { it.addMovement(event) }
                     return super.dispatchTouchEvent(event)
                 }
-                MotionEvent.ACTION_MOVE -> {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // A second finger never moves the sheet: the
+                    // active pointer keeps ownership, so rawY of
+                    // another finger cannot jump the drag.
                     tracker?.addMovement(event)
-                    val dy = lastRawY - event.rawY
-                    lastRawY = event.rawY
+                    return if (takingOver) true else super.dispatchTouchEvent(event)
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    tracker?.addMovement(event)
+                    if (event.getPointerId(event.actionIndex) == activePointerId &&
+                        event.pointerCount > 1
+                    ) {
+                        // Hand ownership to the remaining finger
+                        // at its own position: totalDrag stands,
+                        // lastRawY rebases, no jump.
+                        val newIndex = if (event.actionIndex == 0) 1 else 0
+                        activePointerId = event.getPointerId(newIndex)
+                        lastRawY = event.getRawY(newIndex)
+                        tracker?.clear()
+                        tracker?.addMovement(event)
+                    }
+                    return if (takingOver) true else super.dispatchTouchEvent(event)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val pointerIndex = event.findPointerIndex(activePointerId)
+                    if (pointerIndex < 0) {
+                        return if (takingOver) true else super.dispatchTouchEvent(event)
+                    }
+                    tracker?.addMovement(event)
+                    val rawY = event.getRawY(pointerIndex)
+                    val dy = lastRawY - rawY
+                    lastRawY = rawY
+                    totalDrag += dy
                     if (!takingOver) {
-                        val total = downRawY - event.rawY
-                        if (kotlin.math.abs(total) > slopPx &&
-                            session.shouldConsumeNested(total > 0f, scrollY)
+                        if (kotlin.math.abs(totalDrag) > slopPx &&
+                            session.shouldConsumeNested(totalDrag > 0f, scrollY)
                         ) {
                             takingOver = true
                             val cancel = MotionEvent.obtain(event).apply {
@@ -2252,7 +2979,8 @@ class MainActivity : Activity() {
                             }
                             super.dispatchTouchEvent(cancel)
                             cancel.recycle()
-                            val first = total - kotlin.math.sign(total) * slopPx
+                            val first = totalDrag -
+                                kotlin.math.sign(totalDrag) * slopPx
                             val leftover = session.applyNestedDelta(first)
                             if (leftover > 0) scrollBy(0, leftover)
                             return true
@@ -2272,13 +3000,14 @@ class MainActivity : Activity() {
                         it.recycle()
                     }
                     tracker = null
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     if (!takingOver) return super.dispatchTouchEvent(event)
                     takingOver = false
-                    if (event.actionMasked == MotionEvent.ACTION_UP &&
-                        session.nestedAtMax && velocityY < -dp(400)
-                    ) {
-                        // Already expanded: the flick belongs to
-                        // the content, standard nested pre-fling.
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        session.cancelDrag()
+                        return true
+                    }
+                    if (session.nestedAtMax && velocityY < -dp(400)) {
                         fling((-velocityY).roundToInt())
                     } else {
                         session.settleRelease(velocityY)
@@ -2289,7 +3018,6 @@ class MainActivity : Activity() {
             }
         }
     }
-
     /**
      * A centered panel session: the sheets' sibling that does not rise
      * from the bottom (user ruling, 2026-12-10, for Settings). Same
@@ -2308,8 +3036,31 @@ class MainActivity : Activity() {
         private val dialog: Dialog
         private val scrim: View
         val panel: LinearLayout
-        /** Fires once when dismissal begins, from every dismissal path. */
+        /** Fires once when dismissal finished and the window is gone. */
         var onDismissed: (() -> Unit)? = null
+        private val dismissCallbacks = ArrayList<() -> Unit>()
+        private val dismissStartedCallbacks = ArrayList<() -> Unit>()
+        private var dismissStartedFired = false
+        private var finished = false
+        private var countedOpen = false
+
+        /** Adds a finished-dismissal callback without replacing earlier ones. */
+        fun addOnDismissed(callback: () -> Unit) {
+            dismissCallbacks.add(callback)
+        }
+
+        /** Cleanup that must run the moment leaving begins. */
+        fun addOnDismissStarted(callback: () -> Unit) {
+            dismissStartedCallbacks.add(callback)
+        }
+
+        private fun noteDismissStarted() {
+            if (dismissStartedFired) return
+            dismissStartedFired = true
+            for (callback in dismissStartedCallbacks.toList()) callback()
+            dismissStartedCallbacks.clear()
+        }
+
         private var dismissing = false
         private var panelAnimator: ValueAnimator? = null
         private var animGen = 0
@@ -2339,7 +3090,24 @@ class MainActivity : Activity() {
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
-            panel = LinearLayout(this@MainActivity).apply {
+            panel = object : LinearLayout(this@MainActivity) {
+                override fun onMeasure(
+                    widthMeasureSpec: Int,
+                    heightMeasureSpec: Int,
+                ) {
+                    // Fit the window: a centered panel taller than
+                    // a landscape or split window clips its header
+                    // (the settings tick) off screen. The scroll
+                    // inside takes the squeeze, the header stays.
+                    val lp = layoutParams as? FrameLayout.LayoutParams
+                    val margins = (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)
+                    val cap = (pctH(0.94f) - margins).coerceAtLeast(dp(96))
+                    val capped = MeasureSpec.makeMeasureSpec(
+                        cap, MeasureSpec.AT_MOST,
+                    )
+                    super.onMeasure(widthMeasureSpec, capped)
+                }
+            }.apply {
                 orientation = LinearLayout.VERTICAL
                 // The panel owns every touch that lands on it. Without
                 // this, a touch on a non-clickable area falls through
@@ -2373,17 +3141,25 @@ class MainActivity : Activity() {
             root.addView(
                 panel,
                 FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    // 90% of the window on a phone, capped and
+                    // centered on a tablet. Window width, never the
+                    // full display, so split screen stays inside.
+                    minOf(pctW(0.90f), dp(DesignTokens.Component.MaxPanelWidthDp)),
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                 ).apply {
                     gravity = Gravity.CENTER
-                    // The sheets' side margin: 5% of the screen width
-                    // on each side.
-                    val side = (resources.displayMetrics.widthPixels * 0.05f).toInt()
-                    leftMargin = side
-                    rightMargin = side
                 },
             )
+            root.setOnApplyWindowInsetsListener { _, insets ->
+                val bars = barInsets(insets)
+                val params = panel.layoutParams as FrameLayout.LayoutParams
+                params.topMargin = bars[1] + dp(8)
+                params.bottomMargin = bars[3] + dp(8)
+                params.leftMargin = bars[0] + dp(8)
+                params.rightMargin = bars[2] + dp(8)
+                panel.layoutParams = params
+                insets
+            }
             // No top edge border line (user order 2026-12-12):
             // the sheet edge is clean, the handle below stays.
             // The top spacing a sheet's drag zone would have given.
@@ -2430,11 +3206,29 @@ class MainActivity : Activity() {
             }
         }
 
-        fun show() {
-            dialog.show()
+        /** True when the dialog window actually opened. */
+        fun show(): Boolean {
+            if (!alive() || dialog.isShowing || dismissing || finished) {
+                if (!dialog.isShowing) {
+                    dismissing = true
+                    noteDismissStarted()
+                    noteDismissed()
+                }
+                return false
+            }
+            if (runCatching { dialog.show() }.isFailure) {
+                dismissing = true
+                noteDismissStarted()
+                noteDismissed()
+                return false
+            }
+            livePanels.add(this)
+            panel.rootView.requestApplyInsets()
+            countedOpen = true
+            openOverlayCount++
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 applyFraction(1f)
-                return
+                return true
             }
             animatePanel(
                 1f,
@@ -2442,35 +3236,59 @@ class MainActivity : Activity() {
                 DesignTokens.Motion.emphasizedDecelerate(),
                 onEnd = null,
             )
+            return true
+        }
+
+        private fun noteDismissed() {
+            if (finished) return
+            finished = true
+            if (countedOpen) {
+                countedOpen = false
+                openOverlayCount = (openOverlayCount - 1).coerceAtLeast(0)
+            }
+            livePanels.remove(this)
+            onDismissed?.invoke()
+            for (callback in dismissCallbacks.toList()) callback()
+            dismissCallbacks.clear()
         }
 
         /** The one and only way the panel leaves. Safe to call twice. */
         fun dismiss() {
-            if (dismissing || !dialog.isShowing) return
+            if (dismissing || finished) return
+            if (!dialog.isShowing) {
+                dismissing = true
+                noteDismissStarted()
+                noteDismissed()
+                return
+            }
             dismissing = true
-            onDismissed?.invoke()
+            noteDismissStarted()
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 runCatching { dialog.dismiss() }
+                noteDismissed()
                 return
             }
             animatePanel(
                 0f,
                 DesignTokens.Motion.SheetExitMs,
                 DesignTokens.Motion.emphasizedAccelerate(),
-                // Guarded: if the activity was recreated under the
-                // exit animation (theme change), the dialog window
-                // is already gone and dismiss throws.
-                onEnd = { runCatching { dialog.dismiss() } },
+                onEnd = {
+                    runCatching { dialog.dismiss() }
+                    noteDismissed()
+                },
             )
         }
 
-        /** Instant exit for theme-change recreation: no animation, no orphan window. */
+        /** Instant exit, including mid exit-animation: no orphan window. */
         fun dismissNow() {
-            if (dismissing) return
+            if (finished) return
             dismissing = true
+            animGen++
             panelAnimator?.cancel()
-            onDismissed?.invoke()
+            panelAnimator = null
+            noteDismissStarted()
             runCatching { dialog.dismiss() }
+            noteDismissed()
         }
 
         /** One animation fraction drives the scrim, the fade, the scale and the rise together. */
@@ -2504,6 +3322,10 @@ class MainActivity : Activity() {
                     override fun onAnimationEnd(animation: Animator) {
                         if (gen == animGen) onEnd?.invoke()
                     }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (gen == animGen) onEnd?.invoke()
+                    }
                 })
                 start()
             }
@@ -2513,118 +3335,206 @@ class MainActivity : Activity() {
     // ------------------------------------------------- share proxy panel
 
     /**
-     * Share proxy sheet (user order 2026-12-12): the top button
-     * opens the local network QR at once, with a plain guide.
-     * Settings keeps the sharing switch, credentials and port.
+     * Share proxy panel (user order 2026-12-12): a floating
+     * centered panel like Settings (CenterPanelSession, same
+     * chrome, animation and dismissal), not a bottom sheet. The
+     * top button opens the local network QR at once, with a plain
+     * guide. Settings keeps the sharing switch, credentials and
+     * port.
      */
     private fun showShareProxyPanel() {
-        val session = SheetSession(
-            DesignTokens.Component.SheetDefaultFraction,
-            DesignTokens.Component.SheetMaxFraction,
-        )
+        if (sharePanelOpen) return
+        sharePanelOpen = true
+        val session = CenterPanelSession()
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(sheetTitle("Share proxy"))
+        var lastSnapshot: String? = null
+        var qrUriShown: String? = null
+        var qrBitmapUri: String? = null
+        var qrBitmap: android.graphics.Bitmap? = null
 
-        val sharing = Engine.lanSharing(this)
-        val address = Engine.lanShareAddress(this)
-        val phase = Engine.phase
-        val guide = when {
-            !sharing -> "Sharing is off.\n" +
-                "Turn on Share on local network in Settings, then reconnect."
-            address == null -> "No local network found.\n" +
-                "Join Wi-Fi or start your hotspot, then reopen this sheet."
-            address.hotspot -> "1. Join this phone's hotspot.\n" +
-                "2. Scan the QR with a proxy app.\n" +
-                "3. Connect in that app."
-            else -> "1. Join the same Wi-Fi as this phone.\n" +
-                "2. Scan the QR with a proxy app.\n" +
-                "3. Connect in that app."
-        }
-        val guideCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-        }
-        guideCard.addView(TextView(this).apply {
-            text = guide
-            textSize = DesignTokens.Type.Body
-            setTextColor(palette.onSurface)
-            setLineSpacing(0f, 1.3f)
-        })
-        if (sharing && address != null) {
-            val status = when (phase) {
-                Engine.Phase.CONNECTED -> "Ready to scan."
-                Engine.Phase.OFF, Engine.Phase.FAILED ->
-                    "WayOut is not connected. Connect first, then scan."
-                else -> "WayOut is connecting. Wait for Connected, then scan."
-            }
-            guideCard.addView(TextView(this).apply {
-                text = status
-                textSize = DesignTokens.Type.Detail
-                typeface = rajdhaniSemiBold
-                setTextColor(
-                    if (phase == Engine.Phase.CONNECTED) palette.connectedGreen
-                    else palette.onSurfaceVariant,
-                )
-                setPadding(0, dp(10), 0, 0)
-            })
-        }
-        content.addView(guideCard, topMarginParams())
-
-        if (sharing && address != null) {
+        // The panel is live, not a snapshot: phase, network address,
+        // port and credentials are re-read on the refresh cadence
+        // while it is open, and the content rebuilds only when one
+        // of them actually changed. A QR made for a hotspot the
+        // phone has left, or for a session that has since
+        // disconnected, must not sit there looking ready.
+        fun render() {
+            if (session.isDismissed || !alive()) return
+            val sharing = Engine.lanSharing(this)
+            val address = Engine.lanShareAddress(this)
+            val phase = Engine.phase
             val port = Engine.lanPort(this)
             val auth = Engine.lanAuthEnabled(this)
-            val uri = Engine.lanShareUri(
-                address.ip, port, auth,
-                Engine.lanUsername(this), Engine.lanPassword(this),
-            )
-            val qrSize = minOf(pctW(0.68f), pctH(0.36f))
-            content.addView(
-                ImageView(this).apply {
+            val username = Engine.lanUsername(this)
+            val password = Engine.lanPassword(this)
+            val snapshot = listOf(
+                sharing.toString(), address?.ip ?: "", address?.hotspot.toString(),
+                phase.name, port.toString(), auth.toString(), username, password,
+            ).joinToString("|")
+            if (snapshot == lastSnapshot) return
+            lastSnapshot = snapshot
+            content.removeAllViews()
+            val guide = when {
+                !sharing -> "Sharing is off.\n" +
+                    "Turn on Share on local network in Settings, then reconnect."
+                address == null -> "No local network found.\n" +
+                    "Join Wi-Fi or start your hotspot, then reopen this panel."
+                address.hotspot -> "1. Join this phone's hotspot.\n" +
+                    "2. Scan the QR with a proxy app.\n" +
+                    "3. Connect in that app."
+                else -> "1. Join the same Wi-Fi as this phone.\n" +
+                    "2. Scan the QR with a proxy app.\n" +
+                    "3. Connect in that app."
+            }
+            val guideCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
+                setPadding(dp(18), dp(16), dp(18), dp(16))
+            }
+            guideCard.addView(TextView(this).apply {
+                text = guide
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+                setLineSpacing(0f, 1.3f)
+            })
+            if (sharing && address != null) {
+                val status = when (phase) {
+                    Engine.Phase.CONNECTED -> "Ready to scan."
+                    Engine.Phase.OFF, Engine.Phase.FAILED ->
+                        "WayOut is not connected. Connect first, then scan."
+                    else -> "WayOut is connecting. Wait for Connected, then scan."
+                }
+                guideCard.addView(TextView(this).apply {
+                    text = status
+                    textSize = DesignTokens.Type.Detail
+                    typeface = rajdhaniSemiBold
+                    setTextColor(
+                        if (phase == Engine.Phase.CONNECTED) palette.connectedGreen
+                        else palette.onSurfaceVariant,
+                    )
+                    setPadding(0, dp(10), 0, 0)
+                })
+            }
+            content.addView(guideCard, topMarginParams())
+
+            if (sharing && address != null) {
+                val uri = Engine.lanShareUri(address.ip, port, auth, username, password)
+                val qrSize = minOf(pctW(0.62f), pctH(0.32f))
+                val qrView = ImageView(this).apply {
                     contentDescription = "QR code for the local network proxy"
-                    setImageBitmap(createQrBitmap(uri))
                     setPadding(
                         dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
                         dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
                     )
                     background = rounded(Color.WHITE, DesignTokens.Radius.Chip)
-                },
-                LinearLayout.LayoutParams(qrSize, qrSize).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    topMargin = pctH(0.018f)
-                },
-            )
-            content.addView(TextView(this).apply {
-                text = (if (address.hotspot) "Hotspot gateway " else "") +
-                    "${address.ip}:$port"
-                textSize = DesignTokens.Type.Body
-                typeface = Typeface.MONOSPACE
-                gravity = Gravity.CENTER
-                setTextColor(palette.onSurface)
-                setTextIsSelectable(true)
-                setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
-            })
-            content.addView(TextView(this).apply {
-                text = uri
-                textSize = DesignTokens.Type.Detail
-                gravity = Gravity.CENTER
-                setTextColor(palette.onSurfaceVariant)
-                setTextIsSelectable(true)
-                setPadding(dp(8), dp(4), dp(8), dp(8))
-            })
-            if (auth && Engine.lanUsername(this).isNotBlank() &&
-                Engine.lanPassword(this).isNotBlank()
-            ) {
-                content.addView(TextView(this).apply {
-                    text = "Username and password are inside the QR."
+                }
+                val qrNote = TextView(this).apply {
+                    text = "Making QR code"
                     textSize = DesignTokens.Type.Detail
                     gravity = Gravity.CENTER
                     setTextColor(palette.onSurfaceVariant)
-                    setPadding(0, 0, 0, dp(8))
+                    setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+                }
+                content.addView(
+                    qrView,
+                    LinearLayout.LayoutParams(qrSize, qrSize).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        topMargin = pctH(0.018f)
+                    },
+                )
+                content.addView(qrNote)
+                // QR encoding runs off the UI thread, at the size
+                // actually shown, and a failure says so instead of
+                // leaving a blank white square.
+                qrUriShown = uri
+                val bitmapSize = qrSize.coerceIn(dp(192), dp(512))
+                // Same URI, same QR: a snapshot change that does
+                // not change the URI (phase, hotspot flag) must
+                // not blank and re-encode the code. The cached
+                // bitmap lands synchronously, no flicker.
+                val cached = qrBitmap
+                if (cached != null && qrBitmapUri == uri) {
+                    qrView.setImageBitmap(cached)
+                    qrNote.visibility = View.GONE
+                } else {
+                    Thread({
+                        val bitmap = createQrBitmap(uri, bitmapSize)
+                        handler.post {
+                            if (session.isDismissed || !alive() || qrUriShown != uri) {
+                                return@post
+                            }
+                            if (bitmap != null) {
+                                qrBitmap = bitmap
+                                qrBitmapUri = uri
+                                qrView.setImageBitmap(bitmap)
+                                qrNote.visibility = View.GONE
+                            } else {
+                                qrNote.text = "QR code could not be made. Use the address below."
+                            }
+                        }
+                    }, "wayout-share-qr").apply { isDaemon = true }.start()
+                }
+                content.addView(TextView(this).apply {
+                    text = (if (address.hotspot) "Hotspot gateway " else "") +
+                        "${address.ip}:$port"
+                    textSize = DesignTokens.Type.Body
+                    typeface = Typeface.MONOSPACE
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.onSurface)
+                    setTextIsSelectable(true)
+                    setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
                 })
+                content.addView(TextView(this).apply {
+                    // The full URI carries the username and password.
+                    // It is never printed or selectable as text; the
+                    // credentials live inside the QR alone.
+                    text = maskShareUri(uri)
+                    textSize = DesignTokens.Type.Detail
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(dp(8), dp(4), dp(8), dp(8))
+                })
+                if (auth && username.isNotBlank() && password.isNotBlank()) {
+                    content.addView(TextView(this).apply {
+                        text = "Username and password are inside the QR."
+                        textSize = DesignTokens.Type.Detail
+                        gravity = Gravity.CENTER
+                        setTextColor(palette.onSurfaceVariant)
+                        setPadding(0, 0, 0, dp(8))
+                    })
+                }
             }
         }
-        finishSheet(session, content)
+
+        val poll = object : Runnable {
+            override fun run() {
+                if (session.isDismissed || !alive()) return
+                // Stopped activity: render nothing nobody can
+                // see. onStart reposts this poll on return.
+                if (!activityStarted) return
+                render()
+                handler.postDelayed(this, 700)
+            }
+        }
+        sharePoll = poll
+        session.addOnDismissStarted {
+            handler.removeCallbacks(poll)
+            if (sharePoll === poll) sharePoll = null
+        }
+        session.addOnDismissed { sharePanelOpen = false }
+        render()
+        finishCenterPanel(session, "Share proxy", content)
+        if (!session.isDismissed && activityStarted) {
+            handler.postDelayed(poll, 700)
+        }
+    }
+
+    /** The share URI with any credentials masked, safe to print. */
+    private fun maskShareUri(uri: String): String {
+        val schemeEnd = uri.indexOf("://")
+        val at = uri.lastIndexOf('@')
+        if (schemeEnd < 0 || at <= schemeEnd + 3) return uri
+        return uri.substring(0, schemeEnd + 3) + "••••:••••" + uri.substring(at)
     }
 
     // ------------------------------------------------------- about panel
@@ -2684,7 +3594,7 @@ class MainActivity : Activity() {
         row.addView(
             texts,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { leftMargin = dp(12) },
+                .apply { marginStart = dp(12) },
         )
         if (endView != null) row.addView(endView)
         return row
@@ -2698,17 +3608,18 @@ class MainActivity : Activity() {
 
     /**
      * About screen (user order 2026-12-12), HWA Converter About
-     * copied and adapted to a WayOut sheet: explanation section,
-     * then GitHub, Releases, Check for updates and the automatic
+     * copied and adapted to a floating centered panel like
+     * Settings (CenterPanelSession, same chrome, animation and
+     * dismissal), not a bottom sheet: explanation section, then
+     * GitHub, Releases, Check for updates and the automatic
      * update check switch. Share log stays in settings.
      */
     private fun showAboutPanel() {
-        val session = SheetSession(
-            DesignTokens.Component.SheetDefaultFraction,
-            DesignTokens.Component.SheetMaxFraction,
-        )
+        if (aboutPanelOpen) return
+        aboutPanelOpen = true
+        val session = CenterPanelSession()
+        session.addOnDismissed { aboutPanelOpen = false }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(sheetTitle("About"))
         content.addView(TextView(this).apply {
             text = "WayOut " + BuildConfig.VERSION_NAME
             textSize = DesignTokens.Type.Detail
@@ -2716,11 +3627,35 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, 0)
         })
 
+        // Two classy theme-aware sections: explanation rides the
+        // primary container gradient, project and updates ride the
+        // secondary container gradient. Palette colors only, so
+        // Obsidian, Daylight, Pure black and System all stay right.
+        fun sectionBackground(start: Int, end: Int): GradientDrawable =
+            GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(start, end),
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(DesignTokens.Radius.Card + 8).toFloat()
+                setStroke(dp(1), palette.outlineVariant)
+            }
+        fun sectionLabel(text: String): TextView = TextView(this).apply {
+            this.text = text
+            textSize = DesignTokens.Type.Label
+            typeface = rajdhaniBold
+            letterSpacing = 0.12f
+            setTextColor(palette.primary)
+            setPaddingRelative(dp(2), 0, 0, dp(8))
+        }
         val explanation = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
+            background = sectionBackground(
+                palette.primaryContainer, palette.surfaceContainerHigh,
+            )
             setPadding(dp(18), dp(18), dp(18), dp(18))
         }
+        explanation.addView(sectionLabel("ABOUT WAYOUT"))
         explanation.addView(TextView(this).apply {
             text = "WayOut chains your configs through an Aether WARP " +
                 "MASQUE entry, so traffic reaches the exit config " +
@@ -2737,9 +3672,14 @@ class MainActivity : Activity() {
 
         val links = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
-            setPadding(0, dp(6), 0, dp(6))
+            background = sectionBackground(
+                palette.secondaryContainer, palette.surfaceContainerLow,
+            )
+            setPadding(0, dp(14), 0, dp(6))
         }
+        links.addView(sectionLabel("PROJECT AND UPDATES").apply {
+            setPaddingRelative(dp(18), 0, 0, dp(4))
+        })
         links.addView(
             aboutRow(
                 R.drawable.ic_code, "GitHub",
@@ -2769,6 +3709,7 @@ class MainActivity : Activity() {
             UpdatePrefs.autoCheck(this) && !networkOff,
         ) { enabled -> UpdatePrefs.setAutoCheck(this, enabled) }
         autoSwitch.isEnabled = !networkOff
+        autoSwitch.contentDescription = "Automatic update check" 
         links.addView(
             aboutRow(
                 R.drawable.ic_autorenew, "Automatic update check",
@@ -2788,7 +3729,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
             setPadding(dp(4), dp(14), dp(4), dp(8))
         })
-        finishSheet(session, content)
+        finishCenterPanel(session, "About", content)
     }
 
     /** HWA checkManually adapted: always runs, always reports back in the row. */
@@ -2800,22 +3741,25 @@ class MainActivity : Activity() {
             val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
             handler.post {
                 updateChecking = false
+                // Recreated while checking: this instance's views
+                // and dialog token are dead. Nothing touches them.
+                if (!alive()) return@post
                 when (result) {
                     is UpdateCheckResult.Available -> {
                         UpdatePrefs.setNetworkOff(this, false)
                         updateStatus = "Version ${result.info.version} is available"
-                        subtitle.text = updateStatus
+                        if (subtitle.isAttachedToWindow) subtitle.text = updateStatus
                         showUpdateDialog(result.info)
                     }
                     UpdateCheckResult.UpToDate -> {
                         UpdatePrefs.setNetworkOff(this, false)
                         updateStatus = "You have the latest version"
-                        subtitle.text = updateStatus
+                        if (subtitle.isAttachedToWindow) subtitle.text = updateStatus
                     }
                     is UpdateCheckResult.Failed -> {
                         if (result.noNetwork) UpdatePrefs.setNetworkOff(this, true)
                         updateStatus = result.message
-                        subtitle.text = result.message
+                        if (subtitle.isAttachedToWindow) subtitle.text = result.message
                     }
                 }
             }
@@ -2832,10 +3776,16 @@ class MainActivity : Activity() {
             val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
             handler.post {
                 updateChecking = false
+                if (!alive()) return@post
                 when (result) {
                     is UpdateCheckResult.Available -> {
                         UpdatePrefs.setNetworkOff(this, false)
-                        if (UpdatePrefs.dismissedVersion(this) != result.info.version) {
+                        // Quiet means quiet: no sheet stacked over a
+                        // panel the user already has open. The next
+                        // launch asks again.
+                        if (openOverlayCount == 0 &&
+                            UpdatePrefs.dismissedVersion(this) != result.info.version
+                        ) {
                             showUpdateDialog(result.info)
                         }
                     }
@@ -2850,6 +3800,8 @@ class MainActivity : Activity() {
     }
 
     private fun showUpdateDialog(info: UpdateInfo) {
+        if (!alive() || updateDialogOpen) return
+        updateDialogOpen = true
         val session = SheetSession(
             DesignTokens.Component.SheetDefaultFraction,
             DesignTokens.Component.SheetMaxFraction,
@@ -2877,6 +3829,9 @@ class MainActivity : Activity() {
         }
         buttons.addView(Button(this).apply {
             text = "Later"
+            textSize = DesignTokens.Type.Body
+            isAllCaps = false
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
             setOnClickListener {
                 UpdatePrefs.setDismissedVersion(this@MainActivity, info.version)
                 session.dismiss()
@@ -2884,12 +3839,16 @@ class MainActivity : Activity() {
         })
         buttons.addView(Button(this).apply {
             text = if (info.apkUrl.isNotEmpty()) "Download" else "Open release"
+            textSize = DesignTokens.Type.Body
+            isAllCaps = false
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
             setOnClickListener {
                 openExternal(info.apkUrl.ifEmpty { info.releaseUrl })
                 session.dismiss()
             }
         })
         content.addView(buttons, topMarginParams())
+        session.addOnDismissed { updateDialogOpen = false }
         finishSheet(session, content)
     }
 
@@ -2906,7 +3865,7 @@ class MainActivity : Activity() {
             setImageResource(iconRes)
             setColorFilter(palette.onSurface)
             contentDescription = description
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 null,
@@ -2922,7 +3881,7 @@ class MainActivity : Activity() {
      * PattNG QRCodeDecoder.createQRCode copy: ZXing QRCodeWriter,
      * UTF-8 hint, black on white pixels.
      */
-    private fun createQrBitmap(text: String, size: Int = 800): android.graphics.Bitmap? =
+    private fun createQrBitmap(text: String, size: Int = 512): android.graphics.Bitmap? =
         runCatching {
             val hints = mapOf(com.google.zxing.EncodeHintType.CHARACTER_SET to Charsets.UTF_8)
             val bitMatrix = com.google.zxing.qrcode.QRCodeWriter()
@@ -2964,6 +3923,8 @@ class MainActivity : Activity() {
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
+        switch.contentDescription = label
+        row.contentDescription = label
         row.addView(switch)
         // The label is part of the control: tapping anywhere on the
         // row toggles, and a disabled switch dims its whole row so
@@ -2995,7 +3956,10 @@ class MainActivity : Activity() {
      * staged selection; it does not save it.
      */
     private fun showSettingsPanel() {
+        if (settingsPanelOpen) return
+        settingsPanelOpen = true
         val session = CenterPanelSession()
+        session.addOnDismissed { settingsPanelOpen = false }
         val panel = session.panel
         // The swappable content box: the chrome (highlight, top spacer)
         // is the panel's own; everything below it is one of two views.
@@ -3011,7 +3975,14 @@ class MainActivity : Activity() {
         // based like the rest of the layout.
         val scroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cap = (resources.displayMetrics.heightPixels * DesignTokens.Component.SheetMaxFraction).toInt()
+                // The header (title, X, tick) and panel chrome
+                // keep their room in landscape and split screen:
+                // the scroll takes what is left of a 94 percent
+                // panel, so the tick is always on screen.
+                val cap = minOf(
+                    pctH(DesignTokens.Component.SheetMaxFraction),
+                    (pctH(0.94f) - dp(120)).coerceAtLeast(dp(96)),
+                )
                 val capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
             }
@@ -3030,30 +4001,64 @@ class MainActivity : Activity() {
         panel.addView(scroll)
         var currentContent: View = content
         var swapping = false
+        var swapGen = 0
+        var pendingSwap: View? = null
         fun swapContent(next: View) {
-            if (next === currentContent || swapping) return
+            if (next === currentContent && !swapping) return
+            if (swapping) {
+                // Latest request wins; it runs when the current
+                // fade lands instead of being dropped.
+                pendingSwap = next
+                return
+            }
             val old = currentContent
             currentContent = next
+            val gen = ++swapGen
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 scroll.removeView(old)
+                if (next.parent != null) (next.parent as? android.view.ViewGroup)?.removeView(next)
                 scroll.addView(next)
                 scroll.scrollTo(0, 0)
+                old.alpha = 1f
+                next.alpha = 1f
                 return
             }
             swapping = true
+            old.animate().cancel()
+            next.animate().cancel()
             old.animate().alpha(0f)
                 .setDuration(DesignTokens.Motion.FadeMs)
                 .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
                 .withEndAction {
+                    if (gen != swapGen) return@withEndAction
+                    if (session.isDismissed) {
+                        swapping = false
+                        old.alpha = 1f
+                        return@withEndAction
+                    }
                     scroll.removeView(old)
                     old.alpha = 1f
+                    if (next.parent != null) {
+                        (next.parent as? android.view.ViewGroup)?.removeView(next)
+                    }
                     next.alpha = 0f
                     scroll.addView(next)
                     scroll.scrollTo(0, 0)
                     next.animate().alpha(1f)
                         .setDuration(DesignTokens.Motion.PressReleaseMs)
                         .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
-                        .withEndAction { swapping = false }
+                        .withEndAction {
+                            if (gen != swapGen) return@withEndAction
+                            swapping = false
+                            next.alpha = 1f
+                            val pending = pendingSwap
+                            pendingSwap = null
+                            if (pending != null && pending !== currentContent &&
+                                !session.isDismissed
+                            ) {
+                                swapContent(pending)
+                            }
+                        }
                         .start()
                 }
                 .start()
@@ -3078,6 +4083,11 @@ class MainActivity : Activity() {
         // The installed app list, loaded once per panel on a background
         // thread and cached here for the panel's lifetime.
         var cachedApps: List<AppEntry>? = null
+        var appsLoading = false
+        var appListViewCache: LinearLayout? = null
+        // The picker query survives leaving and re-entering the app
+        // list inside one settings visit.
+        var appSearchQuery = ""
         // The Apps row's state line, created now and placed by the
         // split tunneling section below; the app list keeps it current.
         val appsStateView = TextView(this).apply {
@@ -3100,6 +4110,9 @@ class MainActivity : Activity() {
          * header is what saves it.
          */
         fun buildAppListView(): LinearLayout {
+            // One picker view per settings visit: re-entering it
+            // must not rebuild rows or start a second app load.
+            appListViewCache?.let { return it }
             val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             val backRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -3110,6 +4123,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
+                contentDescription = "Back to settings"
                 setOnClickListener {
                     updateAppsState()
                     swapContent(content)
@@ -3118,38 +4132,198 @@ class MainActivity : Activity() {
             addPressScale(backRow)
             val backIcon = ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.ic_back)
+                if (resources.configuration.layoutDirection ==
+                    View.LAYOUT_DIRECTION_RTL
+                ) {
+                    scaleX = -1f
+                }
                 setColorFilter(palette.onSurface)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             backRow.addView(backIcon, LinearLayout.LayoutParams(dp(24), dp(24)))
             backRow.addView(TextView(this@MainActivity).apply {
                 text = "Settings"
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
-                setPadding(dp(DesignTokens.Space.S1), 0, 0, 0)
+                setPaddingRelative(dp(DesignTokens.Space.S1), 0, 0, 0)
             })
             root.addView(backRow)
+            // One scroll only: the settings panel's own. The old
+            // inner ScrollView fought it for every drag. Rows render
+            // in pages instead of all at once: hundreds of eager
+            // rows with icons made opening the picker a hitch, and
+            // most are never scrolled to.
             val rowsBox = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-            val rowEntries = ArrayList<Pair<LinearLayout, AppEntry>>()
+            var sortedApps: List<AppEntry> = emptyList()
+            var shownCount = 0
+            val pageSize = 50
+            fun matchingApps(): List<AppEntry> {
+                val query = appSearchQuery.trim()
+                if (query.isEmpty()) return sortedApps
+                return sortedApps.filter {
+                    it.label.contains(query, ignoreCase = true) ||
+                        it.packageName.contains(query, ignoreCase = true)
+                }
+            }
+            fun appRow(entry: AppEntry): LinearLayout {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setPadding(dp(DesignTokens.Space.S1), dp(10), dp(DesignTokens.Space.S1), dp(10))
+                    val states = StateListDrawable()
+                    states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                    states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                    background = states
+                }
+                addPressScale(row)
+                val iconView = ImageView(this@MainActivity).apply {
+                    setImageDrawable(entry.icon)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(
+                                0, 0, view.width, view.height,
+                                dp(DesignTokens.Radius.Chip).toFloat(),
+                            )
+                        }
+                    }
+                    clipToOutline = true
+                }
+                row.addView(iconView, LinearLayout.LayoutParams(dp(40), dp(40)))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPaddingRelative(dp(DesignTokens.Space.S2), 0, 0, 0)
+                }
+                texts.addView(TextView(this@MainActivity).apply {
+                    text = entry.label
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                texts.addView(TextView(this@MainActivity).apply {
+                    text = entry.packageName
+                    textSize = DesignTokens.Type.Small
+                    setTextColor(palette.onSurfaceVariant)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                val check = TextView(this@MainActivity).apply {
+                    textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniBold
+                    setTextColor(palette.primary)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                fun markCheck() {
+                    val selected = entry.packageName in stagedPerAppSet
+                    check.text = if (selected) "✓" else ""
+                    row.contentDescription =
+                        entry.label + if (selected) ", selected" else ", not selected"
+                }
+                markCheck()
+                row.addView(check)
+                row.setOnClickListener {
+                    if (entry.packageName in stagedPerAppSet) {
+                        stagedPerAppSet.remove(entry.packageName)
+                    } else {
+                        stagedPerAppSet.add(entry.packageName)
+                    }
+                    markCheck()
+                    updateAppsState()
+                }
+                return row
+            }
+            var renderedQuery: String? = null
+            var renderedSorted: List<AppEntry>? = null
+            var renderedRows = 0
+            var showMoreView: View? = null
+            fun renderRows() {
+                val matching = matchingApps()
+                // Incremental: Show more appends the next page
+                // only. Rebuilding every shown row per page was
+                // quadratic in the shown count.
+                if (renderedQuery != appSearchQuery ||
+                    renderedSorted !== sortedApps
+                ) {
+                    rowsBox.removeAllViews()
+                    renderedQuery = appSearchQuery
+                    renderedSorted = sortedApps
+                    renderedRows = 0
+                    showMoreView = null
+                    if (matching.isEmpty()) {
+                        rowsBox.addView(TextView(this@MainActivity).apply {
+                            text = if (sortedApps.isEmpty()) "Loading apps" else "No apps match"
+                            textSize = DesignTokens.Type.Detail
+                            setTextColor(palette.onSurfaceVariant)
+                            setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
+                        })
+                        return
+                    }
+                }
+                showMoreView?.let { rowsBox.removeView(it) }
+                showMoreView = null
+                val end = minOf(shownCount, matching.size)
+                for (i in renderedRows until end) {
+                    rowsBox.addView(appRow(matching[i]))
+                }
+                renderedRows = end
+                if (end < matching.size) {
+                    val more = TextView(this@MainActivity).apply {
+                        text = "Show more apps (${matching.size - end} more)"
+                        textSize = DesignTokens.Type.Body
+                        typeface = rajdhaniBold
+                        gravity = Gravity.CENTER
+                        minHeight = dp(DesignTokens.Component.MinTouchDp)
+                        setTextColor(palette.primary)
+                        contentDescription = "Show more apps"
+                        setOnClickListener {
+                            shownCount += pageSize
+                            renderRows()
+                        }
+                    }
+                    showMoreView = more
+                    rowsBox.addView(more)
+                }
+            }
+            fun populate(entries: List<AppEntry>) {
+                val collator = java.text.Collator.getInstance()
+                sortedApps = entries.sortedWith { a, b ->
+                    val selA = if (a.packageName in stagedPerAppSet) 0 else 1
+                    val selB = if (b.packageName in stagedPerAppSet) 0 else 1
+                    if (selA != selB) {
+                        selA - selB
+                    } else {
+                        val sysA = if (a.system) 1 else 0
+                        val sysB = if (b.system) 1 else 0
+                        if (sysA != sysB) sysA - sysB else collator.compare(a.label, b.label)
+                    }
+                }
+                shownCount = pageSize
+                renderRows()
+            }
             val search = EditText(this@MainActivity).apply {
                 hint = "Search apps"
+                contentDescription = "Search apps"
                 textSize = DesignTokens.Type.Detail
                 setSingleLine(true)
                 setTextColor(palette.onSurface)
                 setHintTextColor(palette.onSurfaceVariant)
                 background = rounded(palette.surfaceContainer, DesignTokens.Radius.Chip, palette.outlineVariant)
                 setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
+                minHeight = dp(DesignTokens.Component.MinTouchDp)
+                if (appSearchQuery.isNotEmpty()) {
+                    setText(appSearchQuery)
+                    setSelection(appSearchQuery.length)
+                }
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                     override fun afterTextChanged(s: Editable?) {
-                        val query = s?.toString().orEmpty()
-                        for ((row, entry) in rowEntries) {
-                            row.visibility = if (
-                                query.isEmpty() ||
-                                entry.label.contains(query, ignoreCase = true) ||
-                                entry.packageName.contains(query, ignoreCase = true)
-                            ) View.VISIBLE else View.GONE
-                        }
+                        appSearchQuery = s?.toString().orEmpty()
+                        shownCount = pageSize
+                        renderRows()
                     }
                 })
             }
@@ -3159,106 +4333,13 @@ class MainActivity : Activity() {
                     setMargins(0, dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1))
                 },
             )
-            val scroll = ScrollView(this@MainActivity).apply { addView(rowsBox) }
-            root.addView(
-                scroll,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    (resources.displayMetrics.heightPixels * 0.45f).toInt(),
-                ),
-            )
-            fun populate(entries: List<AppEntry>) {
-                rowsBox.removeAllViews()
-                rowEntries.clear()
-                // The panel's staged set itself, shared with the
-                // settings view: toggles here are the same staged
-                // selection the Apps row counts and the tick saves.
-                val selected = stagedPerAppSet
-                val collator = java.text.Collator.getInstance()
-                val sorted = entries.sortedWith { a, b ->
-                    val selA = if (a.packageName in selected) 0 else 1
-                    val selB = if (b.packageName in selected) 0 else 1
-                    if (selA != selB) {
-                        selA - selB
-                    } else {
-                        val sysA = if (a.system) 1 else 0
-                        val sysB = if (b.system) 1 else 0
-                        if (sysA != sysB) sysA - sysB else collator.compare(a.label, b.label)
-                    }
-                }
-                for (entry in sorted) {
-                    val row = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                        setPadding(dp(DesignTokens.Space.S1), dp(10), dp(DesignTokens.Space.S1), dp(10))
-                        val states = StateListDrawable()
-                        states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
-                        states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
-                        background = states
-                    }
-                    addPressScale(row)
-                    val iconView = ImageView(this@MainActivity).apply {
-                        setImageDrawable(entry.icon)
-                        outlineProvider = object : android.view.ViewOutlineProvider() {
-                            override fun getOutline(view: View, outline: android.graphics.Outline) {
-                                outline.setRoundRect(
-                                    0, 0, view.width, view.height,
-                                    dp(DesignTokens.Radius.Chip).toFloat(),
-                                )
-                            }
-                        }
-                        clipToOutline = true
-                    }
-                    row.addView(iconView, LinearLayout.LayoutParams(dp(40), dp(40)))
-                    val texts = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(DesignTokens.Space.S2), 0, 0, 0)
-                    }
-                    texts.addView(TextView(this@MainActivity).apply {
-                        text = entry.label
-                        textSize = DesignTokens.Type.Body
-                        setTextColor(palette.onSurface)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                    texts.addView(TextView(this@MainActivity).apply {
-                        text = entry.packageName
-                        textSize = DesignTokens.Type.Small
-                        setTextColor(palette.onSurfaceVariant)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                    row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    val check = TextView(this@MainActivity).apply {
-                        textSize = 17f
-                        typeface = rajdhaniBold
-                        setTextColor(palette.primary)
-                    }
-                    fun markCheck() {
-                        check.text = if (entry.packageName in selected) "✓" else ""
-                    }
-                    markCheck()
-                    row.addView(check)
-                    row.setOnClickListener {
-                        if (entry.packageName in selected) selected.remove(entry.packageName) else selected.add(entry.packageName)
-                        markCheck()
-                        updateAppsState()
-                    }
-                    rowsBox.addView(row)
-                    rowEntries.add(row to entry)
-                }
-            }
+            root.addView(rowsBox)
             val cached = cachedApps
             if (cached != null) {
                 populate(cached)
-            } else {
-                rowsBox.addView(TextView(this@MainActivity).apply {
-                    text = "Loading apps"
-                    textSize = DesignTokens.Type.Detail
-                    setTextColor(palette.onSurfaceVariant)
-                    setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
-                })
+            } else if (!appsLoading) {
+                appsLoading = true
+                renderRows()
                 Thread({
                     val pm = packageManager
                     val own = packageName
@@ -3276,10 +4357,15 @@ class MainActivity : Activity() {
                     }
                     cachedApps = loaded
                     runOnUiThread {
-                        if (!session.isDismissed && currentContent === root) populate(loaded)
+                        appsLoading = false
+                        if (!alive() || session.isDismissed) return@runOnUiThread
+                        populate(loaded)
                     }
-                }, "wayout-app-list").start()
+                }, "wayout-app-list").apply { isDaemon = true }.start()
+            } else {
+                renderRows()
             }
+            appListViewCache = root
             return root
         }
 
@@ -3307,9 +4393,12 @@ class MainActivity : Activity() {
             ),
         )
         val saveButton = panelIconButton(R.drawable.ic_check, "Save settings") {
-            val lanPortValue = stagedLanPort.trim().toIntOrNull()
-            if (lanPortValue == null || lanPortValue !in 1..65535 ||
-                lanPortValue == CoreManager.SOCKS_PORT || lanPortValue == AetherSupervisor.PORT
+            // LAN validation binds only while sharing is on: a stale
+            // or half-typed port must not block saving unrelated
+            // settings with sharing off. Off keeps the saved port.
+            val parsedPort = stagedLanPort.trim().toIntOrNull()
+            if (stagedLanSharing && (parsedPort == null || parsedPort !in 1..65535 ||
+                    parsedPort == CoreManager.SOCKS_PORT || parsedPort == AetherSupervisor.PORT)
             ) {
                 Toast.makeText(
                     this@MainActivity,
@@ -3317,6 +4406,24 @@ class MainActivity : Activity() {
                     Toast.LENGTH_LONG,
                 ).show()
                 return@panelIconButton
+            }
+            if (stagedLanSharing && stagedLanAuth &&
+                (stagedLanUsername.isBlank() || stagedLanPassword.isBlank())
+            ) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Username and password cannot be blank while they are required",
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@panelIconButton
+            }
+            val lanPortValue = if (stagedLanSharing) {
+                parsedPort!!
+            } else {
+                parsedPort?.takeIf {
+                    it in 1..65535 && it != CoreManager.SOCKS_PORT &&
+                        it != AetherSupervisor.PORT
+                } ?: Engine.lanPort(this@MainActivity)
             }
             val networkSettingsChanged =
                 stagedRoutingEnabled != Engine.routingEnabled(this@MainActivity) ||
@@ -3336,7 +4443,7 @@ class MainActivity : Activity() {
             Engine.setVpnMode(this@MainActivity, stagedVpnMode)
             Engine.setLanProxy(
                 this@MainActivity, stagedLanSharing, stagedLanAuth,
-                stagedLanUsername, stagedLanPassword, lanPortValue,
+                stagedLanUsername.trim(), stagedLanPassword, lanPortValue,
             )
             Engine.setGeoSource(this@MainActivity, stagedGeoSource)
             Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
@@ -3381,12 +4488,21 @@ class MainActivity : Activity() {
         // Expand and collapse animate the body's real height on the
         // M3 emphasized curve, content fading with it. A fade pop
         // with a layout jump is what made sections feel raw.
+        val sectionAnimators = HashMap<LinearLayout, ValueAnimator>()
+        val sectionOpen = HashMap<LinearLayout, Boolean>()
         fun animateSectionHeight(body: LinearLayout, open: Boolean) {
+            sectionOpen[body] = open
+            // The previous height animator is cancelled by name:
+            // body.animate() never owned it, so a rapid re-tap
+            // let the stale animator's end callback hide or
+            // resize a section the user had just reopened.
+            sectionAnimators.remove(body)?.cancel()
             body.animate().cancel()
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 body.visibility = if (open) View.VISIBLE else View.GONE
                 body.layoutParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
                 body.alpha = 1f
+                body.requestLayout()
                 return
             }
             if (open) {
@@ -3396,47 +4512,61 @@ class MainActivity : Activity() {
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
                 )
                 val target = body.measuredHeight
-                body.layoutParams.height = 0
-                body.alpha = 0f
-                ValueAnimator.ofInt(0, target).apply {
+                val from = if (body.height > 0 && body.layoutParams.height > 0) {
+                    body.height
+                } else {
+                    0
+                }
+                body.layoutParams.height = from
+                val animator = ValueAnimator.ofInt(from, target).apply {
                     duration = DesignTokens.Motion.ExpandMs
                     interpolator = DesignTokens.Motion.emphasized()
-                    addUpdateListener { animator ->
-                        body.layoutParams.height = animator.animatedValue as Int
-                        body.alpha = animator.animatedFraction
+                    addUpdateListener { anim ->
+                        body.layoutParams.height = anim.animatedValue as Int
+                        body.alpha = anim.animatedFraction
                         body.requestLayout()
                     }
                     addListener(object : AnimatorListenerAdapter() {
                         override fun onAnimationEnd(animation: Animator) {
-                            body.layoutParams.height =
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            body.alpha = 1f
-                            body.requestLayout()
+                            if (sectionAnimators[body] !== this@apply) return
+                            sectionAnimators.remove(body)
+                            if (sectionOpen[body] == true) {
+                                body.layoutParams.height =
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                body.alpha = 1f
+                                body.requestLayout()
+                            }
                         }
                     })
-                    start()
                 }
+                sectionAnimators[body] = animator
+                animator.start()
             } else {
                 val from = body.height
-                ValueAnimator.ofInt(from, 0).apply {
+                val animator = ValueAnimator.ofInt(from, 0).apply {
                     duration = DesignTokens.Motion.CollapseMs
                     interpolator = DesignTokens.Motion.emphasized()
-                    addUpdateListener { animator ->
-                        body.layoutParams.height = animator.animatedValue as Int
-                        body.alpha = 1f - animator.animatedFraction
+                    addUpdateListener { anim ->
+                        body.layoutParams.height = anim.animatedValue as Int
+                        body.alpha = 1f - anim.animatedFraction
                         body.requestLayout()
                     }
                     addListener(object : AnimatorListenerAdapter() {
                         override fun onAnimationEnd(animation: Animator) {
-                            body.visibility = View.GONE
-                            body.layoutParams.height =
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            body.alpha = 1f
-                            body.requestLayout()
+                            if (sectionAnimators[body] !== this@apply) return
+                            sectionAnimators.remove(body)
+                            if (sectionOpen[body] == false) {
+                                body.visibility = View.GONE
+                                body.layoutParams.height =
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                body.alpha = 1f
+                                body.requestLayout()
+                            }
                         }
                     })
-                    start()
                 }
+                sectionAnimators[body] = animator
+                animator.start()
             }
         }
         fun section(title: String, explanation: String): LinearLayout {
@@ -3450,8 +4580,11 @@ class MainActivity : Activity() {
             val chevron = ImageView(this).apply {
                 setImageResource(R.drawable.ic_chevron)
                 setColorFilter(palette.onSurfaceVariant)
-                setPadding(dp(6), dp(6), dp(6), dp(6))
+                // 48dp box, glyph kept small by padding: the touch
+                // floor without a bigger visual circle's glyph.
+                setPadding(dp(14), dp(14), dp(14), dp(14))
                 background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             val header = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -3462,10 +4595,16 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
+                contentDescription = title
                 setOnClickListener {
-                    val opening = body.visibility != View.VISIBLE
+                    // Open state, not visibility: a collapsing
+                    // section is still visible, and reading
+                    // visibility made a re-tap collapse it again.
+                    val opening = sectionOpen[body] != true
+                    contentDescription =
+                        title + if (opening) ", expanded" else ", collapsed"
                     for ((index, other) in sectionBodies.withIndex()) {
-                        if (other !== body && other.visibility == View.VISIBLE) {
+                        if (other !== body && sectionOpen[other] == true) {
                             animateSectionHeight(other, open = false)
                             sectionChevrons[index].animate().rotation(0f)
                                 .setDuration(DesignTokens.Motion.CollapseMs)
@@ -3491,7 +4630,7 @@ class MainActivity : Activity() {
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
-            header.addView(chevron, LinearLayout.LayoutParams(dp(32), dp(32)))
+            header.addView(chevron, LinearLayout.LayoutParams(dp(DesignTokens.Component.MinTouchDp), dp(DesignTokens.Component.MinTouchDp)))
             body.addView(TextView(this).apply {
                 text = explanation
                 textSize = DesignTokens.Type.Detail
@@ -3524,9 +4663,16 @@ class MainActivity : Activity() {
                 "connected, set below. Applies on the next connection.",
         )
         val modeMarks = ArrayList<TextView>()
+        val modeRows = ArrayList<LinearLayout>()
         fun markModes() {
             modeMarks[0].text = if (stagedVpnMode) "\u25cf" else "\u25cb"
             modeMarks[1].text = if (stagedVpnMode) "\u25cb" else "\u25cf"
+            if (modeRows.size == 2) {
+                modeRows[0].contentDescription =
+                    "VPN" + if (stagedVpnMode) ", selected" else ""
+                modeRows[1].contentDescription =
+                    "Proxy only" + if (stagedVpnMode) "" else ", selected"
+            }
         }
         for ((label, vpn) in listOf("VPN" to true, "Proxy only" to false)) {
             val row = LinearLayout(this).apply {
@@ -3534,6 +4680,7 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(DesignTokens.Component.MinTouchDp)
                 setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                contentDescription = label
                 setOnClickListener { stagedVpnMode = vpn; markModes() }
             }
             addPressScale(row)
@@ -3542,12 +4689,86 @@ class MainActivity : Activity() {
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            val mark = TextView(this).apply { textSize = 15f; setTextColor(palette.primary) }
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; setTextColor(palette.primary); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
             modeMarks.add(mark)
+            modeRows.add(row)
             row.addView(mark)
             modeBody.addView(row)
         }
         markModes()
+        val appearanceBody = section(
+            "Appearance",
+            "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline.",
+        )
+        val themeMarks = ArrayList<TextView>()
+        val themeRows = ArrayList<LinearLayout>()
+        fun markThemes() {
+            for ((index, mode) in DesignTokens.ThemeMode.entries.withIndex()) {
+                val mark = themeMarks[index]
+                if (mode == stagedTheme) {
+                    mark.text = "\u25cf"
+                    mark.setTextColor(palette.primary)
+                } else {
+                    mark.text = "\u25cb"
+                    mark.setTextColor(palette.onSurfaceVariant)
+                }
+                if (index < themeRows.size) {
+                    themeRows[index].contentDescription = mode.displayName +
+                        " theme" + if (mode == stagedTheme) ", selected" else ""
+                }
+            }
+        }
+        val systemDarkNow = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        for (mode in DesignTokens.ThemeMode.entries) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                contentDescription = mode.displayName + " theme"
+                setOnClickListener {
+                    stagedTheme = mode
+                    markThemes()
+                }
+            }
+            addPressScale(row)
+            val swatch = DesignTokens.themeSwatch(mode, stagedPureBlack, systemDarkNow)
+            for (dotColor in listOf(swatch.first, swatch.second, swatch.third)) {
+                row.addView(View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(dotColor)
+                        setStroke(dp(1), palette.outlineVariant)
+                    }
+                }, LinearLayout.LayoutParams(dp(14), dp(14)).apply {
+                    marginEnd = dp(DesignTokens.Space.S1 / 2)
+                })
+            }
+            row.addView(
+                TextView(this).apply {
+                    text = mode.displayName
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                    setPaddingRelative(dp(DesignTokens.Space.S1), 0, 0, 0)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            themeMarks.add(mark)
+            themeRows.add(row)
+            row.addView(mark)
+            appearanceBody.addView(row)
+        }
+        markThemes()
+        val pureBlackSwitch = paletteSwitch(stagedPureBlack) { isChecked ->
+            stagedPureBlack = isChecked
+        }
+        appearanceBody.addView(switchRow("Pure black", pureBlackSwitch))
         // Local network proxy: PattNG proxy sharing settings.
         // Settings keeps the switch, credentials and port. The
         // QR lives behind the top Share proxy button.
@@ -3560,6 +4781,8 @@ class MainActivity : Activity() {
         fun lanField(hint: String, initial: String, password: Boolean, numeric: Boolean, onChange: (String) -> Unit): EditText =
             EditText(this).apply {
                 this.hint = hint
+                contentDescription = hint
+                minHeight = dp(DesignTokens.Component.MinTouchDp)
                 setText(initial)
                 textSize = DesignTokens.Type.Body
                 setSingleLine(true)
@@ -3621,72 +4844,6 @@ class MainActivity : Activity() {
         lanBody.addView(lanPortField, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
-        val appearanceBody = section(
-            "Appearance",
-            "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline.",
-        )
-        val themeMarks = ArrayList<TextView>()
-        fun markThemes() {
-            for ((index, mode) in DesignTokens.ThemeMode.entries.withIndex()) {
-                val mark = themeMarks[index]
-                if (mode == stagedTheme) {
-                    mark.text = "\u25cf"
-                    mark.setTextColor(palette.primary)
-                } else {
-                    mark.text = "\u25cb"
-                    mark.setTextColor(palette.onSurfaceVariant)
-                }
-            }
-        }
-        val systemDarkNow = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        for (mode in DesignTokens.ThemeMode.entries) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
-                val states = StateListDrawable()
-                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
-                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
-                background = states
-                setOnClickListener {
-                    stagedTheme = mode
-                    markThemes()
-                }
-            }
-            addPressScale(row)
-            val swatch = DesignTokens.themeSwatch(mode, stagedPureBlack, systemDarkNow)
-            for (dotColor in listOf(swatch.first, swatch.second, swatch.third)) {
-                row.addView(View(this).apply {
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(dotColor)
-                        setStroke(dp(1), palette.outlineVariant)
-                    }
-                }, LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-                    marginEnd = dp(DesignTokens.Space.S1 / 2)
-                })
-            }
-            row.addView(
-                TextView(this).apply {
-                    text = mode.displayName
-                    textSize = DesignTokens.Type.Body
-                    setTextColor(palette.onSurface)
-                    setPadding(dp(DesignTokens.Space.S1), 0, 0, 0)
-                },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-            )
-            val mark = TextView(this).apply { textSize = 15f }
-            themeMarks.add(mark)
-            row.addView(mark)
-            appearanceBody.addView(row)
-        }
-        markThemes()
-        val pureBlackSwitch = paletteSwitch(stagedPureBlack) { isChecked ->
-            stagedPureBlack = isChecked
-        }
-        appearanceBody.addView(switchRow("Pure black", pureBlackSwitch))
         val routingBody = section(
             "Routing",
             "Iranian and local sites and addresses open directly, and so does " +
@@ -3707,6 +4864,7 @@ class MainActivity : Activity() {
         val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
             stagedBypassLan = isChecked
         }
+        bypassLanSwitch.contentDescription = "Bypass LAN"
         val bypassCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3715,6 +4873,7 @@ class MainActivity : Activity() {
             background = rounded(
                 palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
             )
+            contentDescription = "Bypass LAN"
             setOnClickListener { bypassLanSwitch.isChecked = !bypassLanSwitch.isChecked }
         }
         val bypassTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -3762,6 +4921,8 @@ class MainActivity : Activity() {
             )
             contentDescription = "Share log. Addresses and destinations redacted."
             setOnClickListener {
+                // Direct, as founded: dismiss and share at once.
+                // No staged-edit warning step in between.
                 session.dismiss()
                 shareLog()
             }
@@ -3791,6 +4952,7 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.ic_share)
             setColorFilter(palette.onSurfaceVariant)
             setPadding(dp(6), dp(6), dp(6), dp(6))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         shareCard.addView(shareIcon, LinearLayout.LayoutParams(dp(32), dp(32)))
         addPressScale(shareCard)
@@ -3827,6 +4989,8 @@ class MainActivity : Activity() {
                 stagedRoutingEnabled = isChecked
             }
         }
+        routingSwitch.contentDescription = "Routing"
+        routingRow.contentDescription = "Routing"
         routingRow.addView(routingSwitch)
         routingRow.setOnClickListener { routingSwitch.isChecked = !routingSwitch.isChecked }
         routingBody.addView(routingRow)
@@ -3841,6 +5005,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
         })
         val indicators = ArrayList<TextView>()
+        val sourceRows = ArrayList<LinearLayout>()
         fun markSources() {
             for ((index, source) in GeoAssets.SOURCES.withIndex()) {
                 val mark = indicators[index]
@@ -3850,6 +5015,10 @@ class MainActivity : Activity() {
                 } else {
                     mark.text = "○"
                     mark.setTextColor(palette.onSurfaceVariant)
+                }
+                if (index < sourceRows.size) {
+                    sourceRows[index].contentDescription = source.displayName +
+                        if (source.id == stagedGeoSource) ", selected" else ""
                 }
             }
         }
@@ -3863,6 +5032,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
+                contentDescription = source.displayName
                 setOnClickListener {
                     stagedGeoSource = source.id
                     markSources()
@@ -3877,8 +5047,9 @@ class MainActivity : Activity() {
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
-            val mark = TextView(this).apply { textSize = 15f }
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
             indicators.add(mark)
+            sourceRows.add(row)
             row.addView(mark)
             routingBody.addView(row)
         }
@@ -3912,7 +5083,7 @@ class MainActivity : Activity() {
                 status.text = "Updating..."
                 GeoAssets.update(this@MainActivity) { ok ->
                     runOnUiThread {
-                        if (session.isDismissed) return@runOnUiThread
+                        if (!alive() || session.isDismissed) return@runOnUiThread
                         updating = false
                         isEnabled = true
                         status.text = geoStatusLine(failed = !ok)
@@ -4019,6 +5190,8 @@ class MainActivity : Activity() {
     }
 
     private fun showCountryDialog() {
+        if (countrySheetOpen) return
+        countrySheetOpen = true
         // The country sheet opens at the shared default height; the
         // list scrolls inside. Dragging the handle up grows it to
         // the shared sheet maximum, dragging down shrinks and
@@ -4040,15 +5213,46 @@ class MainActivity : Activity() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         list.addView(savedExitsEntry(session))
         list.addView(subscriptionsEntry(session))
-        list.addView(countryRow(session, null, "\uD83C\uDF10  Automatic", "Any country. Random order, first that answers serves."))
-        for ((country, count) in Countries.selectable(this)) {
-            list.addView(
-                countryRow(
-                    session, country.code, "${country.flag}  ${country.name}",
-                    if (count > 0) "$count configs in cached list" else null,
-                ),
-            )
+        list.addView(countryRow(session, null, "🌐 Automatic", "Any country. Random order, first that answers serves."))
+        // Country rows render in pages: building every row on open
+        // paid the whole list before the sheet could rise. The
+        // first page covers the visible sheet; scrolling near the
+        // end is one tap on Show more, in chunks.
+        val countries = Countries.selectable(this)
+        var shownCountries = 0
+        val countryPage = 40
+        fun addCountryPage() {
+            // Remove the previous Show more row, if present.
+            if (list.childCount > 0) {
+                val last = list.getChildAt(list.childCount - 1)
+                if (last.tag == "show-more-countries") list.removeView(last)
+            }
+            val end = minOf(shownCountries + countryPage, countries.size)
+            for (i in shownCountries until end) {
+                val (country, count) = countries[i]
+                list.addView(
+                    countryRow(
+                        session, country.code, "${country.flag}  ${country.name}",
+                        if (count > 0) "$count configs in cached list" else null,
+                    ),
+                )
+            }
+            shownCountries = end
+            if (shownCountries < countries.size) {
+                list.addView(TextView(this).apply {
+                    tag = "show-more-countries"
+                    text = "Show more countries (${countries.size - shownCountries} more)"
+                    textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniBold
+                    gravity = Gravity.CENTER
+                    minHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setTextColor(palette.primary)
+                    contentDescription = "Show more countries"
+                    setOnClickListener { addCountryPage() }
+                })
+            }
         }
+        addCountryPage()
         val scroll = SheetScrollView(session).apply { addView(list) }
         // Windscribe copy: HandleScrollHaptic ticks TextHandleMove
         // only after the first visible item moves by a threshold of
@@ -4059,9 +5263,19 @@ class MainActivity : Activity() {
         // for Compose HapticFeedbackType.TextHandleMove.
         var lastItemIndex = 0
         scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            // Binary search over row tops: scanning every row on
+            // every scroll change was O(rows) per frame.
+            var lo = 0
+            var hi = list.childCount - 1
             var firstVisibleItemIndex = 0
-            for (i in 0 until list.childCount) {
-                if (list.getChildAt(i).top <= scrollY) firstVisibleItemIndex = i else break
+            while (lo <= hi) {
+                val mid = (lo + hi) / 2
+                if (list.getChildAt(mid).top <= scrollY) {
+                    firstVisibleItemIndex = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
             }
             if (kotlin.math.abs(firstVisibleItemIndex - lastItemIndex) >= 3) {
                 // Named adaptation, user order 2026-12-12: one platform
@@ -4071,6 +5285,7 @@ class MainActivity : Activity() {
             }
         }
         sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        session.addOnDismissed { countrySheetOpen = false }
         session.show()
     }
 
@@ -4085,7 +5300,7 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
+            setPaddingRelative(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
         }
         fun renderBody() {
             body.removeAllViews()
@@ -4135,24 +5350,37 @@ class MainActivity : Activity() {
                 if (SavedExits.exactPick(this) == entry.raw) {
                     row.addView(TextView(this).apply {
                         text = "\u2713"
-                        textSize = 17f
+                        textSize = DesignTokens.Type.Body
                         typeface = rajdhaniBold
                         setTextColor(palette.primary)
-                        setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+                        setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
                     })
                 }
                 row.addView(TextView(this).apply {
                     text = "\u2715"
-                    textSize = 16f
+                    textSize = DesignTokens.Type.Body
                     gravity = Gravity.CENTER
                     minWidth = dp(DesignTokens.Component.MinTouchDp)
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.onSurfaceVariant)
                     contentDescription = "Remove from saved exits"
                     setOnClickListener {
+                        // Direct removal, as founded: no Undo row.
+                        val wasPool =
+                            Engine.selectedCountryCode == Engine.SAVED_CODE
                         SavedExits.remove(this@MainActivity, entry.raw)
+                        // Founded safe fallback, kept and named:
+                        // removing the last saved exit while Saved
+                        // is selected falls back to Automatic
+                        // instead of pointing at an empty pool.
+                        if (wasPool &&
+                            SavedExits.all(this@MainActivity).isEmpty()
+                        ) {
+                            Engine.setCountry(this@MainActivity, null)
+                        }
                         Engine.onFavoritesChanged()
                         renderBody()
+                        refresh()
                     }
                 })
                 body.addView(row)
@@ -4161,7 +5389,7 @@ class MainActivity : Activity() {
         val chevron = ImageView(this).apply {
             setImageResource(R.drawable.ic_chevron)
             setColorFilter(palette.onSurfaceVariant)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
             contentDescription = "Show saved exits"
         }
@@ -4177,7 +5405,7 @@ class MainActivity : Activity() {
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = "\u2B50  Saved exits"
+            text = "⭐ Saved exits"
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
@@ -4196,16 +5424,18 @@ class MainActivity : Activity() {
         if (Engine.selectedCountryCode == Engine.SAVED_CODE) {
             header.addView(TextView(this).apply {
                 text = "\u2713"
-                textSize = 17f
+                textSize = DesignTokens.Type.Body
                 typeface = rajdhaniBold
                 setTextColor(palette.primary)
-                setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+                setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
             })
         }
         chevron.setOnClickListener {
             val opening = body.visibility != View.VISIBLE
             if (opening) renderBody()
             body.visibility = if (opening) View.VISIBLE else View.GONE
+            chevron.contentDescription =
+                if (opening) "Hide saved exits" else "Show saved exits"
             chevron.animate().rotation(if (opening) 180f else 0f)
                 .setDuration(
                     if (opening) DesignTokens.Motion.ExpandMs
@@ -4213,7 +5443,7 @@ class MainActivity : Activity() {
                 )
                 .setInterpolator(DesignTokens.Motion.emphasized()).start()
         }
-        header.addView(chevron, LinearLayout.LayoutParams(dp(32), dp(32)))
+        header.addView(chevron, LinearLayout.LayoutParams(dp(DesignTokens.Component.MinTouchDp), dp(DesignTokens.Component.MinTouchDp)))
         container.addView(header)
         container.addView(body)
         return container
@@ -4234,8 +5464,9 @@ class MainActivity : Activity() {
     /**
      * The selected subscription or single config's name, when the
      * pool code is SUB:<id> or ONE:<id>; null for every other pool.
-     * A code whose entry is gone reads as Subscriptions, never as
-     * the raw code and never dressed up as Automatic.
+     * A code whose entry is gone reads honestly as removed,
+     * never masked as a live Subscriptions pool, never as the
+     * raw code and never dressed up as Automatic.
      */
     private fun subscriptionLabel(): String? {
         val code = Engine.selectedCountryCode ?: return null
@@ -4243,7 +5474,7 @@ class MainActivity : Activity() {
         if (code == subLabelCode) return subLabelName
         val id = code.substringAfter(':')
         val name = Subscriptions.all(this).firstOrNull { it.id == id }?.name
-            ?: "Subscriptions"
+            ?: if (code.startsWith("ONE:")) "Removed config" else "Removed subscription"
         subLabelCode = code
         subLabelName = name
         return name
@@ -4271,14 +5502,14 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
+            setPaddingRelative(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
         }
         val headerCheck = TextView(this).apply {
             text = "\u2713"
-            textSize = 17f
+            textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.primary)
-            setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+            setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
             visibility = View.GONE
         }
         fun renderBody() {
@@ -4359,22 +5590,34 @@ class MainActivity : Activity() {
                 if (code == entryCode) {
                     row.addView(TextView(this).apply {
                         text = "\u2713"
-                        textSize = 17f
+                        textSize = DesignTokens.Type.Body
                         typeface = rajdhaniBold
                         setTextColor(palette.primary)
-                        setPadding(0, 0, dp(DesignTokens.Space.S1), 0)
+                        setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
                     })
                 }
                 row.addView(TextView(this).apply {
                     text = "\u2715"
-                    textSize = 16f
+                    textSize = DesignTokens.Type.Body
                     gravity = Gravity.CENTER
                     minWidth = dp(DesignTokens.Component.MinTouchDp)
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.onSurfaceVariant)
-                    contentDescription = "Remove"
+                    contentDescription = "Remove " + entry.name
                     setOnClickListener {
+                        // Direct removal, as founded: no
+                        // arm-to-confirm step.
+                        val wasSelected = Engine.selectedCountryCode == entryCode
                         Subscriptions.remove(this@MainActivity, entry.id)
+                        // Founded safe fallback, kept and named:
+                        // removing the selected pool falls back to
+                        // Automatic instead of leaving a dangling
+                        // pool code pointing at a deleted entry.
+                        if (wasSelected &&
+                            Engine.selectedCountryCode == entryCode
+                        ) {
+                            Engine.setCountry(this@MainActivity, null)
+                        }
                         subLabelCode = null
                         renderBody()
                         refresh()
@@ -4386,7 +5629,7 @@ class MainActivity : Activity() {
         val chevron = ImageView(this).apply {
             setImageResource(R.drawable.ic_chevron)
             setColorFilter(palette.onSurfaceVariant)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
             contentDescription = "Show subscriptions"
         }
@@ -4394,6 +5637,8 @@ class MainActivity : Activity() {
             val opening = body.visibility != View.VISIBLE
             if (opening) renderBody()
             body.visibility = if (opening) View.VISIBLE else View.GONE
+            chevron.contentDescription =
+                if (opening) "Hide subscriptions" else "Show subscriptions"
             chevron.animate().rotation(if (opening) 180f else 0f)
                 .setDuration(
                     if (opening) DesignTokens.Motion.ExpandMs
@@ -4431,7 +5676,7 @@ class MainActivity : Activity() {
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = "\uD83D\uDCDA  Subscriptions"
+            text = "📚 Subscriptions"
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
@@ -4444,12 +5689,21 @@ class MainActivity : Activity() {
         texts.setOnClickListener { toggle() }
         header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(headerCheck)
-        header.addView(plus, LinearLayout.LayoutParams(dp(32), dp(32)))
+        header.addView(
+            plus,
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ),
+        )
         chevron.setOnClickListener { toggle() }
         header.addView(
             chevron,
-            LinearLayout.LayoutParams(dp(32), dp(32)).apply {
-                leftMargin = dp(DesignTokens.Space.S1)
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ).apply {
+                marginStart = dp(DesignTokens.Space.S1)
             },
         )
         // No eager renderBody here: the body starts collapsed, and
@@ -4481,7 +5735,19 @@ class MainActivity : Activity() {
      * thread, since a subscription link is fetched there.
      */
     private fun showAddSubscriptionDialog(onAdded: () -> Unit) {
+        if (addSubscriptionOpen) return
+        addSubscriptionOpen = true
         val session = SheetSession(0.5f)
+        var cancelled = false
+        session.addOnDismissStarted {
+            // Dismissing is cancelling the UI side: a late fetch
+            // result must not toast, reopen, or render into the
+            // sheet behind after the user has left. The stored add
+            // itself cannot be recalled once fetched.
+            cancelled = true
+            if (pendingScanTarget != null) pendingScanTarget = null
+        }
+        session.addOnDismissed { addSubscriptionOpen = false }
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Add subscription"
@@ -4497,6 +5763,7 @@ class MainActivity : Activity() {
         })
         val blank = EditText(this).apply {
             hint = "Subscription link or config link"
+            contentDescription = "Subscription link or config link"
             textSize = DesignTokens.Type.Detail
             gravity = Gravity.TOP or Gravity.START
             setTextColor(palette.onSurface)
@@ -4508,7 +5775,7 @@ class MainActivity : Activity() {
             blank,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.14f).toInt(),
+                pctH(0.14f),
             ),
         )
         val buttons = LinearLayout(this).apply {
@@ -4537,7 +5804,7 @@ class MainActivity : Activity() {
             button.addView(
                 glyphView(glyph, tint),
                 LinearLayout.LayoutParams(dp(18), dp(18)).apply {
-                    rightMargin = dp(DesignTokens.Space.S1)
+                    marginEnd = dp(DesignTokens.Space.S1)
                 },
             )
             button.addView(TextView(this).apply {
@@ -4576,12 +5843,17 @@ class MainActivity : Activity() {
             }
             add.isEnabled = false
             add.alpha = 0.55f
+            paste.isEnabled = false
+            scan.isEnabled = false
+            blank.isEnabled = false
             val appContext = applicationContext
             Thread({
                 try {
                     val message = Subscriptions.add(appContext, input)
                     runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (!alive() || cancelled || session.isDismissed) {
+                            return@runOnUiThread
+                        }
                         subLabelCode = null
                         toast(message)
                         session.dismiss()
@@ -4589,16 +5861,26 @@ class MainActivity : Activity() {
                     }
                 } catch (e: IllegalArgumentException) {
                     runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (!alive() || cancelled || session.isDismissed) {
+                            return@runOnUiThread
+                        }
                         add.isEnabled = true
                         add.alpha = 1f
+                        paste.isEnabled = true
+                        scan.isEnabled = true
+                        blank.isEnabled = true
                         toast(e.message ?: "That link could not be added.")
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (!alive() || cancelled || session.isDismissed) {
+                            return@runOnUiThread
+                        }
                         add.isEnabled = true
                         add.alpha = 1f
+                        paste.isEnabled = true
+                        scan.isEnabled = true
+                        blank.isEnabled = true
                         toast("That link could not be added.")
                     }
                 }
@@ -4608,8 +5890,8 @@ class MainActivity : Activity() {
         buttons.addView(
             scan,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = dp(DesignTokens.Space.S1)
-                rightMargin = dp(DesignTokens.Space.S1)
+                marginStart = dp(DesignTokens.Space.S1)
+                marginEnd = dp(DesignTokens.Space.S1)
             },
         )
         buttons.addView(add, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -4621,6 +5903,9 @@ class MainActivity : Activity() {
     private enum class Glyph { PASTE, QR, PLUS }
 
     private fun glyphView(glyph: Glyph, tint: Int): View = object : View(this) {
+        init {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
         private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = tint
             style = Paint.Style.STROKE
@@ -4691,6 +5976,8 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
             states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
             background = states
+            contentDescription = label +
+                if (Engine.selectedCountryCode == code) ", selected" else ""
             setOnClickListener {
                 Engine.setCountry(this@MainActivity, code)
                 session.dismiss()
@@ -4715,7 +6002,7 @@ class MainActivity : Activity() {
         if (Engine.selectedCountryCode == code) {
             row.addView(TextView(this).apply {
                 text = "✓"
-                textSize = 17f
+                textSize = DesignTokens.Type.Body
                 typeface = rajdhaniBold
                 setTextColor(palette.primary)
             })
@@ -4734,6 +6021,8 @@ class MainActivity : Activity() {
      * action are a separate thing and do not change.
      */
     private fun showHistorySheet() {
+        if (historySheetOpen) return
+        historySheetOpen = true
         // Opens below the shared sheet maximum; the handle drags
         // up to grow it to exactly that height, down to shrink
         // back and then close.
@@ -4754,8 +6043,11 @@ class MainActivity : Activity() {
         historySession = session
         historyList = list
         historyRendered = emptyList()
-        historyScroll = finishSheet(session, content)
-        session.onDismissed = {
+        // Registered before show: a failed show fires dismissal
+        // bookkeeping at once, and a callback added after it
+        // would never run, wedging the guard and leaving the
+        // ticker updating an invisible sheet forever.
+        session.addOnDismissStarted {
             if (historySession === session) {
                 historySession = null
                 historyList = null
@@ -4763,6 +6055,9 @@ class MainActivity : Activity() {
                 historyRendered = emptyList()
             }
         }
+        session.addOnDismissed { historySheetOpen = false }
+        historyScroll = finishSheet(session, content)
+        if (session.isDismissed) return
         updateOpenHistorySheet()
         historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
     }
@@ -4776,7 +6071,8 @@ class MainActivity : Activity() {
      */
     private fun updateOpenHistorySheet() {
         val list = historyList ?: return
-        if (historySession == null) return
+        val session = historySession ?: return
+        if (session.isDismissed) return
         val steps = Engine.narrationHistory
         if (steps == historyRendered) return
         val appendOnly = steps.size > historyRendered.size &&
@@ -4802,21 +6098,72 @@ class MainActivity : Activity() {
             }
         }
         historyRendered = steps
-        historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
+        // Pin to the newest only when the reader is already near
+        // the bottom (or on first render). A user reading older
+        // steps is never yanked down by a new one landing.
+        val scroll = historyScroll
+        if (scroll != null) {
+            val child = scroll.getChildAt(0)
+            val nearBottom = child == null ||
+                scroll.scrollY + scroll.height >= child.height - pctH(0.15f)
+            if (nearBottom) {
+                scroll.post {
+                    // Recheck at land time: a reader who scrolled
+                    // up between the check and this post is never
+                    // yanked back down.
+                    val childNow = scroll.getChildAt(0)
+                    val stillNear = childNow == null ||
+                        scroll.scrollY + scroll.height >=
+                        childNow.height - pctH(0.15f)
+                    if (stillNear && historySession?.isDismissed == false) {
+                        scroll.fullScroll(View.FOCUS_DOWN)
+                    }
+                }
+            }
+        }
     }
 
     private fun stepRow(step: NarrationStep, timeFormat: SimpleDateFormat): View {
+        // Polished steps (user order, 2026-12-12): every stage
+        // icon sits in a tinted chip in its own relevant accent,
+        // so no stage reads gray. The glyph keeps the tone color
+        // for good, warn and bad, the chip wash and ring always
+        // carry the stage accent, and each row is a quiet card so
+        // the list has hierarchy instead of flat lines.
+        val accent = stepAccent(step.kind)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(7), 0, dp(7))
+            setPadding(pctW(0.028f), pctH(0.009f), pctW(0.028f), pctH(0.009f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
+                setColor(alphaOf(palette.surfaceContainerHigh, if (darkMode) 0.55f else 0.75f))
+                setStroke(dp(1), alphaOf(accent, 0.28f))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, 0, 0, pctH(0.007f)) }
         }
+        val chipSize = pctW(0.088f).coerceIn(dp(32), dp(44))
+        val glyphSize = pctW(0.05f).coerceIn(dp(18), dp(26))
         row.addView(
-            ImageView(this).apply {
-                setImageResource(stepIcon(step.kind))
-                setColorFilter(stepTint(step))
+            FrameLayout(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(alphaOf(accent, 0.16f))
+                    setStroke(dp(1), alphaOf(accent, 0.45f))
+                }
+                addView(
+                    ImageView(this@MainActivity).apply {
+                        setImageResource(stepIcon(step.kind))
+                        setColorFilter(stepTint(step))
+                    },
+                    FrameLayout.LayoutParams(glyphSize, glyphSize, Gravity.CENTER),
+                )
             },
-            LinearLayout.LayoutParams(dp(22), dp(22)),
+            LinearLayout.LayoutParams(chipSize, chipSize),
         )
         row.addView(TextView(this).apply {
             text = timeFormat.format(Date(step.atMs))
@@ -4829,6 +6176,9 @@ class MainActivity : Activity() {
             TextView(this).apply {
                 text = step.text
                 textSize = DesignTokens.Type.Detail
+                if (step.tone == StepTone.GOOD || step.tone == StepTone.BAD) {
+                    typeface = rajdhaniSemiBold
+                }
                 setTextColor(palette.onSurface)
                 setLineSpacing(0f, 1.2f)
             },
@@ -4850,15 +6200,35 @@ class MainActivity : Activity() {
         StepKind.WARN -> R.drawable.ic_step_warn
     }
 
-    /** Success and recovery green, warnings amber, failures the error color, progress the accent or the quiet variant. */
+    /**
+     * Each stage its relevant accent (user order, 2026-12-12):
+     * entry teal, list violet, test sky, pool indigo, proof
+     * emerald, chain copper, cleanness mint, network cyan, state
+     * slate blue, warn amber. toneOf clamps lightness per theme,
+     * so the same hues pop on Obsidian and AMOLED and stay
+     * readable on Daylight.
+     */
+    private fun stepAccent(kind: StepKind): Int = toneOf(
+        when (kind) {
+            StepKind.ENTRY -> Color.rgb(0x14, 0xB8, 0xA6)
+            StepKind.LIST -> Color.rgb(0x8B, 0x5C, 0xF6)
+            StepKind.TEST -> Color.rgb(0x0E, 0xA5, 0xE9)
+            StepKind.POOL -> Color.rgb(0x63, 0x66, 0xF1)
+            StepKind.PROOF -> Color.rgb(0x10, 0xB9, 0x81)
+            StepKind.CHAIN -> Color.rgb(0xF5, 0x9E, 0x0B)
+            StepKind.CLEAN -> Color.rgb(0x34, 0xD3, 0x99)
+            StepKind.NET -> Color.rgb(0x06, 0xB6, 0xD4)
+            StepKind.STATE -> Color.rgb(0x64, 0x74, 0x8B)
+            StepKind.WARN -> Color.rgb(0xF5, 0x9E, 0x0B)
+        },
+    )
+
+    /** Success and recovery green, warnings amber, failures the error color, progress its stage accent. */
     private fun stepTint(step: NarrationStep): Int = when (step.tone) {
         StepTone.GOOD -> palette.connectedGreen
         StepTone.WARN -> Cleanness.gradientColors()[1]
         StepTone.BAD -> palette.error
-        StepTone.NEUTRAL -> when (step.kind) {
-            StepKind.ENTRY, StepKind.LIST, StepKind.TEST, StepKind.PROOF -> palette.primary
-            else -> palette.onSurfaceVariant
-        }
+        StepTone.NEUTRAL -> stepAccent(step.kind)
     }
 
     // ------------------------------------------------------- cleanness sheet
@@ -4897,7 +6267,500 @@ class MainActivity : Activity() {
      * unscored: it says so and offers Check now, Bettbox's
      * force-refresh through the chain.
      */
+    /**
+     * Bettbox speed test sheet (user order, 2026-12-12): traffic
+     * graph tap opens it from the bottom at the shared sheet
+     * fractions. Layout copied from Bettbox's Speed Test page:
+     * exit node and test server card, gauge card with phase legend
+     * and Start Test, download/upload/delay/jitter tiles, provider
+     * attribution. Named adaptations: provider choice is three
+     * chips (Apple default, Cloudflare, Speedtest) instead of
+     * Bettbox's settings page; the route rule row becomes the
+     * chained road, since WayOut has no clash rules; closing the
+     * sheet or disconnecting cancels the test.
+     */
+    private fun showSpeedTestSheet() {
+        if (speedSheetOpen) return
+        speedSheetOpen = true
+        val session = SheetSession(
+            DesignTokens.Component.SheetDefaultFraction,
+            DesignTokens.Component.SheetMaxFraction,
+        )
+        session.sheet.setPadding(pctW(0.04f), 0, pctW(0.04f), pctH(0.02f))
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(sheetTitle("Speed Test"))
+
+        var provider = SpeedTest.Provider.APPLE
+        var lastState = SpeedTest.State()
+        // This sheet cancels only a run it started. SpeedTest is a
+        // global; closing a sheet must not kill a run another
+        // surface owns.
+        var ownsRun = false
+        val delayColor = toneOf(Color.rgb(0xF5, 0x9E, 0x0B))
+        val downloadColor = palette.connectedGreen
+        val uploadColor = palette.primary
+
+        // Exit node and test server card, Bettbox's top card.
+        val exitCard = cleanCard()
+        fun infoRow(label: String, value: String): TextView {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, pctH(0.004f), 0, pctH(0.004f))
+            }
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurfaceVariant)
+            }, LinearLayout.LayoutParams(pctW(0.30f), LinearLayout.LayoutParams.WRAP_CONTENT))
+            val valueView = TextView(this).apply {
+                text = value
+                textSize = DesignTokens.Type.Body
+                typeface = rajdhaniSemiBold
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(palette.onSurface)
+            }
+            row.addView(valueView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            exitCard.addView(row)
+            return valueView
+        }
+        // Exit Node identity, as the Bettbox screenshot shows
+        // it: the serving config's own name. Country is only
+        // the fallback when no name is published.
+        fun exitIdentity(): String = when {
+            Engine.activeName.isNotEmpty() -> Engine.activeName
+            Engine.exitCountry.isNotEmpty() ->
+                "${Countries.flagOf(Engine.exitCountry)} ${Countries.nameOf(Engine.exitCountry)}".trim()
+            else -> "Current exit"
+        }
+        val exitName = exitIdentity()
+        val exitView = infoRow("Exit Node", exitName)
+        infoRow("Route", "Chained via Aether")
+        val serverView = infoRow("Test Server", "Apple")
+        content.addView(exitCard, topMarginParams())
+
+        // Provider chips: Apple, Cloudflare, Speedtest.
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val chips = ArrayList<Pair<SpeedTest.Provider, TextView>>()
+        var resetResults: () -> Unit = {}
+        fun styleChips() {
+            for ((chipProvider, chip) in chips) {
+                val selected = chipProvider == provider
+                chip.setTextColor(if (selected) palette.onPrimary else palette.onSurfaceVariant)
+                chip.background = rounded(
+                    if (selected) palette.primary else palette.surfaceContainerHigh,
+                    DesignTokens.Radius.Full,
+                )
+                chip.contentDescription = chipProvider.label +
+                    if (selected) ", selected test provider" else ", test provider"
+            }
+        }
+        for (chipProvider in SpeedTest.Provider.entries) {
+            val chip = TextView(this).apply {
+                text = chipProvider.label
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniBold
+                gravity = Gravity.CENTER
+                setPadding(pctW(0.04f), pctH(0.008f), pctW(0.04f), pctH(0.008f))
+                minHeight = dp(DesignTokens.Component.MinTouchDp)
+                gravity = Gravity.CENTER
+                isClickable = true
+                setOnClickListener {
+                    if (!SpeedTest.running && provider != chipProvider) {
+                        provider = chipProvider
+                        styleChips()
+                        // No stale results from the previous provider.
+                        resetResults()
+                        serverView.text = chipProvider.label
+                    }
+                }
+            }
+            chips.add(chipProvider to chip)
+            chipRow.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(pctW(0.01f), 0, pctW(0.01f), 0) })
+        }
+        styleChips()
+        content.addView(chipRow, topMarginParams())
+
+        // Gauge card: gauge, phase legend, Start Test.
+        val gaugeCard = cleanCard()
+        val gauge = SpeedGaugeView(delayColor, downloadColor, uploadColor).apply {
+            contentDescription = "Speed gauge. Ready."
+        }
+        gaugeCard.addView(
+            gauge,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                pctH(0.30f).coerceIn(dp(190), dp(320)),
+            ),
+        )
+        // Legend dots carry the exact colors the gauge arc uses
+        // per phase, so the legend can never disagree with it.
+        val legend = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        for ((label, color) in listOf(
+            "Delay" to delayColor,
+            "Download" to downloadColor,
+            "Upload" to uploadColor,
+        )) {
+            legend.addView(View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(color)
+                }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                marginEnd = dp(DesignTokens.Space.S1 / 2)
+            })
+            legend.addView(TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurfaceVariant)
+                setPaddingRelative(0, 0, dp(DesignTokens.Space.S2), 0)
+            })
+        }
+        gaugeCard.addView(legend)
+        val startButton = Button(this).apply {
+            text = "▶  Start Test"
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            isAllCaps = false
+            setTextColor(palette.onPrimary)
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+            states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(64, 255, 255, 255)),
+                states,
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+        }
+        gaugeCard.addView(startButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            pctH(0.062f).coerceIn(dp(DesignTokens.Component.MinTouchDp), dp(64)),
+        ).apply { setMargins(pctW(0.06f), pctH(0.014f), pctW(0.06f), 0) })
+        content.addView(gaugeCard, topMarginParams())
+
+        // Result tiles, Bettbox's two by two.
+        fun tile(label: String): TextView {
+            val tileCard = cleanCard()
+            tileCard.addView(TextView(this).apply {
+                text = label
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurfaceVariant)
+            })
+            val value = TextView(this).apply {
+                text = "-"
+                textSize = DesignTokens.Type.Status
+                typeface = rajdhaniBold
+                maxLines = 1
+                setTextColor(palette.onSurface)
+                runCatching { fontFeatureSettings = "tnum" }
+            }
+            tileCard.addView(value)
+            return value
+        }
+        val tileRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val downloadTile = tile("↓ Download")
+        val uploadTile = tile("↑ Upload")
+        tileRow1.addView(downloadTile.parent as View, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = pctW(0.015f)
+        })
+        tileRow1.addView(uploadTile.parent as View, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = pctW(0.015f)
+        })
+        content.addView(tileRow1, topMarginParams())
+        val tileRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val delayTile = tile("Delay")
+        val jitterTile = tile("Jitter")
+        tileRow2.addView(delayTile.parent as View, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = pctW(0.015f)
+        })
+        tileRow2.addView(jitterTile.parent as View, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = pctW(0.015f)
+        })
+        content.addView(tileRow2, topMarginParams())
+
+        val noteView = TextView(this).apply {
+            text = "Speed test servers are provided by public third parties. " +
+                "Special thanks to Apple, Cloudflare and Speedtest by Ookla."
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.3f)
+        }
+        content.addView(noteView, topMarginParams())
+
+        fun formatSpeed(bps: Double): String {
+            if (bps <= 0) return "-"
+            val mbps = bps / 1e6
+            return if (mbps >= 1000) {
+                String.format(Locale.US, "%.2f Gbps", mbps / 1000)
+            } else {
+                String.format(Locale.US, "%.1f Mbps", mbps)
+            }
+        }
+
+        resetResults = {
+            downloadTile.text = "-"
+            uploadTile.text = "-"
+            delayTile.text = "-"
+            jitterTile.text = "-"
+            lastState = SpeedTest.State()
+            gauge.setState(lastState)
+            gauge.contentDescription = "Speed gauge. Ready."
+            startButton.text = "▶  Start Test"
+            startButton.contentDescription = "Start speed test"
+        }
+        fun render(state: SpeedTest.State) {
+            lastState = state
+            // The exit can switch under an open sheet; the card
+            // follows the serving identity, never a stale snapshot.
+            exitView.text = exitIdentity()
+            val serverParts = ArrayList<String>()
+            if (state.serverCountry.length == 2) {
+                serverParts.add("${Countries.flagOf(state.serverCountry)} ${state.serverCountry}")
+            }
+            if (state.serverCity.isNotEmpty()) serverParts.add(state.serverCity)
+            if (state.serverColo.isNotEmpty()) serverParts.add(state.serverColo)
+            if (state.serverSponsor.isNotEmpty()) serverParts.add(state.serverSponsor)
+            serverParts.add(provider.label)
+            serverView.text = serverParts.joinToString(" · ")
+            gauge.setState(state)
+            // Tiles always reflect this state: a zero is a dash,
+            // never the previous run's number left standing.
+            downloadTile.text = formatSpeed(state.downloadBps)
+            uploadTile.text = formatSpeed(state.uploadBps)
+            if (state.latencyMs > 0) {
+                delayTile.text = "${state.latencyMs.roundToInt()} ms"
+                jitterTile.text = "${state.jitterMs.roundToInt()} ms"
+            } else {
+                delayTile.text = "-"
+                jitterTile.text = "-"
+            }
+            gauge.contentDescription = "Speed gauge. " + when (state.phase) {
+                SpeedTest.Phase.CONNECTING -> "Ready."
+                SpeedTest.Phase.LATENCY -> "Measuring delay."
+                SpeedTest.Phase.DOWNLOAD -> "Download ${formatSpeed(state.speedBps)}."
+                SpeedTest.Phase.UPLOAD -> "Upload ${formatSpeed(state.speedBps)}."
+                SpeedTest.Phase.DONE ->
+                    "Done. Download ${formatSpeed(state.downloadBps)}, " +
+                        "upload ${formatSpeed(state.uploadBps)}."
+                SpeedTest.Phase.FAILED -> "Failed."
+            }
+            if (state.phase == SpeedTest.Phase.DONE ||
+                state.phase == SpeedTest.Phase.FAILED
+            ) {
+                ownsRun = false
+            }
+            startButton.text = when {
+                SpeedTest.running -> "■  Stop"
+                state.phase == SpeedTest.Phase.DONE || state.phase == SpeedTest.Phase.FAILED -> "▶  Test Again"
+                else -> "▶  Start Test"
+            }
+            startButton.contentDescription = when {
+                SpeedTest.running -> "Stop speed test"
+                state.phase == SpeedTest.Phase.DONE ||
+                    state.phase == SpeedTest.Phase.FAILED -> "Run speed test again"
+                else -> "Start speed test"
+            }
+            if (state.error.isNotEmpty()) noteView.text = state.error
+        }
+
+        startButton.setOnClickListener {
+            if (SpeedTest.running) {
+                if (!ownsRun) return@setOnClickListener
+                SpeedTest.cancel()
+                ownsRun = false
+                render(SpeedTest.State())
+                noteView.text = "Speed test servers are provided by public third parties. " +
+                    "Special thanks to Apple, Cloudflare and Speedtest by Ookla."
+            } else if (Engine.phase != Engine.Phase.CONNECTED) {
+                noteView.text = "Connect first. The test runs through the chained exit."
+            } else {
+                downloadTile.text = "-"
+                uploadTile.text = "-"
+                delayTile.text = "-"
+                jitterTile.text = "-"
+                noteView.text = "Speed test servers are provided by public third parties. " +
+                    "Special thanks to Apple, Cloudflare and Speedtest by Ookla."
+                ownsRun = true
+                SpeedTest.start(provider) { state ->
+                    runOnUiThread {
+                        if (alive() && !session.isDismissed &&
+                            content.isAttachedToWindow
+                        ) {
+                            render(state)
+                        }
+                    }
+                }
+                render(SpeedTest.State())
+            }
+        }
+
+        // Disconnect or an outside cancel pushes no state (the
+        // cancelled generation is suppressed), so the sheet
+        // syncs from refresh: a dead run returns the button and
+        // gauge to Ready instead of standing on Stop forever.
+        speedSheetSync = {
+            when {
+                session.isDismissed -> speedSheetSync = null
+                ownsRun && Engine.phase != Engine.Phase.CONNECTED -> {
+                    if (SpeedTest.running) SpeedTest.cancel()
+                    ownsRun = false
+                    render(SpeedTest.State())
+                    noteView.text =
+                        "Connect first. The test runs through the chained exit."
+                }
+                ownsRun && !SpeedTest.running &&
+                    lastState.phase != SpeedTest.Phase.DONE &&
+                    lastState.phase != SpeedTest.Phase.FAILED -> {
+                    ownsRun = false
+                    render(SpeedTest.State())
+                }
+                exitView.text?.toString() != exitIdentity() ->
+                    exitView.text = exitIdentity()
+            }
+        }
+        session.addOnDismissStarted {
+            speedSheetSync = null
+            if (ownsRun) SpeedTest.cancel()
+            ownsRun = false
+        }
+        session.addOnDismissed { speedSheetOpen = false }
+        finishSheet(session, content)
+        staggerIn(content)
+    }
+
+    /**
+     * Bettbox _SpeedGauge: 240 degree arc, piecewise marks 0, 5, 10,
+     * 50, 100, 250, 500, 750, 1G+, phase and live value centered.
+     * Sizes are fractions of the view itself, so the gauge scales
+     * with the sheet on any screen.
+     */
+    private inner class SpeedGaugeView(
+        private val delayColor: Int,
+        private val downloadColor: Int,
+        private val uploadColor: Int,
+    ) : View(this@MainActivity) {
+        private var state = SpeedTest.State()
+        private val marks = doubleArrayOf(0.0, 5.0, 10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1000.0)
+        private val markLabels = arrayOf("0", "5", "10", "50", "100", "250", "500", "750", "1G+")
+        private val arcRect = android.graphics.RectF()
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = palette.surfaceContainerHigh
+        }
+        private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = palette.connectedGreen
+        }
+        private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurfaceVariant
+            textAlign = Paint.Align.CENTER
+            typeface = rajdhaniSemiBold
+        }
+        private val phasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurfaceVariant
+            textAlign = Paint.Align.CENTER
+            typeface = rajdhaniSemiBold
+        }
+        private val numberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurface
+            textAlign = Paint.Align.CENTER
+            typeface = rajdhaniBold
+        }
+        private val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.onSurfaceVariant
+            textAlign = Paint.Align.CENTER
+            typeface = rajdhaniSemiBold
+        }
+
+        fun setState(newState: SpeedTest.State) {
+            state = newState
+            invalidate()
+        }
+
+        private fun fraction(bps: Double): Float {
+            val mbps = bps / 1e6
+            if (mbps <= 0) return 0f
+            val segments = marks.size - 1
+            for (i in 0 until segments) {
+                if (mbps <= marks[i + 1]) {
+                    return ((i + (mbps - marks[i]) / (marks[i + 1] - marks[i])) / segments).toFloat()
+                }
+            }
+            return 1f
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val size = minOf(width, height).toFloat()
+            val cx = width / 2f
+            val cy = height * 0.54f
+            val radius = size * 0.38f
+            val stroke = size * 0.075f
+            trackPaint.strokeWidth = stroke
+            valuePaint.strokeWidth = stroke
+            val rect = arcRect.apply { set(cx - radius, cy - radius, cx + radius, cy + radius) }
+            canvas.drawArc(rect, 150f, 240f, false, trackPaint)
+            val liveBps = when (state.phase) {
+                SpeedTest.Phase.DOWNLOAD, SpeedTest.Phase.UPLOAD -> state.speedBps
+                SpeedTest.Phase.DONE -> maxOf(state.downloadBps, 0.0)
+                else -> 0.0
+            }
+            valuePaint.color = when (state.phase) {
+                SpeedTest.Phase.LATENCY, SpeedTest.Phase.CONNECTING -> delayColor
+                SpeedTest.Phase.UPLOAD -> uploadColor
+                else -> downloadColor
+            }
+            val sweep = 240f * fraction(liveBps)
+            if (sweep > 0f) canvas.drawArc(rect, 150f, sweep, false, valuePaint)
+
+            markPaint.textSize = size * 0.052f
+            val markRadius = radius - stroke * 1.15f
+            for (i in marks.indices) {
+                val angle = Math.toRadians((150.0 + 240.0 * i / (marks.size - 1)))
+                val x = cx + (markRadius * kotlin.math.cos(angle)).toFloat()
+                val y = cy + (markRadius * kotlin.math.sin(angle)).toFloat() + markPaint.textSize * 0.35f
+                canvas.drawText(markLabels[i], x, y, markPaint)
+            }
+
+            val phaseLabel = when (state.phase) {
+                SpeedTest.Phase.CONNECTING -> if (SpeedTest.running) "Connecting" else "Ready"
+                SpeedTest.Phase.LATENCY -> "Delay"
+                SpeedTest.Phase.DOWNLOAD -> "Download"
+                SpeedTest.Phase.UPLOAD -> "Upload"
+                SpeedTest.Phase.DONE -> "Download"
+                SpeedTest.Phase.FAILED -> "Failed"
+            }
+            phasePaint.textSize = size * 0.058f
+            canvas.drawText(phaseLabel, cx, cy - size * 0.045f, phasePaint)
+            val mbps = liveBps / 1e6
+            val number = when {
+                liveBps <= 0 -> "-"
+                mbps >= 1000 -> String.format(Locale.US, "%.2f", mbps / 1000)
+                else -> String.format(Locale.US, "%.1f", mbps)
+            }
+            numberPaint.textSize = size * 0.13f
+            canvas.drawText(number, cx, cy + size * 0.085f, numberPaint)
+            unitPaint.textSize = size * 0.055f
+            canvas.drawText(if (mbps >= 1000) "Gbps" else "Mbps", cx, cy + size * 0.155f, unitPaint)
+        }
+    }
+
     private fun showCleannessSheet() {
+        if (cleannessSheetOpen) return
+        cleannessSheetOpen = true
         // Opens at the shared default height; the handle drags up
         // to the shared maximum, down to shrink and then
         // close. The sheet itself is already edge to edge
@@ -4911,7 +6774,23 @@ class MainActivity : Activity() {
         // ruling, 2026-12-10): 4% of the width each side.
         sheet.setPadding(pctW(0.04f), 0, pctW(0.04f), pctH(0.02f))
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
+        // Live, not a snapshot: the sheet re-renders in place
+        // when the serving exit or its score changes under it,
+        // instead of standing on the old exit's IP and score.
+        // Same session, same scroll: no dismiss-and-reopen.
+        var shownKey: String? = null
+        var checking = false
+        fun stateKey(): String {
+            val risk = Engine.exitRisk
+            return listOf(
+                Engine.phase.name, Engine.exitIp,
+                risk?.ip ?: "", risk?.fraudScore?.toString() ?: "",
+                risk?.fetchedAtMs?.toString() ?: "",
+            ).joinToString("|")
+        }
+        fun renderContent() {
+        shownKey = stateKey()
+        content.removeAllViews()
         if (Engine.phase != Engine.Phase.CONNECTED) {
             content.addView(sheetTitle("IP information"))
             val card = cleanCard()
@@ -4922,7 +6801,7 @@ class MainActivity : Activity() {
             row.addView(iconChip(R.drawable.ic_step_clean, palette.primary))
             val texts = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(pctW(0.035f), 0, 0, 0)
+                setPaddingRelative(pctW(0.035f), 0, 0, 0)
             }
             texts.addView(TextView(this).apply {
                 text = "Not connected"
@@ -4940,8 +6819,6 @@ class MainActivity : Activity() {
             row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             card.addView(row)
             content.addView(card, topMarginParams())
-            finishSheet(session, content)
-            staggerIn(content)
             return
         }
 
@@ -4968,24 +6845,43 @@ class MainActivity : Activity() {
                 background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
                 setOnClickListener {
                     Engine.checkCleannessNow()
+                    checking = true
                     // Stay and show the work: the button disables
-                    // and the sheet reopens with the score when it
+                    // and the score renders in place when it
                     // lands. The wait is bounded near the engine's
                     // own proof timeout, then the button returns.
                     isEnabled = false
                     text = "Checking..."
                     unscoredNote.text = "Checking this exit through the connection."
                     var tries = 0
+                    val polledIp = Engine.exitIp
+                    var pollCancelled = false
+                    session.addOnDismissStarted { pollCancelled = true }
                     val poll = object : Runnable {
                         override fun run() {
-                            if (!isAttachedToWindow) return
+                            // A closed sheet stays closed: the poll
+                            // never reopens it, and a score for a
+                            // different exit is not this sheet's.
+                            if (pollCancelled || session.isDismissed ||
+                                !alive() || !isAttachedToWindow
+                            ) {
+                                return
+                            }
                             tries++
                             when {
-                                Engine.exitRisk != null -> {
-                                    session.dismiss()
-                                    showCleannessSheet()
+                                Engine.exitRisk != null &&
+                                    Engine.exitIp == polledIp -> {
+                                    pollCancelled = true
+                                    checking = false
+                                    renderContent()
+                                }
+                                Engine.exitIp != polledIp -> {
+                                    pollCancelled = true
+                                    checking = false
+                                    renderContent()
                                 }
                                 Engine.phase != Engine.Phase.CONNECTED || tries >= 30 -> {
+                                    checking = false
                                     isEnabled = true
                                     text = "Check now"
                                     unscoredNote.text = "No score came back. This exit has not been scored yet."
@@ -5005,8 +6901,6 @@ class MainActivity : Activity() {
                 },
             )
             content.addView(card, topMarginParams())
-            finishSheet(session, content)
-            staggerIn(content)
             return
         }
 
@@ -5021,10 +6915,78 @@ class MainActivity : Activity() {
             gravity = Gravity.END
             setTextColor(palette.onSurfaceVariant)
             alpha = 0.8f
-            setPadding(0, pctH(0.012f), pctW(0.01f), 0)
+            setPaddingRelative(0, pctH(0.012f), pctW(0.01f), 0)
         })
+        }
+        cleannessSheetSync = {
+            if (session.isDismissed) {
+                cleannessSheetSync = null
+            } else if (!checking && stateKey() != shownKey) {
+                val scrollView = content.parent as? ScrollView
+                val y = scrollView?.scrollY ?: 0
+                renderContent()
+                scrollView?.post { scrollView.scrollTo(0, y) }
+            }
+        }
+        session.addOnDismissStarted { cleannessSheetSync = null }
+        session.addOnDismissed { cleannessSheetOpen = false }
+        renderContent()
         finishSheet(session, content)
         staggerIn(content)
+    }
+
+    /**
+     * The Settings chrome for a centered panel: fixed header row
+     * (title, X close) above a scroll capped at a height fraction,
+     * inside the CenterPanelSession card. Scrim tap, back and the
+     * X all take the session's one animated dismissal.
+     */
+    private fun finishCenterPanel(
+        session: CenterPanelSession,
+        title: String,
+        content: LinearLayout,
+    ) {
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(
+            sheetTitle(title),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        headerRow.addView(
+            panelIconButton(R.drawable.ic_close, "Close") { session.dismiss() },
+            LinearLayout.LayoutParams(
+                dp(DesignTokens.Component.MinTouchDp),
+                dp(DesignTokens.Component.MinTouchDp),
+            ),
+        )
+        session.panel.addView(headerRow)
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // Header and chrome keep their room: the panel
+                // fits a landscape or split window whole.
+                val cap = minOf(
+                    pctH(0.70f),
+                    (pctH(0.94f) - dp(120)).coerceAtLeast(dp(96)),
+                )
+                val capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+        }
+        scroll.addView(
+            content,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        session.panel.addView(scroll)
+        session.show()
     }
 
     private fun finishSheet(session: SheetSession, content: LinearLayout): ScrollView {
@@ -5141,7 +7103,7 @@ class MainActivity : Activity() {
             val wash = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 gradientType = GradientDrawable.RADIAL_GRADIENT
-                gradientRadius = resources.displayMetrics.widthPixels * 0.85f
+                gradientRadius = windowWidthPx() * 0.85f
                 setGradientCenter(0.16f, 0f)
                 colors = intArrayOf(
                     Color.argb(glowAlpha, Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor)),
@@ -5190,6 +7152,7 @@ class MainActivity : Activity() {
         if (!ValueAnimator.areAnimatorsEnabled()) return
         val risePx = pctH(0.012f).toFloat()
         content.post {
+            if (!alive() || !content.isAttachedToWindow) return@post
             for (i in 0 until content.childCount) {
                 val child = content.getChildAt(i)
                 if (child.visibility == View.GONE) continue
@@ -5216,12 +7179,12 @@ class MainActivity : Activity() {
         row.addView(iconChip(R.drawable.ic_step_clean, palette.primary))
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pctW(0.035f), 0, 0, 0)
+            setPaddingRelative(pctW(0.035f), 0, 0, 0)
         }
         texts.addView(eyebrow("IP ADDRESS"))
         texts.addView(TextView(this).apply {
             text = ip
-            textSize = 20f
+            textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             maxLines = 1
@@ -5302,7 +7265,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
             gravity = Gravity.END
-            setPadding(0, dp(6), dp(2), 0)
+            setPaddingRelative(0, dp(6), dp(2), 0)
             runCatching { fontFeatureSettings = "tnum" }
         })
         head.addView(right)
@@ -5316,7 +7279,7 @@ class MainActivity : Activity() {
             bar.root,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(DesignTokens.Component.BarHeightDp),
+                dp(DesignTokens.Component.BarMarkerDp),
             ).apply { setMargins(0, pctH(0.015f), 0, 0) },
         )
         val ends = LinearLayout(this).apply {
@@ -5489,7 +7452,7 @@ class MainActivity : Activity() {
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(9), dp(6), dp(11), dp(6))
+            setPaddingRelative(dp(9), dp(6), dp(11), dp(6))
             background = rounded(fill, DesignTokens.Radius.Full, stroke)
         }
         if (hit == null && !home) {
@@ -5514,7 +7477,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Detail
             if (hit == true || home) typeface = rajdhaniBold
             setTextColor(textColor)
-            setPadding(dp(5), 0, 0, 0)
+            setPaddingRelative(dp(5), 0, 0, 0)
         })
         return chip
     }
@@ -5582,7 +7545,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
             row.addView(
-                cell("Province / City", provinceCity).apply { setPadding(pctW(0.04f), 0, 0, 0) },
+                cell("Province / City", provinceCity).apply { setPaddingRelative(pctW(0.04f), 0, 0, 0) },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
             addBlock(row)
@@ -5603,10 +7566,31 @@ class MainActivity : Activity() {
         // press, reading Connect and off after a disconnect press,
         // Disconnect and connecting after a connect press. The
         // engine phase catches up in the background, the UI never
-        // waits for it. A second press reads the painted state, so
-        // it reverses instantly too.
-        val shown = optimisticPhase ?: Engine.phase
-        val active = shown != Engine.Phase.OFF && shown != Engine.Phase.FAILED
+        // waits for it.
+        //
+        // Direction reads truth where paint and truth disagree
+        // past a short grace: a FAILED engine always reconnects
+        // (START, never a STOP into a dead session), a connect
+        // paint over a still-OFF engine retries START, and a
+        // disconnect paint over a still-CONNECTED engine retries
+        // STOP. Inside the grace a second press reverses the
+        // painted intent at once, as founded.
+        val phase = Engine.phase
+        val optimistic = optimisticPhase
+        val optimisticAgeMs =
+            android.os.SystemClock.elapsedRealtime() - optimisticAtMs
+        val active = when {
+            phase == Engine.Phase.FAILED -> false
+            optimistic != null && optimisticAgeMs > 1500L &&
+                phase == Engine.Phase.OFF -> false
+            optimistic != null && optimisticAgeMs > 1500L &&
+                phase == Engine.Phase.CONNECTED -> true
+            else -> {
+                val shown = optimistic ?: phase
+                shown != Engine.Phase.OFF && shown != Engine.Phase.FAILED
+            }
+        }
+        optimisticFrom = phase
         optimisticPhase = if (active) Engine.Phase.OFF else Engine.Phase.ENTRY
         optimisticAtMs = android.os.SystemClock.elapsedRealtime()
         refresh()
@@ -5630,7 +7614,9 @@ class MainActivity : Activity() {
             val target = pendingScanTarget
             pendingScanTarget = null
             val text = data?.getStringExtra("SCAN_RESULT")
-            if (resultCode == RESULT_OK && target != null && !text.isNullOrEmpty()) {
+            if (resultCode == RESULT_OK && target != null &&
+                target.isAttachedToWindow && !text.isNullOrEmpty()
+            ) {
                 target.setText(text.trim())
                 target.setSelection(target.text.length)
             }
@@ -5642,6 +7628,7 @@ class MainActivity : Activity() {
             // Permission refused: the painted connecting state was
             // never real, hand paint back to the engine phase.
             optimisticPhase = null
+            optimisticFrom = null
             refresh()
         }
     }
@@ -5660,7 +7647,7 @@ class MainActivity : Activity() {
         Thread({
             val file = LivingLog.exportFile(appContext)
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!alive()) return@runOnUiThread
                 val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"

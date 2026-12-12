@@ -11,7 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.IDN
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -63,11 +63,19 @@ import kotlin.concurrent.thread
  *   no OkHttp and SocksHttp.get returns no headers, so the fetch
  *   here copies HttpUtil's request shape (User-Agent, Connection
  *   close, manual redirects, HTTPS to HTTP refused, embedded basic
- *   auth same-origin only, 15 s timeout) over HttpURLConnection
+ *   auth same-origin only, 15 s timeout) over a hand socket
  *   direct and over a SOCKS5 socket through the tunnel, the SOCKS
  *   greeting, domain target, TLS SNI and hostname verification and
  *   the header and body caps copied from SocksHttp. Headers are
  *   kept because the subscription name rides in them.
+ * - An HTTP subscription link the user adds by URL rides the
+ *   direct road while the engine is off (user order) and a tunnel
+ *   road while connected; it never goes direct beside a live
+ *   engine. Redirects into private addresses and, on the direct
+ *   road, hostnames resolving into private addresses are refused
+ *   under the hood, and the engine phase is re-asked before every
+ *   direct hop so a connect starting mid-fetch stops the fetch
+ *   instead of leaking beside it.
  * - The User-Agent is v2rayNG/WayOut: panels serve share-link
  *   bodies to the v2rayNG agent PattNG sends, and a Clash agent
  *   would be served YAML this parser cannot read.
@@ -99,7 +107,10 @@ object Subscriptions {
         var configs: List<String>,
         var fetchedAt: Long,
         val addedAt: Long,
-    )
+    ) {
+        /** Parsed single detail, computed once: all() runs on menu open. */
+        var detailCache: String? = null
+    }
 
     private const val FILE_NAME = "subscriptions.json"
     private const val MAX_FILE_BYTES = 64L * 1024 * 1024
@@ -125,11 +136,28 @@ object Subscriptions {
     private var loaded = false
     private var entries: MutableList<Stored> = ArrayList()
     private var corruptPendingBackup = false
+    // True only when the main file on disk is known-good, so
+    // persist rotates it to .bak; a corrupt main never rotates
+    // over the good backup it recovered from.
+    private var mainKnownGood = false
 
     /** Bumped on every stored change; parsed candidate caches key on it. */
     private var version = 0L
     private var manualCache: Pair<Long, List<ProxyCandidate>>? = null
-    private val subCache = HashMap<String, Pair<Long, List<ProxyCandidate>>>()
+    // Bounded: parsed lists of removed or superseded subscriptions
+    // must not pile up for the life of the process.
+    private val subCache = LinkedHashMap<String, Pair<Long, List<ProxyCandidate>>>()
+    private val controlOrFormat = Regex("[\\p{Cc}\\p{Cf}]")
+    private val whitespaceRun = Regex("\\s+")
+    private val filenameStar = Regex("""filename\*\s*=\s*[^']*'[^']*'([^;]+)""", RegexOption.IGNORE_CASE)
+    private val filenamePlain = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE)
+
+    /** Every mutation invalidates the parsed caches; drop them instead of retaining removed raws. */
+    private fun bumpVersion() {
+        version++
+        manualCache = null
+        subCache.clear()
+    }
     private val refreshing = HashSet<String>()
 
     // ------------------------------------------------------------ public
@@ -163,17 +191,24 @@ object Subscriptions {
 
         if (rest.isNotEmpty()) {
             val parsed = parseConfigs(rest)
-            when {
-                parsed.size == 1 -> messages.add(addSingle(context, parsed[0]))
-                parsed.size > 1 -> messages.add(addPastedList(context, parsed))
-                urls.isEmpty() -> throw IllegalArgumentException(
-                    "No supported config found. Paste a vless, vmess, trojan, ss or hy2 link, " +
-                        "a list of them, or a subscription link",
-                )
-                else -> LivingLog.log(
-                    "SUB", "pasted text beside subscription links held no supported config",
-                    mapOf("chars" to rest.length.toString()),
-                )
+            try {
+                when {
+                    parsed.size == 1 -> messages.add(addSingle(context, parsed[0]))
+                    parsed.size > 1 -> messages.add(addPastedList(context, parsed))
+                    urls.isEmpty() -> throw IllegalArgumentException(
+                        "No supported config found. Paste a vless, vmess, trojan, ss or hy2 link, " +
+                            "a list of them, or a subscription link",
+                    )
+                    else -> LivingLog.log(
+                        "SUB", "pasted text beside subscription links held no supported config",
+                        mapOf("chars" to rest.length.toString()),
+                    )
+                }
+            } catch (e: IllegalArgumentException) {
+                // A full store or a bad pasted list must not block
+                // the subscription links pasted beside it.
+                if (urls.isEmpty()) throw e
+                if (firstFailure == null) firstFailure = e.message
             }
         }
         if (urls.size > MAX_URLS_PER_ADD) {
@@ -194,32 +229,43 @@ object Subscriptions {
     }
 
     fun remove(context: Context, id: String) {
-        val removed: Stored?
+        var removed: Stored? = null
         synchronized(lock) {
             ensureLoaded(context)
-            removed = entries.firstOrNull { it.id == id }
-            if (removed != null) {
-                entries.remove(removed)
-                version++
-                persist(context)
+            val found = entries.firstOrNull { it.id == id }
+            if (found != null) {
+                val index = entries.indexOf(found)
+                entries.removeAt(index)
+                bumpVersion()
+                if (persist(context)) {
+                    removed = found
+                } else {
+                    // Persist failure is reported and the entry
+                    // stands again: memory and disk never diverge
+                    // silently.
+                    entries.add(index, found)
+                    bumpVersion()
+                    LivingLog.log("SUB", "subscription remove not saved, entry kept")
+                }
             }
         }
         if (removed == null) {
             LivingLog.log("SUB", "remove asked for unknown subscription id")
             return
         }
+        val gone = removed ?: return
         LivingLog.log(
             "SUB", "subscription entry removed",
             mapOf(
-                "kind" to removed.kind.name, "name" to removed.name,
-                "count" to removed.configs.size.toString(),
-                "host" to (removed.url?.let { hostOf(it) } ?: "none"),
+                "kind" to gone.kind.name, "name" to gone.name,
+                "count" to gone.configs.size.toString(),
+                "host" to (gone.url?.let { hostOf(it) } ?: "none"),
             ),
         )
         // Selection pointing at the removed entry clears in Engine;
         // called outside the storage lock so its pool work can read
         // storage back.
-        Engine.onSubscriptionRemoved(context, removed.id, removed.raw)
+        Engine.onSubscriptionRemoved(context, gone.id, gone.raw)
     }
 
     // ------------------------------------------------- Engine-facing
@@ -270,7 +316,10 @@ object Subscriptions {
         }
         val parsed = snapshot.second.mapNotNull { ProxyLink.parse(it) }
         synchronized(lock) {
-            if (version == snapshot.first) subCache[id] = snapshot.first to parsed
+            if (version == snapshot.first) {
+                subCache[id] = snapshot.first to parsed
+                while (subCache.size > 8) subCache.remove(subCache.keys.first())
+            }
         }
         return parsed
     }
@@ -286,7 +335,8 @@ object Subscriptions {
         ensureLoaded(context)
         val entry = entries.firstOrNull { it.id == id && it.kind == Kind.SUB && it.url != null }
             ?: return false
-        entry.fetchedAt <= 0L || System.currentTimeMillis() - entry.fetchedAt > maxAgeMs
+        val now = System.currentTimeMillis()
+        entry.fetchedAt <= 0L || entry.fetchedAt > now || now - entry.fetchedAt > maxAgeMs
     }
 
     /**
@@ -301,18 +351,8 @@ object Subscriptions {
             return
         }
         val appContext = context.applicationContext
-        synchronized(lock) {
-            if (!refreshing.add(id)) {
-                LivingLog.log("SUB", "subscription refresh already running, skipped")
-                return
-            }
-        }
         thread(name = "wayout-sub-refresh", isDaemon = true) {
-            try {
-                refreshNow(appContext, id)
-            } finally {
-                synchronized(lock) { refreshing.remove(id) }
-            }
+            refreshNow(appContext, id)
         }
     }
 
@@ -325,17 +365,20 @@ object Subscriptions {
             ensureLoaded(context)
             val existing = entries.firstOrNull { it.kind == Kind.SINGLE && it.raw == raw }
             if (existing != null) return "Already added: ${existing.name}"
-            checkRoom()
+            checkRoom(incomingBytes = raw.length.toLong() * 3 + 256)
             val name = cleanName(candidate.name) ?: defaultSingleName(candidate)
-            entries.add(
-                Stored(
-                    id = UUID.randomUUID().toString(), kind = Kind.SINGLE, name = name,
-                    url = null, raw = raw, configs = emptyList(),
-                    fetchedAt = 0L, addedAt = System.currentTimeMillis(),
-                ),
+            val stored = Stored(
+                id = UUID.randomUUID().toString(), kind = Kind.SINGLE, name = name,
+                url = null, raw = raw, configs = emptyList(),
+                fetchedAt = 0L, addedAt = System.currentTimeMillis(),
             )
-            version++
-            persist(context)
+            entries.add(stored)
+            bumpVersion()
+            if (!persist(context)) {
+                entries.remove(stored)
+                bumpVersion()
+                throw IllegalArgumentException("Config could not be saved, storage write failed")
+            }
             LivingLog.log(
                 "SUB", "single config added",
                 mapOf("name" to name, "protocol" to candidate.protocol.name),
@@ -352,16 +395,19 @@ object Subscriptions {
                 it.kind == Kind.SUB && it.url == null && it.configs.toHashSet() == asSet
             }
             if (existing != null) return "Already added: ${existing.name} (${existing.configs.size} configs)"
-            checkRoom(raws.size)
-            entries.add(
-                Stored(
-                    id = UUID.randomUUID().toString(), kind = Kind.SUB, name = "Pasted list",
-                    url = null, raw = null, configs = raws,
-                    fetchedAt = System.currentTimeMillis(), addedAt = System.currentTimeMillis(),
-                ),
+            checkRoom(raws.size, raws.sumOf { it.length.toLong() } * 3 + 256)
+            val stored = Stored(
+                id = UUID.randomUUID().toString(), kind = Kind.SUB, name = "Pasted list",
+                url = null, raw = null, configs = raws,
+                fetchedAt = System.currentTimeMillis(), addedAt = System.currentTimeMillis(),
             )
-            version++
-            persist(context)
+            entries.add(stored)
+            bumpVersion()
+            if (!persist(context)) {
+                entries.remove(stored)
+                bumpVersion()
+                throw IllegalArgumentException("List could not be saved, storage write failed")
+            }
             LivingLog.log("SUB", "pasted subscription list added", mapOf("count" to raws.size.toString()))
             return "List added: ${raws.size} configs"
         }
@@ -407,16 +453,19 @@ object Subscriptions {
             // fetch ran; PattNG's duplicate check stands at store time.
             val raced = entries.firstOrNull { it.kind == Kind.SUB && it.url == url }
             if (raced != null) return "Already added: ${raced.name} (${raced.configs.size} configs)"
-            checkRoom(raws.size)
-            entries.add(
-                Stored(
-                    id = UUID.randomUUID().toString(), kind = Kind.SUB, name = name,
-                    url = url, raw = null, configs = raws,
-                    fetchedAt = System.currentTimeMillis(), addedAt = System.currentTimeMillis(),
-                ),
+            checkRoom(raws.size, raws.sumOf { it.length.toLong() } * 3 + url.length * 3L + 256)
+            val stored = Stored(
+                id = UUID.randomUUID().toString(), kind = Kind.SUB, name = name,
+                url = url, raw = null, configs = raws,
+                fetchedAt = System.currentTimeMillis(), addedAt = System.currentTimeMillis(),
             )
-            version++
-            persist(context)
+            entries.add(stored)
+            bumpVersion()
+            if (!persist(context)) {
+                entries.remove(stored)
+                bumpVersion()
+                throw IllegalArgumentException("Subscription could not be saved, storage write failed")
+            }
         }
         LivingLog.log(
             "SUB", "subscription added",
@@ -428,12 +477,25 @@ object Subscriptions {
         return "Subscription added: $name (${raws.size} configs)"
     }
 
-    private fun checkRoom(incomingConfigs: Int = 0) {
+    private fun checkRoom(incomingConfigs: Int = 0, incomingBytes: Long = 0) {
         if (entries.size >= MAX_ENTRIES) {
             throw IllegalArgumentException("Too many subscriptions and configs stored")
         }
         val total = entries.sumOf { it.configs.size } + incomingConfigs
         if (total > MAX_TOTAL_CONFIGS) {
+            throw IllegalArgumentException("Too many configs stored, remove a subscription first")
+        }
+        // The byte cap load enforces is enforced here too, with
+        // headroom for JSON escaping: a store the write side
+        // accepts must always be a store the load side reads
+        // back whole, never an oversized file lost at restart.
+        var bytes = incomingBytes
+        for (entry in entries) {
+            bytes += 256 + (entry.name.length + (entry.url?.length ?: 0) +
+                (entry.raw?.length ?: 0)) * 3L
+            for (config in entry.configs) bytes += config.length * 3L + 4
+        }
+        if (bytes > MAX_FILE_BYTES) {
             throw IllegalArgumentException("Too many configs stored, remove a subscription first")
         }
     }
@@ -447,6 +509,23 @@ object Subscriptions {
      * removed during the download is not listed again.
      */
     private fun refreshNow(context: Context, id: String, allowDirect: Boolean = false): Boolean {
+        // One refresh per subscription at a time, manual and
+        // background alike: two overlapping fetches could land
+        // out of order and the older body would win.
+        synchronized(lock) {
+            if (!refreshing.add(id)) {
+                LivingLog.log("SUB", "subscription refresh already running, skipped")
+                return false
+            }
+        }
+        try {
+            return refreshClaimed(context, id, allowDirect)
+        } finally {
+            synchronized(lock) { refreshing.remove(id) }
+        }
+    }
+
+    private fun refreshClaimed(context: Context, id: String, allowDirect: Boolean): Boolean {
         val url = synchronized(lock) {
             ensureLoaded(context)
             entries.firstOrNull { it.id == id && it.kind == Kind.SUB }?.url
@@ -472,11 +551,40 @@ object Subscriptions {
         val updated = synchronized(lock) {
             val entry = entries.firstOrNull { it.id == id && it.kind == Kind.SUB && it.url == url }
                 ?: return false
+            val others = entries.sumOf { it.configs.size } - entry.configs.size
+            if (others + raws.size > MAX_TOTAL_CONFIGS) {
+                LivingLog.log(
+                    "SUB", "subscription refresh refused, stored config cap reached",
+                    mapOf("cap" to MAX_TOTAL_CONFIGS.toString()),
+                )
+                return false
+            }
+            var bytes = raws.sumOf { it.length.toLong() } * 3 + 256
+            for (other in entries) {
+                if (other === entry) continue
+                bytes += 256 + (other.name.length + (other.url?.length ?: 0) +
+                    (other.raw?.length ?: 0)) * 3L
+                for (config in other.configs) bytes += config.length * 3L + 4
+            }
+            if (bytes > MAX_FILE_BYTES) {
+                LivingLog.log("SUB", "subscription refresh refused, stored size cap reached")
+                return false
+            }
+            val oldConfigs = entry.configs
+            val oldFetchedAt = entry.fetchedAt
+            val oldName = entry.name
             entry.configs = raws
             entry.fetchedAt = System.currentTimeMillis()
             if (headerName != null) entry.name = headerName
-            version++
-            persist(context)
+            bumpVersion()
+            if (!persist(context)) {
+                entry.configs = oldConfigs
+                entry.fetchedAt = oldFetchedAt
+                entry.name = oldName
+                bumpVersion()
+                LivingLog.log("SUB", "subscription refresh not saved, cache kept")
+                return false
+            }
             true
         }
         if (!updated) {
@@ -503,33 +611,16 @@ object Subscriptions {
      * capped at [MAX_CONFIGS].
      */
     private fun parseConfigs(body: String): List<String> {
-        val raw = parseConfigLines(body)
-        if (raw.isNotEmpty()) return raw
-        val decoded = decode(body)
-        if (decoded.isEmpty() || decoded == body) return emptyList()
-        return parseConfigLines(decoded)
-    }
-
-    private fun parseConfigLines(body: String): List<String> {
-        val seen = HashSet<String>()
-        val kept = ArrayList<String>()
-        var truncated = false
-        for (line in body.lines()) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            if (trimmed.length > MAX_LINE_CHARS) continue
-            if (!seen.add(trimmed)) continue
-            if (ProxyLink.parse(trimmed) == null) continue
-            if (kept.size >= MAX_CONFIGS) {
-                truncated = true
-                break
-            }
-            kept.add(trimmed)
-        }
-        if (truncated) {
+        // ProxyLink.parseAll carries the line discipline: plain
+        // lines, a whole wrapped base64 body, and plain lines
+        // beside one base64 blob line all read the same way the
+        // pool reads a list. A Clash YAML body holds no share
+        // links and yields nothing, refused plainly by callers.
+        val parsed = ProxyLink.parseAll(body)
+        if (parsed.size > MAX_CONFIGS) {
             LivingLog.log("SUB", "subscription configs capped", mapOf("cap" to MAX_CONFIGS.toString()))
         }
-        return kept
+        return parsed.take(MAX_CONFIGS).map { it.raw }
     }
 
     /** PattNG Utils.decode, copied: standard base64, then URL-safe, then padding-trimmed retry. */
@@ -539,15 +630,17 @@ object Subscriptions {
 
     private fun tryDecodeBase64(text: String?): String? {
         if (text.isNullOrEmpty()) return null
+        val compact = text.filter { !it.isWhitespace() }
+        if (compact.isEmpty()) return null
         try {
-            return Base64.decode(text, Base64.NO_WRAP).toString(Charsets.UTF_8)
+            return Base64.decode(compact, Base64.NO_WRAP).toString(Charsets.UTF_8)
         } catch (e: Exception) {
             // PattNG logs each failed road; here the raw-lines road
             // already failed, so one quiet line at the caller is
             // enough and the log stays bounded.
         }
         try {
-            return Base64.decode(text, Base64.NO_WRAP or Base64.URL_SAFE).toString(Charsets.UTF_8)
+            return Base64.decode(compact, Base64.NO_WRAP or Base64.URL_SAFE).toString(Charsets.UTF_8)
         } catch (e: Exception) {
             // Same as above.
         }
@@ -588,8 +681,9 @@ object Subscriptions {
         val url = runCatching { URL(toIdnUrl(value)) }.getOrNull() ?: return null
         val scheme = url.protocol.lowercase(Locale.ROOT)
         if (scheme != "http" && scheme != "https") return null
-        val host = url.host.orEmpty()
-        if (host.isEmpty()) return null
+        val host = url.host.orEmpty().lowercase(Locale.ROOT)
+        if (host.isEmpty() || host.any { it.isWhitespace() || it.code < 32 }) return null
+        if (url.port != -1 && url.port !in 1..65535) return null
         val pathQuery = buildString {
             append(url.path?.takeIf { it.isNotEmpty() } ?: "/")
             url.query?.let { append('?').append(it) }
@@ -600,7 +694,12 @@ object Subscriptions {
             // percent escapes ride untouched.
             buildString {
                 for (ch in tail) {
-                    if (ch.code > 127 || ch == ' ' || ch == '|') {
+                    // Controls and request-line delimiters encode
+                    // too: a pasted or redirected path must never
+                    // split the hand-written tunnel request.
+                    if (ch.code > 127 || ch.code <= 32 || ch.code == 127 ||
+                        ch in "|<>\\^`{\"}"
+                    ) {
                         for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
                             append('%').append(String.format("%02X", b.toInt() and 0xFF))
                         }
@@ -610,10 +709,18 @@ object Subscriptions {
                 }
             }
         }
+        val hostForUrl = if (host.contains(':')) "[$host]" else host
+        val noFragment = buildString {
+            append(scheme).append("://")
+            url.userInfo?.let { append(it).append('@') }
+            append(hostForUrl)
+            if (url.port != -1) append(':').append(url.port)
+            append(pathQuery)
+        }
         return ParsedUrl(
             scheme = scheme, host = host, port = url.port,
             userInfo = url.userInfo, pathQuery = pathQuery,
-            noFragment = value.substringBefore('#'),
+            noFragment = noFragment,
         )
     }
 
@@ -657,10 +764,8 @@ object Subscriptions {
     private fun contentDispositionName(raw: String?): String? {
         val value = raw?.trim().orEmpty()
         if (value.isEmpty()) return null
-        val star = Regex("""filename\*\s*=\s*[^']*'[^']*'([^;]+)""", RegexOption.IGNORE_CASE)
-            .find(value)?.groupValues?.get(1)?.trim()?.trim('"')
-        val plain = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE)
-            .find(value)?.groupValues?.get(1)?.trim()
+        val star = filenameStar.find(value)?.groupValues?.get(1)?.trim()?.trim('"')
+        val plain = filenamePlain.find(value)?.groupValues?.get(1)?.trim()
         val fileName = percentDecode(star ?: plain ?: return null)
             .substringAfterLast('/').substringAfterLast('\\')
         val stem = fileName.substringBeforeLast('.', fileName)
@@ -668,8 +773,8 @@ object Subscriptions {
     }
 
     private fun cleanName(raw: String?): String? {
-        val cleaned = raw?.replace(Regex("[\\p{Cc}\\p{Cf}]"), " ")
-            ?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        val cleaned = raw?.replace(controlOrFormat, " ")
+            ?.replace(whitespaceRun, " ")?.trim().orEmpty()
         return cleaned.take(MAX_NAME_CHARS).trim().ifEmpty { null }
     }
 
@@ -696,16 +801,17 @@ object Subscriptions {
     private fun Stored.toEntry(): Entry {
         return when (kind) {
             Kind.SINGLE -> {
-                val candidate = raw?.let { ProxyLink.parse(it) }
-                Entry(
-                    id = id, kind = kind, name = name,
-                    detail = if (candidate != null) {
+                val detail = detailCache ?: run {
+                    val candidate = raw?.let { ProxyLink.parse(it) }
+                    val computed = if (candidate != null) {
                         "${candidate.protocol.name} · ${maskedEndpoint(candidate)}"
                     } else {
                         "Config"
-                    },
-                    count = 1,
-                )
+                    }
+                    detailCache = computed
+                    computed
+                }
+                Entry(id = id, kind = kind, name = name, detail = detail, count = 1)
             }
             Kind.SUB -> Entry(
                 id = id, kind = kind, name = name,
@@ -717,21 +823,67 @@ object Subscriptions {
 
     // ------------------------------------------------------------ storage
 
+    /**
+     * Load with recovery: the main file first, the previous-good
+     * backup (.bak, rotated at every persist) when the main file
+     * is missing, oversized or unparseable whole. A partial main
+     * file keeps its valid entries and is backed up before any
+     * persist may replace it; every dropped or trimmed item
+     * counts as loss, so nothing is silently overwritten.
+     */
     private fun ensureLoaded(context: Context) {
         if (loaded) return
         loaded = true
-        val file = File(context.applicationContext.filesDir, FILE_NAME)
-        if (!file.isFile) return
-        if (file.length() > MAX_FILE_BYTES) {
-            backupCorrupt(file, "oversized")
-            return
+        val dir = context.applicationContext.filesDir
+        val file = File(dir, FILE_NAME)
+        val backup = File(dir, "$FILE_NAME.bak")
+        if (!file.isFile && !backup.isFile) return
+        val main = if (file.isFile) parseStoredFile(file) else null
+        if (main != null) {
+            mainKnownGood = main.second == 0
+            entries = main.first
+            if (main.second > 0) {
+                backupCorrupt(file, "partial, ${main.second} items skipped or trimmed")
+            }
+        } else {
+            if (file.isFile) {
+                backupCorrupt(
+                    file,
+                    if (file.length() > MAX_FILE_BYTES) "oversized" else "unparseable",
+                )
+            }
+            val recovered = if (backup.isFile) parseStoredFile(backup) else null
+            if (recovered != null && recovered.first.isNotEmpty()) {
+                entries = recovered.first
+                LivingLog.log(
+                    "SUB", "subscriptions recovered from backup",
+                    mapOf("entries" to entries.size.toString()),
+                )
+            } else if (recovered != null) {
+                entries = recovered.first
+            }
         }
-        val result = runCatching {
+        LivingLog.log(
+            "SUB", "subscriptions loaded",
+            mapOf(
+                "entries" to entries.size.toString(),
+                "singles" to entries.count { it.kind == Kind.SINGLE }.toString(),
+                "subs" to entries.count { it.kind == Kind.SUB }.toString(),
+                "configs" to entries.sumOf { it.configs.size }.toString(),
+            ),
+        )
+    }
+
+    /** Entries plus loss count, or null when the file cannot be read whole. */
+    private fun parseStoredFile(file: File): Pair<MutableList<Stored>, Int>? {
+        if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
+        return runCatching {
             val root = JSONObject(file.readText())
             val array = root.optJSONArray("entries") ?: JSONArray()
             val parsed = ArrayList<Stored>()
             val seenIds = HashSet<String>()
             var skipped = 0
+            var totalConfigs = 0
             for (i in 0 until array.length()) {
                 val item = array.optJSONObject(i)
                 val id = item?.optString("id").orEmpty()
@@ -746,58 +898,60 @@ object Subscriptions {
                 val configs = ArrayList<String>()
                 val seenConfigs = HashSet<String>()
                 for (j in 0 until configsArray.length()) {
-                    val config = configsArray.optString(j).trim()
+                    val storedConfig = configsArray.optString(j)
+                    val config = storedConfig.trim()
+                    if (config != storedConfig) skipped++
                     if (config.isEmpty() || config.length > MAX_LINE_CHARS ||
                         !seenConfigs.add(config) || ProxyLink.parse(config) == null
                     ) {
+                        if (storedConfig.isNotEmpty()) skipped++
                         continue
                     }
-                    if (configs.size >= MAX_CONFIGS) break
+                    if (configs.size >= MAX_CONFIGS) {
+                        // Trimming past the cap is loss: count
+                        // this and every remaining config so the
+                        // original is backed up before a persist
+                        // may drop them for good.
+                        skipped += configsArray.length() - j
+                        break
+                    }
                     configs.add(config)
                 }
-                val raw = item.optString("raw").trim().ifEmpty { null }
-                val url = item.optString("url").trim().ifEmpty { null }
+                val rawStored = item.optString("raw")
+                val urlStored = item.optString("url")
+                val raw = rawStored.trim().ifEmpty { null }
+                val url = urlStored.trim().ifEmpty { null }
+                if (rawStored.trim() != rawStored || urlStored.trim() != urlStored) skipped++
                 val valid = when (kind) {
-                    Kind.SINGLE -> raw != null && ProxyLink.parse(raw) != null
-                    Kind.SUB -> configs.isNotEmpty()
+                    Kind.SINGLE -> raw != null && raw.length <= MAX_LINE_CHARS &&
+                        ProxyLink.parse(raw) != null
+                    Kind.SUB -> configs.isNotEmpty() &&
+                        (url == null || parseUrl(url) != null) &&
+                        totalConfigs + configs.size <= MAX_TOTAL_CONFIGS
                 }
+                if (valid && kind == Kind.SUB) totalConfigs += configs.size
                 if (!valid) {
                     skipped++
                     continue
                 }
+                val storedName = item.optString("name")
+                val name = cleanName(storedName) ?: "Subscription"
+                if (name != storedName) skipped++
+                val fetchedStored = item.optLong("fetchedAt", 0L)
+                val fetchedAt = fetchedStored.coerceIn(0L, System.currentTimeMillis())
+                if (fetchedAt != fetchedStored) skipped++
                 parsed.add(
                     Stored(
-                        id = id, kind = kind,
-                        name = cleanName(item.optString("name")) ?: "Subscription",
+                        id = id, kind = kind, name = name,
                         url = url, raw = if (kind == Kind.SINGLE) raw else null,
                         configs = if (kind == Kind.SUB) configs else emptyList(),
-                        fetchedAt = item.optLong("fetchedAt", 0L),
+                        fetchedAt = fetchedAt,
                         addedAt = item.optLong("addedAt", 0L),
                     ),
                 )
             }
             parsed to skipped
         }.getOrNull()
-        if (result == null) {
-            backupCorrupt(file, "unparseable")
-            return
-        }
-        entries = result.first
-        if (result.second > 0) {
-            // SavedExits discipline: valid entries stand, the
-            // original file is backed up and the loss logged before
-            // any persist may replace it.
-            backupCorrupt(file, "partial, ${result.second} entries skipped")
-        }
-        LivingLog.log(
-            "SUB", "subscriptions loaded",
-            mapOf(
-                "entries" to entries.size.toString(),
-                "singles" to entries.count { it.kind == Kind.SINGLE }.toString(),
-                "subs" to entries.count { it.kind == Kind.SUB }.toString(),
-                "configs" to entries.sumOf { it.configs.size }.toString(),
-            ),
-        )
     }
 
     /** SavedExits backupCorrupt, copied: fresh backup name, never overwriting an earlier backup. */
@@ -809,6 +963,7 @@ object Subscriptions {
             backup = File(file.parentFile, "$FILE_NAME.corrupt-$suffix")
         }
         val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
+        if (!copied) runCatching { backup.delete() }
         corruptPendingBackup = !copied
         LivingLog.log(
             "SUB", "subscriptions file corrupt, backed up",
@@ -816,7 +971,14 @@ object Subscriptions {
         )
     }
 
-    private fun persist(context: Context) {
+    /**
+     * Atomic replace with previous-good rotation: the old file
+     * becomes .bak before the new one lands, so a torn or lost
+     * main file recovers instead of losing every subscription.
+     * False when nothing was written; callers roll back and
+     * report, memory and disk never diverge silently.
+     */
+    private fun persist(context: Context): Boolean {
         val root = JSONObject()
         root.put("version", 1)
         val array = JSONArray()
@@ -835,24 +997,59 @@ object Subscriptions {
             array.put(item)
         }
         root.put("entries", array)
-        val file = File(context.applicationContext.filesDir, FILE_NAME)
+        val text = root.toString()
+        var textBytes = 0L
+        for (ch in text) {
+            textBytes += when {
+                ch.code < 0x80 -> 1
+                ch.code < 0x800 -> 2
+                ch.isSurrogate() -> 2
+                else -> 3
+            }
+        }
+        if (textBytes > MAX_FILE_BYTES) {
+            // The write cap is the load cap: never write a file
+            // the next load would refuse whole.
+            LivingLog.log("SUB", "subscriptions persist refused, stored size cap reached")
+            return false
+        }
+        val dir = context.applicationContext.filesDir
+        val file = File(dir, FILE_NAME)
         if (corruptPendingBackup && file.isFile) {
             backupCorrupt(file, "retry before persist")
             if (corruptPendingBackup) {
                 LivingLog.log("SUB", "subscriptions persist refused, corrupt file not yet backed up")
-                return
+                return false
             }
         }
-        val temp = File(context.applicationContext.filesDir, "$FILE_NAME.tmp")
+        val temp = File(dir, "$FILE_NAME.tmp")
+        val backup = File(dir, "$FILE_NAME.bak")
         val done = runCatching {
-            temp.writeText(root.toString())
-            runCatching { java.io.RandomAccessFile(temp, "rw").use { it.fd.sync() } }
-            temp.renameTo(file)
+            temp.writeText(text)
+            java.io.RandomAccessFile(temp, "rw").use { it.fd.sync() }
+            if (file.isFile && mainKnownGood) {
+                runCatching { backup.delete() }
+                if (!file.renameTo(backup)) {
+                    // Rotation failed: keep the old file whole
+                    // rather than overwriting it with no backup.
+                    temp.delete()
+                    return@runCatching false
+                }
+            }
+            if (temp.renameTo(file)) {
+                true
+            } else {
+                if (backup.isFile && !file.isFile) backup.renameTo(file)
+                false
+            }
         }.getOrDefault(false)
         if (!done) {
             runCatching { temp.delete() }
             LivingLog.log("SUB", "subscriptions persist failed, previous file kept")
+        } else {
+            mainKnownGood = true
         }
+        return done
     }
 
     // ------------------------------------------------------------ fetch
@@ -877,12 +1074,20 @@ object Subscriptions {
                     else "No tunnel running for the update",
                 )
             }
+            // HTTP and HTTPS alike: the user added this link by
+            // URL and the engine is off, so the direct road is
+            // the ordered road. Beside a live engine it never
+            // stands; the tunnel roads above own that case.
             roads.add("direct" to null)
         }
         var lastReason = "fetch failed"
         for ((road, socksPort) in roads) {
             try {
-                val fetched = fetchWithRedirects(url, socksPort, road)
+                // PattNG's 15 s timeout bounds the whole road,
+                // redirects included, not each hop: a redirect
+                // chain cannot stretch one fetch to minutes.
+                val deadlineMs = System.currentTimeMillis() + FETCH_TIMEOUT_MS
+                val fetched = fetchWithRedirects(url, socksPort, road, deadlineMs)
                 LivingLog.log(
                     "SUB", "subscription fetched",
                     mapOf(
@@ -911,6 +1116,10 @@ object Subscriptions {
             message.startsWith("HTTP ") -> message
             e is java.net.SocketTimeoutException -> "timed out"
             message.contains("deadline", ignoreCase = true) -> "timed out"
+            // Exception text can carry the whole link, token and
+            // all: a reason with a URL in it never reaches the log
+            // or the user message.
+            message.contains("://") || message.contains('?') -> "fetch failed"
             message.isNotEmpty() -> message
             else -> e.javaClass.simpleName
         }
@@ -922,12 +1131,17 @@ object Subscriptions {
      * headers same-origin only, headers of the answering response
      * captured. The fragment never leaves the phone.
      */
-    private fun fetchWithRedirects(url: String, socksPort: Int?, road: String): Fetched {
+    private fun fetchWithRedirects(
+        url: String,
+        socksPort: Int?,
+        road: String,
+        deadlineMs: Long,
+    ): Fetched {
         val original = parseUrl(url) ?: throw IOException("bad subscription link")
         var current = original
         var redirects = 0
         while (true) {
-            val response = fetchOnce(current, original, socksPort)
+            val response = fetchOnce(current, original, socksPort, deadlineMs)
             if (response.status in REDIRECT_STATUSES) {
                 val location = response.headers["location"]
                     ?: throw IOException("HTTP ${response.status}")
@@ -939,6 +1153,12 @@ object Subscriptions {
                 val next = parseUrl(resolved) ?: throw IOException("redirect target refused")
                 if (current.scheme == "https" && next.scheme != "https") {
                     throw IOException("HTTPS to HTTP redirect refused")
+                }
+                // A public link may not redirect the fetch into
+                // the phone's own network: a private or loopback
+                // target stands only when the user pasted it.
+                if (isPrivateHost(next.host) && !isPrivateHost(original.host)) {
+                    throw IOException("redirect to a private address refused")
                 }
                 current = next
                 continue
@@ -954,15 +1174,165 @@ object Subscriptions {
 
     private data class RawResponse(val status: Int, val headers: Map<String, String>, val body: String)
 
-    private fun fetchOnce(url: ParsedUrl, original: ParsedUrl, socksPort: Int?): RawResponse {
+    /**
+     * Loopback, private, link-local and local-name hosts, every
+     * literal form a resolver or the core might reinterpret:
+     * inet_aton forms (2130706433, 0x7f000001, 0177.0.0.1,
+     * 127.1, 127.0.1), expanded IPv6, hex IPv4-mapped
+     * (::ffff:7f00:1), NAT64 (64:ff9b::7f00:1) and 6to4
+     * embeddings of a private IPv4. A redirect may not smuggle
+     * the fetch into the phone's own network under any spelling.
+     */
+    private fun isPrivateHost(host: String): Boolean {
+        val h = host.lowercase(Locale.ROOT).removeSuffix(".")
+            .removeSurrounding("[", "]")
+        // A single-label name is a LAN name by shape: private
+        // for redirect purposes, allowed when the user pasted it.
+        if (!h.contains('.') && !h.contains(':') && parseInetAton(h) == null) return true
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+            h.endsWith(".internal") || h.endsWith(".home.arpa") ||
+            h.endsWith(".lan") || h.endsWith(".intranet") || h.endsWith(".corp")
+        ) {
+            return true
+        }
+        if (h.contains(':')) {
+            val groups = parseIpv6Groups(h) ?: return true
+            return isPrivateIpv6Groups(groups)
+        }
+        val v4 = parseInetAton(h)
+        if (v4 != null) return isPrivateIpv4(v4)
+        // A bare numeric or hex label that did not parse as an
+        // address is refused as private: some resolver down the
+        // road may still read it as one.
+        if (h.all { it.isDigit() || it == '.' } ||
+            (h.startsWith("0x") && h.drop(2).all { it in "0123456789abcdef" })
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isPrivateIpv4(v: Long): Boolean {
+        val a = (v shr 24) and 0xFF
+        val b = (v shr 16) and 0xFF
+        return a == 0L || a == 10L || a == 127L || a >= 224L ||
+            (a == 172L && b in 16L..31L) || (a == 192L && b == 168L) ||
+            (a == 169L && b == 254L) || (a == 100L && b in 64L..127L) ||
+            (a == 192L && b == 0L) || (a == 198L && b in 18L..19L) ||
+            (a == 198L && b == 51L && ((v shr 8) and 0xFF) == 100L) ||
+            (a == 203L && b == 0L && ((v shr 8) and 0xFF) == 113L)
+    }
+
+    /** inet_aton grammar: 1 to 4 parts, each decimal, octal or hex, the last part spanning the rest. */
+    private fun parseInetAton(host: String): Long? {
+        if (host.isEmpty()) return null
+        val parts = host.split('.')
+        if (parts.size > 4) return null
+        val values = LongArray(parts.size)
+        for ((i, part) in parts.withIndex()) {
+            if (part.isEmpty()) return null
+            val value = when {
+                part.startsWith("0x") -> part.drop(2).takeIf { it.isNotEmpty() }
+                    ?.toLongOrNull(16)
+                part.length > 1 && part[0] == '0' -> part.toLongOrNull(8)
+                else -> part.takeIf { p -> p.all { it.isDigit() } }?.toLongOrNull()
+            } ?: return null
+            if (value < 0) return null
+            values[i] = value
+        }
+        // Every part but the last is one byte; the last spans
+        // the remaining bytes.
+        for (i in 0 until values.size - 1) if (values[i] > 0xFF) return null
+        val lastBits = (4 - (values.size - 1)) * 8
+        if (values.last() >= (1L shl lastBits)) return null
+        var result = values.last()
+        for (i in 0 until values.size - 1) {
+            result = result or (values[i] shl (24 - i * 8))
+        }
+        return result
+    }
+
+    /** Eight 16-bit groups, :: expansion and an embedded inet_aton tail included. */
+    private fun parseIpv6Groups(host: String): IntArray? {
+        var text = host
+        var tailGroups: IntArray? = null
+        if (text.contains('.')) {
+            val cut = text.lastIndexOf(':')
+            if (cut < 0) return null
+            val v4 = parseInetAton(text.substring(cut + 1)) ?: return null
+            tailGroups = intArrayOf(
+                ((v4 shr 16) and 0xFFFF).toInt(), (v4 and 0xFFFF).toInt(),
+            )
+            text = text.substring(0, cut)
+            if (text.endsWith(":")) text += ":"
+        }
+        val doubleAt = text.indexOf("::")
+        fun side(part: String): IntArray? {
+            if (part.isEmpty()) return IntArray(0)
+            val pieces = part.split(':')
+            val out = IntArray(pieces.size)
+            for ((i, piece) in pieces.withIndex()) {
+                if (piece.isEmpty() || piece.length > 4) return null
+                out[i] = piece.toIntOrNull(16) ?: return null
+            }
+            return out
+        }
+        val tail = tailGroups ?: IntArray(0)
+        if (doubleAt < 0) {
+            val groups = side(text) ?: return null
+            if (groups.size + tail.size != 8) return null
+            return groups + tail
+        }
+        if (text.indexOf("::", doubleAt + 2) >= 0) return null
+        val left = side(text.substring(0, doubleAt)) ?: return null
+        val right = side(text.substring(doubleAt + 2)) ?: return null
+        val missing = 8 - left.size - right.size - tail.size
+        if (missing < 1) return null
+        return left + IntArray(missing) + right + tail
+    }
+
+    private fun isPrivateIpv6Groups(g: IntArray): Boolean {
+        if (g.all { it == 0 }) return true
+        if (g[7] == 1 && g.take(7).all { it == 0 }) return true
+        if (g[0] in 0xFE80..0xFEBF || g[0] in 0xFC00..0xFDFF || g[0] in 0xFF00..0xFFFF) {
+            return true
+        }
+        if (g[0] == 0x2001 && g[1] == 0x0DB8) return true
+        // IPv4-mapped and IPv4-compatible embeddings.
+        if (g.take(5).all { it == 0 } && (g[5] == 0xFFFF || g[5] == 0)) {
+            return isPrivateIpv4((g[6].toLong() shl 16) or g[7].toLong())
+        }
+        // NAT64 well-known and local-use prefixes embed the IPv4.
+        if ((g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 0 && g[3] == 0 &&
+                g[4] == 0 && g[5] == 0) ||
+            (g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 0x0001)
+        ) {
+            return isPrivateIpv4((g[6].toLong() shl 16) or g[7].toLong())
+        }
+        // 6to4 embeds the IPv4 in groups 1 and 2.
+        if (g[0] == 0x2002) {
+            return isPrivateIpv4((g[1].toLong() shl 16) or g[2].toLong())
+        }
+        return false
+    }
+
+    private fun fetchOnce(
+        url: ParsedUrl,
+        original: ParsedUrl,
+        socksPort: Int?,
+        deadlineMs: Long,
+    ): RawResponse {
         if (url.effectivePort !in 1..65535) throw IOException("bad subscription link")
         val sameOrigin = url.scheme == original.scheme && url.host == original.host &&
             url.effectivePort == original.effectivePort
         val auth = if (sameOrigin) basicAuthHeader(url.userInfo ?: original.userInfo) else null
         return if (socksPort == null) {
-            fetchDirect(url, auth)
+            fetchDirect(url, auth, deadlineMs)
         } else {
-            fetchThroughSocks(socksPort, url.scheme == "https", url.host, url.effectivePort, url.pathQuery, auth)
+            fetchThroughSocks(
+                socksPort, url.scheme == "https", url.host, url.effectivePort,
+                url.pathQuery, auth, deadlineMs,
+            )
         }
     }
 
@@ -976,46 +1346,160 @@ object Subscriptions {
         return "Basic $encoded"
     }
 
-    /** PattNG HttpUtil.toIdnUrl, copied. */
+    /**
+     * PattNG HttpUtil.toIdnUrl, with one named adaptation: the
+     * host is replaced in the authority only, never wherever the
+     * same text happens to sit in a password or path.
+     */
     private fun toIdnUrl(str: String): String {
         return runCatching {
             val url = URL(str)
             val host = url.host
             val asciiHost = IDN.toASCII(host, IDN.ALLOW_UNASSIGNED)
-            if (host != asciiHost) str.replace(host, asciiHost) else str
+            if (host == asciiHost) return str
+            val authorityStart = str.indexOf("://").let { if (it >= 0) it + 3 else 0 }
+            val at = str.indexOf('@', authorityStart)
+            val hostStart = if (at >= 0) at + 1 else authorityStart
+            if (str.startsWith(host, hostStart)) {
+                str.substring(0, hostStart) + asciiHost + str.substring(hostStart + host.length)
+            } else {
+                str
+            }
         }.getOrDefault(str)
     }
 
-    private fun fetchDirect(url: ParsedUrl, auth: String?): RawResponse {
-        val host = if (url.host.contains(':')) "[${url.host}]" else url.host
-        val target = URL(url.scheme, host, url.effectivePort, url.pathQuery)
-        val connection = target.openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = FETCH_TIMEOUT_MS
-            connection.readTimeout = FETCH_TIMEOUT_MS
-            connection.requestMethod = "GET"
-            connection.setRequestProperty("User-Agent", USER_AGENT)
-            connection.setRequestProperty("Connection", "close")
-            connection.setRequestProperty("Accept", "*/*")
-            auth?.let { connection.setRequestProperty("Authorization", it) }
-            val status = connection.responseCode
-            val headers = HashMap<String, String>()
-            for ((key, values) in connection.headerFields) {
-                if (key != null && values.isNotEmpty()) {
-                    headers[key.lowercase(Locale.ROOT)] = values[0]
-                }
-            }
-            if (status in REDIRECT_STATUSES) return RawResponse(status, headers, "")
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.use { readBodyCapped(it, headers) }.orEmpty()
-            return RawResponse(status, headers, body)
-        } finally {
-            connection.disconnect()
+    /** The direct road stands only while the engine is off or failed and no tunnel runs. */
+    private fun checkDirectRoad() {
+        if (Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED) {
+            throw IOException("engine started, direct fetch stopped")
+        }
+        if (AetherSupervisor.isRunning() || CoreManager.isServingRunning()) {
+            throw IOException("tunnel started, direct fetch stopped")
         }
     }
 
-    private fun readBodyCapped(input: InputStream, headers: Map<String, String>): String {
+    /**
+     * Direct fetch over a hand socket, not HttpURLConnection, so
+     * the address actually dialed is the address that was
+     * checked: the host resolves once, every answer is screened
+     * for private ranges (DNS rebinding: a public name may not
+     * answer with the phone's own network), and the connection
+     * pins that answer while TLS SNI and hostname verification
+     * still name the original host. A private literal or local
+     * name the user pasted themselves stands, as PattNG allows
+     * LAN panels; a public name resolving private does not.
+     * The engine phase is re-asked before resolving, before
+     * connecting, before writing the request and while the body
+     * reads, so a connect starting mid-fetch stops this road
+     * instead of leaking beside the live engine.
+     */
+    private fun fetchDirect(url: ParsedUrl, auth: String?, deadlineMs: Long): RawResponse {
+        checkDirectRoad()
+        val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
+        if (remaining <= 0) throw IOException("fetch deadline exceeded")
+        val deadline = Deadline(remaining)
+        val host = url.host
+        val literalPrivate = isPrivateHost(host)
+        val addresses: List<InetAddress> = when {
+            host.contains(':') -> {
+                val groups = parseIpv6Groups(host) ?: throw IOException("bad subscription link")
+                val bytes = ByteArray(16)
+                for (i in 0 until 8) {
+                    bytes[i * 2] = (groups[i] shr 8).toByte()
+                    bytes[i * 2 + 1] = groups[i].toByte()
+                }
+                listOf(InetAddress.getByAddress(bytes))
+            }
+            parseInetAton(host) != null -> {
+                val v = parseInetAton(host)!!
+                listOf(
+                    InetAddress.getByAddress(
+                        byteArrayOf(
+                            (v shr 24).toByte(), (v shr 16).toByte(),
+                            (v shr 8).toByte(), v.toByte(),
+                        ),
+                    ),
+                )
+            }
+            else -> {
+                val resolved = runCatching { InetAddress.getAllByName(host).toList() }
+                    .getOrElse { throw IOException("host did not resolve") }
+                if (resolved.isEmpty()) throw IOException("host did not resolve")
+                if (!literalPrivate && resolved.any { isPrivateAddress(it) }) {
+                    LivingLog.log(
+                        "SUB", "direct fetch refused, host resolves to a private address",
+                        mapOf("host" to host),
+                    )
+                    throw IOException("host resolves to a private address, refused")
+                }
+                resolved
+            }
+        }
+        checkDirectRoad()
+        var lastFailure: Exception? = null
+        for (address in addresses.take(4)) {
+            checkDirectRoad()
+            val raw = Socket()
+            try {
+                val connectMs = deadline.remainingMs()
+                if (connectMs <= 0) throw IOException("fetch deadline exceeded")
+                raw.connect(InetSocketAddress(address, url.effectivePort), connectMs.toInt())
+                val socket = if (url.scheme == "https") {
+                    val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                        .createSocket(raw, host, url.effectivePort, true) as SSLSocket
+                    val params: SSLParameters = ssl.sslParameters
+                    if (!Cleanness.isValidIpLiteral(host) && parseInetAton(host) == null) {
+                        params.serverNames = listOf(SNIHostName(host))
+                    }
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    ssl.sslParameters = params
+                    deadline.arm(ssl)
+                    ssl.startHandshake()
+                    ssl
+                } else {
+                    raw
+                }
+                return fetchOverSocket(
+                    socket, url.scheme == "https", host, url.effectivePort,
+                    url.pathQuery, auth, deadline, direct = true,
+                )
+            } catch (e: Exception) {
+                runCatching { raw.close() }
+                if (e.message?.contains("direct fetch stopped") == true) throw e
+                lastFailure = e
+            }
+        }
+        throw lastFailure ?: IOException("fetch failed")
+    }
+
+    private fun isPrivateAddress(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress ||
+            address.isAnyLocalAddress
+        ) {
+            return true
+        }
+        val bytes = address.address
+        return if (bytes.size == 4) {
+            var v = 0L
+            for (b in bytes) v = (v shl 8) or (b.toLong() and 0xFF)
+            isPrivateIpv4(v)
+        } else if (bytes.size == 16) {
+            val groups = IntArray(8) { i ->
+                ((bytes[i * 2].toInt() and 0xFF) shl 8) or (bytes[i * 2 + 1].toInt() and 0xFF)
+            }
+            isPrivateIpv6Groups(groups)
+        } else {
+            true
+        }
+    }
+
+    private fun readBodyCapped(
+        input: InputStream,
+        headers: Map<String, String>,
+        deadlineMs: Long = Long.MAX_VALUE,
+        direct: Boolean = false,
+    ): String {
         val decoded = if (headers["content-encoding"]?.contains("gzip", ignoreCase = true) == true) {
             GZIPInputStream(input)
         } else {
@@ -1025,6 +1509,8 @@ object Subscriptions {
         val buffer = ByteArray(16 * 1024)
         var total = 0L
         while (true) {
+            if (System.currentTimeMillis() > deadlineMs) throw IOException("fetch deadline exceeded")
+            if (direct) checkDirectRoad()
             val n = decoded.read(buffer)
             if (n < 0) break
             total += n
@@ -1057,10 +1543,27 @@ object Subscriptions {
         port: Int,
         path: String,
         auth: String?,
+        deadlineMs: Long,
     ): RawResponse {
-        val deadline = Deadline(FETCH_TIMEOUT_MS)
+        val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
+        if (remaining <= 0) throw IOException("fetch deadline exceeded")
+        val deadline = Deadline(remaining)
         val socket = openSocksSocket(socksPort, https, host, port, deadline)
+        return fetchOverSocket(socket, https, host, port, path, auth, deadline, direct = false)
+    }
+
+    private fun fetchOverSocket(
+        socket: Socket,
+        https: Boolean,
+        host: String,
+        port: Int,
+        path: String,
+        auth: String?,
+        deadline: Deadline,
+        direct: Boolean,
+    ): RawResponse {
         try {
+            if (direct) checkDirectRoad()
             val out = socket.getOutputStream()
             val defaultPort = if (https) 443 else 80
             val hostForHeader = if (host.contains(':')) "[$host]" else host
@@ -1080,13 +1583,16 @@ object Subscriptions {
             val input = socket.getInputStream()
             val head = readResponseHead(socket, input, deadline)
                 ?: throw IOException("empty response")
-            if (head.first in REDIRECT_STATUSES) return RawResponse(head.first, head.second, "")
+            if (head.first !in 200..299 || head.first == 204 || head.first == 205) {
+                return RawResponse(head.first, head.second, "")
+            }
+            if (direct) checkDirectRoad()
             val bodyBytes = ByteArrayOutputStream()
             val complete = writeBody(socket, input, head.second, bodyBytes, deadline)
             if (!complete) throw IOException("response body incomplete or exceeds size cap")
             val raw = bodyBytes.toByteArray()
             val body = if (head.second["content-encoding"]?.contains("gzip", ignoreCase = true) == true) {
-                readBodyCapped(raw.inputStream(), head.second)
+                readBodyCapped(raw.inputStream(), head.second, direct = direct)
             } else {
                 raw.toString(Charsets.UTF_8)
             }
@@ -1163,6 +1669,10 @@ object Subscriptions {
         input: InputStream,
         deadline: Deadline,
     ): Pair<Int, Map<String, String>>? {
+        // Interim 1xx heads (100 Continue, 103 Early Hints) carry
+        // no body and are not the answer: skip to the real head.
+        var interim = 0
+        while (true) {
         val statusLine = readLine(socket, input, deadline) ?: return null
         val status = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             ?.takeIf { it in 100..599 } ?: return null
@@ -1181,7 +1691,12 @@ object Subscriptions {
                     line.substring(colon + 1).trim()
             }
         }
+        if (status in 100..199) {
+            if (status == 101 || ++interim > 4) return null
+            continue
+        }
         return status to headers
+        }
     }
 
     private fun writeBody(

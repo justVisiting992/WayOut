@@ -1,5 +1,6 @@
 package app.wayout.engine
 
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.File
@@ -18,7 +19,10 @@ import javax.net.ssl.SSLSocketFactory
  * to the proxy as a domain name (SOCKS ATYP 3), so no name is ever resolved by
  * the phone's own DNS on this path: resolution happens inside the tunnel, at
  * the exit. Used for the list fetch through Aether and for the exit proof
- * fetch through the serving core. The download sibling streams a response
+ * fetch through the serving core. Username/password auth (RFC 1929) is
+ * supported for a future authenticated internal inbound; it is cleartext
+ * on the wire, so it is only ever for the loopback road, never a LAN
+ * credential worth protecting. The download sibling streams a response
  * body straight to a file, for bodies far too large to hold as text (the
  * geo data files), following redirects through the same proxy.
  */
@@ -75,6 +79,8 @@ object SocksHttp {
         timeoutMs: Int = 30_000,
         userAgent: String = "WayOut",
         connectTimeoutMs: Int = timeoutMs,
+        socksUsername: String? = null,
+        socksPassword: String? = null,
     ): Response {
         require(socksPort in 1..65535) { "bad socks port" }
         require(timeoutMs > 0) { "bad timeout" }
@@ -90,7 +96,10 @@ object SocksHttp {
         var currentPath = path
         var redirects = 0
         while (true) {
-            val ssl = openTlsSocket(socksPort, currentHost, currentPort, deadline, connectTimeoutMs)
+            val ssl = openTlsSocket(
+                socksPort, currentHost, currentPort, deadline, connectTimeoutMs,
+                socksUsername, socksPassword,
+            )
             try {
                 val tlsOut = ssl.getOutputStream()
                 val hostHeader = if (currentPort == 443) currentHost else "$currentHost:$currentPort"
@@ -99,7 +108,14 @@ object SocksHttp {
                 deadline.arm(ssl)
                 tlsOut.write(httpRequest.toByteArray(Charsets.UTF_8))
                 tlsOut.flush()
-                val input = ssl.getInputStream()
+                // Buffered once per response: header and chunk
+                // lines are read a byte at a time by readLine,
+                // and unbuffered that is a TLS record read per
+                // byte. The buffer is created after the TLS
+                // handshake, so it can never swallow handshake
+                // bytes the way a buffer on the raw SOCKS socket
+                // would.
+                val input = BufferedInputStream(ssl.getInputStream(), 16 * 1024)
                 val head = readResponseHead(ssl, input, deadline)
                     ?: throw IOException("empty response")
                 if (head.status in REDIRECT_STATUSES) {
@@ -126,7 +142,7 @@ object SocksHttp {
                     continue
                 }
                 val bodyBytes = ByteArrayOutputStream()
-                val complete = writeBody(ssl, input, head.headers, bodyBytes, deadline, MAX_GET_BYTES)
+                val complete = writeBody(ssl, input, head, bodyBytes, deadline, MAX_GET_BYTES)
                 if (!complete) throw IOException("response body incomplete or exceeds size cap")
                 return Response(head.status, bodyBytes.toByteArray().toString(Charsets.UTF_8))
             } finally {
@@ -143,7 +159,10 @@ object SocksHttp {
      * a 200 body arrived whole and left a non-empty file; the caller
      * owns the temp file on failure.
      */
-    fun download(socksPort: Int, url: String, dest: File, timeoutMs: Int = 120_000): Boolean {
+    fun download(
+        socksPort: Int, url: String, dest: File, timeoutMs: Int = 120_000,
+        socksUsername: String? = null, socksPassword: String? = null,
+    ): Boolean {
         if (socksPort !in 1..65535 || timeoutMs <= 0) return false
         val deadline = Deadline(timeoutMs)
         var current = url
@@ -167,7 +186,10 @@ object SocksHttp {
             }
             var socket: SSLSocket? = null
             try {
-                socket = openTlsSocket(socksPort, host, port, deadline, timeoutMs)
+                socket = openTlsSocket(
+                    socksPort, host, port, deadline, timeoutMs,
+                    socksUsername, socksPassword,
+                )
                 val out = socket.getOutputStream()
                 val hostHeader = if (port == 443) host else "$host:$port"
                 val request =
@@ -175,7 +197,7 @@ object SocksHttp {
                 deadline.arm(socket)
                 out.write(request.toByteArray(Charsets.UTF_8))
                 out.flush()
-                val input = socket.getInputStream()
+                val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
                 val head = readResponseHead(socket, input, deadline) ?: return false
                 if (head.status in REDIRECT_STATUSES) {
                     val location = head.headers["location"] ?: return false
@@ -186,10 +208,13 @@ object SocksHttp {
                 }
                 if (head.status != 200) return false
                 val complete = dest.outputStream().use { output ->
-                    writeBody(socket, input, head.headers, output, deadline, MAX_DOWNLOAD_BYTES)
+                    writeBody(socket, input, head, output, deadline, MAX_DOWNLOAD_BYTES)
                 }
                 return complete && dest.length() > 0
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Error included: the socket still closes in the
+                // finally below, and a linkage or memory error
+                // on this path is a failed download, not a leak.
                 return false
             } finally {
                 runCatching { socket?.close() }
@@ -209,6 +234,8 @@ object SocksHttp {
         port: Int,
         deadline: Deadline,
         connectTimeoutMs: Int,
+        socksUsername: String? = null,
+        socksPassword: String? = null,
     ): SSLSocket {
         val raw = Socket()
         try {
@@ -218,12 +245,53 @@ object SocksHttp {
             deadline.arm(raw)
             val out = raw.getOutputStream()
             val input = raw.getInputStream()
-            // SOCKS5 greeting: version 5, one method, no authentication.
-            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            // SOCKS5 greeting: no authentication, or username/
+            // password when both credentials are given. One
+            // credential without the other is a caller error,
+            // refused here instead of silently downgrading.
+            val useAuth = socksUsername != null || socksPassword != null
+            if (useAuth && (socksUsername.isNullOrEmpty() || socksPassword.isNullOrEmpty())) {
+                throw IllegalStateException("SOCKS auth needs both username and password")
+            }
+            out.write(
+                if (useAuth) byteArrayOf(0x05, 0x02, 0x00, 0x02)
+                else byteArrayOf(0x05, 0x01, 0x00),
+            )
             out.flush()
             val greeting = readExactly(raw, input, 2, deadline)
-            if (greeting[0] != 0x05.toByte() || greeting[1] != 0x00.toByte()) {
+            if (greeting[0] != 0x05.toByte()) {
                 throw IllegalStateException("SOCKS greeting refused")
+            }
+            when (greeting[1].toInt()) {
+                0x00 -> {
+                    if (useAuth) {
+                        // The server chose no-auth although auth
+                        // was offered and expected: not the
+                        // inbound the caller meant to dial.
+                        throw IllegalStateException("SOCKS server refused auth method")
+                    }
+                }
+                0x02 -> {
+                    if (!useAuth) throw IllegalStateException("SOCKS greeting refused")
+                    val userBytes = socksUsername!!.toByteArray(Charsets.UTF_8)
+                    val passBytes = socksPassword!!.toByteArray(Charsets.UTF_8)
+                    if (userBytes.size !in 1..255 || passBytes.size !in 1..255) {
+                        throw IllegalStateException("SOCKS credential out of shape")
+                    }
+                    val authRequest = ByteArrayOutputStream()
+                    authRequest.write(0x01)
+                    authRequest.write(userBytes.size)
+                    authRequest.write(userBytes)
+                    authRequest.write(passBytes.size)
+                    authRequest.write(passBytes)
+                    out.write(authRequest.toByteArray())
+                    out.flush()
+                    val authReply = readExactly(raw, input, 2, deadline)
+                    if (authReply[0] != 0x01.toByte() || authReply[1] != 0x00.toByte()) {
+                        throw IllegalStateException("SOCKS auth refused")
+                    }
+                }
+                else -> throw IllegalStateException("SOCKS greeting refused")
             }
             // CONNECT with a domain target. The length rides one
             // byte, so an overlong host is refused here instead
@@ -268,7 +336,10 @@ object SocksHttp {
             deadline.arm(ssl)
             ssl.startHandshake()
             return ssl
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Error included: a linkage error during the SOCKS
+            // exchange or the handshake must not leak the raw
+            // socket on its way out.
             runCatching { raw.close() }
             throw e
         }
@@ -290,7 +361,14 @@ object SocksHttp {
             if (line.isEmpty()) break
             val colon = line.indexOf(':')
             if (colon > 0) {
-                headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                val name = line.substring(0, colon).trim().lowercase()
+                val value = line.substring(colon + 1).trim()
+                // Two different content-length values are a
+                // framing disagreement, never a body to guess at.
+                if (name == "content-length" && headers[name] != null && headers[name] != value) {
+                    return null
+                }
+                headers[name] = value
             }
         }
         return ResponseHead(status, headers)
@@ -300,11 +378,17 @@ object SocksHttp {
     private fun writeBody(
         socket: Socket,
         input: InputStream,
-        headers: Map<String, String>,
+        head: ResponseHead,
         output: OutputStream,
         deadline: Deadline,
         capBytes: Long,
     ): Boolean {
+        // 1xx, 204 and 304 carry no body whatever their framing
+        // headers claim: a content-length on a 204 names the
+        // would-be body of a 200, and reading for it waits for
+        // bytes the server will never send.
+        if (head.status in 100..199 || head.status == 204 || head.status == 304) return true
+        val headers = head.headers
         val encoding = headers["transfer-encoding"]?.lowercase().orEmpty()
         if (encoding.contains("chunked")) return writeChunked(socket, input, output, deadline, capBytes)
         val length = headers["content-length"]?.toLongOrNull()
@@ -342,9 +426,12 @@ object SocksHttp {
             if (size == 0) {
                 // Trailer lines run to an empty line.
                 var trailers = 0
+                var trailerBytes = 0
                 while (true) {
                     if (++trailers > MAX_HEADER_LINES) return false
                     val trailer = readLine(socket, input, deadline) ?: return false
+                    trailerBytes += trailer.length + 2
+                    if (trailerBytes > MAX_HEADER_BYTES) return false
                     if (trailer.isEmpty()) return true
                 }
             }
@@ -381,14 +468,26 @@ object SocksHttp {
     /** One CRLF or LF terminated line, without the terminator, capped and under the deadline. Null on a clean end of stream before any byte. */
     private fun readLine(socket: Socket, input: InputStream, deadline: Deadline): String? {
         val bytes = ByteArrayOutputStream()
+        // The input is buffered by the caller, so most reads
+        // never touch the socket. Re-arming the socket timeout
+        // per byte was a syscall per byte; arm at the start and
+        // every 512 bytes, with a deadline check between, so a
+        // slow-drip line still cannot outlive the deadline by
+        // more than one socket read.
+        deadline.arm(socket)
+        var sinceArm = 0
         while (true) {
-            deadline.arm(socket)
             val b = input.read()
             if (b < 0) return if (bytes.size() == 0) null else bytes.toString(Charsets.UTF_8.name())
             if (b == '\n'.code) break
             bytes.write(b)
             if (bytes.size() > MAX_LINE_BYTES) throw IOException("header line exceeds size cap")
+            if (++sinceArm >= 512) {
+                sinceArm = 0
+                deadline.arm(socket)
+            }
         }
+        deadline.check()
         return bytes.toString(Charsets.UTF_8.name()).trimEnd('\r')
     }
 

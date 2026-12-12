@@ -20,6 +20,7 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import app.wayout.engine.CoreManager
@@ -31,6 +32,14 @@ import app.wayout.engine.formatRate
 import app.wayout.engine.ltrIsolate
 import app.wayout.proxy.Countries
 import dev.zeptun.Zeptun
+import hev.htproxy.TProxyService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * The VPN service. The TUN is raised only after the chain is proven, so it
@@ -94,9 +103,83 @@ class WayOutVpnService : VpnService() {
      * inside. A stale start therefore never runs on a closed
      * or reused fd, and stale cleanup under this lock cannot
      * stop a newer session bridge, which cannot start until
-     * the lock and the teardown claim both clear.
+     * the lock and the teardown claim both clear. Every
+     * acquisition is bounded: a native start or stop that hangs
+     * inside the lock must not hang teardown, a pending start or
+     * the fallback switch behind it, so a caller that cannot
+     * take the lock in its bound stands down or defers the fd
+     * duty to the retained-descriptor finisher instead. The
+     * main thread never takes this lock.
      */
-    private val bridgeLock = Any()
+    private val bridgeLock = ReentrantLock()
+
+    /**
+     * Claim sequence, bumped on every start, pending, stop and
+     * destroy claim. A deferred foreground clear captures it at
+     * its decision and re-judges it under notifyLock before
+     * demoting, so a clear decided for a dead session can never
+     * demote the session that claimed after it, without taking
+     * the lifecycle lock under the notify lock.
+     */
+    private val claimSeq = AtomicInteger(0)
+
+    /**
+     * Shared deferred-work pool for the service lifetime:
+     * upstream promotion debounce, bridge grace verdict, next
+     * exit dispatch and coalesced notification refresh. Two
+     * threads, so a bridge grace verdict waiting on the bridge
+     * lock cannot stall a refresh or a next exit behind it. It
+     * replaces a fresh thread per event; idle, it wakes for
+     * nothing. Every task re-judges its generation before it
+     * acts, and onDestroy shuts it down.
+     */
+    private val deferred: ScheduledExecutorService =
+        Executors.newScheduledThreadPool(2) { runnable ->
+            Thread(runnable, "wayout-deferred").apply { isDaemon = true }
+        }
+
+    /** Pending upstream promotion, cancelled when superseded. Guarded by networkLock. */
+    private var promotionFuture: ScheduledFuture<*>? = null
+
+    /** Coalesces state-listener notification refreshes onto the deferred thread. */
+    private val refreshQueued = AtomicBoolean(false)
+
+    /** Refresh sequence: only the latest refresh may post. */
+    private val refreshSeq = AtomicInteger(0)
+
+    /** Screen state for the stats cadence; the wake receiver keeps it current. */
+    @Volatile
+    private var screenInteractive = true
+
+    /** Wakes the stats thread early on screen-on and on teardown. */
+    private val statsWakeLock = java.lang.Object()
+
+    /** TUN descriptors retained because a bridge stop is unproven; identity set, guarded by itself. */
+    private val retainedDescriptors: MutableSet<ParcelFileDescriptor> =
+        java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+
+    /** The one Hev stop wrapper in flight, joined instead of stacked. */
+    @Volatile
+    private var hevStopWorker: Thread? = null
+
+    /** The one Zeptun start worker in flight, remembered so a second never stacks. */
+    @Volatile
+    private var zeptunStartWorker: Thread? = null
+
+    /** The one Hev start worker in flight, remembered so a second never stacks. */
+    @Volatile
+    private var hevStartWorker: Thread? = null
+
+    /**
+     * Bridge publish sequences, one per bridge. A retained
+     * descriptor finisher captures both and only ever stops a
+     * bridge whose sequence still matches: a newer publish of
+     * that bridge means its start already required the old
+     * incarnation down, so the old duty is proven and stopping
+     * again would stop the new session's live bridge.
+     */
+    private val zeptunPublishSeq = AtomicInteger(0)
+    private val hevPublishSeq = AtomicInteger(0)
 
     /** The startId of the live session, for stopSelf(startId): a newer start intent outlives an older stop. */
     @Volatile
@@ -149,18 +232,64 @@ class WayOutVpnService : VpnService() {
     private var bridgeIsHev = false
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    /**
+     * Registration claims, judged under lifecycleLock: the gen that
+     * owns an in-flight registration. Registering outside the lock
+     * without a claim let two callers both register and the second
+     * publish leak the first callback, receiver or thread forever.
+     * Only the claim owner registers; it publishes only while its
+     * claim stands, otherwise it unregisters what it just made.
+     * PattNG's NetworkMonitor registers under its lock; named
+     * adaptation: a claim token, so the binder call itself never
+     * holds the lifecycle lock against a stop on the main thread.
+     */
+    private var networkRegisteringGen = 0
+    private var wakeRegisteringGen = 0
+
     @Volatile
     private var networkPollThread: Thread? = null
-    /** Captive report for a network not yet named upstream; applied when it becomes upstream. */
-    @Volatile
-    private var pendingCaptiveNetwork: Network? = null
     private var wakeReceiver: BroadcastReceiver? = null
     @Volatile
     private var statsThread: Thread? = null
 
-    /** PattNG NetworkMonitor upstream: the network carrying the tunnel, kept across a loss. */
-    @Volatile
+    /**
+     * Upstream selection state, all under networkLock. Candidates
+     * are every non-VPN internet network the callback has seen,
+     * with the capabilities last reported for it. The upstream is
+     * sticky: a new network never wins by arriving last, it wins
+     * only when the standing upstream is gone or unusable, or the
+     * candidate is strictly better (validated and not captive
+     * while the upstream is not), and even then only after
+     * PattNG's 1 s handover debounce, so a flapping pair cannot
+     * re-pin the underlying network back and forth. VALIDATED is
+     * a preference, never a requirement: a network whose captive
+     * check is filtered may never validate and must still carry
+     * the entry, ZedSecure's validated watch read as a ranking.
+     */
+    private val networkLock = Any()
+    private val networkCandidates = LinkedHashMap<Network, NetworkCapabilities?>()
     private var upstreamNetwork: Network? = null
+    private var lastUpstreamNetwork: Network? = null
+    private var upstreamCaptive = false
+    private var promotionToken = 0
+
+    /**
+     * Bridge failure latch and grace, service side. The watcher
+     * signals once per bridge, but proof and watcher can race and
+     * a signal can land inside the new bridge's first seconds,
+     * when its counters have not moved yet. One signal per
+     * session generation and bridge mode is acted on; a signal
+     * inside the 6 s proof window is deferred to the end of the
+     * window and re-judged there, never dropped, because the
+     * watcher's own latch will not signal twice.
+     */
+    private var bridgePublishedAtMs = 0L
+    private var bridgeFailureLatchedGen = 0
+    private var bridgeFailureLatchedHev: Boolean? = null
+
+    /** Tile display key last told to SystemUI; guarded by tileLock. */
+    private val tileLock = Any()
 
     // ---------------------------------------------------------- notification
 
@@ -169,11 +298,27 @@ class WayOutVpnService : VpnService() {
 
     private var foregroundStarted = false
 
+    /** Last notification posted; ensureForeground re-posts it, PattNG's mBuilder reuse. */
+    private var lastNotification: Notification? = null
+
     /** ZedSecure's dedupe: the last posted display key; a refresh whose key matches posts nothing. */
     private var lastShownKey: String? = null
 
-    /** Elapsed-realtime of the last stats read; the next delta's span is measured from here. */
+    /**
+     * Serializes every traffic read and total. pollSpeeds is
+     * called by the stats thread and by notification refreshes on
+     * engine threads; unserialized, two reads split one
+     * retrieve-and-reset delta between them, totals lost updates,
+     * rates spiked on a near-zero span, and CoreManager's error
+     * log trim ran concurrently inside the delta read.
+     */
+    private val statsLock = Any()
+
+    /** Elapsed-realtime of the last successful stats read; the next delta's span is measured from here. */
     private var lastStatsAtMs = 0L
+
+    /** Elapsed-realtime of the last stats attempt, failed or not; throttles re-reads. */
+    private var lastStatsAttemptMs = 0L
 
     private var sessionDownBytes = 0L
 
@@ -181,11 +326,34 @@ class WayOutVpnService : VpnService() {
 
     private var statsFailureLogged = false
 
+    /**
+     * The session generation that owns the stats totals, judged
+     * under statsLock. A stale poll whose generation is not the
+     * owner consumes no delta and publishes nothing, so it can
+     * never steal the next session's retrieve-and-reset counters
+     * or resurrect its own totals into it.
+     */
+    private var statsOwnerGen = 0
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // PattNG's ensureForeground, copied: every start command
+        // enters or re-enters foreground before any branch can
+        // return early. A duplicate start, a start recorded
+        // pending behind a teardown that may outlast the
+        // foreground-service deadline, a stop or next-exit sent
+        // by startForegroundService, all owe startForeground
+        // promptly; the pending session refreshes the same
+        // notification when it finally claims. Without this the
+        // pending and duplicate paths returned START_STICKY with
+        // no startForeground and the system killed the app with
+        // ForegroundServiceDidNotStartInTimeException.
+        ensureForeground()
         if (intent?.action == ACTION_STOP) {
             var shell = false
             var liveGen = 0
+            var guardSeq = 0
             synchronized(lifecycleLock) {
+                guardSeq = claimSeq.incrementAndGet()
                 when {
                     teardownPending -> {
                         // Stop during teardown cancels any
@@ -204,7 +372,7 @@ class WayOutVpnService : VpnService() {
                 }
             }
             if (shell) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopForegroundAndClear(guardSeq)
                 stopSelf(startId)
             } else if (liveGen != 0) {
                 stopAll(liveGen, stopStartId = startId)
@@ -212,15 +380,17 @@ class WayOutVpnService : VpnService() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_NEXT_EXIT) {
-            var live = false
+            var liveGen = 0
             var pending = false
+            var guardSeq = 0
             synchronized(lifecycleLock) {
+                guardSeq = claimSeq.incrementAndGet()
                 when {
                     working && !destroyed -> {
                         // Next start updates the session startId,
                         // so an older stopSelf cannot kill it.
                         sessionStartId = startId
-                        live = true
+                        liveGen = serviceGen.get()
                     }
                     pendingStartId != 0 && !destroyed -> {
                         pendingStartId = startId
@@ -230,15 +400,27 @@ class WayOutVpnService : VpnService() {
                     else -> Unit
                 }
             }
-            if (live) {
-                Engine.nextExit()
+            if (liveGen != 0) {
+                // Off the main thread: next exit takes engine
+                // locks and logs, and onStartCommand must return
+                // inside the foreground deadline. Generation
+                // judged at execution, so a queued next exit can
+                // never land in the session after a stop and a
+                // fresh start.
+                runCatching {
+                    deferred.execute {
+                        if (isCurrent(liveGen)) runCatching { Engine.nextExit() }
+                    }
+                }.onFailure {
+                    if (isCurrent(liveGen)) runCatching { Engine.nextExit() }
+                }
                 return START_STICKY
             }
             if (pending) return START_STICKY
             // Next exit after stop creates no shell service:
             // no session, no foreground, no TUN zombie.
             LivingLog.log("APP", "next exit with no live session, service stopping")
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopForegroundAndClear(guardSeq)
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -247,13 +429,16 @@ class WayOutVpnService : VpnService() {
         // start during teardown, or while the old engine
         // thread still finishes, is recorded and runs after.
         var gen = 0
+        var recordedPending = false
+        var guardSeq = 0
         synchronized(lifecycleLock) {
+            guardSeq = claimSeq.incrementAndGet()
             when {
                 destroyed -> Unit
                 working -> sessionStartId = startId
                 teardownPending || engineThread?.isAlive == true -> {
                     pendingStartId = startId
-                    LivingLog.log("APP", "start recorded behind teardown")
+                    recordedPending = true
                 }
                 else -> {
                     working = true
@@ -265,11 +450,15 @@ class WayOutVpnService : VpnService() {
                 }
             }
         }
+        if (recordedPending) LivingLog.log("APP", "start recorded behind teardown")
         if (gen == 0) {
             if (destroyed) {
+                stopForegroundAndClear(guardSeq)
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
+            // Duplicate or pending: ensureForeground above already
+            // satisfied this intent's deadline.
             return START_STICKY
         }
         beginSession(gen)
@@ -283,37 +472,48 @@ class WayOutVpnService : VpnService() {
      * callbacks or an engine thread into the next session.
      */
     private fun beginSession(gen: Int) {
-        if (!isCurrent(gen)) return
-        createNotificationChannel()
-        synchronized(notifyLock) {
-            foregroundStarted = false
-            lastShownKey = null
-            cachedSpeeds = null
-            lastStatsAtMs = 0L
-            sessionDownBytes = 0L
-            sessionUpBytes = 0L
-            statsFailureLogged = false
+        // Early return here is safe only because the caller
+        // already ensured foreground for this start intent and a
+        // stop or destroy that made the gen stale owns teardown
+        // and the deferred stopSelf. It must never strand a
+        // claimed session: a claim with no stop behind it is
+        // current by construction.
+        if (!isCurrent(gen)) {
+            LivingLog.log("APP", "begin stood down, session no longer current")
+            return
         }
-        val stateListener: () -> Unit = { refreshNotification(gen) }
-        val reloadListener: () -> Unit = { stopAll(gen, preserveFailure = true) }
-        val bridgeListener: () -> Unit = { onBridgeDead(gen) }
-        synchronized(lifecycleLock) {
-            if (!isCurrent(gen)) return
-            ownStateListener = stateListener
-            ownReloadListener = reloadListener
-            ownBridgeListener = bridgeListener
-            Engine.stateListener = stateListener
-            // PattNG ReloadOutcome.STOP_SERVICE: a handover
-            // reload that leaves no core running stops the
-            // service whole. Generation scoped, failure kept.
-            Engine.reloadFailureListener = reloadListener
-            Engine.bridgeFailureListener = bridgeListener
+        try {
+            beginSessionClaimed(gen)
+        } catch (e: Throwable) {
+            // Setup failure (notification, registration, thread
+            // start) fails the session closed through the normal
+            // stop claim instead of crashing onStartCommand with
+            // working stuck true and no engine behind it.
+            LivingLog.log(
+                "APP", "begin session failed, service stopping",
+                mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+            )
+            if (markFailedIfCurrent(gen, "Engine error")) {
+                stopAll(gen, preserveFailure = true)
+            }
         }
-        refreshNotification(gen)
-        registerNetworkCallback(gen)
-        registerWakeReceiver(gen)
+    }
+
+    /**
+     * Claims the engine thread and starts it; the setup itself
+     * runs on that thread, before prepare, in the founded order.
+     * Setup takes binder calls and locks (notification channel,
+     * stats reset, network and wake registration, first refresh)
+     * and beginSession arrives on the main thread from
+     * onStartCommand, where waiting on any of them behind a hung
+     * poll or registration was an ANR inside the foreground
+     * deadline. The main thread now only claims and starts; the
+     * caller already ensured foreground for this intent.
+     */
+    private fun beginSessionClaimed(gen: Int) {
         val thread = Thread({
             try {
+                if (!setupSession(gen)) return@Thread
                 val prepared = Engine.prepare(this)
                 if (!isCurrent(gen)) {
                     LivingLog.log("APP", "prepare finished after stop, standing down")
@@ -377,8 +577,100 @@ class WayOutVpnService : VpnService() {
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return
             engineThread = thread
+            // Started inside the lock: publishing first and
+            // starting after let a stop claim see a not yet alive
+            // thread, clear the way for a pending start, and the
+            // old thread then start beside the new session.
+            thread.start()
         }
-        thread.start()
+    }
+
+    /**
+     * Session setup on the engine thread, founded order: channel,
+     * display and stats reset, bridge latch reset, listeners,
+     * first refresh, network callback, wake receiver, then
+     * prepare in the caller. Every publish is generation judged,
+     * so a stop claimed during setup stands it down without
+     * leaking listeners, callbacks or a stats reset into the
+     * next session. False means stood down as stale.
+     */
+    private fun setupSession(gen: Int): Boolean {
+        createNotificationChannel()
+        screenInteractive = runCatching {
+            getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        }.getOrDefault(true)
+        synchronized(statsLock) {
+            // Only the newest generation resets and owns the
+            // totals; a stale setup finishing after a stop and a
+            // fresh claim must not zero the new session.
+            if (gen > statsOwnerGen) {
+                statsOwnerGen = gen
+                cachedSpeeds = null
+                lastStatsAtMs = 0L
+                lastStatsAttemptMs = 0L
+                sessionDownBytes = 0L
+                sessionUpBytes = 0L
+                statsFailureLogged = false
+            }
+        }
+        synchronized(notifyLock) {
+            // foregroundStarted and lastNotification stand: the
+            // pending intent already entered foreground, and
+            // clearing the flag here would leave a window where
+            // the service reads as not foreground. The refresh
+            // below re-posts because the display key is cleared,
+            // but only while this generation still owns the
+            // service, so a stale setup cannot force a re-post
+            // over the new session's notification.
+            if (isCurrent(gen)) lastShownKey = null
+        }
+        synchronized(lifecycleLock) {
+            if (!isCurrent(gen)) return false
+            bridgeFailureLatchedGen = 0
+            bridgeFailureLatchedHev = null
+            bridgePublishedAtMs = 0L
+        }
+        val stateListener: () -> Unit = { refreshNotificationAsync(gen) }
+        val reloadListener: () -> Unit = { stopAll(gen, preserveFailure = true) }
+        val bridgeListener: () -> Unit = { onBridgeDead(gen) }
+        synchronized(lifecycleLock) {
+            if (!isCurrent(gen)) return false
+            ownStateListener = stateListener
+            ownReloadListener = reloadListener
+            ownBridgeListener = bridgeListener
+            Engine.stateListener = stateListener
+            // PattNG ReloadOutcome.STOP_SERVICE: a handover
+            // reload that leaves no core running stops the
+            // service whole. Generation scoped, failure kept.
+            Engine.reloadFailureListener = reloadListener
+            Engine.bridgeFailureListener = bridgeListener
+        }
+        refreshNotification(gen)
+        registerNetworkCallback(gen)
+        registerWakeReceiver(gen)
+        return isCurrent(gen)
+    }
+
+    /**
+     * State-listener refresh, coalesced onto the deferred
+     * thread: the listener fires on engine threads and can fire
+     * on the main thread, and a refresh polls stats and posts a
+     * notification, neither of which the firing thread should
+     * wait on. Coalescing is safe because the refresh reads the
+     * latest state when it runs.
+     */
+    private fun refreshNotificationAsync(gen: Int) {
+        if (!refreshQueued.compareAndSet(false, true)) return
+        val queued = runCatching {
+            deferred.execute {
+                refreshQueued.set(false)
+                runCatching { refreshNotification(gen) }
+            }
+        }.isSuccess
+        if (!queued) {
+            refreshQueued.set(false)
+            runCatching { refreshNotification(gen) }
+        }
     }
 
     /**
@@ -391,14 +683,23 @@ class WayOutVpnService : VpnService() {
     private fun runPendingStartIfReady() {
         var gen = 0
         var stopId = 0
+        var clearForeground = false
+        var guardSeq = 0
         synchronized(lifecycleLock) {
             if (working || teardownPending || engineThread?.isAlive == true) return
+            // The decision and its claim sequence move together:
+            // a start intent claiming after this decision bumps
+            // the sequence, and the deferred clear below then
+            // stands down instead of demoting that session.
+            guardSeq = claimSeq.get()
             if (destroyed) {
                 pendingStartId = 0
                 pendingNextExit = false
-                return
-            }
-            if (pendingStartId != 0) {
+                deferredStopStartId = 0
+                teardownStopStartId = 0
+                clearForeground = true
+            } else if (pendingStartId != 0) {
+                claimSeq.incrementAndGet()
                 working = true
                 gen = serviceGen.incrementAndGet()
                 sessionStartId = pendingStartId
@@ -415,11 +716,14 @@ class WayOutVpnService : VpnService() {
                 teardownStopStartId = 0
             }
         }
-        if (gen != 0) {
+        if (clearForeground) {
+            stopForegroundAndClear(guardSeq)
+        } else if (gen != 0) {
             LivingLog.log("APP", "pending start running after teardown")
+            ensureForeground()
             beginSession(gen)
         } else if (stopId > 0) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopForegroundAndClear(guardSeq)
             stopSelf(stopId)
         }
     }
@@ -432,6 +736,8 @@ class WayOutVpnService : VpnService() {
             } else {
                 bridgeIsHev = hev
                 Engine.bridgeIsHev = hev
+                bridgePublishedAtMs = SystemClock.elapsedRealtime()
+                if (hev) hevPublishSeq.incrementAndGet() else zeptunPublishSeq.incrementAndGet()
                 true
             }
         }
@@ -446,7 +752,7 @@ class WayOutVpnService : VpnService() {
     /** ZedSecure's proof: read Zeptun's counters after 6 seconds; a "carried nothing" verdict switches to Hev, one-way. */
     private fun runBridgeProof(gen: Int) {
         if (bridgeIsHev) {
-            val stats = HevBridge.stats()
+            val stats = runCatching { HevBridge.stats() }.getOrNull()
             LivingLog.log(
                 "TUN",
                 "hev bridge stats",
@@ -455,7 +761,7 @@ class WayOutVpnService : VpnService() {
             return
         }
         try {
-            Thread.sleep(6_000)
+            Thread.sleep(BRIDGE_GRACE_MS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             return
@@ -464,10 +770,238 @@ class WayOutVpnService : VpnService() {
         // verdict belongs to the session that raised the TUN, and
         // nothing of it may act on a newer session.
         if (!isCurrent(gen) || bridgeIsHev) return
-        val carrying = Engine.zeptunCarrying()
-        LivingLog.log("TUN", "carrying verdict", mapOf("carrying" to carrying.toString(), "stats" to Engine.zeptunStatsLine()))
+        val carrying = runCatching { Engine.zeptunCarrying() }.getOrDefault(true)
+        LivingLog.log(
+            "TUN", "carrying verdict",
+            mapOf(
+                "carrying" to carrying.toString(),
+                "stats" to runCatching { Engine.zeptunStatsLine() }.getOrDefault("unreadable"),
+            ),
+        )
         if (carrying) return
         switchToHev(gen, "zeptun carried nothing")
+    }
+
+    /** Takes bridgeLock inside [timeoutMs], runs [block], releases. False when the bound passed. */
+    private fun withBridgeLock(timeoutMs: Long, block: () -> Unit): Boolean {
+        val acquired = try {
+            bridgeLock.tryLock(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!acquired) return false
+        try {
+            block()
+        } finally {
+            bridgeLock.unlock()
+        }
+        return true
+    }
+
+    /**
+     * ZedSecure's bounded bridge stop, copied, with the proof
+     * read honestly: the native stop runs on a worker joined
+     * for STOP_JOIN_MS (1.5 s), never unbounded on the caller,
+     * and the join timing out is not proof the bridge is down.
+     * True only when the stop worker finished. The Zeptun shim
+     * owns the single-flight worker, so stops never stack and a
+     * worker that outlived one bound is joined again by the
+     * next stop instead of forgotten. A caller interrupt is
+     * restored, never swallowed.
+     */
+    private fun stopZeptunBounded(reason: String, gen: Int): Boolean {
+        LivingLog.log(
+            "TUN", "zeptun stop requested",
+            mapOf("reason" to reason, "serviceGen" to gen.toString()),
+        )
+        val proven = runCatching { Zeptun.stopBounded(BRIDGE_STOP_JOIN_MS) }.getOrDefault(false)
+        LivingLog.log(
+            "TUN",
+            if (proven) "zeptun stopped" else "zeptun still stopping after the join bound, stop unproven",
+            mapOf("reason" to reason, "serviceGen" to gen.toString()),
+        )
+        return proven
+    }
+
+    /** Guards hevStopWorker identity only. */
+    private val hevStopStateLock = Any()
+
+    /**
+     * Hev's bounded stop with the same proof rule. One wrapper
+     * thread owns HevBridge.stop, whose internal join can run
+     * 10 s; later stops join that same wrapper instead of
+     * stacking another call behind HevBridge's monitor. True
+     * only when the wrapper finished and the native side itself
+     * reports down: HevBridge.stop returning after its own
+     * internal timeout with the native side still up is not
+     * proof, and the TUN fd must stay open.
+     */
+    private fun stopHevBounded(reason: String): Boolean {
+        val worker = synchronized(hevStopStateLock) {
+            val existing = hevStopWorker
+            if (existing != null && existing.isAlive) {
+                existing
+            } else {
+                Thread({ runCatching { HevBridge.stop(reason) } }, "hev-stop-bound").also {
+                    it.isDaemon = true
+                    hevStopWorker = it
+                    it.start()
+                }
+            }
+        }
+        val finished = joinBounded(worker, BRIDGE_STOP_JOIN_MS)
+        if (finished) {
+            synchronized(hevStopStateLock) {
+                if (hevStopWorker === worker) hevStopWorker = null
+            }
+        }
+        val proven = finished && !TProxyService.isRunningSafe()
+        if (!proven) {
+            LivingLog.log(
+                "TUN", "hev stop unproven after the join bound",
+                mapOf(
+                    "reason" to reason,
+                    "wrapperFinished" to finished.toString(),
+                    "nativeRunning" to TProxyService.isRunningSafe().toString(),
+                ),
+            )
+        }
+        return proven
+    }
+
+    /**
+     * Zeptun start on a remembered worker, joined bounded. The
+     * native start itself has no bound, and it runs under
+     * bridgeLock, so an unbounded call could hold the lock, the
+     * teardown and the pending start behind a hung native side.
+     * Null means the start is still in flight: its outcome is
+     * unproven, another bridge must not start on the same fd,
+     * and the caller fails closed into teardown, whose stop
+     * queues behind the start in the shim and whose finisher
+     * keeps the fd open until that stop proves down.
+     */
+    private fun startZeptunBounded(tun: ParcelFileDescriptor, toml: String): Int? {
+        if (zeptunStartWorker?.isAlive == true) return null
+        var rc = Int.MIN_VALUE
+        val worker = Thread({ rc = Zeptun.startSafe(this, tun.fd, toml) }, "zeptun-start")
+        worker.isDaemon = true
+        zeptunStartWorker = worker
+        worker.start()
+        if (!joinBounded(worker, BRIDGE_START_JOIN_MS)) return null
+        return rc
+    }
+
+    /**
+     * Hev start with the same bound and proof rule. The bound
+     * covers HevBridge's own 10 s join of a previous stop.
+     * Null means still in flight and unproven, as above.
+     */
+    private fun startHevBounded(tun: ParcelFileDescriptor, reason: String): Boolean? {
+        if (hevStartWorker?.isAlive == true) return null
+        var started = false
+        val worker = Thread({
+            started = runCatching {
+                HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6, reason)
+            }.getOrDefault(false)
+        }, "hev-start")
+        worker.isDaemon = true
+        hevStartWorker = worker
+        worker.start()
+        if (!joinBounded(worker, HEV_START_JOIN_MS)) return null
+        return started
+    }
+
+    /**
+     * Keeps a TUN descriptor open until both bridges prove
+     * down, then closes it. Closing on a bounded-stop timeout
+     * freed the fd number for reuse while the old bridge could
+     * still read and write it, so the next TUN, socket or file
+     * to take the number inherited the old bridge's traffic.
+     * The finisher retries the single-flight stops with backoff
+     * under bridgeLock and closes only on proof; a native stop
+     * that never returns keeps its fd for the process life,
+     * logged, which is the safe side of the trade. One finisher
+     * per descriptor, identity judged. The finisher only stops
+     * a bridge incarnation it owns, judged by publish sequence
+     * inside bridgeLock: a newer session may already serve on
+     * the other bridge, or on this one after the old stop
+     * proved down, and retrying a stop blindly would kill its
+     * live bridge.
+     */
+    private fun retainDescriptor(tun: ParcelFileDescriptor, gen: Int, reason: String) {
+        synchronized(retainedDescriptors) {
+            if (!retainedDescriptors.add(tun)) return
+        }
+        val capturedZeptunSeq = zeptunPublishSeq.get()
+        val capturedHevSeq = hevPublishSeq.get()
+        LivingLog.log(
+            "TUN", "tun descriptor retained until bridge stop proves down",
+            mapOf("reason" to reason, "serviceGen" to gen.toString()),
+        )
+        val finisher = Thread({
+            var backoffMs = BRIDGE_STOP_JOIN_MS
+            while (true) {
+                var closed = false
+                val acquired = withBridgeLock(BRIDGE_STOP_JOIN_MS) {
+                    val zeptunDown = if (zeptunPublishSeq.get() != capturedZeptunSeq) {
+                        true
+                    } else {
+                        stopZeptunBounded("retained descriptor finisher: $reason", gen)
+                    }
+                    val hevDown = if (hevPublishSeq.get() != capturedHevSeq) {
+                        true
+                    } else {
+                        stopHevBounded("retained descriptor finisher: $reason")
+                    }
+                    if (zeptunDown && hevDown) {
+                        runCatching { tun.close() }.onFailure {
+                            LivingLog.log(
+                                "TUN", "retained tun close failed",
+                                mapOf("error" to (it.message ?: it.javaClass.simpleName)),
+                            )
+                        }
+                        closed = true
+                    }
+                }
+                if (acquired && closed) {
+                    synchronized(retainedDescriptors) { retainedDescriptors.remove(tun) }
+                    LivingLog.log(
+                        "TUN", "retained tun descriptor closed on bridge stop proof",
+                        mapOf("reason" to reason, "serviceGen" to gen.toString()),
+                    )
+                    return@Thread
+                }
+                try {
+                    Thread.sleep(backoffMs)
+                } catch (e: InterruptedException) {
+                    // The finisher owns the fd duty; an interrupt
+                    // must not abandon it. The flag is cleared by
+                    // the throw and deliberately not restored, or
+                    // every later sleep would throw at once.
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(RETAINED_RETRY_CAP_MS)
+            }
+        }, "wayout-tun-finisher")
+        finisher.isDaemon = true
+        finisher.start()
+    }
+
+    /** Joins to a deadline; an interrupt shortens nothing and is restored. */
+    private fun joinBounded(thread: Thread, timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var interrupted = false
+        while (thread.isAlive) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            try {
+                thread.join(remaining)
+            } catch (e: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        return !thread.isAlive
     }
 
     /**
@@ -478,17 +1012,25 @@ class WayOutVpnService : VpnService() {
      * switch and again after Hev starts: if the session was
      * claimed by a stop meanwhile, the Hev just started for the
      * old descriptor is stopped again and nothing is marked.
-     * Hev failing too fails closed: engine shutdown and service
-     * stop, never a TUN pointing at no bridge.
+     * Hev starts only on Zeptun stop proof: a bounded stop that
+     * timed out leaves Zeptun possibly reading the fd, and two
+     * bridges on one TUN fd split the traffic between them, so
+     * unproven fails closed instead. Hev failing too fails
+     * closed: engine shutdown and service stop, never a TUN
+     * pointing at no bridge.
      */
-    private fun switchToHev(gen: Int, reason: String) {
-        // Whole switch under bridgeLock: teardown bridge stop
-        // and descriptor close take the same lock, so Hev
-        // never starts on a closed fd and stale cleanup here
-        // cannot stop a newer bridge.
-        synchronized(bridgeLock) {
-            if (!isCurrent(gen) || bridgeIsHev) return
-            val tun = descriptor ?: return
+    private fun switchToHev(gen: Int, reason: String, attempt: Int = 0) {
+        // Whole switch under bridgeLock, bounded: teardown
+        // bridge stop and descriptor close take the same lock,
+        // so Hev never starts on a closed fd and stale cleanup
+        // here cannot stop a newer bridge. A lock that cannot
+        // be taken in the bound retries a bounded number of
+        // times on the deferred thread, re-judging generation
+        // each time, then fails closed rather than waiting
+        // unbounded or dropping the verdict.
+        val acquired = withBridgeLock(BRIDGE_LOCK_WAIT_MS) {
+            if (!isCurrent(gen) || bridgeIsHev) return@withBridgeLock
+            val tun = descriptor ?: return@withBridgeLock
             LivingLog.log(
                 "TUN", "switching to hev",
                 mapOf(
@@ -496,24 +1038,49 @@ class WayOutVpnService : VpnService() {
                     "callerFn" to LivingLog.callerName(1),
                 ),
             )
-            LivingLog.log(
-                "TUN", "zeptun stop requested",
-                mapOf("reason" to "bridge switch to hev: $reason", "serviceGen" to gen.toString()),
-            )
-            runCatching { Zeptun.nativeStop() }
-            LivingLog.log(
-                "TUN", "zeptun stopped",
-                mapOf("reason" to "bridge switch to hev: $reason", "serviceGen" to gen.toString()),
-            )
-            if (!isCurrent(gen) || descriptor !== tun) return
-            if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6, "bridge switch to hev: $reason")) {
+            if (!stopZeptunBounded("bridge switch to hev: $reason", gen)) {
+                LivingLog.log("TUN", "zeptun stop unproven at bridge switch, failing closed")
+                if (markFailedIfCurrent(gen, "Bridge failed")) {
+                    stopAll(gen, preserveFailure = true)
+                }
+                return@withBridgeLock
+            }
+            if (!isCurrent(gen) || descriptor !== tun) return@withBridgeLock
+            val hevStarted = startHevBounded(tun, "bridge switch to hev: $reason")
+            if (hevStarted == true) {
                 if (!publishBridgeMode(gen, tun, hev = true)) {
-                    runCatching { HevBridge.stop("hev started for stale session at bridge switch") }
-                    return
+                    stopHevBounded("hev started for stale session at bridge switch")
+                    return@withBridgeLock
                 }
                 LivingLog.log("TUN", "hev bridge up", mapOf("reason" to reason))
             } else {
-                LivingLog.log("TUN", "hev also failed to start, failing closed")
+                LivingLog.log(
+                    "TUN", "hev also failed to start, failing closed",
+                    mapOf("startInFlight" to (hevStarted == null).toString()),
+                )
+                if (markFailedIfCurrent(gen, "Bridge failed")) {
+                    stopAll(gen, preserveFailure = true)
+                }
+            }
+        }
+        if (!acquired && isCurrent(gen) && !bridgeIsHev) {
+            if (attempt < BRIDGE_SWITCH_ATTEMPTS) {
+                LivingLog.log(
+                    "TUN", "bridge lock busy at switch, retrying bounded",
+                    mapOf("attempt" to attempt.toString(), "reason" to reason),
+                )
+                runCatching {
+                    deferred.schedule(
+                        { runCatching { switchToHev(gen, reason, attempt + 1) } },
+                        BRIDGE_STOP_JOIN_MS, TimeUnit.MILLISECONDS,
+                    )
+                }.onFailure {
+                    if (markFailedIfCurrent(gen, "Bridge failed")) {
+                        stopAll(gen, preserveFailure = true)
+                    }
+                }
+            } else {
+                LivingLog.log("TUN", "bridge lock never freed at switch, failing closed")
                 if (markFailedIfCurrent(gen, "Bridge failed")) {
                     stopAll(gen, preserveFailure = true)
                 }
@@ -529,12 +1096,102 @@ class WayOutVpnService : VpnService() {
      */
     private fun onBridgeDead(gen: Int) {
         if (!isCurrent(gen)) return
-        if (bridgeIsHev) {
+        val hev = bridgeIsHev
+        val deferMs = synchronized(lifecycleLock) {
+            if (!isCurrent(gen)) return
+            if (bridgePublishedAtMs == 0L || descriptor == null) {
+                // No bridge stands yet: nothing to switch or fail,
+                // and the latch must not be spent on a signal that
+                // arrived before the bridge it names existed.
+                LivingLog.log("TUN", "bridge failure signal before bridge publish ignored")
+                return
+            }
+            if (bridgeFailureLatchedGen == gen && bridgeFailureLatchedHev == hev) {
+                LivingLog.log("TUN", "duplicate bridge failure signal ignored")
+                return
+            }
+            bridgeFailureLatchedGen = gen
+            bridgeFailureLatchedHev = hev
+            val ageMs = SystemClock.elapsedRealtime() - bridgePublishedAtMs
+            if (bridgePublishedAtMs > 0 && ageMs < BRIDGE_GRACE_MS) {
+                BRIDGE_GRACE_MS - ageMs
+            } else {
+                0L
+            }
+        }
+        if (deferMs > 0) {
+            // Inside the proof window the counters may simply not
+            // have moved yet. Defer and re-judge at the window's
+            // end; dropping the signal would lose it, the watcher
+            // latch does not signal twice for one bridge.
+            LivingLog.log(
+                "TUN", "bridge failure inside grace window, deferring verdict",
+                mapOf("bridge" to if (hev) "hev" else "zeptun", "deferMs" to deferMs.toString()),
+            )
+            val scheduled = runCatching {
+                deferred.schedule(
+                    {
+                        if (isCurrent(gen) && bridgeIsHev == hev) {
+                            runCatching { actOnBridgeDead(gen, hev, rejudgeGrace = true) }
+                        }
+                    },
+                    deferMs, TimeUnit.MILLISECONDS,
+                )
+            }.isSuccess
+            if (!scheduled && isCurrent(gen) && bridgeIsHev == hev) {
+                actOnBridgeDead(gen, hev, rejudgeGrace = true)
+            }
+            return
+        }
+        actOnBridgeDead(gen, hev, rejudgeGrace = false)
+    }
+
+    /** Clears the failure latch for exactly the bridge it names, so a recovered bridge can signal again. */
+    private fun clearBridgeFailureLatch(gen: Int, hev: Boolean) {
+        synchronized(lifecycleLock) {
+            if (bridgeFailureLatchedGen == gen && bridgeFailureLatchedHev == hev) {
+                bridgeFailureLatchedGen = 0
+                bridgeFailureLatchedHev = null
+            }
+        }
+    }
+
+    private fun actOnBridgeDead(gen: Int, hev: Boolean, rejudgeGrace: Boolean) {
+        if (!isCurrent(gen) || bridgeIsHev != hev) return
+        if (hev) {
+            // Re-judge at action time: a Hev that reports running
+            // again was a transient read, not a dead bridge. The
+            // native side's own verdict counts beside HevBridge's
+            // flag, which a partial start can leave stale.
+            if (runCatching { HevBridge.isRunning() }.getOrDefault(false) ||
+                TProxyService.isRunningSafe()
+            ) {
+                LivingLog.log("TUN", "hev bridge running again, failure signal stood down")
+                clearBridgeFailureLatch(gen, hev = true)
+                return
+            }
             LivingLog.log("TUN", "hev bridge dead, failing closed")
             if (markFailedIfCurrent(gen, "Bridge failed")) {
                 stopAll(gen, preserveFailure = true)
             }
         } else {
+            if (rejudgeGrace) {
+                // The signal landed inside the proof window,
+                // when the counters may not have moved yet. At
+                // the window's end the founded carrying check
+                // is the verdict: carrying stands the signal
+                // down and clears the latch, so a later real
+                // death can signal again instead of meeting a
+                // latch spent on a transient. Outside the
+                // window the watcher's own stall verdict stands
+                // and cumulative counters must not overrule it.
+                val carrying = runCatching { Engine.zeptunCarrying() }.getOrDefault(true)
+                if (carrying) {
+                    LivingLog.log("TUN", "zeptun carrying at grace verdict, failure signal stood down")
+                    clearBridgeFailureLatch(gen, hev = false)
+                    return
+                }
+            }
             switchToHev(gen, "zeptun bridge dead")
         }
     }
@@ -641,15 +1298,18 @@ class WayOutVpnService : VpnService() {
             appendLine("[route]")
             appendLine("auto_route = false")
         }
-        // Bridge start under bridgeLock, generation and
-        // descriptor identity judged inside: a stop claimed
+        // Bridge start under bridgeLock, bounded, generation
+        // and descriptor identity judged inside: a stop claimed
         // before this point stands the start down before any
         // native call on the fd; a stop claimed during the
-        // native start waits on bridgeLock in teardown, then
-        // stops this bridge and closes this descriptor, and
-        // no newer bridge can start in between.
-        synchronized(bridgeLock) {
-            if (!isCurrent(gen) || descriptor !== tun) return TunResult.Stale
+        // native start defers its bridge duty to the retained
+        // finisher, which stops this bridge and closes this
+        // descriptor only on stop proof, and no newer bridge
+        // can start on this fd in between.
+        var result: TunResult = TunResult.Stale
+        var zeptunUp = false
+        val acquired = withBridgeLock(BRIDGE_LOCK_WAIT_MS) {
+            if (!isCurrent(gen) || descriptor !== tun) return@withBridgeLock
             LivingLog.log(
                 "TUN", "zeptun start requested",
                 mapOf(
@@ -658,46 +1318,105 @@ class WayOutVpnService : VpnService() {
                     "mtu" to TUN_MTU.toString(),
                 ),
             )
-            val rc = Zeptun.nativeStart(this, tun.fd, toml)
+            // A previous Zeptun stop still running natively owns
+            // the singleton: join it bounded through the shim's
+            // single-flight worker, and if it will not finish,
+            // skip Zeptun entirely and let Hev carry this TUN
+            // instead of starting beside the stop. The old
+            // descriptor stays open under its finisher until
+            // that stop proves down, so this TUN's fd number
+            // cannot be the one the old bridge still holds.
+            val skippedForPreviousStop = Zeptun.isStopInFlight() &&
+                !Zeptun.stopBounded(BRIDGE_STOP_JOIN_MS)
+            // startSafe catches Throwable, UnsatisfiedLinkError
+            // from a missing .so included, and reads it as a
+            // refusal: ZedSecure's ZepTunCore.start contract. The
+            // raw nativeStart throw used to escape raiseTun, kill
+            // the engine thread, and never reach the Hev fallback.
+            // The start itself is bounded on a worker; null is
+            // still in flight and unproven, never a refusal Hev
+            // may fall back from on the same fd.
+            val rc: Int? = if (skippedForPreviousStop) {
+                LivingLog.log("TUN", "previous zeptun still stopping, skipping to hev")
+                -1
+            } else {
+                startZeptunBounded(tun, toml)
+            }
             LivingLog.log(
                 "TUN", "zeptun start returned",
                 mapOf(
                     "reason" to "tun raise", "serviceGen" to gen.toString(),
-                    "rc" to rc.toString(),
+                    "rc" to (rc?.toString() ?: "in-flight"),
                 ),
             )
+            if (rc == null) {
+                LivingLog.log("TUN", "zeptun start still in flight after the bound, failing closed")
+                result = if (isCurrent(gen)) TunResult.Failed("Bridge failed") else TunResult.Stale
+                return@withBridgeLock
+            }
             if (rc != 0) {
-                LivingLog.log("TUN", "zeptun refused to start, falling back to hev", mapOf("rc" to rc.toString()))
-                if (!isCurrent(gen) || descriptor !== tun) return TunResult.Stale
-                if (HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6, "zeptun refused at tun raise, hev fallback")) {
-                    if (!publishBridgeMode(gen, tun, hev = true)) {
-                        runCatching { HevBridge.stop("hev started for stale session at tun raise") }
-                        return TunResult.Stale
-                    }
-                    return TunResult.Up
+                LivingLog.log(
+                    "TUN", "zeptun refused to start, falling back to hev",
+                    mapOf(
+                        "rc" to rc.toString(),
+                        "loadError" to (Zeptun.loadError ?: ""),
+                    ),
+                )
+                // A refusal can be a partial start. Hev takes
+                // this fd only on Zeptun stop proof, except the
+                // previous-stop skip, where Zeptun never started
+                // on this fd at all. Unproven fails closed into
+                // teardown, whose finisher keeps the fd open.
+                if (!skippedForPreviousStop &&
+                    !stopZeptunBounded("zeptun refused at tun raise, proving down before hev", gen)
+                ) {
+                    LivingLog.log("TUN", "zeptun stop unproven at tun raise, failing closed")
+                    result = if (isCurrent(gen)) TunResult.Failed("Bridge failed") else TunResult.Stale
+                    return@withBridgeLock
                 }
-                LivingLog.log("TUN", "hev also refused to start")
-                return if (isCurrent(gen)) TunResult.Failed("Bridge failed") else TunResult.Stale
+                if (!isCurrent(gen) || descriptor !== tun) return@withBridgeLock
+                val hevStarted = startHevBounded(
+                    tun, "zeptun refused at tun raise, hev fallback",
+                )
+                if (hevStarted == true) {
+                    if (!publishBridgeMode(gen, tun, hev = true)) {
+                        stopHevBounded("hev started for stale session at tun raise")
+                        return@withBridgeLock
+                    }
+                    result = TunResult.Up
+                    return@withBridgeLock
+                }
+                LivingLog.log(
+                    "TUN", "hev also refused to start",
+                    mapOf("startInFlight" to (hevStarted == null).toString()),
+                )
+                result = if (isCurrent(gen)) TunResult.Failed("Bridge failed") else TunResult.Stale
+                return@withBridgeLock
             }
             if (!publishBridgeMode(gen, tun, hev = false)) {
                 // Started for a stale session: stop it here,
                 // under bridgeLock, where no newer bridge can
-                // have started yet.
-                LivingLog.log(
-                    "TUN", "zeptun stop requested",
-                    mapOf("reason" to "bridge started for a stale session", "serviceGen" to gen.toString()),
-                )
-                runCatching { Zeptun.nativeStop() }
-                LivingLog.log("TUN", "bridge started for a stale session, stopped")
-                return TunResult.Stale
+                // have started yet. If the stop is unproven the
+                // teardown finisher owns the descriptor duty.
+                stopZeptunBounded("bridge started for a stale session", gen)
+                LivingLog.log("TUN", "bridge started for a stale session, stop requested")
+                return@withBridgeLock
             }
+            zeptunUp = true
+            result = TunResult.Up
         }
-        LivingLog.log(
-            "TUN",
-            "zeptun started",
-            mapOf("version" to runCatching { Zeptun.nativeVersion() }.getOrDefault("?")),
-        )
-        return TunResult.Up
+        if (!acquired) {
+            LivingLog.log("TUN", "bridge lock busy at tun raise, failing closed")
+            return if (isCurrent(gen)) TunResult.Failed("Bridge failed") else TunResult.Stale
+        }
+        if (zeptunUp) {
+            LivingLog.log(
+                "TUN",
+                "zeptun started",
+                mapOf("version" to Zeptun.versionSafe()),
+            )
+        }
+        return result
     }
 
     /**
@@ -808,75 +1527,79 @@ class WayOutVpnService : VpnService() {
      * returns the VPN interface itself once the TUN is up, so the
      * underlying network is requested by capability instead,
      * INTERNET and NOT_RESTRICTED, which needs
-     * CHANGE_NETWORK_STATE. The upstream network is tracked:
-     * onAvailable names it underlying and, when a different
-     * upstream was there before, tells the engine a handover
-     * happened; onCapabilitiesChanged refreshes the underlying
-     * naming; onLost of the upstream clears the naming and tells
-     * the engine the device has no network, so probes and
-     * selection wait quietly instead of scanning into a dead
-     * network. The upstream is kept across a loss, PattNG's way,
-     * so a return on a different network still reads as a
-     * handover. Only a non-VPN network may be underlying:
-     * pinning underlying networks to our own VPN leaves TUN up
-     * and app traffic nowhere, the complete stall. A lost or
-     * changed network that is not the upstream, the old network
-     * going away after a make-before-break handover, changes
-     * nothing.
+     * CHANGE_NETWORK_STATE. Only a non-VPN network may be
+     * underlying: pinning underlying networks to our own VPN
+     * leaves TUN up and app traffic nowhere, the complete stall.
+     *
+     * Named adaptations at the selection seam, where PattNG's
+     * requestNetwork last-wins pinning was the defect: candidates
+     * are ranked (validated and not captive first, captive last,
+     * VALIDATED a preference and never a requirement, since a
+     * filtered captive check may never validate), the standing
+     * upstream is sticky and is only displaced by a strictly
+     * better candidate after PattNG's 1 s handover debounce, and
+     * a capabilities report for a non-upstream network updates
+     * its ranking without pinning it. Captive is judged for the
+     * upstream only and reported on change, so a portal report
+     * that lands before promotion is already in the candidate's
+     * ranking and is reported the moment it is promoted, never
+     * read as real internet. The last upstream is remembered
+     * across a loss, PattNG's way, so a return on a different
+     * network still reads as a handover.
+     *
+     * Named adaptation at the registration seam: the callback is
+     * registered to observe, not requested. requestNetwork asks
+     * the system to satisfy the request and can bring a radio up
+     * to do it, a standing battery cost for the whole session,
+     * and it reports one best network where the candidate ranking
+     * above needs every matching network. registerNetworkCallback
+     * with the same request observes all of them and asks for
+     * nothing. Teardown unregisters it, and an in-flight
+     * registration whose session was claimed unregisters itself,
+     * so no callback outlives its session.
      */
     private fun registerNetworkCallback(gen: Int) {
-        synchronized(lifecycleLock) { if (!isCurrent(gen) || networkCallback != null) return }
-        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        synchronized(lifecycleLock) {
+            if (!isCurrent(gen) || networkCallback != null || networkRegisteringGen != 0) return
+            networkRegisteringGen = gen
+        }
+        val manager = getSystemService(ConnectivityManager::class.java)
+        if (manager == null) {
+            synchronized(lifecycleLock) {
+                if (networkRegisteringGen == gen) networkRegisteringGen = 0
+            }
+            LivingLog.log("NET", "no connectivity manager, polling discernment")
+            startNetworkPolling(gen)
+            return
+        }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (!isCurrent(gen)) return
-                val caps = manager.getNetworkCapabilities(network)
+                val caps = runCatching { manager.getNetworkCapabilities(network) }.getOrNull()
                 if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
-                val previous = upstreamNetwork
-                upstreamNetwork = network
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                Engine.onNetworkAvailable(changed = previous != null && previous != network)
-                // Captive discernment at the seam: the
-                // capability report may land before the
-                // network is named upstream, or the caps
-                // already carry the portal. Either way the
-                // engine hears captive for this upstream
-                // before its return debounce can proceed
-                // into the portal.
-                val captive = caps?.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL,
-                ) == true || pendingCaptiveNetwork == network
-                if (pendingCaptiveNetwork == network) pendingCaptiveNetwork = null
-                if (captive) Engine.onCaptivePortal(true)
+                synchronized(networkLock) {
+                    if (!networkCandidates.containsKey(network) || caps != null) {
+                        networkCandidates[network] = caps
+                    }
+                }
+                runCatching { evaluateUpstream(gen, forcePromotion = false) }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 if (!isCurrent(gen)) return
-                if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                val captive = networkCapabilities.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL,
-                )
-                if (upstreamNetwork != null && network != upstreamNetwork) {
-                    // Not upstream yet: remember a captive
-                    // report for the moment this network
-                    // becomes upstream, so a caps-first
-                    // handover onto a portal is never read
-                    // as real internet. A non-captive report
-                    // for another network changes nothing.
-                    if (captive) pendingCaptiveNetwork = network
+                if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    synchronized(networkLock) { networkCandidates.remove(network) }
+                    runCatching { evaluateUpstream(gen, forcePromotion = false) }
                     return
                 }
-                upstreamNetwork = network
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                // Audit H6: captive portal reads as no real internet.
-                Engine.onCaptivePortal(captive)
+                synchronized(networkLock) { networkCandidates[network] = networkCapabilities }
+                runCatching { evaluateUpstream(gen, forcePromotion = false) }
             }
 
             override fun onLost(network: Network) {
                 if (!isCurrent(gen)) return
-                if (network != upstreamNetwork) return
-                runCatching { setUnderlyingNetworks(null) }
-                Engine.onNetworkLost()
+                synchronized(networkLock) { networkCandidates.remove(network) }
+                runCatching { evaluateUpstream(gen, forcePromotion = false) }
             }
         }
         val request = NetworkRequest.Builder()
@@ -885,77 +1608,291 @@ class WayOutVpnService : VpnService() {
             // Never our own VPN as the upstream (slice 3).
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
-        val registered = runCatching { manager.requestNetwork(request, callback) }.isSuccess
+        val registered = runCatching { manager.registerNetworkCallback(request, callback) }.isSuccess
         if (!registered) {
+            synchronized(lifecycleLock) {
+                if (networkRegisteringGen == gen) networkRegisteringGen = 0
+            }
+            // A registration that threw after the system took
+            // the callback would leak it standing; unregister
+            // is guarded, so attempt it either way.
+            runCatching { manager.unregisterNetworkCallback(callback) }
             // Registration retry with polling fallback
             // (slice 2): discernment degrades to a snapshot
-            // poll on Mullvad's ping-delay cadence while
-            // registration is retried on the ping timeout,
-            // never to snapshot-only blindness. The failed
-            // callback is not stored, so a retry can claim.
+            // poll while registration is retried with backoff,
+            // never to snapshot-only blindness and never at a
+            // fixed cadence for the whole session.
             LivingLog.log("NET", "network callback registration failed, polling discernment with retry")
             startNetworkPolling(gen)
             return
         }
+        var pollToStop: Thread? = null
+        var selfUnregister = false
         synchronized(lifecycleLock) {
-            if (!isCurrent(gen)) {
-                runCatching { manager.unregisterNetworkCallback(callback) }
-                return
+            if (!isCurrent(gen) || networkRegisteringGen != gen) {
+                // A stop claimed the session while registering:
+                // this callback is ours alone to unregister, it
+                // was never published for teardown to find. The
+                // binder call runs after the lock, never under
+                // it against a stop on the main thread.
+                if (networkRegisteringGen == gen) networkRegisteringGen = 0
+                selfUnregister = true
+            } else {
+                networkRegisteringGen = 0
+                networkCallback = callback
+                pollToStop = networkPollThread
+                networkPollThread = null
             }
-            networkCallback = callback
         }
-        networkPollThread?.interrupt()
-        networkPollThread = null
+        if (selfUnregister) {
+            runCatching { manager.unregisterNetworkCallback(callback) }
+            return
+        }
+        // Success stops the polling fallback, unless this call
+        // is the polling thread's own retry.
+        if (pollToStop !== Thread.currentThread()) pollToStop?.interrupt()
     }
 
-    private fun startNetworkPolling(gen: Int) {
-        synchronized(lifecycleLock) {
-            if (!isCurrent(gen) || networkPollThread?.isAlive == true) return
+    /** Ranking only: validated beats unvalidated, captive is last, unknown caps sit between. */
+    private fun networkScore(caps: NetworkCapabilities?): Int = when {
+        caps == null -> 1
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) -> 0
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> 3
+        else -> 2
+    }
+
+    private fun networkCaptive(caps: NetworkCapabilities?): Boolean =
+        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+
+    /**
+     * Judges the candidate table and applies at most one upstream
+     * change. Decision and pinning happen under networkLock;
+     * Engine calls happen outside it, in the order the engine's
+     * captive seam expects: available first, then the captive
+     * verdict, so a handover into or out of a portal is pending
+     * before the portal state moves.
+     */
+    private fun evaluateUpstream(gen: Int, forcePromotion: Boolean) {
+        var availableChanged: Boolean? = null
+        var captiveReport: Boolean? = null
+        var lost = false
+        var schedulePromotion = false
+        synchronized(networkLock) {
+            if (!isCurrent(gen)) return
+            val usable = networkCandidates.entries.filter { (_, caps) ->
+                caps == null || (
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    )
+            }
+            val current = upstreamNetwork
+            val currentEntry = usable.firstOrNull { it.key == current }
+            // Best candidate; ties keep the standing upstream,
+            // then the earliest seen, never the latest arrival.
+            val best = usable.maxWithOrNull(
+                compareBy<Map.Entry<Network, NetworkCapabilities?>> { networkScore(it.value) }
+                    .thenBy { if (it.key == current) 1 else 0 },
+            )
+            when {
+                best == null -> {
+                    if (current != null) {
+                        upstreamNetwork = null
+                        upstreamCaptive = false
+                        promotionToken++
+                        runCatching { setUnderlyingNetworks(null) }
+                        lost = true
+                    }
+                }
+                current == null || currentEntry == null -> {
+                    // No upstream, or the upstream vanished from
+                    // the usable set: promote the best now.
+                    val previous = lastUpstreamNetwork
+                    upstreamNetwork = best.key
+                    lastUpstreamNetwork = best.key
+                    val wasCaptive = upstreamCaptive
+                    upstreamCaptive = networkCaptive(best.value)
+                    promotionToken++
+                    runCatching { setUnderlyingNetworks(arrayOf(best.key)) }
+                    availableChanged = previous != null && previous != best.key
+                    if (upstreamCaptive || wasCaptive) captiveReport = upstreamCaptive
+                }
+                best.key == current -> {
+                    val captive = networkCaptive(best.value)
+                    if (captive != upstreamCaptive) {
+                        upstreamCaptive = captive
+                        captiveReport = captive
+                    }
+                }
+                networkScore(best.value) > networkScore(currentEntry.value) -> {
+                    if (forcePromotion || (upstreamCaptive && !networkCaptive(best.value))) {
+                        val previous = current
+                        upstreamNetwork = best.key
+                        lastUpstreamNetwork = best.key
+                        val wasCaptive = upstreamCaptive
+                        upstreamCaptive = networkCaptive(best.value)
+                        promotionToken++
+                        runCatching { setUnderlyingNetworks(arrayOf(best.key)) }
+                        availableChanged = previous != best.key
+                        if (upstreamCaptive || wasCaptive) captiveReport = upstreamCaptive
+                    } else {
+                        schedulePromotion = true
+                    }
+                }
+                else -> Unit // Sticky upstream: equal or worse never displaces it.
+            }
         }
+        if (schedulePromotion) runCatching { scheduleUpstreamPromotion(gen) }
+        if (!isCurrent(gen)) return
+        // Each engine call guarded: a throw here must not kill
+        // the callback thread or skip the calls after it.
+        if (lost) runCatching { Engine.onNetworkLost() }
+        availableChanged?.let { runCatching { Engine.onNetworkAvailable(changed = it) } }
+        captiveReport?.let { runCatching { Engine.onCaptivePortal(it) } }
+    }
+
+    /**
+     * PattNG's debounced handover on the shared deferred
+     * thread: a newer schedule cancels and supersedes this one,
+     * token judged at execution. No thread per capabilities
+     * report, which can arrive in bursts.
+     */
+    private fun scheduleUpstreamPromotion(gen: Int) {
+        synchronized(networkLock) {
+            val token = ++promotionToken
+            promotionFuture?.cancel(false)
+            promotionFuture = runCatching {
+                deferred.schedule(
+                    {
+                        val stillOurs = synchronized(networkLock) { token == promotionToken }
+                        if (stillOurs && isCurrent(gen)) {
+                            runCatching { evaluateUpstream(gen, forcePromotion = true) }
+                        }
+                    },
+                    UPSTREAM_PROMOTION_DEBOUNCE_MS, TimeUnit.MILLISECONDS,
+                )
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Polling fallback while callback registration keeps
+     * failing. The snapshot poll starts on Mullvad's 3 s
+     * cadence and slows once the fallback proves standing, and
+     * registration retries back off to a cap instead of every
+     * ping timeout for the whole session: a registration the
+     * system refuses on permission will refuse at any cadence,
+     * and a fixed 3 s binder poll plus a fixed retry was a
+     * standing battery cost. The loop survives throws; only a
+     * stop, an interrupt from teardown or registration success
+     * ends it.
+     */
+    private fun startNetworkPolling(gen: Int) {
         val thread = Thread({
             var polls = 0
-            while (isCurrent(gen)) {
-                try {
-                    Thread.sleep(3_000)
-                } catch (e: InterruptedException) {
-                    return@Thread
+            var retryInPolls = NETWORK_RETRY_FIRST_POLLS
+            var pollsSinceRetry = 0
+            try {
+                while (isCurrent(gen)) {
+                    val intervalMs = if (polls < NETWORK_POLL_FAST_POLLS) {
+                        NETWORK_POLL_FAST_MS
+                    } else {
+                        NETWORK_POLL_SLOW_MS
+                    }
+                    try {
+                        Thread.sleep(intervalMs)
+                    } catch (e: InterruptedException) {
+                        return@Thread
+                    }
+                    if (!isCurrent(gen)) return@Thread
+                    runCatching { Engine.pollNetworkSnapshot(this) }
+                    polls++
+                    pollsSinceRetry++
+                    if (pollsSinceRetry >= retryInPolls) {
+                        pollsSinceRetry = 0
+                        retryInPolls = (retryInPolls * 2).coerceAtMost(NETWORK_RETRY_CAP_POLLS)
+                        runCatching { registerNetworkCallback(gen) }
+                        // Registration success publishes the
+                        // callback and clears this thread's slot;
+                        // the fallback's work is done.
+                        val registered = synchronized(lifecycleLock) { networkCallback != null }
+                        if (registered) return@Thread
+                    }
                 }
-                if (!isCurrent(gen)) return@Thread
-                Engine.pollNetworkSnapshot(this)
-                polls++
-                // Retry registration every ping timeout
-                // (five polls); success stops this thread
-                // from registerNetworkCallback.
-                if (polls % 5 == 0) registerNetworkCallback(gen)
+            } finally {
+                synchronized(lifecycleLock) {
+                    if (networkPollThread === Thread.currentThread()) networkPollThread = null
+                }
             }
         }, "wayout-network-poll")
         thread.isDaemon = true
         synchronized(lifecycleLock) {
-            if (!isCurrent(gen)) return
+            if (!isCurrent(gen) || networkPollThread?.isAlive == true) return
             networkPollThread = thread
+            // Publish and start atomically, so no second poll
+            // thread can be started beside this one and none is
+            // left published but unstarted for teardown to miss.
+            thread.start()
         }
-        thread.start()
     }
 
-    /** Audit C5: screen-on / unlock wake recheck. */
+    /**
+     * Audit C5: screen-on / unlock wake recheck, and the screen
+     * state the stats cadence reads. Screen-off only slows the
+     * stats poll; screen-on restores it, refreshes the
+     * notification at once so speeds are not stale on the
+     * lockscreen, and runs the founded wake recheck. Unlock
+     * runs the recheck as before.
+     */
     private fun registerWakeReceiver(gen: Int) {
-        synchronized(lifecycleLock) { if (!isCurrent(gen) || wakeReceiver != null) return }
+        synchronized(lifecycleLock) {
+            if (!isCurrent(gen) || wakeReceiver != null || wakeRegisteringGen != 0) return
+            wakeRegisteringGen = gen
+        }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (isCurrent(gen)) Engine.onWake()
+                if (!isCurrent(gen)) return
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> screenInteractive = false
+                    Intent.ACTION_SCREEN_ON -> {
+                        screenInteractive = true
+                        synchronized(statsWakeLock) { statsWakeLock.notifyAll() }
+                        refreshNotificationAsync(gen)
+                        runCatching { Engine.onWake() }
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        screenInteractive = true
+                        synchronized(statsWakeLock) { statsWakeLock.notifyAll() }
+                        runCatching { Engine.onWake() }
+                    }
+                }
             }
         }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
         }
-        runCatching { registerReceiver(receiver, filter) }
+        val registered = runCatching { registerReceiver(receiver, filter) }.isSuccess
+        var selfUnregister = false
+        var failed = false
         synchronized(lifecycleLock) {
-            if (!isCurrent(gen)) {
-                runCatching { unregisterReceiver(receiver) }
-                return
+            if (wakeRegisteringGen == gen) wakeRegisteringGen = 0
+            when {
+                !registered -> failed = true
+                !isCurrent(gen) -> selfUnregister = true
+                else -> wakeReceiver = receiver
             }
-            wakeReceiver = receiver
+        }
+        if (failed) {
+            // Never publish a receiver that did not register:
+            // the slot would block every retry. A registration
+            // that threw after the system took it would leak
+            // standing, so attempt the guarded unregister.
+            runCatching { unregisterReceiver(receiver) }
+            LivingLog.log("NET", "wake receiver registration failed")
+        } else if (selfUnregister) {
+            // Binder call after the lock, never under it.
+            runCatching { unregisterReceiver(receiver) }
         }
     }
 
@@ -963,54 +1900,98 @@ class WayOutVpnService : VpnService() {
         val receiver = synchronized(lifecycleLock) {
             val captured = wakeReceiver
             wakeReceiver = null
+            // Clearing the claim makes an in-flight registration
+            // unregister itself instead of publishing into a
+            // session teardown already passed.
+            wakeRegisteringGen = 0
             captured
         } ?: return
         runCatching { unregisterReceiver(receiver) }
     }
 
     /**
-     * Notification stats thread, PattNG's 3 s notification poll
-     * cadence copied (audit medium): speeds stay live without
-     * depending on phase transitions.
+     * Notification stats thread, PattNG's 3 s notification
+     * cadence copied: speeds stay live without depending on
+     * phase transitions. Screen-on, one sample per second
+     * feeds the traffic graph exactly as founded. Screen-off,
+     * the poll slows to one sample per 5 s and the notification
+     * refresh to one per 15 s: nobody reads either with the
+     * screen dark, the retrieve-and-reset delta still covers
+     * the whole span so session totals stay exact, and
+     * pollSpeeds backfills the graph ring with the span's
+     * average rate per elapsed second, so the minute of history
+     * on reopen keeps its shape. Screen-on wakes the thread at
+     * once and refreshes. The loop survives throws; only the
+     * session ending stops it.
      */
     private fun startStatsThread(gen: Int) {
-        if (!isCurrent(gen)) return
-        statsThread?.interrupt()
         val thread = Thread({
             var tick = 0
-            while (working && gen == serviceGen.get()) {
-                try {
-                    Thread.sleep(1_000)
-                } catch (e: InterruptedException) {
-                    return@Thread
+            var failureLogged = false
+            try {
+                while (isCurrent(gen)) {
+                    val intervalMs = if (screenInteractive) STATS_INTERVAL_MS else STATS_INTERVAL_SCREEN_OFF_MS
+                    try {
+                        synchronized(statsWakeLock) { statsWakeLock.wait(intervalMs) }
+                    } catch (e: InterruptedException) {
+                        if (!isCurrent(gen)) return@Thread
+                        // A wake nudge, not a stop: keep sampling.
+                    }
+                    if (!isCurrent(gen)) break
+                    try {
+                        pollSpeeds(gen, forceSample = true)
+                        tick++
+                        if (tick % 3 == 0) refreshNotification(gen)
+                    } catch (e: Throwable) {
+                        if (!failureLogged) {
+                            failureLogged = true
+                            LivingLog.log(
+                                "NET", "stats tick failed, thread continues",
+                                mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+                            )
+                        }
+                    }
                 }
-                if (!isCurrent(gen)) break
-                // One stats sample per second feeds the traffic
-                // graph; the notification itself still refreshes
-                // on PattNG's 3 s cadence.
-                pollSpeeds()
-                tick++
-                if (tick % 3 == 0) refreshNotification(gen)
+            } finally {
+                synchronized(lifecycleLock) {
+                    if (statsThread === Thread.currentThread()) statsThread = null
+                }
             }
         }, "wayout-stats")
         thread.isDaemon = true
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return
+            // Claim, replace and start atomically: the old thread
+            // is interrupted only once the new one owns the slot,
+            // so two stats threads can never both publish.
+            val previous = statsThread
             statsThread = thread
+            thread.start()
+            if (previous !== thread) previous?.interrupt()
         }
-        thread.start()
     }
 
     private fun unregisterNetworkCallback() {
-        networkPollThread?.interrupt()
-        networkPollThread = null
-        pendingCaptiveNetwork = null
-        val callback = synchronized(lifecycleLock) {
-            val captured = networkCallback
+        val callback: ConnectivityManager.NetworkCallback?
+        val poll: Thread?
+        synchronized(lifecycleLock) {
+            callback = networkCallback
             networkCallback = null
+            networkRegisteringGen = 0
+            poll = networkPollThread
+            networkPollThread = null
+        }
+        poll?.interrupt()
+        synchronized(networkLock) {
+            networkCandidates.clear()
             upstreamNetwork = null
-            captured
-        } ?: return
+            lastUpstreamNetwork = null
+            upstreamCaptive = false
+            promotionToken++
+            promotionFuture?.cancel(false)
+            promotionFuture = null
+        }
+        if (callback == null) return
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         runCatching { manager.unregisterNetworkCallback(callback) }
     }
@@ -1023,6 +2004,16 @@ class WayOutVpnService : VpnService() {
             setShowBadge(false)
             enableVibration(false)
             setSound(null, null)
+            // Founded lockscreen behavior, ZedSecure's
+            // VISIBILITY_PUBLIC: the notification shows whole on
+            // the lockscreen, exit country as title and exit IP
+            // as sub text included. No user order made it
+            // private, so nothing here hides it. A channel
+            // created by an earlier build keeps its stored
+            // visibility, since re-creating does not rewrite
+            // it; the per-notification visibility below is the
+            // founded public one either way.
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
         manager.createNotificationChannel(channel)
     }
@@ -1036,194 +2027,346 @@ class WayOutVpnService : VpnService() {
      * config's identity here (or anywhere in the app): the exit config
      * is internal plumbing behind the MASQUE entry, so the connected
      * title is the proven exit's country name ("WayOut" until an exit is
-     * proven) and the sub text is the exit IP. Two actions while
-     * connected, Stop and Next exit; Stop alone in every other state.
-     * It is refreshed from Engine's state listener (phase transitions
-     * and heartbeat beats, no thread of its own) and, following
-     * ZedSecure's posting discipline, re-posts only when the display key
-     * changes: phase, title, sub text, the formatted speeds, and the
-     * formatted totals (whose formatting granularity is the totals
-     * bucket).
+     * proven) and the sub text is the exit IP, shown on the
+     * lockscreen as founded. Two actions while connected, Stop and
+     * Next exit; Stop alone in every other state. It is refreshed
+     * from Engine's state listener and the stats thread, and,
+     * following ZedSecure's posting discipline, re-posts only when
+     * the display key changes: phase, title, sub text, the
+     * formatted speeds, and the formatted totals (whose formatting
+     * granularity is the totals bucket). The key is judged before
+     * anything is built, so an unchanged refresh builds no
+     * notification, no actions and no pending intents.
      */
     /** The last tile state told to SystemUI; phase plus reason, so a new failure reason refreshes it. */
     private var lastTileKey: String? = null
 
     /**
      * Asks SystemUI to re-read the tile on a phase change, so the tile
-     * tracks the engine without polling. Guarded: when the tile is not
+     * tracks the engine without polling. Dedupe is atomic under
+     * tileLock: refreshes arrive from several threads, and two
+     * racing past the same key would re-arm the tile's listening
+     * window twice for one change. Guarded: when the tile is not
      * placed this is a no-op, and any failure is swallowed, the tile
      * must never take the service down.
      */
     private fun refreshTile() {
         val key = Engine.phase.name + "|" + Engine.statusLine + "|" + Engine.exitCountry
-        if (key == lastTileKey) return
-        lastTileKey = key
+        synchronized(tileLock) {
+            if (key == lastTileKey) return
+            lastTileKey = key
+        }
         runCatching {
             TileService.requestListeningState(this, ComponentName(this, WayOutTileService::class.java))
+        }
+    }
+
+    private fun phaseWord(phase: Engine.Phase): String = when (phase) {
+        Engine.Phase.CONNECTED -> "Connected"
+        Engine.Phase.FAILED -> "Failed"
+        Engine.Phase.LIST -> "List"
+        Engine.Phase.TESTING -> "Testing"
+        Engine.Phase.PROVING -> "Proving"
+        else -> "Entry"
+    }
+
+    /** startForeground with the API 34 type; caller holds notifyLock. */
+    private fun startForegroundLocked(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        foregroundStarted = true
+        lastNotification = notification
+    }
+
+    /**
+     * PattNG's ensureForeground, copied: fulfills or refreshes
+     * the foreground contract before a start command can return
+     * early, re-posting the standing notification when there is
+     * one and a plain phase notification when there is not.
+     * Guarded whole: a foreground refusal must not crash
+     * onStartCommand, the caller's stop or session path decides
+     * what happens next. The generic build happens only when
+     * no standing notification can be re-posted, and posting
+     * invalidates any refresh still computing, so it cannot
+     * land over this post with older state.
+     */
+    private fun ensureForeground() {
+        runCatching {
+            createNotificationChannel()
+            synchronized(notifyLock) {
+                refreshSeq.incrementAndGet()
+                val standing = lastNotification
+                if (standing != null && foregroundStarted) {
+                    startForegroundLocked(standing)
+                } else {
+                    val word = phaseWord(Engine.phase)
+                    val notification = Notification.Builder(this, CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_stat_power)
+                        .setContentTitle("WayOut")
+                        .setContentText(word)
+                        .setContentIntent(openAppIntent())
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .setCategory(Notification.CATEGORY_SERVICE)
+                        .setVisibility(Notification.VISIBILITY_PUBLIC)
+                        .setShowWhen(false)
+                        .addAction(stopAction("Stop"))
+                        .build()
+                    startForegroundLocked(notification)
+                    // The generic post is not the display state:
+                    // the next refresh must re-post even if its
+                    // key matches an earlier one.
+                    lastShownKey = null
+                }
+            }
+        }.onFailure {
+            LivingLog.log(
+                "APP", "ensure foreground failed",
+                mapOf("error" to (it.message ?: it.javaClass.simpleName)),
+            )
         }
     }
 
     private fun refreshNotification(expectedGen: Int? = null) {
         if (expectedGen != null && !isCurrent(expectedGen)) return
         refreshTile()
-        if (!working) return
+        if (!working || destroyed) return
+        // Only the latest refresh may post. Computing the
+        // display and building happen outside notifyLock, so a
+        // stats poll or a slow build never holds the lock the
+        // main thread's ensureForeground waits on; the sequence
+        // judged at post time keeps an older refresh from
+        // landing over a newer one.
+        val mySeq = refreshSeq.incrementAndGet()
+        val phase = Engine.phase
+        val title: String
+        val text: String
+        val sub: String?
+        val bigText: String?
+        val connectedAt: Long
+        val key: String
+        when (phase) {
+            Engine.Phase.CONNECTED -> {
+                val speeds = pollSpeeds(expectedGen)
+                val countryName = Engine.exitCountry.takeIf { it.isNotEmpty() }?.let { Countries.nameOf(it) }
+                title = countryName ?: "WayOut"
+                text = speeds.first
+                sub = exitSubText(titleIsCountry = countryName != null)
+                bigText = "${speeds.first}\n${speeds.second}"
+                connectedAt = Engine.connectedAtMs
+                key = listOf(phase.name, title, sub ?: "", speeds.first, speeds.second, connectedAt.toString())
+                    .joinToString("|")
+            }
+            Engine.Phase.FAILED -> {
+                title = "WayOut"
+                text = Engine.statusLine.ifBlank { "Failed" }
+                sub = null
+                bigText = null
+                connectedAt = 0L
+                key = listOf(phase.name, text).joinToString("|")
+            }
+            else -> {
+                // OFF only in the instant before prepare enters ENTRY;
+                // it reads as the first phase, which prepare sets at once.
+                title = "WayOut"
+                text = phaseWord(phase)
+                sub = null
+                bigText = null
+                connectedAt = 0L
+                key = listOf(phase.name, text).joinToString("|")
+            }
+        }
+        // Dedupe before build, and only once foreground stands:
+        // a matching key must never skip the startForeground a
+        // start intent is owed, and an unchanged display must
+        // not pay for a builder, actions or pending intents.
+        synchronized(notifyLock) {
+            if (key == lastShownKey && foregroundStarted) return
+        }
+        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val palette = DesignTokens.palette(dark)
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_power)
+            .setContentIntent(openAppIntent())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            // Founded public visibility: title and sub text,
+            // exit country and IP included, show on the
+            // lockscreen as they did before.
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            // No setPriority: on every supported API (29+) the
+            // channel's IMPORTANCE_LOW is the priority, and the
+            // framework builder's priority field is deprecated.
+            .setColor(if (phase == Engine.Phase.FAILED) palette.danger else palette.accent)
+            .setContentTitle(title)
+            .setContentText(text)
+            .addAction(stopAction("Stop"))
+        if (phase == Engine.Phase.CONNECTED) {
+            if (bigText != null) builder.setStyle(Notification.BigTextStyle().bigText(bigText))
+            if (sub != null) builder.setSubText(sub)
+            builder.addAction(nextExitAction())
+            if (connectedAt > 0) {
+                builder.setWhen(connectedAt)
+                    .setShowWhen(true)
+                    .setUsesChronometer(true)
+            } else {
+                builder.setShowWhen(false)
+            }
+        } else {
+            builder.setShowWhen(false)
+        }
+        val notification = builder.build()
         synchronized(notifyLock) {
             if (!working || destroyed) return
             if (expectedGen != null && expectedGen != serviceGen.get()) return
-            val phase = Engine.phase
-            val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-            val palette = DesignTokens.palette(dark)
-            val builder = Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_power)
-                .setContentIntent(openAppIntent())
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setCategory(Notification.CATEGORY_SERVICE)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                // No setPriority: on every supported API (29+) the
-                // channel's IMPORTANCE_LOW is the priority, and the
-                // framework builder's priority field is deprecated.
-                .setColor(palette.accent)
-            val key: String
-            when (phase) {
-                Engine.Phase.CONNECTED -> {
-                    val speeds = pollSpeeds()
-                    val countryName = Engine.exitCountry.takeIf { it.isNotEmpty() }?.let { Countries.nameOf(it) }
-                    val title = countryName ?: "WayOut"
-                    val sub = exitSubText(titleIsCountry = countryName != null)
-                    builder.setContentTitle(title)
-                        .setContentText(speeds.first)
-                        .setStyle(Notification.BigTextStyle().bigText("${speeds.first}\n${speeds.second}"))
-                        .addAction(stopAction("Stop"))
-                        .addAction(nextExitAction())
-                    if (sub != null) builder.setSubText(sub)
-                    val connectedAt = Engine.connectedAtMs
-                    if (connectedAt > 0) {
-                        builder.setWhen(connectedAt)
-                            .setShowWhen(true)
-                            .setUsesChronometer(true)
-                    } else {
-                        builder.setShowWhen(false)
-                    }
-                    key = listOf(phase.name, title, sub ?: "", speeds.first, speeds.second).joinToString("|")
-                }
-                Engine.Phase.FAILED -> {
-                    val text = Engine.statusLine.ifBlank { "Failed" }
-                    builder.setContentTitle("WayOut")
-                        .setContentText(text)
-                        .setColor(palette.danger)
-                        .setShowWhen(false)
-                        .addAction(stopAction("Stop"))
-                    key = listOf(phase.name, text).joinToString("|")
-                }
-                else -> {
-                    // OFF only in the instant before prepare enters ENTRY;
-                    // it reads as the first phase, which prepare sets at once.
-                    val word = when (phase) {
-                        Engine.Phase.LIST -> "List"
-                        Engine.Phase.TESTING -> "Testing"
-                        Engine.Phase.PROVING -> "Proving"
-                        else -> "Entry"
-                    }
-                    builder.setContentTitle("WayOut")
-                        .setContentText(word)
-                        .setShowWhen(false)
-                        .addAction(stopAction("Stop"))
-                    key = listOf(phase.name, word).joinToString("|")
-                }
-            }
-            if (key == lastShownKey) return
+            if (mySeq != refreshSeq.get()) return
+            if (key == lastShownKey && foregroundStarted) return
             lastShownKey = key
-            val notification = builder.build()
             if (!foregroundStarted) {
-                if (Build.VERSION.SDK_INT >= 34) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                foregroundStarted = true
+                startForegroundLocked(notification)
             } else {
+                lastNotification = notification
                 getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
             }
         }
     }
 
     /**
-     * One stats poll, on the heartbeat's cadence: the library hands back
-     * the exit bytes moved since the previous read (its counters reset
-     * as they are read), so the rates are that delta over the real span
-     * since the last read, and the session totals accumulate the deltas.
-     * A failed or unparseable read shows zero speeds and is logged once,
-     * never guessed at. Returns the speeds line and the totals line.
+     * One stats poll: the library hands back the exit bytes
+     * moved since the previous read (its counters reset as they
+     * are read), so the rates are that delta over the real span
+     * since the last read, and the session totals accumulate the
+     * deltas. A failed or unparseable read shows zero speeds and
+     * is logged once, never guessed at. Returns the speeds line
+     * and the totals line.
      */
     private var cachedSpeeds: Pair<String, String>? = null
 
-    private fun pollSpeeds(): Pair<String, String> {
-        // Delta correctness (slice 3): the library counters are
-        // retrieve-and-reset, so every read consumes them. A
-        // state-listener refresh a few milliseconds after the
-        // stats poll would consume a near-empty delta and show
-        // a spiked or zero rate. Reads therefore happen at
-        // most once per PattNG's 3 s notification cadence;
-        // between reads the cached line stands, and each rate
-        // is its delta over the real span since the previous
-        // successful read.
-        val now = SystemClock.elapsedRealtime()
-        val cached = cachedSpeeds
-        if (cached != null && lastStatsAtMs > 0 && now - lastStatsAtMs < 1_000L) {
-            return cached
-        }
-        var downBps = 0L
-        var upBps = 0L
-        val delta = CoreManager.servingTrafficDelta()
-        if (delta == null) {
-            if (!statsFailureLogged) {
-                statsFailureLogged = true
-                LivingLog.log("NET", "traffic stats unavailable, notification speeds show zero")
+    private fun pollSpeeds(gen: Int? = null, forceSample: Boolean = false): Pair<String, String> =
+        synchronized(statsLock) {
+            // Ownership first: a stale poll consumes no delta
+            // and publishes nothing. The counters are
+            // retrieve-and-reset, so a poll from a dead session
+            // reading after the next session's core started
+            // would steal its bytes and resurrect its own
+            // totals into it.
+            if (gen != null && (gen != statsOwnerGen || !isCurrent(gen))) {
+                return@synchronized cachedSpeeds ?: (ltrIsolate("↓ 0 B/s • ↑ 0 B/s") to ltrIsolate("↓ 0 B • ↑ 0 B"))
             }
-            // A failed read consumes nothing and does not move
-            // the span start: the next successful delta covers
-            // the whole span since the last successful read.
-            if (cached != null) return cached
-        } else {
-            val downDelta = delta.first.coerceAtLeast(0)
-            val upDelta = delta.second.coerceAtLeast(0)
-            sessionDownBytes += downDelta
-            sessionUpBytes += upDelta
-            if (lastStatsAtMs > 0) {
-                val spanMs = (now - lastStatsAtMs).coerceAtLeast(1)
-                downBps = downDelta * 1000 / spanMs
-                upBps = upDelta * 1000 / spanMs
+            // Delta correctness (slice 3): every read consumes
+            // the counters. A state-listener refresh a few
+            // milliseconds after the stats poll would consume a
+            // near-empty delta and show a spiked or zero rate.
+            // Reads therefore happen at most once per interval;
+            // between reads the cached line stands, and each
+            // rate is its delta over the real span since the
+            // previous successful read. The stats thread's own
+            // sample forces past the refresh throttle, and the
+            // refresh throttle widens screen-off so listener
+            // refreshes cannot defeat the slower cadence. The
+            // whole poll is under statsLock: the stats thread
+            // and notification refreshes on engine threads used
+            // to split one delta between two reads, lose total
+            // updates, spike rates on a near-zero span, and run
+            // CoreManager's error log trim concurrently inside
+            // the read.
+            val now = SystemClock.elapsedRealtime()
+            val cached = cachedSpeeds
+            val throttleMs = when {
+                forceSample -> STATS_INTERVAL_MS - 100L
+                screenInteractive -> STATS_INTERVAL_MS
+                else -> STATS_INTERVAL_SCREEN_OFF_MS
             }
-            lastStatsAtMs = now
+            if (cached != null && lastStatsAttemptMs > 0 && now - lastStatsAttemptMs < throttleMs) {
+                return@synchronized cached
+            }
+            lastStatsAttemptMs = now
+            var downBps = 0L
+            var upBps = 0L
+            var spanMs = 0L
+            val delta = runCatching { CoreManager.servingTrafficDelta() }.getOrNull()
+            if (delta == null) {
+                if (!statsFailureLogged) {
+                    statsFailureLogged = true
+                    LivingLog.log("NET", "traffic stats unavailable, notification speeds show zero")
+                }
+                // A failed read consumes nothing and does not move
+                // the span start: the next successful delta covers
+                // the whole span since the last successful read. The
+                // attempt time above still throttles retries, so a
+                // dead stats path is not re-read on every refresh.
+                if (cached != null) return@synchronized cached
+            } else {
+                if (delta.first < 0 || delta.second < 0) {
+                    if (!statsFailureLogged) {
+                        statsFailureLogged = true
+                        LivingLog.log("NET", "traffic stats negative delta, read as zero")
+                    }
+                }
+                val downDelta = delta.first.coerceAtLeast(0)
+                val upDelta = delta.second.coerceAtLeast(0)
+                sessionDownBytes += downDelta
+                sessionUpBytes += upDelta
+                if (lastStatsAtMs > 0) {
+                    spanMs = (now - lastStatsAtMs).coerceAtLeast(1)
+                    // Overflow-safe delta * 1000 / span.
+                    downBps = downDelta / spanMs * 1_000 + downDelta % spanMs * 1_000 / spanMs
+                    upBps = upDelta / spanMs * 1_000 + upDelta % spanMs * 1_000 / spanMs
+                }
+                // First successful read: totals take the delta, the
+                // rate reads zero for one tick rather than dividing
+                // bytes moved since core start by a guessed span.
+                lastStatsAtMs = now
+            }
+            val (dl, dlUnit) = formatRate(downBps)
+            val (ul, ulUnit) = formatRate(upBps)
+            val downRate = "↓ $dl $dlUnit"
+            val upRate = "↑ $ul $ulUnit"
+            val downTotal = "↓ ${formatBytes(sessionDownBytes)}"
+            val upTotal = "↑ ${formatBytes(sessionUpBytes)}"
+            val speeds = ltrIsolate("$downRate • $upRate")
+            val totals = ltrIsolate("$downTotal • $upTotal")
+            val result = speeds to totals
+            cachedSpeeds = result
+            // A poll that outlived its session publishes nothing:
+            // the totals it just read belong to the dead session,
+            // and writing them into Engine after shutdown reset
+            // them would resurrect a stopped session's traffic.
+            // Judged under statsLock beside the owner, so the
+            // next session's reset cannot interleave.
+            if (gen != null && (gen != statsOwnerGen || !isCurrent(gen))) return@synchronized result
+            // The main screen's traffic widgets show exactly these
+            // numbers: publish the formatted components for it to read.
+            Engine.trafficDownRate = ltrIsolate(downRate)
+            Engine.trafficUpRate = ltrIsolate(upRate)
+            Engine.trafficDownTotal = ltrIsolate(downTotal)
+            Engine.trafficUpTotal = ltrIsolate(upTotal)
+            // Raw totals beside the display strings, so the
+            // watcher judges expected traffic from numbers,
+            // never by parsing formatted text back.
+            Engine.trafficDownTotalBytes = sessionDownBytes
+            Engine.trafficUpTotalBytes = sessionUpBytes
+            Engine.trafficDownBps = downBps
+            Engine.trafficUpBps = upBps
+            // One ring point per elapsed second. Screen-on the
+            // span is one second and this is the founded single
+            // sample; screen-off the span is longer and the
+            // span's average rate backfills each elapsed second,
+            // so the graph's minute keeps its duration and the
+            // totals above stay exact either way.
+            val samples = if (spanMs > 0) {
+                ((spanMs + 500L) / 1_000L).coerceIn(1L, 60L).toInt()
+            } else {
+                1
+            }
+            repeat(samples) { Engine.recordTrafficSample(downBps, upBps) }
+            result
         }
-        val (dl, dlUnit) = formatRate(downBps)
-        val (ul, ulUnit) = formatRate(upBps)
-        val downRate = "↓ $dl $dlUnit"
-        val upRate = "↑ $ul $ulUnit"
-        val downTotal = "↓ ${formatBytes(sessionDownBytes)}"
-        val upTotal = "↑ ${formatBytes(sessionUpBytes)}"
-        val speeds = ltrIsolate("$downRate • $upRate")
-        val totals = ltrIsolate("$downTotal • $upTotal")
-        // The main screen's traffic widgets show exactly these
-        // numbers: publish the formatted components for it to read.
-        Engine.trafficDownRate = ltrIsolate(downRate)
-        Engine.trafficUpRate = ltrIsolate(upRate)
-        Engine.trafficDownTotal = ltrIsolate(downTotal)
-        Engine.trafficUpTotal = ltrIsolate(upTotal)
-        // Raw totals beside the display strings, so the
-        // watcher judges expected traffic from numbers,
-        // never by parsing formatted text back.
-        Engine.trafficDownTotalBytes = sessionDownBytes
-        Engine.trafficUpTotalBytes = sessionUpBytes
-        Engine.trafficDownBps = downBps
-        Engine.trafficUpBps = upBps
-        Engine.trafficSampleSeq++
-        val result = speeds to totals
-        cachedSpeeds = result
-        return result
-    }
 
     /**
      * The proven exit as the sub text. When the title already carries the
@@ -1284,6 +2427,20 @@ class WayOutVpnService : VpnService() {
      * shut down a newer engine, bridge, callback or
      * listener. Bridge stop and descriptor close run under
      * bridgeLock, the same lock bridge starts take.
+     *
+     * The claim is synchronous, the work is not: ZedSecure's
+     * stopEverything moves teardown off the main thread, and
+     * here every caller gets the same bound, because stopAll
+     * arrives from onStartCommand and onRevoke on the main
+     * thread, where Engine.shutdown plus a 10 s Hev stop join
+     * was an ANR. The caller returns after the claim and the
+     * thread spawn; the teardown thread owns the rest, with
+     * each bridge stop bounded by BRIDGE_STOP_JOIN_MS and the
+     * descriptor closed only on stop proof, ZedSecure's order
+     * with the proof read honestly. Every stage this service
+     * owns is bounded, so a pending start waits on bounded
+     * work; a watchdog names a teardown that outlives its
+     * bound instead of letting the pending start wait silent.
      */
     private fun stopAll(gen: Int, preserveFailure: Boolean = false, stopStartId: Int = 0) {
         val claimedDescriptor: ParcelFileDescriptor?
@@ -1291,69 +2448,212 @@ class WayOutVpnService : VpnService() {
         val claimedStats: Thread?
         val claimedEngine: Thread?
         val wasWorking: Boolean
+        var stale = false
         synchronized(lifecycleLock) {
             if (gen != serviceGen.get() || destroyed || teardownPending) {
-                LivingLog.log("APP", "stale service stop ignored")
+                stale = true
+                wasWorking = false
+                claimedDescriptor = null
+                claimedStartId = 0
+                claimedStats = null
+                claimedEngine = null
+            } else {
+                claimSeq.incrementAndGet()
+                wasWorking = working
+                working = false
+                teardownPending = true
+                serviceGen.incrementAndGet()
+                claimedDescriptor = descriptor
+                descriptor = null
+                claimedStartId = maxOf(sessionStartId, stopStartId)
+                sessionStartId = 0
+                claimedStats = statsThread
+                statsThread = null
+                claimedEngine = engineThread
+                if (nextExitAfterTunGen == gen) nextExitAfterTunGen = 0
+            }
+        }
+        if (stale) {
+            LivingLog.log("APP", "stale service stop ignored")
+            return
+        }
+        val caller = Thread.currentThread()
+        val teardown = Thread({
+            try {
+                teardownClaimed(
+                    gen = gen,
+                    descriptorToClose = claimedDescriptor,
+                    statsToStop = claimedStats,
+                    engineToWake = claimedEngine,
+                    wasWorking = wasWorking,
+                    preserveFailure = preserveFailure,
+                    reason = "service teardown",
+                )
+            } finally {
+                synchronized(lifecycleLock) {
+                    teardownPending = false
+                    // stopSelf is deferred while a pending start
+                    // or the old engine thread stands; the pending
+                    // runner lands it or claims the start.
+                    deferredStopStartId = maxOf(claimedStartId, teardownStopStartId)
+                    teardownStopStartId = 0
+                }
+                runPendingStartIfReady()
+            }
+        }, "wayout-teardown")
+        teardown.isDaemon = true
+        // The engine thread that claimed its own stop is woken
+        // by identity check inside teardownClaimed, never by
+        // interrupting the caller here.
+        if (claimedEngine === caller) {
+            LivingLog.log("APP", "teardown claimed by engine thread, running off it")
+        }
+        // Watchdog: a pending start behind this teardown must
+        // never wait silent. The stages owned here are bounded;
+        // what can outlive the bound is Engine.shutdown's own
+        // native stops, and forcing a start beside them would
+        // break the bridge and fd rules, so the watchdog names
+        // the wait in the log instead.
+        runCatching {
+            deferred.schedule(
+                {
+                    val waiting = synchronized(lifecycleLock) {
+                        teardownPending && pendingStartId != 0
+                    }
+                    if (waiting) {
+                        LivingLog.log(
+                            "APP", "teardown still running past its bound, pending start waiting",
+                            mapOf("serviceGen" to gen.toString()),
+                        )
+                    }
+                },
+                TEARDOWN_WATCHDOG_MS, TimeUnit.MILLISECONDS,
+            )
+        }
+        val started = runCatching { teardown.start() }.isSuccess
+        if (!started) {
+            // A teardown that never starts strands the claim
+            // and every pending start behind it; run it on the
+            // deferred thread instead of dropping it.
+            LivingLog.log("APP", "teardown thread failed to start, running on deferred thread")
+            runCatching { deferred.execute { teardown.run() } }
+        }
+    }
+
+    /**
+     * The teardown work for one claimed session, always on a
+     * teardown thread. Each stage is guarded so one failure
+     * never skips the stages after it: listeners, callbacks and
+     * the descriptor are released even when Engine.shutdown or
+     * a bridge stop throws.
+     */
+    private fun teardownClaimed(
+        gen: Int,
+        descriptorToClose: ParcelFileDescriptor?,
+        statsToStop: Thread?,
+        engineToWake: Thread?,
+        wasWorking: Boolean,
+        preserveFailure: Boolean,
+        reason: String,
+    ) {
+        statsToStop?.interrupt()
+        synchronized(statsWakeLock) { statsWakeLock.notifyAll() }
+        // Wake a prepare or bridge proof still running for
+        // the claimed session; its stale checks and Engine
+        // stale cleanup finish the rest, and a pending
+        // start waits for that thread to exit.
+        if (engineToWake != null && engineToWake !== Thread.currentThread()) {
+            engineToWake.interrupt()
+        }
+        if (wasWorking) {
+            runCatching { unregisterWakeReceiver() }
+            runCatching { unregisterNetworkCallback() }
+            runCatching { clearOwnListeners() }
+            runCatching { Engine.shutdown(preserveFailure) }.onFailure {
+                LivingLog.log(
+                    "APP", "engine shutdown failed during teardown",
+                    mapOf("error" to (it.message ?: it.javaClass.simpleName)),
+                )
+            }
+            // The tile tracks the phase the shutdown landed;
+            // listeners are already cleared, so tell SystemUI
+            // once here instead of leaving a connected tile
+            // standing over a stopped session.
+            runCatching { refreshTile() }
+        } else {
+            runCatching { unregisterWakeReceiver() }
+            runCatching { unregisterNetworkCallback() }
+        }
+        // Bridge duty, bounded at every step: the lock wait,
+        // each stop join, and the close only on proof. A lock
+        // that cannot be taken, or a stop that cannot prove
+        // down, hands the descriptor to the finisher, which
+        // keeps the fd open and retries the single-flight
+        // stops until proof, so teardown and the pending start
+        // behind it are never held by a hung native side and
+        // the fd number is never reused under it.
+        if (wasWorking || descriptorToClose != null) {
+            LivingLog.log(
+                "TUN", "bridge stop requested",
+                mapOf(
+                    "reason" to reason,
+                    "serviceGen" to gen.toString(),
+                    "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+                    "callerFn" to LivingLog.callerName(1),
+                ),
+            )
+            var proven = false
+            val acquired = withBridgeLock(BRIDGE_STOP_JOIN_MS) {
+                // Both bridges, bounded: the standing bridge is
+                // one of them, and stopping the other is the
+                // no-op its own guard makes it. Hev's internal
+                // 10 s worker join is bounded to 1.5 s here by
+                // stopHevBounded, so teardown cannot sit in it.
+                val zeptunDown = stopZeptunBounded(reason, gen)
+                val hevDown = stopHevBounded(reason)
+                proven = zeptunDown && hevDown
+                if (proven) {
+                    runCatching { descriptorToClose?.close() }
+                }
+            }
+            if (acquired && proven) {
+                LivingLog.log(
+                    "TUN", "bridge stopped, descriptor closed on proof",
+                    mapOf("reason" to reason, "serviceGen" to gen.toString()),
+                )
+            } else if (descriptorToClose != null) {
+                retainDescriptor(descriptorToClose, gen, reason)
+            } else {
+                LivingLog.log(
+                    "TUN", "bridge stop unproven with no descriptor to retain",
+                    mapOf("reason" to reason, "serviceGen" to gen.toString()),
+                )
+            }
+        }
+    }
+
+    /**
+     * Leaves foreground and forgets the standing notification,
+     * so a later ensure posts fresh. A deferred clear carries
+     * the claim sequence of its decision and stands down when
+     * a newer claim has bumped it, so it can never demote the
+     * session that claimed after the decision; a destroyed
+     * instance has no newer session to protect and always
+     * clears. Demotion runs inside notifyLock, so an
+     * ensureForeground cannot interleave between the flag
+     * clear and the demote and lose its post.
+     */
+    private fun stopForegroundAndClear(guardSeq: Int? = null) {
+        synchronized(notifyLock) {
+            if (guardSeq != null && !destroyed && guardSeq != claimSeq.get()) {
+                LivingLog.log("APP", "deferred foreground clear stood down, newer session claimed")
                 return
             }
-            wasWorking = working
-            working = false
-            teardownPending = true
-            serviceGen.incrementAndGet()
-            claimedDescriptor = descriptor
-            descriptor = null
-            claimedStartId = maxOf(sessionStartId, stopStartId)
-            sessionStartId = 0
-            claimedStats = statsThread
-            statsThread = null
-            claimedEngine = engineThread
-            if (nextExitAfterTunGen == gen) nextExitAfterTunGen = 0
-        }
-        try {
-            claimedStats?.interrupt()
-            // Wake a prepare or bridge proof still running for
-            // the claimed session; its stale checks and Engine
-            // stale cleanup finish the rest, and a pending
-            // start waits for that thread to exit.
-            if (claimedEngine != null && claimedEngine !== Thread.currentThread()) {
-                claimedEngine.interrupt()
-            }
-            if (wasWorking) {
-                unregisterWakeReceiver()
-                unregisterNetworkCallback()
-                clearOwnListeners()
-                Engine.shutdown(preserveFailure)
-            }
-            synchronized(bridgeLock) {
-                if (wasWorking) {
-                    LivingLog.log(
-                        "TUN", "bridge stop requested",
-                        mapOf(
-                            "reason" to "service teardown",
-                            "serviceGen" to gen.toString(),
-                            "bridge" to if (bridgeIsHev) "hev" else "zeptun",
-                            "callerFn" to LivingLog.callerName(1),
-                        ),
-                    )
-                    runCatching { Zeptun.nativeStop() }
-                    runCatching { HevBridge.stop("service teardown") }
-                    LivingLog.log(
-                        "TUN", "bridge stopped",
-                        mapOf("reason" to "service teardown", "serviceGen" to gen.toString()),
-                    )
-                }
-                runCatching { claimedDescriptor?.close() }
-            }
-        } finally {
-            synchronized(lifecycleLock) {
-                teardownPending = false
-                // stopSelf is deferred while a pending start
-                // or the old engine thread stands; the pending
-                // runner lands it or claims the start.
-                deferredStopStartId = maxOf(claimedStartId, teardownStopStartId)
-                teardownStopStartId = 0
-            }
-            runPendingStartIfReady()
+            refreshSeq.incrementAndGet()
+            foregroundStarted = false
+            lastNotification = null
+            lastShownKey = null
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         }
     }
 
@@ -1374,6 +2674,7 @@ class WayOutVpnService : VpnService() {
         // stop intent, and cancels a recorded pending start.
         var liveGen = 0
         synchronized(lifecycleLock) {
+            claimSeq.incrementAndGet()
             pendingStartId = 0
             pendingNextExit = false
             if (working && !teardownPending) liveGen = serviceGen.get()
@@ -1387,11 +2688,14 @@ class WayOutVpnService : VpnService() {
         // Destroy claims atomically too. A destroy during
         // teardown only marks destroyed and cancels the
         // pending start; the teardown in flight owns the
-        // engine and bridges. A destroy after teardown
-        // cleans up only what this instance still holds.
+        // engine and bridges and clears foreground at its end.
+        // A destroy after teardown cleans up only what this
+        // instance still holds, on a teardown thread: onDestroy
+        // is the main thread and the same ANR rule applies.
         val claimedDescriptor: ParcelFileDescriptor?
         val claimedStats: Thread?
         val claimedEngine: Thread?
+        val claimedGen: Int
         val wasWorking: Boolean
         synchronized(lifecycleLock) {
             if (destroyed) {
@@ -1399,17 +2703,22 @@ class WayOutVpnService : VpnService() {
                 return
             }
             destroyed = true
+            claimSeq.incrementAndGet()
             pendingStartId = 0
             pendingNextExit = false
             nextExitAfterTunGen = 0
             if (teardownPending) {
+                // Queued deferred work re-judges its generation
+                // and stands down; shutdown lets it drain and
+                // the thread end instead of leaking per instance.
+                deferred.shutdown()
                 super.onDestroy()
                 return
             }
             wasWorking = working
             working = false
             teardownPending = true
-            serviceGen.incrementAndGet()
+            claimedGen = serviceGen.incrementAndGet()
             claimedDescriptor = descriptor
             descriptor = null
             sessionStartId = 0
@@ -1417,39 +2726,32 @@ class WayOutVpnService : VpnService() {
             statsThread = null
             claimedEngine = engineThread
         }
-        try {
-            claimedStats?.interrupt()
-            if (claimedEngine != null && claimedEngine !== Thread.currentThread()) {
-                claimedEngine.interrupt()
+        val preserveFailure = Engine.phase == Engine.Phase.FAILED
+        val teardown = Thread({
+            try {
+                teardownClaimed(
+                    gen = claimedGen,
+                    descriptorToClose = claimedDescriptor,
+                    statsToStop = claimedStats,
+                    engineToWake = claimedEngine,
+                    wasWorking = wasWorking,
+                    preserveFailure = preserveFailure,
+                    reason = "service destroy",
+                )
+            } finally {
+                synchronized(lifecycleLock) { teardownPending = false }
+                stopForegroundAndClear()
             }
-            unregisterWakeReceiver()
-            unregisterNetworkCallback()
-            if (wasWorking) {
-                clearOwnListeners()
-                Engine.shutdown(preserveFailure = Engine.phase == Engine.Phase.FAILED)
-            }
-            synchronized(bridgeLock) {
-                if (wasWorking) {
-                    LivingLog.log(
-                        "TUN", "bridge stop requested",
-                        mapOf(
-                            "reason" to "service destroy",
-                            "bridge" to if (bridgeIsHev) "hev" else "zeptun",
-                            "callerFn" to LivingLog.callerName(1),
-                        ),
-                    )
-                    runCatching { Zeptun.nativeStop() }
-                    runCatching { HevBridge.stop("service destroy") }
-                    LivingLog.log(
-                        "TUN", "bridge stopped",
-                        mapOf("reason" to "service destroy"),
-                    )
-                }
-                runCatching { claimedDescriptor?.close() }
-            }
-        } finally {
-            synchronized(lifecycleLock) { teardownPending = false }
+        }, "wayout-destroy-teardown")
+        teardown.isDaemon = true
+        val started = runCatching { teardown.start() }.isSuccess
+        if (!started) {
+            // Never inline on the main thread: the deferred
+            // thread runs it, then shutdown lets it drain.
+            LivingLog.log("APP", "destroy teardown thread failed to start, running on deferred thread")
+            runCatching { deferred.execute { teardown.run() } }
         }
+        deferred.shutdown()
         super.onDestroy()
     }
 
@@ -1463,6 +2765,48 @@ class WayOutVpnService : VpnService() {
         private const val REQ_STOP = 1
         private const val REQ_NEXT_EXIT = 2
         private const val TUN_MTU = 1500
+
+        /** ZedSecure's STOP_JOIN_MS: the bound on every bridge stop join. */
+        private const val BRIDGE_STOP_JOIN_MS = 1_500L
+
+        /** ZedSecure's 6 s Zeptun proof window, reused as the bridge failure grace. */
+        private const val BRIDGE_GRACE_MS = 6_000L
+
+        /** PattNG NetworkMonitor's HANDOVER_DEBOUNCE_MS for upstream promotion. */
+        private const val UPSTREAM_PROMOTION_DEBOUNCE_MS = 1_000L
+
+        /** Bound on a Zeptun native start join; the proof window's length. */
+        private const val BRIDGE_START_JOIN_MS = 6_000L
+
+        /** Bound on a Hev start join, covering HevBridge's own 10 s previous-stop join. */
+        private const val HEV_START_JOIN_MS = 12_000L
+
+        /** Bound on taking bridgeLock at a start, switch or teardown. */
+        private const val BRIDGE_LOCK_WAIT_MS = 15_000L
+
+        /** Bounded bridge-switch retries when the lock is busy. */
+        private const val BRIDGE_SWITCH_ATTEMPTS = 4
+
+        /** Cap on the retained-descriptor finisher's retry backoff. */
+        private const val RETAINED_RETRY_CAP_MS = 15_000L
+
+        /** Teardown watchdog: names a pending start waiting past every owned bound. */
+        private const val TEARDOWN_WATCHDOG_MS = 15_000L
+
+        /** Founded stats sample interval, screen-on. */
+        private const val STATS_INTERVAL_MS = 1_000L
+
+        /** Screen-off stats interval; totals exact, graph backfilled, notification every third sample. */
+        private const val STATS_INTERVAL_SCREEN_OFF_MS = 5_000L
+
+        /** Polling fallback cadence while it is new, then standing. */
+        private const val NETWORK_POLL_FAST_MS = 3_000L
+        private const val NETWORK_POLL_SLOW_MS = 10_000L
+        private const val NETWORK_POLL_FAST_POLLS = 20
+
+        /** Registration retry backoff in polls, capped: about 15 s growing to about 5 min standing. */
+        private const val NETWORK_RETRY_FIRST_POLLS = 5
+        private const val NETWORK_RETRY_CAP_POLLS = 30
         private const val TUN_ADDRESS = "172.19.0.1"
         // PattNG's fc00:: pattern for the TUN's IPv6 client address.
         private const val TUN_IPV6 = "fc00::172:19:0:1"

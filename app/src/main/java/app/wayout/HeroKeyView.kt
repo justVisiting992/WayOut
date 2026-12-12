@@ -42,8 +42,11 @@ class HeroKeyView(context: Context) : View(context) {
     enum class RingMode { HAIRLINE, STEADY, SWEEP }
 
     private val density: Float = resources.displayMetrics.density
+    // Window width, not full display width: in split screen the key
+    // scales to the half it actually gets.
     private fun dp(value: Float): Float {
-        val widthDp = resources.displayMetrics.widthPixels / density
+        val widthDp = resources.configuration.screenWidthDp.toFloat()
+            .takeIf { it > 0f } ?: (resources.displayMetrics.widthPixels / density)
         return value * density * (widthDp / 411f).coerceIn(0.85f, 1.15f)
     }
 
@@ -73,7 +76,7 @@ class HeroKeyView(context: Context) : View(context) {
         val value = percent.coerceIn(0, 100) / 100f
         if (value == progress) return
         progress = value
-        invalidate()
+        if (mode == RingMode.SWEEP) invalidate()
     }
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -104,6 +107,15 @@ class HeroKeyView(context: Context) : View(context) {
         )
     }
     private var labelText: String = ""
+    // Reused draw geometry and the label's base size: onDraw runs per
+    // animation frame and must not allocate.
+    private val arcOval = RectF()
+    private val glyphOval = RectF()
+    private val labelBasePx: Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP,
+        DesignTokens.Type.KeyLabel,
+        resources.displayMetrics,
+    )
 
     fun setLabel(text: String) {
         if (text == labelText) return
@@ -117,6 +129,21 @@ class HeroKeyView(context: Context) : View(context) {
     init {
         isClickable = true
         isFocusable = true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(
+        info: android.view.accessibility.AccessibilityNodeInfo,
+    ) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        // A canvas-drawn key still reads as a button to TalkBack; the
+        // activity keeps contentDescription on the offered action.
+        info.className = android.widget.Button::class.java.name
+        info.isClickable = true
     }
 
     /**
@@ -133,6 +160,14 @@ class HeroKeyView(context: Context) : View(context) {
         mode: RingMode,
         animate: Boolean,
     ) {
+        // Refresh calls this on a cadence: an unchanged visual
+        // must not cancel a running cross-fade or redraw the key.
+        if (colorsReady && fill == targetFill && glyph == targetGlyph &&
+            ring == targetRing && pressedFill == this.pressedFill &&
+            hairline == hairlineColor && mode == this.mode
+        ) {
+            return
+        }
         this.pressedFill = pressedFill
         this.hairlineColor = hairline
         targetFill = fill
@@ -171,6 +206,7 @@ class HeroKeyView(context: Context) : View(context) {
 
     /** The activity gates motion with its lifecycle: paused means still. */
     fun setMotionEnabled(enabled: Boolean) {
+        if (motionEnabled == enabled && enabled) return
         motionEnabled = enabled
         if (!enabled) {
             stopSweep()
@@ -221,15 +257,36 @@ class HeroKeyView(context: Context) : View(context) {
         pulse = 0f
     }
 
+    private var drawnPressed: Boolean = false
+
     override fun drawableStateChanged() {
         super.drawableStateChanged()
-        invalidate()
+        if (isPressed != drawnPressed) {
+            drawnPressed = isPressed
+            invalidate()
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // The touch floor holds even when a short landscape or
+        // split window shrinks the fraction-derived size.
+        val floor = (DesignTokens.Component.MinTouchDp * density).toInt()
+        setMeasuredDimension(
+            resolveSize(maxOf(suggestedMinimumWidth, floor), widthMeasureSpec),
+            resolveSize(maxOf(suggestedMinimumHeight, floor), heightMeasureSpec),
+        )
     }
 
     override fun onDetachedFromWindow() {
         colorAnimator?.cancel()
+        colorAnimator = null
         stopSweep()
         super.onDetachedFromWindow()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (mode == RingMode.SWEEP) startSweep()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -237,12 +294,16 @@ class HeroKeyView(context: Context) : View(context) {
         if (!colorsReady) return
         val cx = width / 2f
         val cy = height / 2f
-        val haloR = min(width, height) / 2f - dp(1f)
-        val discR = haloR - dp(DesignTokens.Component.KeyHaloDp.toFloat())
+        // Everything inside scales with the disc itself, never a
+        // fixed dp: the key shrinks on short screens and the glyph,
+        // label, halo and strokes shrink in exact proportion.
+        val unit = min(width, height) / 184f
+        val haloR = min(width, height) / 2f - unit
+        val discR = haloR - DesignTokens.Component.KeyHaloDp * unit
 
         // Soft shadow under the disc (drawn, so the key needs no layered
         // elevation shadows).
-        canvas.drawCircle(cx, cy + dp(3f), discR, shadowPaint)
+        canvas.drawCircle(cx, cy + 3f * unit, discR, shadowPaint)
 
         // Halo: a larger, low-alpha disc of the ring color behind the key.
         if (mode != RingMode.HAIRLINE) {
@@ -262,45 +323,55 @@ class HeroKeyView(context: Context) : View(context) {
         if (isPressed) canvas.scale(0.97f, 0.97f, cx, cy)
 
         // The disc: fill with a whisper of vertical gradient, top lighter.
+        // Mid color-transition the fill changes every frame; rebuilding
+        // the gradient each frame is churn for a 250 ms cross-fade, so
+        // the transition paints flat and the gradient returns at rest
+        // (and at once for the pressed fill, which snaps).
         val effFill = if (isPressed) pressedFill else fill
-        val key = (effFill.toLong() shl 32) or (width.toLong() shl 16) or height.toLong()
-        if (key != shaderKey || discShader == null) {
-            discShader = LinearGradient(
-                0f, cy - discR, 0f, cy + discR,
-                lighten(effFill), effFill, Shader.TileMode.CLAMP,
-            )
-            shaderKey = key
+        if (!isPressed && effFill != targetFill) {
+            discPaint.shader = null
+            discPaint.color = effFill
+        } else {
+            val key = (effFill.toLong() shl 32) or (width.toLong() shl 16) or height.toLong()
+            if (key != shaderKey || discShader == null) {
+                discShader = LinearGradient(
+                    0f, cy - discR, 0f, cy + discR,
+                    lighten(effFill), effFill, Shader.TileMode.CLAMP,
+                )
+                shaderKey = key
+            }
+            discPaint.shader = discShader
         }
-        discPaint.shader = discShader
         canvas.drawCircle(cx, cy, discR, discPaint)
         discPaint.shader = null
 
         // The ring.
         when (mode) {
             RingMode.HAIRLINE -> {
-                ringPaint.strokeWidth = dp(1.5f)
+                ringPaint.strokeWidth = 1.5f * unit
                 ringPaint.color = hairlineColor
                 ringPaint.alpha = 255
-                canvas.drawCircle(cx, cy, discR - dp(0.75f), ringPaint)
+                canvas.drawCircle(cx, cy, discR - 0.75f * unit, ringPaint)
             }
             RingMode.STEADY -> {
-                ringPaint.strokeWidth = dp(DesignTokens.Component.KeyRingStrokeDp.toFloat())
+                ringPaint.strokeWidth = DesignTokens.Component.KeyRingStrokeDp * unit
                 ringPaint.color = ringColor
                 ringPaint.alpha = 255
-                canvas.drawCircle(cx, cy, discR - dp(DesignTokens.Component.KeyRingStrokeDp / 2f), ringPaint)
+                canvas.drawCircle(cx, cy, discR - DesignTokens.Component.KeyRingStrokeDp / 2f * unit, ringPaint)
             }
             RingMode.SWEEP -> {
-                ringPaint.strokeWidth = dp(1.5f)
+                ringPaint.strokeWidth = 1.5f * unit
                 ringPaint.color = hairlineColor
                 ringPaint.alpha = 255
-                canvas.drawCircle(cx, cy, discR - dp(0.75f), ringPaint)
+                canvas.drawCircle(cx, cy, discR - 0.75f * unit, ringPaint)
                 if (progress > 0f) {
-                    val r = discR - dp(DesignTokens.Component.KeyRingStrokeDp / 2f)
-                    val oval = RectF(cx - r, cy - r, cx + r, cy + r)
-                    ringPaint.strokeWidth = dp(DesignTokens.Component.KeyRingStrokeDp.toFloat())
+                    val r = discR - DesignTokens.Component.KeyRingStrokeDp / 2f * unit
+                    val oval = arcOval.apply { set(cx - r, cy - r, cx + r, cy + r) }
+                    ringPaint.strokeWidth = DesignTokens.Component.KeyRingStrokeDp * unit
                     ringPaint.color = ringColor
                     ringPaint.alpha = if (sweepAnimator != null) (190f + 65f * pulse).roundToInt() else 255
-                    canvas.drawArc(oval, -90f, progress * 360f, false, ringPaint)
+                    val sweepSign = if (layoutDirection == LAYOUT_DIRECTION_RTL) -1f else 1f
+                    canvas.drawArc(oval, -90f, sweepSign * progress * 360f, false, ringPaint)
                     ringPaint.alpha = 255
                 }
             }
@@ -309,18 +380,19 @@ class HeroKeyView(context: Context) : View(context) {
         // The power glyph, drawn: an arc open at the top and a vertical
         // stem. Never an emoji. It rides above center so the glyph and
         // the state word under it read as one centered group.
-        val stroke = dp(3.5f)
+        val stroke = 3.5f * unit
         glyphPaint.color = glyphColor
         glyphPaint.strokeWidth = stroke
-        val gr = dp(29f)
+        val gr = 29f * unit
         val r = gr - stroke / 2f
-        val glyphCy = cy - dp(15f)
-        val oval = RectF(cx - r, glyphCy - r, cx + r, glyphCy + r)
+        val glyphCy = cy - 15f * unit
+        val oval = glyphOval.apply { set(cx - r, glyphCy - r, cx + r, glyphCy + r) }
         canvas.drawArc(oval, -38f, 256f, false, glyphPaint)
         canvas.drawLine(cx, glyphCy - r - stroke * 0.4f, cx, glyphCy + r * 0.15f, glyphPaint)
         if (labelText.isNotEmpty()) {
             labelPaint.color = glyphColor
-            canvas.drawText(labelText, cx, glyphCy + gr + dp(22f), labelPaint)
+            labelPaint.textSize = labelBasePx * unit / density
+            canvas.drawText(labelText, cx, glyphCy + gr + 22f * unit, labelPaint)
         }
 
         canvas.restore()

@@ -30,6 +30,7 @@ data class ProxyCandidate(
 object ProxyLink {
     fun parse(rawLink: String): ProxyCandidate? {
         val link = rawLink.trim()
+        if (link.length > MAX_LINE_CHARS) return null
         val schemeEnd = link.indexOf("://")
         if (schemeEnd <= 0) return null
         val protocol =
@@ -58,31 +59,71 @@ object ProxyLink {
     private const val MAX_CANDIDATES = 10_000
     private const val MAX_LINE_CHARS = 8_192
     private const val MAX_NAME_CHARS = 256
+    // Dedupe memory caps: candidate lines remembered whole, junk
+    // lines never stored at all, base64 blobs remembered by hash
+    // with a small expansion budget. A hostile body of junk
+    // lines cannot grow the seen set line by line.
+    private const val MAX_SEEN_RAW = 20_000
+    private const val MAX_BLOB_EXPANSIONS = 8
 
     fun parseAll(body: String): List<ProxyCandidate> {
-        val text = body.trim()
-        val lines =
-            if (text.contains("://")) {
-                text.lines()
-            } else {
-                decodeBase64(text)?.decodeToString()?.lines() ?: return emptyList()
-            }
         val seenRaw = HashSet<String>()
+        val seenBlobs = HashSet<Int>()
         val parsed = ArrayList<ProxyCandidate>()
-        for (line in lines) {
-            if (parsed.size >= MAX_CANDIDATES) break
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            if (trimmed.length > MAX_LINE_CHARS) continue
-            if (!seenRaw.add(trimmed)) continue
-            val candidate = parse(trimmed) ?: continue
-            parsed.add(candidate)
+        collectLines(body.lineSequence(), 0, seenRaw, seenBlobs, parsed)
+        if (parsed.isEmpty() && body.length <= 32 * 1024 * 1024) {
+            // A wrapped base64 body: no single line decodes to a
+            // config, the whole body does. decodeBase64 strips the
+            // wrapping whitespace.
+            val decoded = decodeBase64(body.trim())?.let { decodeUtf8Strict(it) }
+            if (decoded != null && decoded.contains("://")) {
+                collectLines(decoded.lineSequence(), 1, seenRaw, seenBlobs, parsed)
+            }
         }
         val identitiesPerEndpoint =
             parsed
-                .groupBy { "${it.server}:${it.port}" }
+                .groupBy { it.server to it.port }
                 .mapValues { (_, group) -> group.map { it.identity }.toSet().size }
-        return parsed.map { it.copy(shares = identitiesPerEndpoint["${it.server}:${it.port}"] ?: 1) }
+        return parsed.map { it.copy(shares = identitiesPerEndpoint[it.server to it.port] ?: 1) }
+    }
+
+    private fun collectLines(
+        lines: Sequence<String>,
+        depth: Int,
+        seenRaw: HashSet<String>,
+        seenBlobs: HashSet<Int>,
+        parsed: ArrayList<ProxyCandidate>,
+    ) {
+        for (line in lines) {
+            if (parsed.size >= MAX_CANDIDATES) return
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            if (trimmed.length > MAX_LINE_CHARS) continue
+            if (trimmed.contains("://")) {
+                // Only candidate-shaped lines enter the dedupe
+                // set, and the set itself is capped: past the
+                // cap the body has said enough.
+                if (seenRaw.size >= MAX_SEEN_RAW) return
+                if (!seenRaw.add(trimmed)) continue
+                val candidate = parse(trimmed)
+                if (candidate != null) parsed.add(candidate)
+                continue
+            }
+            // Mixed bodies exist: plain lines beside one base64
+            // blob line. A blob that decodes to config lines is
+            // expanded one level; anything else stays junk and
+            // is never stored. Blobs dedupe by hash and expand
+            // only a few times per body, so repeated junk blobs
+            // cannot force repeated decodes.
+            if (depth == 0 && trimmed.length >= 20 &&
+                seenBlobs.size < MAX_BLOB_EXPANSIONS && seenBlobs.add(trimmed.hashCode())
+            ) {
+                val decoded = decodeBase64(trimmed)?.let { decodeUtf8Strict(it) }
+                if (decoded != null && decoded.contains("://")) {
+                    collectLines(decoded.lineSequence(), depth + 1, seenRaw, seenBlobs, parsed)
+                }
+            }
+        }
     }
 
     private fun parseUriLink(
@@ -93,15 +134,8 @@ object ProxyLink {
         val hash = rest.indexOf('#')
         val name = if (hash >= 0) percentDecode(rest.substring(hash + 1)) else ""
         val beforeFragment = if (hash >= 0) rest.substring(0, hash) else rest
-        // The authority ends at the query or at a path slash: harvested links often
-        // carry host:port/?query, and query values may themselves contain '@'.
-        val authorityEnd =
-            listOf(beforeFragment.indexOf('?'), beforeFragment.indexOf('/'))
-                .filter { it >= 0 }
-                .minOrNull() ?: beforeFragment.length
-        val authority = beforeFragment.substring(0, authorityEnd)
-
-        if (protocol == ProxyProtocol.SHADOWSOCKS) return parseShadowsocks(raw, authority, name)
+        if (protocol == ProxyProtocol.SHADOWSOCKS) return parseShadowsocks(raw, beforeFragment, name)
+        val authority = authorityOf(beforeFragment)
 
         val at = authority.lastIndexOf('@')
         if (at <= 0) return null
@@ -110,28 +144,53 @@ object ProxyLink {
         return candidate(raw, protocol, hostPort, name, "$protocol|${hostPort.first}|${hostPort.second}|$userinfo")
     }
 
+    /**
+     * The authority of a link body: up to the query, and up to a
+     * path slash only when the slash sits after the last '@'.
+     * Harvested links carry host:port/?query, query values may
+     * contain '@', and a password or a standard-base64 userinfo
+     * may itself contain a slash before the '@'.
+     */
+    internal fun authorityOf(beforeFragment: String): String {
+        val head = beforeFragment.substringBefore('?')
+        val at = head.lastIndexOf('@')
+        if (at < 0) return head.substringBefore('/')
+        val slash = head.indexOf('/', at)
+        return if (slash >= 0) head.substring(0, slash) else head
+    }
+
     private fun parseShadowsocks(
         raw: String,
-        authority: String,
+        beforeFragment: String,
         name: String,
     ): ProxyCandidate? {
-        val at = authority.lastIndexOf('@')
-        if (at > 0) {
+        val head = beforeFragment.substringBefore('?')
+        if (head.contains('@')) {
+            val authority = authorityOf(beforeFragment)
+            val at = authority.lastIndexOf('@')
+            if (at <= 0) return null
             val userinfoRaw = authority.substring(0, at)
             val credentials =
                 if (userinfoRaw.contains(':')) {
                     percentDecode(userinfoRaw)
                 } else {
-                    decodeBase64(userinfoRaw)?.decodeToString() ?: return null
+                    decodeBase64(userinfoRaw)?.let { decodeUtf8Strict(it) } ?: return null
                 }
             val hostPort = parseHostPort(authority.substring(at + 1), 8388) ?: return null
             return candidate(raw, ProxyProtocol.SHADOWSOCKS, hostPort, name, "ss|${hostPort.first}|${hostPort.second}|$credentials")
         }
-        // Legacy form: the whole authority is base64 of method:password@host:port.
-        val decoded = decodeBase64(authority)?.decodeToString() ?: return null
+        // Legacy form: the whole head is base64 of
+        // method:password@host:port. Standard base64 may carry a
+        // slash, so the head is taken whole, never cut at a slash;
+        // one trailing path slash is dropped only when the whole
+        // head does not decode, PattNG's legacy pattern road.
+        val decoded = decodeBase64(head)?.let { decodeUtf8Strict(it) }
+            ?: head.removeSuffix("/").takeIf { it != head }
+                ?.let { decodeBase64(it) }?.let { decodeUtf8Strict(it) }
+            ?: return null
         val innerAt = decoded.lastIndexOf('@')
         if (innerAt <= 0) return null
-        val hostPort = parseHostPort(decoded.substring(innerAt + 1), 8388) ?: return null
+        val hostPort = parseHostPort(decoded.substring(innerAt + 1).removeSuffix("/"), 8388) ?: return null
         return candidate(
             raw,
             ProxyProtocol.SHADOWSOCKS,
@@ -147,11 +206,12 @@ object ProxyLink {
     ): ProxyCandidate? {
         val hash = rest.indexOf('#')
         val payload = if (hash >= 0) rest.substring(0, hash) else rest
-        val json = decodeBase64(payload.trim())?.decodeToString() ?: return null
+        val json = decodeBase64(payload.trim())?.let { decodeUtf8Strict(it) } ?: return null
         // PattNG's VmessFmt rejects an empty add, port, id or net
         // outright; a present but unreadable port is malformed,
         // never silently replaced with 443.
-        val server = jsonField(json, "add")?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        val server = jsonField(json, "add")?.trim()?.removeSurrounding("[", "]")?.lowercase()
+            ?.takeIf { it.isNotEmpty() && isValidHost(it) } ?: return null
         val port = jsonField(json, "port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         if (jsonField(json, "net").isNullOrEmpty()) return null
         val name = jsonField(json, "ps") ?: ""
@@ -173,7 +233,9 @@ object ProxyLink {
             protocol = protocol,
             server = server,
             port = port,
-            name = name.take(MAX_NAME_CHARS),
+            name = name.take(MAX_NAME_CHARS).let {
+                if (it.isNotEmpty() && it.last().isHighSurrogate()) it.dropLast(1) else it
+            },
             region = regionOf(name),
             serverIsIp = isIpLiteral(server),
             workersNative = server.endsWith(".workers.dev") || server.endsWith(".pages.dev"),
@@ -190,7 +252,7 @@ object ProxyLink {
             val close = text.indexOf(']')
             if (close < 0) return null
             val host = text.substring(1, close).lowercase()
-            if (host.isEmpty()) return null
+            if (!isValidHost(host)) return null
             val rest = text.substring(close + 1)
             val port = when {
                 rest.isEmpty() -> defaultPort
@@ -206,12 +268,13 @@ object ProxyLink {
             // ambiguous in a URI authority; the bracketed form is
             // the link standard.
             if (text.contains(':')) return null
-            return text.lowercase() to defaultPort
+            val host = text.lowercase()
+            return if (isValidHost(host)) host to defaultPort else null
         }
         val port = text.substring(colon + 1).toIntOrNull() ?: return null
         if (port !in 1..65535) return null
         val host = text.substring(0, colon).lowercase()
-        if (host.isEmpty() || host.contains(':')) return null
+        if (host.contains(':') || !isValidHost(host)) return null
         return host to port
     }
 
@@ -221,10 +284,65 @@ object ProxyLink {
             else -> 443
         }
 
-    private fun isIpLiteral(host: String): Boolean {
-        if (host.contains(':')) return true
+    private fun isIpLiteral(host: String): Boolean =
+        if (host.contains(':')) isValidIpv6(host) else isValidIpv4(host)
+
+    internal fun isValidIpv4(host: String): Boolean {
         val parts = host.split('.')
-        return parts.size == 4 && parts.all { part -> part.isNotEmpty() && part.all { it.isDigit() } && part.toInt() <= 255 }
+        return parts.size == 4 && parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.length == 1 || part[0] != '0') && part.toInt() <= 255
+        }
+    }
+
+    /** Manual IPv6 literal check: no resolver is ever touched for a hostile host string. */
+    internal fun isValidIpv6(host: String): Boolean {
+        if (host.isEmpty() || host.contains('%')) return false
+        if (host.count { it == ':' } < 2) return false
+        val doubleColon = host.indexOf("::")
+        if (doubleColon >= 0 && host.indexOf("::", doubleColon + 2) >= 0) return false
+        if (host.contains(":::")) return false
+        if (host.startsWith(':') && !host.startsWith("::")) return false
+        if (host.endsWith(':') && !host.endsWith("::")) return false
+        var groups = 0
+        val parts = host.split(':')
+        for ((index, part) in parts.withIndex()) {
+            if (part.isEmpty()) continue
+            if (part.contains('.')) {
+                if (index != parts.lastIndex || !isValidIpv4(part)) return false
+                groups += 2
+            } else {
+                if (part.length > 4 || part.any { it !in "0123456789abcdefABCDEF" }) return false
+                groups++
+            }
+        }
+        return if (doubleColon >= 0) groups <= 7 else groups == 8
+    }
+
+    /**
+     * A server host this app will dial: an IP literal, or a
+     * hostname of LDH labels (underscore kept, harvested panels
+     * use it). Spaces, controls, empty labels and a numeric tail
+     * that is not a valid IPv4 quad are refused here instead of
+     * reaching the core as a dead or reinterpreted address.
+     */
+    internal fun isValidHost(host: String): Boolean {
+        if (host.isEmpty() || host.length > 253) return false
+        if (host.contains(':')) return isValidIpv6(host)
+        if (host.all { it.isDigit() || it == '.' }) return isValidIpv4(host)
+        // A hex inet_aton spelling (0x7f000001) is not a hostname
+        // this app dials: a resolver down the road may read it
+        // as the loopback address it spells.
+        if (host.startsWith("0x") && host.drop(2).all { it in "0123456789abcdefABCDEF" }) {
+            return false
+        }
+        val labels = host.removeSuffix(".").split('.')
+        if (labels.any { it.isEmpty() || it.length > 63 }) return false
+        if (labels.last().all { it.isDigit() }) return false
+        return labels.all { label ->
+            label.first().isLetterOrDigit() && label.last().isLetterOrDigit() &&
+                label.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+        }
     }
 
     internal fun regionOf(name: String): Region {
@@ -243,7 +361,8 @@ object ProxyLink {
                     val second = 'A' + (name[i + 3].code - 0xDDE6)
                     return "$first$second"
                 }
-                return null
+                // A lone regional indicator is junk before the
+                // real flag, not proof there is none: keep looking.
             }
             i++
         }
@@ -298,6 +417,16 @@ object ProxyLink {
             "MK",
             "RS",
             "MD",
+            "AD",
+            "FO",
+            "GG",
+            "IM",
+            "JE",
+            "LI",
+            "MC",
+            "SM",
+            "VA",
+            "XK",
         )
 
     /**
@@ -362,9 +491,21 @@ object ProxyLink {
             }
             val start = i
             while (i < json.length && (json[i].isDigit() || json[i] == '-')) i++
-            return if (i > start) json.substring(start, i) else null
+            if (i == start) return null
+            // A float or exponent where an integer field stands is
+            // malformed, never silently truncated to its head.
+            if (i < json.length && (json[i] == '.' || json[i] == 'e' || json[i] == 'E')) return null
+            return json.substring(start, i)
         }
     }
+
+    /** Strict UTF-8: corrupt bytes refuse instead of becoming replacement characters in a credential. */
+    internal fun decodeUtf8Strict(bytes: ByteArray): String? = runCatching {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+    }.getOrNull()
 
     internal fun decodeBase64(text: String): ByteArray? {
         val cleaned = text.filter { !it.isWhitespace() }.replace('-', '+').replace('_', '/')
@@ -374,22 +515,26 @@ object ProxyLink {
 
     internal fun percentDecode(text: String): String {
         if (!text.contains('%')) return text
-        val bytes = ArrayList<Byte>(text.length)
+        val bytes = java.io.ByteArrayOutputStream(text.length)
         var i = 0
         while (i < text.length) {
             val c = text[i]
-            if (c == '%' && i + 2 < text.length + 1 && i + 2 <= text.length - 1) {
-                val hex = text.substring(i + 1, i + 3).toIntOrNull(16)
+            if (c == '%' && i + 2 < text.length) {
+                // Hex digits only: toIntOrNull(16) alone would
+                // read a sign, turning "%+1" into byte 1.
+                val hexText = text.substring(i + 1, i + 3)
+                val hex = hexText.takeIf { h -> h.all { it in "0123456789abcdefABCDEF" } }
+                    ?.toIntOrNull(16)
                 if (hex != null) {
-                    bytes.add(hex.toByte())
+                    bytes.write(hex)
                     i += 3
                     continue
                 }
             }
             val end = if (c.isHighSurrogate() && i + 1 < text.length) i + 2 else i + 1
-            for (b in text.substring(i, end).encodeToByteArray()) bytes.add(b)
+            bytes.write(text.substring(i, end).encodeToByteArray())
             i = end
         }
-        return ByteArray(bytes.size) { bytes[it] }.decodeToString()
+        return bytes.toByteArray().decodeToString()
     }
 }

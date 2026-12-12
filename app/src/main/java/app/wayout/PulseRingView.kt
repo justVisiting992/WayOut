@@ -19,32 +19,35 @@ import android.view.View
  */
 class PulseRingView(context: Context) : View(context) {
 
-    private val density: Float = resources.displayMetrics.density
-    private fun dp(value: Float): Float {
-        val widthDp = resources.displayMetrics.widthPixels / density
-        return value * density * (widthDp / 411f).coerceIn(0.85f, 1.15f)
-    }
-
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dp(3f)
     }
 
     var ringColor: Int
         get() = ringPaint.color
         set(value) {
+            if (ringPaint.color == value) return
             ringPaint.color = value
             invalidate()
         }
+
+    init {
+        // Decorative: the key itself carries the state for TalkBack.
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        contentDescription = null
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        // HeroKeyView: haloR = min/2 - 1dp, discR = haloR - KeyHaloDp.
-        // The ring rides 3dp outside the disc.
+        // HeroKeyView geometry, proportional to the laid-out key:
+        // haloR = min/2 - unit, discR = haloR - KeyHaloDp units.
+        // The ring rides 3 units outside the disc, stroke 3 units.
+        val unit = minOf(width, height) / 184f
+        ringPaint.strokeWidth = 3f * unit
         val discR = minOf(width, height) / 2f -
-            dp(1f + DesignTokens.Component.KeyHaloDp)
-        canvas.drawCircle(cx, cy, discR + dp(3f), ringPaint)
+            (1f + DesignTokens.Component.KeyHaloDp) * unit
+        canvas.drawCircle(cx, cy, discR + 3f * unit, ringPaint)
     }
 }

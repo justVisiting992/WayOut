@@ -7,10 +7,12 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.os.Build
 import android.os.Bundle
 import android.util.Size as TargetSize
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -61,6 +63,15 @@ class QrScanActivity : Activity(), LifecycleOwner {
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val foundResult = AtomicBoolean(false)
+    private val cameraStarted = AtomicBoolean(false)
+    // One reader per activity: MultiFormatReader is not thread safe,
+    // and a recreated scanner must not share it with the old one's
+    // still-running analyzer thread.
+    private val qrReader = MultiFormatReader()
+    // Analyzer scratch, reused frame to frame: the Y plane copy
+    // below must not allocate a fresh array per camera frame.
+    private var yScratch = ByteArray(0)
+    private var lastTryHarderMs = 0L
     private var cameraProvider: ProcessCameraProvider? = null
     private lateinit var previewView: PreviewView
 
@@ -68,6 +79,24 @@ class QrScanActivity : Activity(), LifecycleOwner {
         super.onCreate(savedInstanceState)
         registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        // Edge to edge on target 35: keep the label clear of the
+        // system bars and cutout in landscape and split screen.
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout(),
+                )
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                view.setPadding(
+                    insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+                )
+            }
+            insets
+        }
         previewView = PreviewView(this)
         root.addView(
             previewView,
@@ -77,7 +106,9 @@ class QrScanActivity : Activity(), LifecycleOwner {
             ),
         )
         root.addView(
-            ScannerOverlayView(this),
+            ScannerOverlayView(this).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -86,9 +117,10 @@ class QrScanActivity : Activity(), LifecycleOwner {
         root.addView(
             TextView(this).apply {
                 text = "Scan QR code"
-                textSize = 15f
+                textSize = DesignTokens.Type.Body
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
+                contentDescription = "Scan QR code. Point the camera at the code."
             },
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -96,12 +128,23 @@ class QrScanActivity : Activity(), LifecycleOwner {
             ).apply {
                 gravity = Gravity.CENTER
                 // Below the scan box: the box is 62% of the smaller
-                // screen side, so its lower edge sits at 31% of it
-                // under center; the label clears it by a margin.
-                val smaller = minOf(
-                    resources.displayMetrics.widthPixels,
-                    resources.displayMetrics.heightPixels,
+                // window side, so its lower edge sits at 31% of it
+                // under center; the label clears it by a margin. The
+                // window side, not the full display, so split screen
+                // and landscape place it under the box actually drawn.
+                val density = resources.displayMetrics.density
+                val smallerDp = minOf(
+                    resources.configuration.screenWidthDp,
+                    resources.configuration.screenHeightDp,
                 )
+                val smaller = if (smallerDp > 0) {
+                    (smallerDp * density).toInt()
+                } else {
+                    minOf(
+                        resources.displayMetrics.widthPixels,
+                        resources.displayMetrics.heightPixels,
+                    )
+                }
                 topMargin = (smaller * 0.31f).toInt() + dp(24)
             },
         )
@@ -136,7 +179,9 @@ class QrScanActivity : Activity(), LifecycleOwner {
 
     override fun onDestroy() {
         // PattNG CameraXPreview onDispose: unbindAll, shutdownNow.
-        cameraProvider?.unbindAll()
+        cameraStarted.set(false)
+        runCatching { cameraProvider?.unbindAll() }
+        cameraProvider = null
         analysisExecutor.shutdownNow()
         registry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         super.onDestroy()
@@ -149,6 +194,7 @@ class QrScanActivity : Activity(), LifecycleOwner {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_CAMERA) return
+        if (isFinishing || isDestroyed) return
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             startCamera()
         } else {
@@ -159,6 +205,8 @@ class QrScanActivity : Activity(), LifecycleOwner {
 
     /** PattNG CameraXPreview's DisposableEffect body, PreviewView seam aside. */
     private fun startCamera() {
+        if (isFinishing || isDestroyed) return
+        if (!cameraStarted.compareAndSet(false, true)) return
         val resolutionSelector = ResolutionSelector.Builder()
             .setResolutionStrategy(
                 ResolutionStrategy(
@@ -184,6 +232,13 @@ class QrScanActivity : Activity(), LifecycleOwner {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener(
             {
+                // The provider can land after rotation or a back
+                // press destroyed this activity: binding then would
+                // resurrect a dead lifecycle or crash. Drop it.
+                if (isFinishing || isDestroyed) {
+                    runCatching { cameraProviderFuture.get().unbindAll() }
+                    return@addListener
+                }
                 try {
                     cameraProvider = cameraProviderFuture.get()
                     cameraProvider?.unbindAll()
@@ -194,8 +249,11 @@ class QrScanActivity : Activity(), LifecycleOwner {
                         imageAnalysis,
                     )
                 } catch (e: Exception) {
-                    Toast.makeText(this, "Camera could not start.", Toast.LENGTH_SHORT).show()
-                    finish()
+                    cameraStarted.set(false)
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, "Camera could not start.", Toast.LENGTH_SHORT).show()
+                        finish()
+                    }
                 }
             },
             ContextCompat.getMainExecutor(this),
@@ -212,18 +270,27 @@ class QrScanActivity : Activity(), LifecycleOwner {
             val width = imageProxy.width
             val height = imageProxy.height
             val yPlane = imageProxy.planes[0]
+            val needed = yPlane.rowStride * (height - 1) + width
+            if (yScratch.size < needed) yScratch = ByteArray(needed)
             val source = createYPlaneLuminanceSource(
                 buffer = yPlane.buffer,
                 width = width,
                 height = height,
                 rowStride = yPlane.rowStride,
+                scratch = yScratch,
             )
             val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
-            val hints = mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true,
-                DecodeHintType.CHARACTER_SET to "UTF-8",
-            )
+            // TRY_HARDER is the expensive road: it runs at most
+            // about twice a second, plain decode on the frames
+            // between, so a held code still lands at once and the
+            // analyzer stops burning a core on every frame.
+            val nowMs = android.os.SystemClock.uptimeMillis()
+            val hints = if (nowMs - lastTryHarderMs >= TRY_HARDER_EVERY_MS) {
+                lastTryHarderMs = nowMs
+                DECODE_HINTS_HARD
+            } else {
+                DECODE_HINTS
+            }
             val result = qrReader.decode(binaryBitmap, hints)
             val text = result.text
             if (!text.isNullOrEmpty() && foundResult.compareAndSet(false, true)) {
@@ -238,6 +305,7 @@ class QrScanActivity : Activity(), LifecycleOwner {
 
     /** PattNG finished(): SCAN_RESULT extra, RESULT_OK, finish. */
     private fun finished(text: String) {
+        if (isFinishing || isDestroyed) return
         val intent = Intent()
         intent.putExtra("SCAN_RESULT", text)
         setResult(RESULT_OK, intent)
@@ -246,14 +314,26 @@ class QrScanActivity : Activity(), LifecycleOwner {
 
     private fun dp(value: Int): Int {
         val metrics = resources.displayMetrics
-        val widthDp = metrics.widthPixels / metrics.density
+        // Window width, not full display width (split screen).
+        val widthDp = resources.configuration.screenWidthDp.toFloat()
+            .takeIf { it > 0f } ?: (metrics.widthPixels / metrics.density)
         return (value * metrics.density * (widthDp / 411f).coerceIn(0.85f, 1.15f)).toInt()
     }
 
     companion object {
         private const val REQ_CAMERA = 7
-        // PattNG keeps one file-level MultiFormatReader.
-        private val qrReader = MultiFormatReader()
+        // Decode hints are constant; building the map per camera
+        // frame was pure churn on the analyzer thread.
+        private const val TRY_HARDER_EVERY_MS = 500L
+        private val DECODE_HINTS = mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.CHARACTER_SET to "UTF-8",
+        )
+        private val DECODE_HINTS_HARD = mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.TRY_HARDER to true,
+            DecodeHintType.CHARACTER_SET to "UTF-8",
+        )
     }
 }
 
@@ -263,10 +343,20 @@ internal fun createYPlaneLuminanceSource(
     width: Int,
     height: Int,
     rowStride: Int,
+    scratch: ByteArray? = null,
 ): PlanarYUVLuminanceSource {
     val bufferCopy = buffer.duplicate()
-    val bytes = ByteArray(bufferCopy.remaining())
-    bufferCopy.get(bytes)
+    // Only the rows ZXing reads: the last row needs its visible
+    // width, not its padding, and the caller's scratch array is
+    // reused instead of a fresh copy allocation per frame.
+    val needed = (rowStride * (height - 1) + width)
+        .coerceAtMost(bufferCopy.remaining())
+    val bytes = if (scratch != null && scratch.size >= needed) {
+        scratch
+    } else {
+        ByteArray(needed)
+    }
+    bufferCopy.get(bytes, 0, needed)
     // Camera HALs may pad each Y row. ZXing advances rows by dataWidth, so the
     // reported row stride must be used instead of the visible image width.
     return PlanarYUVLuminanceSource(
