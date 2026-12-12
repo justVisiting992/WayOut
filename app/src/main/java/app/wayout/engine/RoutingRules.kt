@@ -166,7 +166,17 @@ object RoutingRules {
         "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24",
         "192.175.48.0/24", "198.51.100.0/24", "203.0.113.0/24",
         "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
-        "::/96", "::ffff:0:0/96", "64:ff9b:1::/48",
+        // No ::ffff:0:0/96 entry: Xray's ParseAddress unwraps
+        // IPv4-mapped IPv6 to the embedded IPv4 address before
+        // ParseIPRules checks the prefix, so that spelling is
+        // an IPv4 rule with prefix 96 and the core refuses the
+        // whole config ("CIDR prefix length 96 exceeds max
+        // 32", device log 2026-12-12, Core failed on every
+        // connect). It is also redundant: a mapped destination
+        // reaches routing as its embedded IPv4 address, which
+        // the IPv4 ranges above already block or chain exactly
+        // as the plain address would.
+        "::/96", "64:ff9b:1::/48",
         "100::/64", "2001::/32", "2001:2::/48", "2001:db8::/32",
         "2001:10::/28", "2001:20::/28", "5f00::/16",
         "fec0::/10", "fe80::/10", "ff00::/8",
