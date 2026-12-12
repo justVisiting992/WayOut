@@ -244,7 +244,11 @@ class QrScanActivity : Activity(), LifecycleOwner {
         finish()
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int {
+        val metrics = resources.displayMetrics
+        val widthDp = metrics.widthPixels / metrics.density
+        return (value * metrics.density * (widthDp / 411f).coerceIn(0.85f, 1.15f)).toInt()
+    }
 
     companion object {
         private const val REQ_CAMERA = 7

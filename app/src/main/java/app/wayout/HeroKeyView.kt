@@ -42,7 +42,10 @@ class HeroKeyView(context: Context) : View(context) {
     enum class RingMode { HAIRLINE, STEADY, SWEEP }
 
     private val density: Float = resources.displayMetrics.density
-    private fun dp(value: Float): Float = value * density
+    private fun dp(value: Float): Float {
+        val widthDp = resources.displayMetrics.widthPixels / density
+        return value * density * (widthDp / 411f).coerceIn(0.85f, 1.15f)
+    }
 
     // Displayed colors (mutated only by the transition animator or a snap).
     private var fill: Int = 0

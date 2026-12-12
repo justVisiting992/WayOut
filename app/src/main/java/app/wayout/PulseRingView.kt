@@ -20,10 +20,14 @@ import android.view.View
 class PulseRingView(context: Context) : View(context) {
 
     private val density: Float = resources.displayMetrics.density
+    private fun dp(value: Float): Float {
+        val widthDp = resources.displayMetrics.widthPixels / density
+        return value * density * (widthDp / 411f).coerceIn(0.85f, 1.15f)
+    }
 
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3f * density
+        strokeWidth = dp(3f)
     }
 
     var ringColor: Int
@@ -40,7 +44,7 @@ class PulseRingView(context: Context) : View(context) {
         // HeroKeyView: haloR = min/2 - 1dp, discR = haloR - KeyHaloDp.
         // The ring rides 3dp outside the disc.
         val discR = minOf(width, height) / 2f -
-            (1f + DesignTokens.Component.KeyHaloDp) * density
-        canvas.drawCircle(cx, cy, discR + 3f * density, ringPaint)
+            dp(1f + DesignTokens.Component.KeyHaloDp)
+        canvas.drawCircle(cx, cy, discR + dp(3f), ringPaint)
     }
 }

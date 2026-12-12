@@ -389,9 +389,14 @@ object DesignTokens {
         const val BarHeightDp = 10
         const val BarMarkerDp = 16
         // Sheets: the M3 drag handle and its (generous) grab zone.
-        const val HandleWidthDp = 32
+        const val HandleWidthDp = 64 // twice as wide, user order 2026-12-12
         const val HandleHeightDp = 4
-        const val DragZoneDp = 48
+        const val DragZoneDp = 72 // taller touch area around the handle, user order 2026-12-12
+        // One maximum height for the country, status and cleanness
+        // sheets: the country sheet's grown height, user order
+        // 2026-12-12. Not higher, not lower, for any of the three.
+        const val SheetDefaultFraction = 0.55f
+        const val SheetMaxFraction = 0.78f
     }
 
     /** M3 motion: emphasized easings and the sheet durations. */

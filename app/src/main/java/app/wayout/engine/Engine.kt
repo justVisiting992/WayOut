@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import app.wayout.proxy.Countries
 import app.wayout.proxy.ProxyCandidate
 import app.wayout.proxy.ProxyLink
 import dev.zeptun.Zeptun
@@ -6621,6 +6622,10 @@ object Engine {
                 tmp.delete()
             }
         }
+        // Fresh list stored: recount selectable countries in the
+        // background now, so the country menu never pays the parse
+        // on open (user report 2026-12-12).
+        Countries.prewarm(context)
     }
 
     private const val PREFS = "wayout_prefs"

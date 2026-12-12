@@ -2,6 +2,7 @@ package app.wayout.proxy
 
 import android.content.Context
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * The 23 selectable exit countries (plan D9): the 16 mihomo countries plus
@@ -65,7 +66,59 @@ object Countries {
      * country proof gate are code-generic in Engine, so any
      * country found here rides the same checked road.
      */
+    // Menu-open responsiveness (user report 2026-12-12: a good
+    // second to open): counting countries means reading the whole
+    // cached list and parsing every config in it, which ran on the
+    // main thread on every menu open. The count now runs on one
+    // background thread, keyed by the cache file stamp (length and
+    // modified time), and the menu reads the last computed list at
+    // once. A changed list invalidates by stamp and recomputes in
+    // the background; Engine also prewarms right after storing a
+    // fresh list, and MainActivity prewarms at start, so the first
+    // open already has counts. Decor first, counting behind it.
+    private val countLock = Any()
+    private var countedStamp: Pair<Long, Long>? = null
+    private var counted: List<Pair<Country, Int>>? = null
+    private var countingStamp: Pair<Long, Long>? = null
+    private val countExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "wayout-countries").apply { isDaemon = true }
+    }
+
+    private fun cacheStamp(context: Context): Pair<Long, Long> {
+        val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
+        return if (cache.isFile) cache.length() to cache.lastModified() else 0L to 0L
+    }
+
+    /** Start the background count now, so a later menu open is instant. */
+    fun prewarm(context: Context) {
+        selectable(context)
+    }
+
     fun selectable(context: Context): List<Pair<Country, Int>> {
+        val appContext = context.applicationContext
+        val stamp = cacheStamp(appContext)
+        synchronized(countLock) {
+            if (countedStamp == stamp) counted?.let { return it }
+            if (countingStamp != stamp) {
+                countingStamp = stamp
+                countExecutor.execute {
+                    val result = computeSelectable(appContext)
+                    synchronized(countLock) {
+                        // A newer stamp may have started counting
+                        // while this ran; only the newest lands.
+                        if (countingStamp == stamp) {
+                            counted = result
+                            countedStamp = stamp
+                            countingStamp = null
+                        }
+                    }
+                }
+            }
+            return counted ?: ALL.map { it to 0 }.sortedBy { it.first.name }
+        }
+    }
+
+    private fun computeSelectable(context: Context): List<Pair<Country, Int>> {
         val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
         val counts = HashMap<String, Int>()
         if (cache.isFile && cache.length() in 1..(16L * 1024 * 1024)) {

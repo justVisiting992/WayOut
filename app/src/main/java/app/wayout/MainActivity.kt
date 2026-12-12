@@ -194,7 +194,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    // Every layout length is relative: token dp values are fractions
+    // of a 411dp reference width, scaled by the actual screen width.
+    // Hairlines stay 1dp and touch targets keep the 48dp floor.
+    private fun dp(value: Int): Int {
+        val metrics = resources.displayMetrics
+        if (value <= 1) return (value * metrics.density).toInt()
+        val widthDp = metrics.widthPixels / metrics.density
+        val scale = (widthDp / 411f).coerceIn(0.85f, 1.15f)
+        val scaled = (value * metrics.density * scale).toInt()
+        return if (value >= DesignTokens.Component.MinTouchDp) {
+            maxOf(scaled, (DesignTokens.Component.MinTouchDp * metrics.density).toInt())
+        } else scaled
+    }
 
     // Responsive main layout (user ruling, 2026-12-11): main-screen
     // distances are fractions of the screen, never absolute lengths,
@@ -214,6 +226,16 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         LivingLog.init(this)
         Engine.loadSelection(this)
+        // Country menu decor first (user report 2026-12-12): count
+        // cached-list countries and load the subscription and saved
+        // stores on a background thread at start, so touching the
+        // country card opens the sheet at once instead of paying
+        // the parse on the main thread.
+        Countries.prewarm(this)
+        Thread({
+            runCatching { Subscriptions.all(applicationContext) }
+            runCatching { SavedExits.all(applicationContext) }
+        }, "wayout-menu-prewarm").apply { isDaemon = true }.start()
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         val themeMode = DesignTokens.themeModeById(Engine.appThemeId(this))
@@ -1676,7 +1698,7 @@ class MainActivity : Activity() {
      */
     @Suppress("DEPRECATION")
     private inner class SheetSession(
-        heightFraction: Float = 0.78f,
+        heightFraction: Float = DesignTokens.Component.SheetMaxFraction,
         // Dragging the handle up grows the sheet to this fraction
         // of the screen height (user order, 2026-12-12, for the
         // country and status menus); equal to the opening fraction
@@ -1773,21 +1795,8 @@ class MainActivity : Activity() {
                     bottomMargin = bottomMarginPx
                 },
             )
-            // The soft top highlight edge: a 1dp light line inset from
-            // the card's sides, so the floating card reads as a lit
-            // surface.
-            sheet.addView(
-                View(this@MainActivity).apply {
-                    setBackgroundColor(
-                        if (darkMode) Color.argb(51, 255, 255, 255) else Color.argb(120, 255, 255, 255),
-                    )
-                },
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                    leftMargin = dp(DesignTokens.Radius.SheetTop)
-                    rightMargin = dp(DesignTokens.Radius.SheetTop)
-                    topMargin = dp(1)
-                },
-            )
+            // No top edge border line (user order 2026-12-12):
+            // the sheet edge is clean, the handle below stays.
             // The drag zone: the M3 handle (32dp, outlineVariant)
             // centered in the top 48dp, all of it grabbable.
             val dragZone = FrameLayout(this@MainActivity)
@@ -2052,29 +2061,180 @@ class MainActivity : Activity() {
                     // The release hands the exact lift position and the
                     // tracked velocity to the one exit / spring path:
                     // no reset of translation, no re-layout at lift.
-                    val flickPxPerSec = dp(400).toFloat()
-                    val grown = currentHeightPx > sheetHeightPx
-                    when {
-                        sheet.translationY > sheetHeightPx * 0.25f -> dismiss(velocityY)
-                        // A downward flick on a grown sheet shrinks
-                        // it to the opening height; the same flick
-                        // at the opening height closes, as before.
-                        velocityY > flickPxPerSec && grown ->
-                            springBack(velocityY, sheetHeightPx)
-                        velocityY > flickPxPerSec -> dismiss(velocityY)
-                        // An upward flick grows it the rest of the way.
-                        velocityY < -flickPxPerSec && maxHeightPx > sheetHeightPx ->
-                            springBack(velocityY, maxHeightPx)
-                        // Otherwise it settles at the nearer rest
-                        // height, opening or grown.
-                        grown && currentHeightPx - sheetHeightPx >
-                            (maxHeightPx - sheetHeightPx) / 2 ->
-                            springBack(velocityY, maxHeightPx)
-                        else -> springBack(velocityY, sheetHeightPx)
-                    }
+                    settleRelease(velocityY)
                 }
             }
             return true
+        }
+
+        /**
+         * Release settle, shared by handle drag and nested scroll:
+         * Material BottomSheetBehavior logic copied as a named
+         * adaptation into this custom session (no Material
+         * dependency in the project). Half-expanded is the
+         * default fraction, expanded is the maximum fraction.
+         * A downward flick retracts a grown sheet to default,
+         * the same flick at default closes; an upward flick
+         * expands; otherwise settle at the nearer rest height,
+         * continuing at the finger velocity through springBack.
+         */
+        fun settleRelease(velocityY: Float) {
+            if (dismissing) return
+            val flickPxPerSec = dp(400).toFloat()
+            val grown = currentHeightPx > sheetHeightPx
+            when {
+                sheet.translationY > sheetHeightPx * 0.25f -> dismiss(velocityY)
+                velocityY > flickPxPerSec && grown ->
+                    springBack(velocityY, sheetHeightPx)
+                velocityY > flickPxPerSec -> dismiss(velocityY)
+                velocityY < -flickPxPerSec && maxHeightPx > sheetHeightPx ->
+                    springBack(velocityY, maxHeightPx)
+                grown && currentHeightPx - sheetHeightPx >
+                    (maxHeightPx - sheetHeightPx) / 2 ->
+                    springBack(velocityY, maxHeightPx)
+                else -> springBack(velocityY, sheetHeightPx)
+            }
+        }
+
+        /**
+         * Nested pre-scroll gate, BottomSheetBehavior copy:
+         * upward scroll is consumed to expand the sheet before
+         * content scrolls; downward scroll is consumed only
+         * once content is at its top, retracting the sheet to
+         * default and then toward close. Handle or not, the
+         * sheet moves first in both directions.
+         */
+        fun shouldConsumeNested(up: Boolean, contentScrollY: Int): Boolean {
+            if (dismissing || maxHeightPx <= sheetHeightPx) return false
+            return if (up) {
+                sheet.translationY > 0f || currentHeightPx < maxHeightPx
+            } else {
+                contentScrollY <= 0
+            }
+        }
+
+        /**
+         * Applies one nested scroll delta to the sheet, 1:1.
+         * Positive delta is finger up: undo any downward
+         * translation first, then grow toward maximum, and
+         * return the leftover for content scrolling. Negative
+         * delta is finger down at content top: shrink toward
+         * default first, leftover pulls toward close. All
+         * downward delta is consumed, leftover is zero.
+         */
+        fun applyNestedDelta(deltaPx: Float): Int {
+            animGen++
+            sheetAnimator?.cancel()
+            sheetAnimator = null
+            var remaining = deltaPx
+            if (remaining > 0f) {
+                val undo = minOf(sheet.translationY, remaining)
+                sheet.translationY -= undo
+                remaining -= undo
+                val grow = minOf((maxHeightPx - currentHeightPx).toFloat(), remaining)
+                if (grow > 0f) setSheetHeight(currentHeightPx + grow.roundToInt())
+                remaining -= grow
+            } else if (remaining < 0f) {
+                var magnitude = -remaining
+                val shrink = minOf((currentHeightPx - sheetHeightPx).toFloat(), magnitude)
+                if (shrink > 0f) setSheetHeight(currentHeightPx - shrink.roundToInt())
+                magnitude -= shrink
+                sheet.translationY += magnitude
+                remaining = 0f
+            }
+            scrim.alpha = DesignTokens.ScrimAlpha *
+                (1f - (sheet.translationY / travelPx).coerceIn(0f, 1f))
+            return remaining.roundToInt()
+        }
+
+        /** True once the sheet sits at its maximum height. */
+        val nestedAtMax: Boolean get() = currentHeightPx >= maxHeightPx
+    }
+
+    /**
+     * The menus' scrolling content with BottomSheetBehavior
+     * nested pre-scroll, copied logic as a named adaptation:
+     * dispatch watches every touch, and once a drag passes
+     * touch slop in a direction the sheet must consume first
+     * (up while below maximum, down at content top), it
+     * cancels the child, takes the gesture over, feeds deltas
+     * to the sheet 1:1, and hands any upward leftover past
+     * maximum to content scrolling in the same gesture.
+     * Release settles by velocity through the session; an
+     * upward flick already at maximum flings the content.
+     * Taps and content scrolling the sheet does not consume
+     * pass through untouched, so rows stay clickable.
+     */
+    private inner class SheetScrollView(
+        private val session: SheetSession,
+    ) : ScrollView(this@MainActivity) {
+        private var downRawY = 0f
+        private var lastRawY = 0f
+        private var takingOver = false
+        private var tracker: VelocityTracker? = null
+        private val slopPx: Int =
+            android.view.ViewConfiguration.get(this@MainActivity).scaledTouchSlop
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawY = event.rawY
+                    lastRawY = event.rawY
+                    takingOver = false
+                    tracker?.recycle()
+                    tracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    return super.dispatchTouchEvent(event)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(event)
+                    val dy = lastRawY - event.rawY
+                    lastRawY = event.rawY
+                    if (!takingOver) {
+                        val total = downRawY - event.rawY
+                        if (kotlin.math.abs(total) > slopPx &&
+                            session.shouldConsumeNested(total > 0f, scrollY)
+                        ) {
+                            takingOver = true
+                            val cancel = MotionEvent.obtain(event).apply {
+                                action = MotionEvent.ACTION_CANCEL
+                            }
+                            super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                            val first = total - kotlin.math.sign(total) * slopPx
+                            val leftover = session.applyNestedDelta(first)
+                            if (leftover > 0) scrollBy(0, leftover)
+                            return true
+                        }
+                        return super.dispatchTouchEvent(event)
+                    }
+                    val leftover = session.applyNestedDelta(dy)
+                    if (leftover > 0) scrollBy(0, leftover)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    var velocityY = 0f
+                    tracker?.let {
+                        it.addMovement(event)
+                        it.computeCurrentVelocity(1000)
+                        velocityY = it.yVelocity
+                        it.recycle()
+                    }
+                    tracker = null
+                    if (!takingOver) return super.dispatchTouchEvent(event)
+                    takingOver = false
+                    if (event.actionMasked == MotionEvent.ACTION_UP &&
+                        session.nestedAtMax && velocityY < -dp(400)
+                    ) {
+                        // Already expanded: the flick belongs to
+                        // the content, standard nested pre-fling.
+                        fling((-velocityY).roundToInt())
+                    } else {
+                        session.settleRelease(velocityY)
+                    }
+                    return true
+                }
+                else -> return super.dispatchTouchEvent(event)
+            }
         }
     }
 
@@ -2172,19 +2332,8 @@ class MainActivity : Activity() {
                     rightMargin = side
                 },
             )
-            // The soft top highlight edge, the sheets' lit surface line.
-            panel.addView(
-                View(this@MainActivity).apply {
-                    setBackgroundColor(
-                        if (darkMode) Color.argb(51, 255, 255, 255) else Color.argb(120, 255, 255, 255),
-                    )
-                },
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                    leftMargin = dp(DesignTokens.Radius.SheetTop)
-                    rightMargin = dp(DesignTokens.Radius.SheetTop)
-                    topMargin = dp(1)
-                },
-            )
+            // No top edge border line (user order 2026-12-12):
+            // the sheet edge is clean, the handle below stays.
             // The top spacing a sheet's drag zone would have given.
             panel.addView(
                 View(this@MainActivity),
@@ -2410,7 +2559,7 @@ class MainActivity : Activity() {
         // based like the rest of the layout.
         val scroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cap = (resources.displayMetrics.heightPixels * 0.78f).toInt()
+                val cap = (resources.displayMetrics.heightPixels * DesignTokens.Component.SheetMaxFraction).toInt()
                 val capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
             }
@@ -3286,11 +3435,11 @@ class MainActivity : Activity() {
     }
 
     private fun showCountryDialog() {
-        // The country sheet opens at half the screen height (the
-        // recording showed it taking about 78%); the list scrolls
-        // inside. Dragging the handle up grows it to the cleanness
-        // sheet's height, dragging down shrinks and then closes.
-        val session = SheetSession(0.5f, 0.78f)
+        // The country sheet opens at the shared default height; the
+        // list scrolls inside. Dragging the handle up grows it to
+        // the shared sheet maximum, dragging down shrinks and
+        // then closes.
+        val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetMaxFraction)
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Exit country"
@@ -3316,7 +3465,7 @@ class MainActivity : Activity() {
                 ),
             )
         }
-        val scroll = ScrollView(this).apply { addView(list) }
+        val scroll = SheetScrollView(session).apply { addView(list) }
         // Windscribe copy: HandleScrollHaptic ticks TextHandleMove
         // only after the first visible item moves by a threshold of
         // 3 items, then re-arms from the new index. Named adaptation:
@@ -3719,8 +3868,20 @@ class MainActivity : Activity() {
                 leftMargin = dp(DesignTokens.Space.S1)
             },
         )
-        renderBody()
-        body.visibility = View.GONE
+        // No eager renderBody here: the body starts collapsed, and
+        // rendering it paid the whole subscription store load on
+        // the menu-open path (user report 2026-12-12). The header
+        // check needs only the selected pool code; rows render on
+        // first open, as Saved exits already did.
+        val selectedCode = Engine.selectedCountryCode
+        headerCheck.visibility =
+            if (selectedCode != null &&
+                (selectedCode.startsWith("SUB:") || selectedCode.startsWith("ONE:"))
+            ) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         container.addView(header)
         container.addView(body)
         return container
@@ -3989,9 +4150,10 @@ class MainActivity : Activity() {
      * action are a separate thing and do not change.
      */
     private fun showHistorySheet() {
-        // The country sheet's height (the user's ruling): the two
-        // selection-shaped sheets match.
-        val session = SheetSession(0.55f)
+        // Opens below the shared sheet maximum; the handle drags
+        // up to grow it to exactly that height, down to shrink
+        // back and then close.
+        val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetMaxFraction)
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Session steps"))
         val list = LinearLayout(this).apply {
@@ -4152,10 +4314,14 @@ class MainActivity : Activity() {
      * force-refresh through the chain.
      */
     private fun showCleannessSheet() {
-        // Opens at the sheets' 78%; the handle drags up to grow it
-        // toward the top, down to shrink back and then close. The
-        // sheet itself is already edge to edge (SheetSession).
-        val session = SheetSession(0.78f, 0.92f)
+        // Opens at the shared default height; the handle drags up
+        // to the shared maximum, down to shrink and then
+        // close. The sheet itself is already edge to edge
+        // (SheetSession).
+        val session = SheetSession(
+            DesignTokens.Component.SheetDefaultFraction,
+            DesignTokens.Component.SheetMaxFraction,
+        )
         val sheet = session.sheet
         // Fraction padding, wider cards than the other sheets (user
         // ruling, 2026-12-10): 4% of the width each side.
@@ -4278,7 +4444,7 @@ class MainActivity : Activity() {
     }
 
     private fun finishSheet(session: SheetSession, content: LinearLayout): ScrollView {
-        val scroll = ScrollView(this).apply { addView(content) }
+        val scroll = SheetScrollView(session).apply { addView(content) }
         session.sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         session.show()
         return scroll
