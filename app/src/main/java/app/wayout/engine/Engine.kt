@@ -7781,6 +7781,7 @@ object Engine {
             .take(8).joinToString("") { "%02x".format(it) }
 
     private fun noteNetworkKey(context: Context) {
+        var mci = false
         AetherSupervisor.networkKey = runCatching {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val caps = cm.allNetworks
@@ -7794,6 +7795,20 @@ object Engine {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> {
                     val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
                     val operator = tm.networkOperatorName?.trim().orEmpty()
+                    // MCI classification for the SNI order (Patt
+                    // post 258: grok.com first on the MCI
+                    // firewall, chatgpt.com on Irancell). The
+                    // registered PLMN is the exact signal, 43211
+                    // is IR-MCI (43235 would be Irancell); the
+                    // operator name is the fallback for a PLMN
+                    // the modem does not report. Only the
+                    // boolean leaves here, never the name.
+                    val operatorCode = tm.networkOperator?.trim().orEmpty()
+                    val operatorName = operator.lowercase()
+                    mci = operatorCode == "43211" ||
+                        operatorName.contains("mci") ||
+                        operatorName.contains("hamrah") ||
+                        operator.contains("همراه اول")
                     // Hashed: the key only needs equality, the
                     // carrier name itself never enters storage
                     // or the log. Learned entries under the old
@@ -7813,6 +7828,7 @@ object Engine {
                 else -> "other"
             }
         }.getOrNull() ?: "other"
+        AetherSupervisor.mciNetwork = mci
     }
 
     // ------------------------------------------------------------- bridge

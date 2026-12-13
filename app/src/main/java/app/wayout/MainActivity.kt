@@ -38,6 +38,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.ViewConfiguration
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -50,6 +51,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.OverScroller
 import android.text.TextUtils
 import android.widget.ScrollView
 import android.widget.Switch
@@ -931,7 +933,12 @@ class MainActivity : Activity() {
                     typeface = rajdhaniBold
                     setTextColor(color)
                     setShadowLayer(dp(6).toFloat(), 0f, 0f, glowOf(color, if (darkMode) 150 else 70))
-                    setPadding(pctW(0.018f), 0, 0, 0)
+                    // Numbers sit a tad right of their sign, the
+                    // same fraction of the window in both
+                    // rectangles, so SPEED and TOTAL align
+                    // respectively with breathing room from
+                    // each rectangle's border (user, 2026-12-13).
+                    setPadding(pctW(0.03f), 0, 0, 0)
                     runCatching { fontFeatureSettings = "tnum" }
                 }
                 row.addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -2203,9 +2210,11 @@ class MainActivity : Activity() {
      * curve while the scrim fades to its 32% on the same duration.
      * Exit: EVERY dismissal goes through [dismiss] (drag release past
      * the threshold or a downward flick, scrim tap, back press, a
-     * selection, a button): the sheet slides down with the
-     * emphasized-accelerate curve, the scrim fades with it, and the
-     * dialog is dismissed only when the animation completes. There is
+     * selection, a button): the sheet settles down in one
+     * ViewDragHelper scroller run at the releasing finger's
+     * velocity (base settle when there is no gesture), the scrim
+     * fades with it, and the dialog is dismissed only when the
+     * settle completes. There is
      * no instant-vanish path; the dialog is not cancelable by the
      * framework at all, so nothing can bypass the animation.
      *
@@ -2214,9 +2223,10 @@ class MainActivity : Activity() {
      * translation is set from the raw Y delta on every MOVE, with no
      * touch slop and no dead zone. Release past 25% of the sheet
      * height, or a downward flick, exits from the dragged position
-     * (a flick keeps its velocity as the exit's duration); below the
-     * threshold the sheet springs back with the emphasized-decelerate
-     * curve. With the system animator scale at 0, sheets appear and
+     * continuing at the finger's tracked velocity; below the
+     * threshold the sheet settles back the same way, one scroller
+     * run, never a stop midway and a restart. With the system
+     * animator scale at 0, sheets appear and
      * disappear instantly, as the reduced-motion rule requires.
      */
     @Suppress("DEPRECATION")
@@ -2288,6 +2298,40 @@ class MainActivity : Activity() {
         private var velocityTracker: VelocityTracker? = null
         private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
         private var countedOpen = false
+        // System fling limits, BottomSheetBehavior copy: the
+        // behavior reads scaledMinimum/MaximumFlingVelocity from
+        // ViewConfiguration and clamps the tracker to the maximum,
+        // so release speed is the finger's, never a hardcoded one.
+        private val viewConfiguration: ViewConfiguration =
+            ViewConfiguration.get(this@MainActivity)
+        val minFlingVelocity: Float =
+            viewConfiguration.scaledMinimumFlingVelocity.toFloat()
+        val maxFlingVelocity: Float =
+            viewConfiguration.scaledMaximumFlingVelocity.toFloat()
+        // The settle scroller, ViewDragHelper copy: release
+        // settling runs on an OverScroller whose duration comes
+        // from the tracked velocity (computeSettleDuration below),
+        // the same machinery BottomSheetBehavior settles with.
+        private val settleScroller = OverScroller(this@MainActivity)
+        // ViewDragHelper settle constants and BottomSheetBehavior
+        // hide friction, copied values.
+        private val BASE_SETTLE_DURATION_MS = 256
+        private val MAX_SETTLE_DURATION_MS = 600
+        private val HIDE_FRICTION = 0.1f
+        private var settleOnEnd: (() -> Unit)? = null
+        /**
+         * The sheet's exact lift: how far its top edge sits above
+         * the opening rest, fractional. Positive is growth,
+         * negative is pulled toward closing. Kept fractional so
+         * sub-pixel drag deltas accumulate instead of rounding
+         * away frame after frame, which read as the sheet
+         * stopping under a slow finger.
+         */
+        private var liftPx: Float = -(sheetHeightPx + bottomMarginPx).toFloat()
+        private val maxLiftPx: Float get() = (maxHeightPx - sheetHeightPx).toFloat()
+        /** Exit travel measured from the opening height, the lift a dismissal settles to. */
+        private val dismissTravelPx: Int
+            get() = sheetHeightPx + bottomMarginPx + insetBottomPx
 
         init {
             val root = FrameLayout(this@MainActivity)
@@ -2469,8 +2513,7 @@ class MainActivity : Activity() {
             countedOpen = true
             openOverlayCount++
             if (!ValueAnimator.areAnimatorsEnabled()) {
-                sheet.translationY = 0f
-                scrim.alpha = DesignTokens.ScrimAlpha
+                applyLift(0f)
                 return true
             }
             animateSheet(
@@ -2504,9 +2547,7 @@ class MainActivity : Activity() {
         fun dismissNow() {
             if (finished) return
             dismissing = true
-            animGen++
-            sheetAnimator?.cancel()
-            sheetAnimator = null
+            cancelSettle()
             velocityTracker?.recycle()
             velocityTracker = null
             noteDismissStarted()
@@ -2532,28 +2573,12 @@ class MainActivity : Activity() {
                 noteDismissed()
                 return
             }
-            val remaining = (travelPx - sheet.translationY).coerceAtLeast(0f)
-            val finishExit = {
+            // One continuous settle from wherever the finger left
+            // the sheet, at the finger's speed: no restart from
+            // rest, no clamped duration breaking the velocity.
+            settleToLift(-dismissTravelPx.toFloat(), velocityY) {
                 runCatching { dialog.dismiss() }
                 noteDismissed()
-            }
-            if (velocityY > 1f) {
-                val byVelocity = (2f * remaining / velocityY * 1000f).toLong()
-                animateSheet(
-                    travelPx.toFloat(),
-                    byVelocity.coerceIn(80L, 500L),
-                    DecelerateInterpolator(),
-                    onEnd = finishExit,
-                )
-            } else {
-                val scaled = (DesignTokens.Motion.SheetExitMs *
-                    (remaining / travelPx).coerceIn(0f, 1f)).toLong()
-                animateSheet(
-                    travelPx.toFloat(),
-                    scaled.coerceAtLeast(80L),
-                    DesignTokens.Motion.emphasizedAccelerate(),
-                    onEnd = finishExit,
-                )
             }
         }
 
@@ -2564,38 +2589,127 @@ class MainActivity : Activity() {
          * grown height when the drag carried the sheet nearer it.
          */
         private fun springBack(velocityY: Float, targetHeightPx: Int = sheetHeightPx) {
-            if (!ValueAnimator.areAnimatorsEnabled()) {
+            settleToLift((targetHeightPx - sheetHeightPx).toFloat(), velocityY, null)
+        }
+
+        /** Applies an exact lift: growth above rest, translation below it, scrim in proportion. */
+        private fun applyLift(lift: Float) {
+            liftPx = lift.coerceAtMost(maxLiftPx)
+            if (liftPx >= 0f) {
+                setSheetHeight(sheetHeightPx + liftPx.roundToInt())
                 sheet.translationY = 0f
-                setSheetHeight(targetHeightPx)
-                scrim.alpha = DesignTokens.ScrimAlpha
+            } else {
+                setSheetHeight(sheetHeightPx)
+                sheet.translationY = -liftPx
+            }
+            scrim.alpha = DesignTokens.ScrimAlpha *
+                (1f - (sheet.translationY / dismissTravelPx).coerceIn(0f, 1f))
+        }
+
+        /** Stops any running settle or enter animation where it stands. */
+        private fun cancelSettle() {
+            animGen++
+            settleScroller.abortAnimation()
+            settleOnEnd = null
+            sheetAnimator?.cancel()
+            sheetAnimator = null
+        }
+
+        /**
+         * Settles the lift to [targetLiftPx] continuing at the
+         * finger's [velocityY], ViewDragHelper's settle copied as
+         * a named adaptation: the duration is its
+         * computeAxisDuration (velocity clamped to the system
+         * fling limits, distance influence, 600 ms cap, base
+         * settle when the finger left no significant velocity)
+         * and the motion is its OverScroller, driven frame by
+         * frame with postOnAnimation the way BottomSheetBehavior's
+         * SettleRunnable drives continueSettling. Named
+         * adaptations: the parent height stands in for the parent
+         * width the source reads (this sheet moves vertically),
+         * and the motion range is the full lift range. The sheet
+         * never stops midway and restarts: one scroller run from
+         * the release position to the target.
+         */
+        private fun settleToLift(
+            targetLiftPx: Float,
+            velocityY: Float,
+            onEnd: (() -> Unit)?,
+        ) {
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                applyLift(targetLiftPx)
+                onEnd?.invoke()
                 return
             }
-            val distance = maxOf(
-                sheet.translationY.coerceAtLeast(0f),
-                kotlin.math.abs(currentHeightPx - targetHeightPx).toFloat(),
-            )
-            // Finger speed toward the rest being sprung to: up for
-            // growth and for a pulled-down sheet returning, down
-            // for a grown sheet shrinking.
-            val towardTarget = when {
-                targetHeightPx > currentHeightPx -> -velocityY
-                targetHeightPx < currentHeightPx -> velocityY
-                else -> -velocityY
+            val deltaPx = (targetLiftPx - liftPx).roundToInt()
+            if (deltaPx == 0) {
+                applyLift(targetLiftPx)
+                onEnd?.invoke()
+                return
             }
-            val duration = if (towardTarget > 1f) {
-                (2f * distance / towardTarget * 1000f).toLong()
-                    .coerceIn(80L, DesignTokens.Motion.SpringBackMs)
+            val gen = ++animGen
+            sheetAnimator?.cancel()
+            sheetAnimator = null
+            settleOnEnd = onEnd
+            settleScroller.startScroll(
+                0,
+                liftPx.roundToInt(),
+                0,
+                deltaPx,
+                computeSettleDuration(deltaPx, velocityY),
+            )
+            sheet.postOnAnimation(object : Runnable {
+                override fun run() {
+                    if (gen != animGen) return
+                    if (settleScroller.computeScrollOffset()) {
+                        applyLift(settleScroller.currY.toFloat())
+                        sheet.postOnAnimation(this)
+                    } else {
+                        applyLift(targetLiftPx)
+                        val callback = settleOnEnd
+                        settleOnEnd = null
+                        callback?.invoke()
+                    }
+                }
+            })
+        }
+
+        /** ViewDragHelper.computeAxisDuration, copied; see [settleToLift] for adaptations. */
+        private fun computeSettleDuration(deltaPx: Int, velocityY: Float): Int {
+            if (deltaPx == 0) return 0
+            val velocity = clampMag(
+                velocityY.roundToInt(),
+                minFlingVelocity.roundToInt(),
+                maxFlingVelocity.roundToInt(),
+            )
+            val parentSize = windowHeightPx().coerceAtLeast(1)
+            val halfSize = parentSize / 2
+            val distanceRatio = minOf(1f, kotlin.math.abs(deltaPx).toFloat() / parentSize)
+            val distance = halfSize + halfSize *
+                distanceInfluenceForSnapDuration(distanceRatio)
+            val duration = if (velocity != 0) {
+                4 * (1000f * kotlin.math.abs(distance / velocity)).roundToInt()
             } else {
-                (DesignTokens.Motion.SpringBackMs *
-                    (distance / sheetHeightPx).coerceIn(0f, 1f)).toLong().coerceAtLeast(80L)
+                val motionRange = (dismissTravelPx + maxLiftPx).coerceAtLeast(1f)
+                ((kotlin.math.abs(deltaPx) / motionRange + 1f) *
+                    BASE_SETTLE_DURATION_MS).toInt()
             }
-            animateSheet(
-                0f,
-                duration,
-                DecelerateInterpolator(),
-                toHeightPx = targetHeightPx,
-                onEnd = null,
-            )
+            return minOf(duration, MAX_SETTLE_DURATION_MS)
+        }
+
+        /** ViewDragHelper.clampMag, copied. */
+        private fun clampMag(value: Int, absMin: Int, absMax: Int): Int {
+            val absValue = kotlin.math.abs(value)
+            if (absValue < absMin) return 0
+            if (absValue > absMax) return if (value > 0) absMax else -absMax
+            return value
+        }
+
+        /** ViewDragHelper.distanceInfluenceForSnapDuration, copied. */
+        private fun distanceInfluenceForSnapDuration(f: Float): Float {
+            var centered = f - 0.5f
+            centered *= 0.3f * Math.PI.toFloat() / 2.0f
+            return kotlin.math.sin(centered)
         }
 
         /** The live height, applied to the bottom-anchored card so its top edge moves and the scroll inside takes the room. */
@@ -2619,6 +2733,8 @@ class MainActivity : Activity() {
             onEnd: (() -> Unit)?,
         ) {
             val gen = ++animGen
+            settleScroller.abortAnimation()
+            settleOnEnd = null
             sheetAnimator?.cancel()
             val fromY = sheet.translationY
             val fromHeightPx = currentHeightPx
@@ -2629,9 +2745,10 @@ class MainActivity : Activity() {
                     val fraction = animator.animatedValue as Float
                     val y = fromY + (toY - fromY) * fraction
                     sheet.translationY = y
-                    setSheetHeight(
-                        (fromHeightPx + (toHeightPx - fromHeightPx) * fraction).roundToInt(),
-                    )
+                    val heightPx =
+                        (fromHeightPx + (toHeightPx - fromHeightPx) * fraction).roundToInt()
+                    setSheetHeight(heightPx)
+                    liftPx = (heightPx - sheetHeightPx) - y
                     scrim.alpha = DesignTokens.ScrimAlpha *
                         (1f - (y / travelPx).coerceIn(0f, 1f))
                 }
@@ -2669,9 +2786,7 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_DOWN -> {
                     // Grabbing mid-animation (a rise, a spring-back)
                     // takes over from the current position, seamlessly.
-                    animGen++
-                    sheetAnimator?.cancel()
-                    sheetAnimator = null
+                    cancelSettle()
                     activePointerId = event.getPointerId(0)
                     dragStartRawY = event.rawY
                     dragStartTranslation = sheet.translationY
@@ -2725,25 +2840,14 @@ class MainActivity : Activity() {
                     if (pointerIndex < 0) return true
                     val liftStart = (dragStartHeightPx - sheetHeightPx) - dragStartTranslation
                     val lift = liftStart - (event.getRawY(pointerIndex) - dragStartRawY)
-                    if (lift >= 0f) {
-                        setSheetHeight(
-                            sheetHeightPx + lift.roundToInt()
-                                .coerceAtMost(maxHeightPx - sheetHeightPx),
-                        )
-                        sheet.translationY = 0f
-                    } else {
-                        setSheetHeight(sheetHeightPx)
-                        sheet.translationY = -lift
-                    }
-                    scrim.alpha = DesignTokens.ScrimAlpha *
-                        (1f - (sheet.translationY / travelPx).coerceIn(0f, 1f))
+                    applyLift(lift)
                 }
                 MotionEvent.ACTION_UP -> {
                     if (event.getPointerId(event.actionIndex) != activePointerId) return true
                     var velocityY = 0f
                     velocityTracker?.let { tracker ->
                         tracker.addMovement(event)
-                        tracker.computeCurrentVelocity(1000)
+                        tracker.computeCurrentVelocity(1000, maxFlingVelocity)
                         velocityY = tracker.yVelocity
                         tracker.recycle()
                     }
@@ -2769,22 +2873,34 @@ class MainActivity : Activity() {
          * adaptation into this custom session (no Material
          * dependency in the project). Half-expanded is the
          * default fraction, expanded is the maximum fraction.
-         * A downward flick retracts a grown sheet to default,
-         * the same flick at default closes; an upward flick
+         * A downward flick at default closes; from the grown
+         * height it retracts to default unless its velocity
+         * projects past the closing threshold, then it closes
+         * through default in one settle; an upward flick
          * expands; otherwise settle at the nearer rest height,
          * continuing at the finger velocity through springBack.
          */
         fun settleRelease(velocityY: Float) {
             if (dismissing) return
-            val flickPxPerSec = dp(400).toFloat()
             val grown = currentHeightPx > sheetHeightPx
+            // BottomSheetBehavior.shouldHide projection, copied as
+            // a named adaptation: where the finger's velocity
+            // would carry the top edge, friction 0.1. A hard sweep
+            // from the grown height projects past the closing
+            // threshold and closes in one settle through the
+            // default height, never stopping there midway; a
+            // gentler flick retracts to default. The threshold is
+            // the founded quarter of the opening height, the same
+            // line a slow drag closes by position.
+            val projectedLiftPx = liftPx - velocityY * HIDE_FRICTION
             when {
+                velocityY < -minFlingVelocity ->
+                    springBack(velocityY, if (maxHeightPx > sheetHeightPx) maxHeightPx else sheetHeightPx)
+                velocityY > minFlingVelocity && !grown -> dismiss(velocityY)
+                velocityY > minFlingVelocity &&
+                    projectedLiftPx < -sheetHeightPx * 0.25f -> dismiss(velocityY)
+                velocityY > minFlingVelocity -> springBack(velocityY, sheetHeightPx)
                 sheet.translationY > sheetHeightPx * 0.25f -> dismiss(velocityY)
-                velocityY > flickPxPerSec && grown ->
-                    springBack(velocityY, sheetHeightPx)
-                velocityY > flickPxPerSec -> dismiss(velocityY)
-                velocityY < -flickPxPerSec && maxHeightPx > sheetHeightPx ->
-                    springBack(velocityY, maxHeightPx)
                 grown && currentHeightPx - sheetHeightPx >
                     (maxHeightPx - sheetHeightPx) / 2 ->
                     springBack(velocityY, maxHeightPx)
@@ -2820,28 +2936,16 @@ class MainActivity : Activity() {
          */
         fun applyNestedDelta(deltaPx: Float): Int {
             if (dismissing) return 0
-            animGen++
-            sheetAnimator?.cancel()
-            sheetAnimator = null
-            var remaining = deltaPx
-            if (remaining > 0f) {
-                val undo = minOf(sheet.translationY, remaining)
-                sheet.translationY -= undo
-                remaining -= undo
-                val grow = minOf((maxHeightPx - currentHeightPx).toFloat(), remaining)
-                if (grow > 0f) setSheetHeight(currentHeightPx + grow.roundToInt())
-                remaining -= grow
-            } else if (remaining < 0f) {
-                var magnitude = -remaining
-                val shrink = minOf((currentHeightPx - sheetHeightPx).toFloat(), magnitude)
-                if (shrink > 0f) setSheetHeight(currentHeightPx - shrink.roundToInt())
-                magnitude -= shrink
-                sheet.translationY += magnitude
-                remaining = 0f
-            }
-            scrim.alpha = DesignTokens.ScrimAlpha *
-                (1f - (sheet.translationY / travelPx).coerceIn(0f, 1f))
-            return remaining.roundToInt()
+            cancelSettle()
+            // One fractional lift for both directions: finger up
+            // undoes translation then grows, finger down shrinks
+            // then pulls toward close, 1:1 with no rounding loss.
+            // Only upward travel past maximum is left over for
+            // content scrolling; downward delta is all consumed.
+            val targetLiftPx = liftPx + deltaPx
+            applyLift(targetLiftPx)
+            val leftover = targetLiftPx - maxLiftPx
+            return if (leftover > 0f) leftover.roundToInt() else 0
         }
 
         /** True once the sheet sits at its maximum height. */
@@ -2856,9 +2960,15 @@ class MainActivity : Activity() {
      * (up while below maximum, down at content top), it
      * cancels the child, takes the gesture over, feeds deltas
      * to the sheet 1:1, and hands any upward leftover past
-     * maximum to content scrolling in the same gesture.
-     * Release settles by velocity through the session; an
-     * upward flick already at maximum flings the content.
+     * maximum to content scrolling in the same gesture. A
+     * downward sweep that starts inside scrolled content
+     * transfers mid-gesture the moment the content reaches
+     * its top: only the distance swept past the top moves
+     * the sheet, shrinking it first and then pulling it
+     * toward close, never the whole drag since touch-down.
+     * Release settles at the finger's velocity through the
+     * session's ViewDragHelper settle; an upward flick already
+     * at maximum flings the content.
      * Taps and content scrolling the sheet does not consume
      * pass through untouched, so rows stay clickable.
      */
@@ -2867,11 +2977,16 @@ class MainActivity : Activity() {
     ) : ScrollView(this@MainActivity) {
         private var lastRawY = 0f
         private var totalDrag = 0f
+        /** Finger-down distance swept while content sits at its top. */
+        private var topPullPx = 0f
         private var takingOver = false
+        /** Content actually scrolled in this gesture: the drag is established, no second slop. */
+        private var contentScrolled = false
+        private var downScrollY = 0
         private var tracker: VelocityTracker? = null
         private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
         private val slopPx: Int =
-            android.view.ViewConfiguration.get(this@MainActivity).scaledTouchSlop
+            ViewConfiguration.get(this@MainActivity).scaledTouchSlop
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
@@ -2879,7 +2994,10 @@ class MainActivity : Activity() {
                     activePointerId = event.getPointerId(0)
                     lastRawY = event.rawY
                     totalDrag = 0f
+                    topPullPx = 0f
                     takingOver = false
+                    contentScrolled = false
+                    downScrollY = scrollY
                     tracker?.recycle()
                     tracker = VelocityTracker.obtain().also { it.addMovement(event) }
                     return super.dispatchTouchEvent(event)
@@ -2918,8 +3036,53 @@ class MainActivity : Activity() {
                     lastRawY = rawY
                     totalDrag += dy
                     if (!takingOver) {
-                        if (kotlin.math.abs(totalDrag) > slopPx &&
-                            session.shouldConsumeNested(totalDrag > 0f, scrollY)
+                        // Downward transfer is measured from the
+                        // content top, not from touch-down: a
+                        // sweep that scrolls content up to its
+                        // top and keeps going hands only the
+                        // past-the-top distance to the sheet.
+                        // totalDrag would hand it the whole
+                        // gesture and the sheet would jump.
+                        val scrollBefore = scrollY
+                        topPullPx = when {
+                            dy < 0f && scrollBefore > 0 &&
+                                scrollBefore + dy > 0f -> 0f
+                            dy < 0f && scrollBefore > 0 ->
+                                -(scrollBefore + dy)
+                            dy < 0f -> topPullPx - dy
+                            dy > 0f -> 0f
+                            else -> topPullPx
+                        }
+                        // Nested pre-scroll order, BottomSheetBehavior
+                        // copy: once the drag is established (content
+                        // already scrolled in this gesture, or this
+                        // very move carried it to its top), the first
+                        // past-the-top delta goes to the sheet whole,
+                        // in the same move. A second touch slop here
+                        // was the midway stop: content at its top,
+                        // finger still sweeping, nothing moving.
+                        // Slop is paid only once, by a gesture that
+                        // starts at the top, to tell drag from tap.
+                        val dragEstablished = contentScrolled || scrollBefore > 0 ||
+                            kotlin.math.abs(totalDrag - dy) > slopPx
+                        if (dy < 0f && topPullPx > 0f &&
+                            (dragEstablished || topPullPx > slopPx) &&
+                            session.shouldConsumeNested(false, 0)
+                        ) {
+                            takingOver = true
+                            if (scrollBefore > 0) scrollTo(0, 0)
+                            val cancel = MotionEvent.obtain(event).apply {
+                                action = MotionEvent.ACTION_CANCEL
+                            }
+                            super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                            session.applyNestedDelta(
+                                -(if (dragEstablished) topPullPx else topPullPx - slopPx),
+                            )
+                            return true
+                        }
+                        if (totalDrag > slopPx &&
+                            session.shouldConsumeNested(true, scrollY)
                         ) {
                             takingOver = true
                             val cancel = MotionEvent.obtain(event).apply {
@@ -2927,13 +3090,28 @@ class MainActivity : Activity() {
                             }
                             super.dispatchTouchEvent(cancel)
                             cancel.recycle()
-                            val first = totalDrag -
-                                kotlin.math.sign(totalDrag) * slopPx
+                            val first = totalDrag - slopPx
                             val leftover = session.applyNestedDelta(first)
                             if (leftover > 0) scrollBy(0, leftover)
                             return true
                         }
-                        return super.dispatchTouchEvent(event)
+                        val handled = super.dispatchTouchEvent(event)
+                        if (scrollY != downScrollY) contentScrolled = true
+                        return handled
+                    }
+                    if (dy < 0f && scrollY > 0) {
+                        // Reversing inside a taken-over gesture:
+                        // content scrolls back to its top first,
+                        // only the leftover past the top moves
+                        // the sheet, the same nested order.
+                        val target = maxOf(0, scrollY + dy.roundToInt())
+                        val consumed = (target - scrollY).toFloat()
+                        scrollTo(0, target)
+                        val leftoverDy = dy - consumed
+                        if (leftoverDy < 0f) {
+                            session.applyNestedDelta(leftoverDy)
+                        }
+                        return true
                     }
                     val leftover = session.applyNestedDelta(dy)
                     if (leftover > 0) scrollBy(0, leftover)
@@ -2943,19 +3121,20 @@ class MainActivity : Activity() {
                     var velocityY = 0f
                     tracker?.let {
                         it.addMovement(event)
-                        it.computeCurrentVelocity(1000)
+                        it.computeCurrentVelocity(1000, session.maxFlingVelocity)
                         velocityY = it.yVelocity
                         it.recycle()
                     }
                     tracker = null
                     activePointerId = MotionEvent.INVALID_POINTER_ID
+                    topPullPx = 0f
                     if (!takingOver) return super.dispatchTouchEvent(event)
                     takingOver = false
                     if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
                         session.cancelDrag()
                         return true
                     }
-                    if (session.nestedAtMax && velocityY < -dp(400)) {
+                    if (session.nestedAtMax && velocityY < -session.minFlingVelocity) {
                         fling((-velocityY).roundToInt())
                     } else {
                         session.settleRelease(velocityY)

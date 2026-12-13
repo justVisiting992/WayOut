@@ -14,8 +14,9 @@ import java.util.concurrent.TimeUnit
  * arguments, readiness judged by a SOCKS greeting answer on one held
  * connection, and no app-level reconnect loop (Aether owns reconnect,
  * cooldown and reprovisioning). The MASQUE SNI is rotated through the
- * working list on start failure, chatgpt.com first (the author's
- * standing instruction in his channel posts 223 and 249).
+ * working list on start failure. The author's channel post 258 split
+ * the first name by firewall: grok.com first on MCI, chatgpt.com
+ * first on Irancell (and everywhere the network is not known MCI).
  *
  * Every start and stop is serialized on one fair lock, PattNG's
  * single-thread lifecycle executor reduced to our single process: a
@@ -41,7 +42,7 @@ object AetherSupervisor {
 
     /**
      * The whole start's bound across every rotation attempt.
-     * Six SNIs times five fingerprints at the attempt budget
+     * Seven SNIs times five fingerprints at the attempt budget
      * alone was a worst case near an hour of connecting with
      * no verdict. Ten minutes is five full attempt budgets:
      * the learned winner and the early evidence (process death,
@@ -74,8 +75,17 @@ object AetherSupervisor {
 
     private val SOCKS_GREETING = byteArrayOf(0x05, 0x01, 0x00)
 
+    /**
+     * The rotation list in its non-MCI order: chatgpt.com first (the
+     * Irancell name, post 258), grok.com second so a network whose
+     * firewall is MCI's while its SIM or Wi-Fi says otherwise still
+     * reaches the MCI name on the second SNI instead of after the
+     * whole chatgpt family. On a known MCI network the start moves
+     * grok.com to the front; see [mciNetwork].
+     */
     private val SNIS = listOf(
         "chatgpt.com",
+        "grok.com",
         "www.chatgpt.com",
         "chat.openai.com",
         "ws.chatgpt.com",
@@ -477,6 +487,7 @@ object AetherSupervisor {
         // spawn capture and the winner save all name the same
         // network, even if the engine's key moves mid-start.
         val startNetworkKey = networkKey
+        val startMciNetwork = mciNetwork
         val learned = startNetworkKey?.let { learnedFor(workDir, it) }
         val fingerprints = AetherFingerprint.ROTATION.toMutableList()
         learned?.first?.let { winner ->
@@ -486,6 +497,15 @@ object AetherSupervisor {
         val snis = SNIS.toMutableList()
         learned?.second?.let { winner ->
             if (snis.remove(winner)) snis.add(0, winner)
+        }
+        if (startMciNetwork) {
+            // Post 258: grok.com is the MCI firewall's name, first
+            // on MCI even over an SNI learned there before the
+            // prescription changed. The learned winner stays
+            // second, so a grok refusal falls back to what last
+            // passed on this network before the rest of the list.
+            snis.remove("grok.com")
+            snis.add(0, "grok.com")
         }
         // PattNG's profile endpoint: the gateway this network last
         // served through, named with --peer on the first attempt so
@@ -547,6 +567,7 @@ object AetherSupervisor {
                     "starting aether",
                     mapOf(
                         "sni" to sni,
+                        "mciNetwork" to startMciNetwork.toString(),
                         "fingerprint" to fingerprint.type,
                         "port" to PORT.toString(),
                         "peer" to if (peer != null) "remembered" else "scan",
@@ -707,6 +728,18 @@ object AetherSupervisor {
      */
     @Volatile
     var networkKey: String? = null
+
+    /**
+     * Whether the current network is known MCI cellular, set by the
+     * engine beside [networkKey] (the key itself is a hash and
+     * cannot name the carrier). True puts grok.com first in the SNI
+     * rotation (post 258); false keeps chatgpt.com first, the
+     * Irancell name. Wi-Fi and unknown networks read false: their
+     * firewall cannot be named from the transport, and grok.com
+     * still sits second in the list for them.
+     */
+    @Volatile
+    var mciNetwork: Boolean = false
 
     /** The fingerprint the running tunnel was established with. */
     @Volatile
