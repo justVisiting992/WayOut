@@ -2,6 +2,7 @@ package app.wayout.engine
 
 import android.content.Context
 import android.os.Build
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -27,8 +28,17 @@ import java.net.URL
  * - Result carries the release page and the APK asset that fits
  *   this phone (HWA asset choice copied: ABI match, then
  *   universal, then first APK). Opening or downloading is the
- *   caller's road; no in-app installer yet, releases are not
- *   signed and published yet (user, 2026-12-12).
+ *   caller's road; no in-app installer yet.
+ * - Beta channel (user ruling, 2026-12-13): releases are tagged
+ *   beta and marked prerelease on GitHub, and the checker must
+ *   still see them. HWA reads /releases/latest, which by GitHub
+ *   design returns only the newest non-draft, non-prerelease
+ *   release, so a beta would be invisible forever. WayOut reads
+ *   the releases list instead, which includes prereleases, and
+ *   picks the highest version among the newest published
+ *   releases. Drafts never count. When a stable release ships
+ *   it orders above its betas by the same comparison, so no
+ *   channel switch is needed later.
  */
 data class UpdateInfo(
     val version: String,
@@ -49,8 +59,13 @@ sealed interface UpdateCheckResult {
 object UpdateChecker {
     const val REPO_URL = "https://github.com/justVisiting992/WayOut"
     const val RELEASES_URL = "$REPO_URL/releases"
-    private const val LATEST_PATH =
-        "/repos/justVisiting992/WayOut/releases/latest"
+    // The list, not /releases/latest: latest excludes
+    // prereleases, and beta releases are prereleases the
+    // checker must see (user ruling, 2026-12-13). Ten newest
+    // published releases are plenty to hold the highest
+    // version, and the body stays small on Iranian data.
+    private const val RELEASES_PATH =
+        "/repos/justVisiting992/WayOut/releases?per_page=10"
     private const val MAX_BODY_BYTES = 1024 * 1024
     private val KNOWN_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
@@ -63,20 +78,33 @@ object UpdateChecker {
         var tunnelRoad = false
         val phaseAtStart = Engine.phase
         try {
-            val fetched = fetchLatest { tunnelRoad = it }
+            val fetched = fetchReleases { tunnelRoad = it }
                 ?: return@synchronized UpdateCheckResult.Failed(
                     "Connect first, then check again.",
                 )
             if (fetched.first != HttpURLConnection.HTTP_OK) {
                 return@synchronized UpdateCheckResult.Failed("Update check failed.")
             }
-            val json = JSONObject(fetched.second)
-            if (json.optBoolean("draft") || json.optBoolean("prerelease")) {
-                return@synchronized UpdateCheckResult.UpToDate
+            // Highest version among the newest published
+            // releases, prereleases included, drafts never.
+            // Not simply the first entry: the list is newest
+            // published first, and a re-published older line
+            // must not hide a newer beta below it.
+            val releases = JSONArray(fetched.second)
+            var json: JSONObject? = null
+            var remote = ""
+            for (i in 0 until releases.length()) {
+                val entry = releases.optJSONObject(i) ?: continue
+                if (entry.optBoolean("draft")) continue
+                val tag = entry.optString("tag_name").trim()
+                    .removePrefix("v").removePrefix("V")
+                if (tag.isEmpty()) continue
+                if (json == null || isNewer(tag, remote)) {
+                    json = entry
+                    remote = tag
+                }
             }
-            val remote = json.optString("tag_name").trim()
-                .removePrefix("v").removePrefix("V")
-            if (remote.isEmpty() || !isNewer(remote, currentVersion)) {
+            if (json == null || !isNewer(remote, currentVersion)) {
                 return@synchronized UpdateCheckResult.UpToDate
             }
             val assets = json.optJSONArray("assets")
@@ -169,7 +197,7 @@ object UpdateChecker {
      * road ready: refuse, never leak direct. [onRoad] reports
      * whether a tunnel road was taken.
      */
-    private fun fetchLatest(onRoad: (Boolean) -> Unit): Pair<Int, String>? {
+    private fun fetchReleases(onRoad: (Boolean) -> Unit): Pair<Int, String>? {
         val socksPort = when {
             CoreManager.isServingRunning() -> CoreManager.SOCKS_PORT
             AetherSupervisor.isRunning() -> AetherSupervisor.PORT
@@ -180,14 +208,14 @@ object UpdateChecker {
         if (socksPort != null) {
             onRoad(true)
             val response = SocksHttp.get(
-                socksPort, "api.github.com", LATEST_PATH, 30_000,
+                socksPort, "api.github.com", RELEASES_PATH, 30_000,
                 userAgent = "WayOut", connectTimeoutMs = 10_000,
             )
             if (response.body.length > MAX_BODY_BYTES) throw IOException("body too large")
             return response.status to response.body
         }
         onRoad(false)
-        val connection = URL("https://api.github.com$LATEST_PATH")
+        val connection = URL("https://api.github.com$RELEASES_PATH")
             .openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 10_000

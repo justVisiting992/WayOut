@@ -15,10 +15,25 @@ android {
         applicationId = "app.wayout"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.9.0-beta"
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    // Release signing, copied from HWA Converter: the workflow
+    // decodes the keystore from the KEYSTORE_BASE64 secret into
+    // app/release.keystore and passes the passwords as environment
+    // variables. Without that file, every local build, the release
+    // build type stays unsigned instead of failing, and debug builds
+    // are never affected.
+    signingConfigs {
+        create("release") {
+            storeFile = file("release.keystore")
+            storePassword = System.getenv("KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("KEY_ALIAS")
+            keyPassword = System.getenv("KEY_PASSWORD")
         }
     }
 
@@ -27,6 +42,9 @@ android {
             isMinifyEnabled = false
         }
         getByName("release") {
+            if (file("release.keystore").exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
         }
     }
