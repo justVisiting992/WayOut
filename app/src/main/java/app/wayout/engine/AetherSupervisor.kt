@@ -41,6 +41,36 @@ object AetherSupervisor {
     private const val ATTEMPT_BUDGET_MS = 120_000L
 
     /**
+     * Smart rotation evidence windows, read from the device logs
+     * (2026-12-09 to 2026-12-13, 206 scans). When the SNI and
+     * fingerprint pass the firewall, the prober's candidate-ok
+     * ping lines appear almost at once: first candidate median
+     * 1.5 s after the scan line, nine of ten inside 10 s. When
+     * they do not pass, Aether usually declares it itself inside
+     * a second ("no usable MASQUE gateway found"), and the rest
+     * produce no candidate at all. So a scan with no candidate
+     * after two per-probe cycles (per_probe=6 s in its own scan
+     * line) is a refused hello, not a slow one, and the rotation
+     * moves to the next SNI instead of burning the attempt
+     * budget. The deep pass below retests the leading names
+     * with a long window for the rare slow network (first
+     * candidate at 45 s once in the logs), so a quick refusal
+     * is a deferral, never a final verdict on a name.
+     */
+    private const val NO_CANDIDATE_QUICK_MS = 12_000L
+    private const val NO_CANDIDATE_DEEP_MS = 45_000L
+
+    /**
+     * A quick attempt with no positive evidence at all (no
+     * candidate ping, no TLS) ends here even when the scan has
+     * not started, for example identity provisioning retrying
+     * against a refused hello. Positive evidence earns the
+     * full attempt budget: selection finalizing alone takes
+     * about 20 s in the logs after the candidate target.
+     */
+    private const val NO_EVIDENCE_QUICK_MS = 45_000L
+
+    /**
      * The whole start's bound across every rotation attempt.
      * Seven SNIs times five fingerprints at the attempt budget
      * alone was a worst case near an hour of connecting with
@@ -183,6 +213,16 @@ object AetherSupervisor {
         // proven otherwise (see awaitGreeting).
         @Volatile var sawOutput: Boolean = false
         @Volatile var bindFailed: Boolean = false
+        // Smart rotation evidence, this spawn only, monotonic
+        // stamps: when its scan began, when the first candidate
+        // ping answered, whether TLS established, and Aether's
+        // own refusal verdicts. See NO_CANDIDATE_QUICK_MS.
+        @Volatile var scanStartedAtMs: Long = 0L
+        @Volatile var firstCandidateAtMs: Long = 0L
+        @Volatile var candidateCount: Int = 0
+        @Volatile var tlsEstablished: Boolean = false
+        @Volatile var noGatewayVerdict: Boolean = false
+        @Volatile var tunnelEndedBeforeValidation: Int = 0
     }
 
     @Volatile
@@ -529,8 +569,20 @@ object AetherSupervisor {
             )
         }
         var attempt = 0
-        for (sni in snis) {
-            for (fingerprint in fingerprints) {
+        // Smart rotation order: fingerprint outer, SNI inner, so
+        // the learned fingerprint walks every SNI name before any
+        // other fingerprint is tried. The old SNI-outer order
+        // burned every fingerprint on one refused name first,
+        // and at the attempt budget the second name might never
+        // be reached. Pass 0 is the quick evidence pass over
+        // every combination; pass 1 is the deep pass, leading
+        // names and fingerprints only, long evidence window,
+        // for a slow network the quick pass misjudged.
+        for (pass in 0..1) {
+          val passSnis = if (pass == 0) snis else snis.take(2)
+          val passFingerprints = if (pass == 0) fingerprints else fingerprints.take(2)
+          for (fingerprint in passFingerprints) {
+            for (sni in passSnis) {
               // A pinned attempt that fails retries this same winning
               // combination endpoint-less before any rotation: the
               // endpoint died, not the fingerprint or the SNI.
@@ -603,7 +655,12 @@ object AetherSupervisor {
                     if (peer != null) PINNED_BUDGET_MS else ATTEMPT_BUDGET_MS,
                     remainingMs.coerceAtLeast(1L),
                 )
-                val end = awaitGreeting(proc, spawnState, PORT, seq, attemptBudgetMs)
+                val end = awaitGreeting(
+                    proc, spawnState, PORT, seq, attemptBudgetMs,
+                    noCandidateMs = if (pass == 0) NO_CANDIDATE_QUICK_MS else NO_CANDIDATE_DEEP_MS,
+                    noEvidenceMs = if (pass == 0 && peer == null) NO_EVIDENCE_QUICK_MS else attemptBudgetMs,
+                    dropThreshold = if (pass == 0) 1 else DROP_ROTATE_THRESHOLD,
+                )
                 if (end == AttemptEnd.GREETING) {
                     if (!proc.isAlive || process !== proc) {
                         LivingLog.log(
@@ -662,6 +719,8 @@ object AetherSupervisor {
                         "spawnGen" to spawnState.gen.toString(),
                         "reason" to reason, "callerFn" to callerFn,
                         "dataPlaneDrops" to spawnState.dataPlaneDrops.toString(),
+                        "candidates" to spawnState.candidateCount.toString(),
+                        "pass" to pass.toString(),
                     ),
                 )
                 if (!stopProcess("aether attempt ended ${end.name.lowercase()}, rotating: $reason")) {
@@ -698,10 +757,11 @@ object AetherSupervisor {
                     )
                     continue
                 }
-                runCatching { stageListener?.invoke("Trying a different fingerprint") }
+                runCatching { stageListener?.invoke("Trying a different name") }
                 break
               }
             }
+          }
         }
         LivingLog.log(
             "ENTRY", "aether failed on every sni and fingerprint",
@@ -715,7 +775,7 @@ object AetherSupervisor {
     }
 
     /** How one greeting wait ended; every value but GREETING rotates to the next attempt. */
-    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED }
+    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED, REFUSED, NO_CANDIDATE }
 
     // ------------------------------------------------------------ per-network learning
 
@@ -985,6 +1045,36 @@ object AetherSupervisor {
                             if (line.contains("data-plane validation timed out")) {
                                 state.dataPlaneDrops++
                             }
+                            // Smart rotation evidence (see
+                            // NO_CANDIDATE_QUICK_MS): the scan
+                            // line starts the evidence clock,
+                            // candidate-ok pings are the hello
+                            // passing, and Aether's own no-gateway
+                            // verdict ends the attempt at once
+                            // instead of rescanning the same
+                            // refused name inside one process.
+                            if (line.contains("scan mode=")) {
+                                if (state.scanStartedAtMs == 0L) {
+                                    state.scanStartedAtMs = SystemClock.elapsedRealtime()
+                                }
+                            }
+                            if (line.contains("candidate ok")) {
+                                state.candidateCount++
+                                if (state.firstCandidateAtMs == 0L) {
+                                    state.firstCandidateAtMs = SystemClock.elapsedRealtime()
+                                }
+                            }
+                            if (line.contains("tls established")) {
+                                state.tlsEstablished = true
+                            }
+                            if (line.contains("no usable MASQUE gateway found") ||
+                                line.contains("scan deadline reached")
+                            ) {
+                                state.noGatewayVerdict = true
+                            }
+                            if (line.contains("tunnel failed before validation")) {
+                                state.tunnelEndedBeforeValidation++
+                            }
                             // Never verbatim: Aether lines carry
                             // gateway addresses and can carry
                             // identity paths and tokens. Redacted
@@ -1096,7 +1186,16 @@ object AetherSupervisor {
      * failure verdict: the start fails only when every SNI and
      * fingerprint combination has had its attempt.
      */
-    private fun awaitGreeting(proc: Process, state: SpawnState, port: Int, seq: Int, budgetMs: Long = ATTEMPT_BUDGET_MS): AttemptEnd {
+    private fun awaitGreeting(
+        proc: Process,
+        state: SpawnState,
+        port: Int,
+        seq: Int,
+        budgetMs: Long = ATTEMPT_BUDGET_MS,
+        noCandidateMs: Long = NO_CANDIDATE_QUICK_MS,
+        noEvidenceMs: Long = NO_EVIDENCE_QUICK_MS,
+        dropThreshold: Int = DROP_ROTATE_THRESHOLD,
+    ): AttemptEnd {
         // Monotonic deadline (slice 3): a wall-clock jump must
         // not stretch or shrink an attempt budget. Every socket
         // operation is capped at what remains of the budget, so
@@ -1122,7 +1221,26 @@ object AetherSupervisor {
             while (true) {
                 if (cancelRequestedFor(seq)) return AttemptEnd.CANCELLED
                 if (!proc.isAlive) return AttemptEnd.DIED
-                if (state.dataPlaneDrops >= DROP_ROTATE_THRESHOLD) return AttemptEnd.DROPPED
+                if (state.dataPlaneDrops >= dropThreshold) return AttemptEnd.DROPPED
+                // Aether's own verdicts end the attempt now:
+                // no usable gateway, or its tunnel failing
+                // before validation twice under the same hello.
+                // Left alone the core rescans and reconnects
+                // with the same refused name indefinitely.
+                if (state.noGatewayVerdict) return AttemptEnd.REFUSED
+                if (state.tunnelEndedBeforeValidation >= 2) return AttemptEnd.REFUSED
+                val nowMs = SystemClock.elapsedRealtime()
+                if (state.scanStartedAtMs != 0L && state.candidateCount == 0 &&
+                    !state.tlsEstablished &&
+                    nowMs - state.scanStartedAtMs >= noCandidateMs
+                ) {
+                    return AttemptEnd.NO_CANDIDATE
+                }
+                if (state.candidateCount == 0 && !state.tlsEstablished &&
+                    nowMs - attemptStartedAt >= noEvidenceMs
+                ) {
+                    return AttemptEnd.NO_CANDIDATE
+                }
                 if (remainingMs() <= 0) return AttemptEnd.BUDGET
                 if (socket == null) {
                     socket = Socket()
@@ -1141,7 +1259,7 @@ object AetherSupervisor {
                             }
                             continue
                         }
-                        socket!!.soTimeout = minOf(3_000L, remainingMs()).coerceAtLeast(1L).toInt()
+                        socket!!.soTimeout = minOf(500L, remainingMs()).coerceAtLeast(1L).toInt()
                         socket!!.getOutputStream().write(SOCKS_GREETING)
                         socket!!.getOutputStream().flush()
                         greetingStage = 0
@@ -1158,7 +1276,7 @@ object AetherSupervisor {
                     }
                 }
                 try {
-                    socket!!.soTimeout = minOf(3_000L, remainingMs()).coerceAtLeast(1L).toInt()
+                    socket!!.soTimeout = minOf(500L, remainingMs()).coerceAtLeast(1L).toInt()
                     val byte = socket!!.getInputStream().read()
                     if (byte < 0) {
                         dropProbe()
