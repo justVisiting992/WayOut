@@ -3,7 +3,7 @@
 | [English](README.md) | [<img src="docs/lion-and-sun-flag.svg" width="22" alt="Lion and sun flag"> پارسی](README.fa.md) |
 | :---: | :---: |
 
-<img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="WayOut icon">
+<img src="docs/icon.png" width="128" alt="WayOut icon">
 
 # WayOut
 
