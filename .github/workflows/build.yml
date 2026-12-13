@@ -3,7 +3,13 @@ name: Build WayOut
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+
+# Copied from HWA Converter's workflow: the tag run publishes the
+# release, so the job needs write access to contents.
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -11,11 +17,14 @@ jobs:
     steps:
       # This repo uses SHA-256 object IDs, which actions/checkout cannot
       # fetch (it initializes a SHA-1 repo). Check out by hand instead.
+      # Named adaptation from the branch-only version: fetch the ref
+      # that triggered the run, so a tag build builds the tagged tree,
+      # not whatever main has moved to since.
       - name: Checkout
         run: |
           git init -b main --object-format=sha256 .
           git remote add origin https://github.com/${{ github.repository }}.git
-          git fetch --depth=1 origin main
+          git fetch --depth=1 origin "${{ github.ref }}"
           git checkout FETCH_HEAD
 
       - name: Set up JDK 17
@@ -53,11 +62,82 @@ jobs:
           unzip -o -q /tmp/hev.zip -d /tmp/hev
           cp /tmp/hev/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
 
+      # Copied from HWA Converter's workflow: tagged builds are the
+      # public releases, so they must be signed with the real
+      # keystore, decoded from the KEYSTORE_BASE64 secret (the file
+      # itself is never in git). A tag build without the secret
+      # fails here on purpose: a release must never go out
+      # debug-signed or unsigned by accident.
+      - name: Decode release keystore
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is not set. Add the release-signing secrets before tagging a release."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > app/release.keystore
+
       - name: Build debug APK
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         uses: actions/upload-artifact@v4
         with:
           name: wayout-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      # Copied from HWA Converter's workflow, one named adaptation:
+      # WayOut ships a single arm64-v8a APK (no ABI splits), so the
+      # release asset is app-release.apk renamed to
+      # WayOut-v0.9.0-beta-arm64-v8a.apk. The ABI in the name is what
+      # the in-app update checker matches on.
+      - name: Build signed release APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Upload release APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: wayout-release
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      # Copied from HWA Converter's workflow: tagging a version
+      # publishes a GitHub Release with the signed APK as a
+      # downloadable asset. If the release was already created by
+      # hand in the web UI (which is how the tag gets made, and
+      # where the plain-facts release notes go), the create fails
+      # and the APK is uploaded into it instead.
+      # Named adaptation (user ruling, 2026-12-13): a hyphenated
+      # tag such as v0.9.0-beta is a prerelease, created with
+      # --prerelease and enforced after upload so a hand-created
+      # release cannot forget the flag. The in-app checker reads
+      # the releases list, so prereleases still reach users.
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/WayOut-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          APK="dist/WayOut-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          PRE=""
+          case "${GITHUB_REF_NAME}" in *-*) PRE="--prerelease" ;; esac
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "WayOut ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            $PRE \
+            "$APK" \
+          || gh release upload "${GITHUB_REF_NAME}" "$APK" --clobber
+          if [ -n "$PRE" ]; then
+            gh release edit "${GITHUB_REF_NAME}" --prerelease
+          fi
