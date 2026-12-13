@@ -123,6 +123,12 @@ class MainActivity : Activity() {
         resources.getFont(if (L10n.isFa) R.font.vazirmatn_medium else R.font.rajdhani_semibold)
     }
     private val wordmarkFont: Typeface by lazy { resources.getFont(R.font.rajdhani_bold) }
+    // Text fields wear the body font of the app language. The
+    // password variation otherwise falls back to a platform
+    // face and forces its hint left in Persian.
+    private val bodyFont: Typeface by lazy {
+        if (L10n.isFa) resources.getFont(R.font.vazirmatn_regular) else Typeface.DEFAULT
+    }
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(L10n.wrap(newBase))
@@ -4601,6 +4607,9 @@ class MainActivity : Activity() {
                 hint = L10n.t("Search apps")
                 contentDescription = L10n.t("Search apps")
                 textSize = DesignTokens.Type.Detail
+                typeface = bodyFont
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                textDirection = View.TEXT_DIRECTION_LOCALE
                 setSingleLine(true)
                 setTextColor(palette.onSurface)
                 setHintTextColor(palette.onSurfaceVariant)
@@ -5178,6 +5187,9 @@ class MainActivity : Activity() {
                     numeric -> android.text.InputType.TYPE_CLASS_NUMBER
                     else -> android.text.InputType.TYPE_CLASS_TEXT
                 }
+                typeface = bodyFont
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                textDirection = View.TEXT_DIRECTION_LOCALE
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -5240,45 +5252,6 @@ class MainActivity : Activity() {
                 "directly and skip routing, and the entry port also skips your " +
                 "exit config.",
         )
-        // Bypass LAN is a single-line option, not a section, but it
-        // wears the same card and the same font as the sections:
-        // every option in this menu is one rounded rectangle.
-        val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
-            stagedBypassLan = isChecked
-        }
-        bypassLanSwitch.contentDescription = "Bypass LAN"
-        val bypassCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
-            setPadding(dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1))
-            background = rounded(
-                palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
-            )
-            contentDescription = L10n.t("Bypass LAN")
-            setOnClickListener { bypassLanSwitch.isChecked = !bypassLanSwitch.isChecked }
-        }
-        val bypassTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        bypassTexts.addView(TextView(this).apply {
-            text = L10n.t("Bypass LAN")
-            textSize = DesignTokens.Type.Body
-            typeface = rajdhaniBold
-            setTextColor(palette.onSurface)
-        })
-        bypassTexts.addView(TextView(this).apply {
-            text = L10n.t("Local network goes direct. Applies on the next connection.")
-            textSize = DesignTokens.Type.Small
-            setTextColor(palette.onSurfaceVariant)
-        })
-        bypassCard.addView(
-            bypassTexts,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        bypassCard.addView(bypassLanSwitch)
-        content.addView(bypassCard, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(DesignTokens.Space.S1) })
         val splitBody = section(
             "Split tunneling",
             "Choose which apps use WayOut. Changes apply on the next connection. " +
@@ -5290,7 +5263,7 @@ class MainActivity : Activity() {
                 "exit config.",
         )
         // Share log lives here now, not on the main page: a card
-        // exactly like Bypass LAN, Rajdhani label, but an action,
+        // with a Rajdhani label, but an action,
         // not a staged option. Tapping dismisses the panel and
         // shares at once.
         var armedShareSnapshot: String? = null
@@ -5415,6 +5388,43 @@ class MainActivity : Activity() {
         routingRow.addView(routingSwitch)
         routingRow.setOnClickListener { routingSwitch.isChecked = !routingSwitch.isChecked }
         routingBody.addView(routingRow)
+
+        // Bypass LAN belongs to routing (user order 2026-12-13):
+        // it decides whether local traffic enters the tunnel at
+        // all, so it lives inside the Routing entry under the
+        // routing switch, not as its own settings card. Staging
+        // is unchanged: the switch only mutates stagedBypassLan
+        // and the header tick saves it with everything else.
+        val bypassLanSwitch = paletteSwitch(stagedBypassLan) { isChecked ->
+            stagedBypassLan = isChecked
+        }
+        bypassLanSwitch.contentDescription = L10n.t("Bypass LAN")
+        val bypassLanRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(0, dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1))
+            contentDescription = L10n.t("Bypass LAN")
+            setOnClickListener { bypassLanSwitch.isChecked = !bypassLanSwitch.isChecked }
+        }
+        val bypassTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        bypassTexts.addView(TextView(this).apply {
+            text = L10n.t("Bypass LAN")
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+        })
+        bypassTexts.addView(TextView(this).apply {
+            text = L10n.t("Local network goes direct. Applies on the next connection.")
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+        })
+        bypassLanRow.addView(
+            bypassTexts,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        bypassLanRow.addView(bypassLanSwitch)
+        routingBody.addView(bypassLanRow)
+
 
         // The routing data source rows, the country rows' shape with a
         // radio mark for the staged source.
@@ -6193,7 +6203,9 @@ class MainActivity : Activity() {
             hint = L10n.t("Subscription link or config link")
             contentDescription = L10n.t("Subscription link or config link")
             textSize = DesignTokens.Type.Detail
+            typeface = bodyFont
             gravity = Gravity.TOP or Gravity.START
+            textDirection = View.TEXT_DIRECTION_LOCALE
             setTextColor(palette.onSurface)
             setHintTextColor(palette.onSurfaceVariant)
             background = rounded(palette.surfaceContainer, DesignTokens.Radius.Chip, palette.outlineVariant)
