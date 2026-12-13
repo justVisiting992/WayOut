@@ -127,6 +127,24 @@ class MainActivity : Activity() {
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(L10n.wrap(newBase))
     }
+
+    /**
+     * Paragraph direction follows the app language on every
+     * window root (main, sheets, center panels), never the
+     * first strong character of the text. Without this a
+     * Persian sentence opening with a Latin jargon word
+     * (IP, VPN, WayOut) reads as an LTR paragraph: the line
+     * breaks and alignment flip, the share-log body clipped
+     * at its start on device (user report 2026-12-13), and
+     * an English label like VPN in a Persian row sat at the
+     * wrong side. Standard bidi: the paragraph is RTL, the
+     * Latin run inside it stays LTR and right-aligned.
+     * Children inherit, so one call per window root covers
+     * every row, icon label and mixed sentence inside.
+     */
+    private fun localeTextDirection(root: View) {
+        root.textDirection = View.TEXT_DIRECTION_LOCALE
+    }
     private var darkMode: Boolean = false
     private lateinit var heroKey: HeroKeyView
     private lateinit var statusRow: LinearLayout
@@ -445,6 +463,7 @@ class MainActivity : Activity() {
         )
         titleColumn.addView(TextView(this).apply {
             text = L10n.t("SEAMLESS CONNECTION")
+            gravity = Gravity.START
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
             letterSpacing = if (L10n.isFa) 0f else 0.18f
@@ -738,6 +757,11 @@ class MainActivity : Activity() {
         }
         statusCard.contentDescription = L10n.t("Connection status. Tap for full IP information.")
         line1View = TextView(this).apply {
+            // Start-aligned: in Persian the country name sits
+            // at the right and its flag emoji, first in the
+            // string, stands right of the name under the RTL
+            // paragraph direction.
+            gravity = Gravity.START
             textSize = ts(DesignTokens.Type.Status)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -906,7 +930,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = rounded(tintOf(wordColor), DesignTokens.Radius.Chip + 4, glowOf(wordColor, if (darkMode) 90 else 55))
-                setPadding(pctW(0.012f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
+                setPaddingRelative(pctW(0.012f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
             }
             val wordHolder = FrameLayout(this)
             wordHolder.addView(TextView(this).apply {
@@ -930,6 +954,11 @@ class MainActivity : Activity() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    // Signs at the left in both languages
+                    // (user report 2026-12-13); the counter
+                    // follows the sign, Persian digits and
+                    // units inside it.
+                    layoutDirection = View.LAYOUT_DIRECTION_LTR
                 }
                 row.addView(TextView(this).apply {
                     text = sign
@@ -952,7 +981,7 @@ class MainActivity : Activity() {
                     // rectangles, so SPEED and TOTAL align
                     // respectively with breathing room from
                     // each rectangle's border (user, 2026-12-13).
-                    setPadding(pctW(0.03f), 0, 0, 0)
+                    setPaddingRelative(pctW(0.03f), 0, 0, 0)
                     runCatching { fontFeatureSettings = "tnum" }
                 }
                 row.addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1040,6 +1069,7 @@ class MainActivity : Activity() {
             },
         )
 
+        localeTextDirection(root)
         setContentView(root)
         refresh()
         maybeAutoUpdateCheck()
@@ -1495,7 +1525,7 @@ class MainActivity : Activity() {
         private val peakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = peakColor
             typeface = rajdhaniBold
-            letterSpacing = 0.04f
+            letterSpacing = if (L10n.isFa) 0f else 0.04f
             setShadowLayer(
                 dp(6).toFloat(), 0f, 0f,
                 Color.argb(
@@ -1632,7 +1662,7 @@ class MainActivity : Activity() {
             // Peak value at the plot's top start corner, sized
             // and placed as fractions of the plot itself.
             val (peakValue, peakUnit) = formatRate(peakBps())
-            val peakText = "$peakValue $peakUnit"
+            val peakText = L10n.counter("$peakValue $peakUnit")
             peakPaint.textSize = h * 0.14f
             val peakWidth = peakPaint.measureText(peakText)
             val peakX = if (layoutDirection == View.LAYOUT_DIRECTION_RTL) {
@@ -1838,7 +1868,7 @@ class MainActivity : Activity() {
                     // strings wrap in an LTR isolate before the
                     // arrow, so strip isolate and arrow together.
                     fun valueOnly(published: String): String =
-                        published.trim('\u2066', '\u2069', '↓', '↑', ' ')
+                        L10n.counter(published.trim('\u2066', '\u2069', '↓', '↑', ' '))
                     setTextIfChanged(trafficDownView, valueOnly(Engine.trafficDownRate))
                     setTextIfChanged(trafficUpView, valueOnly(Engine.trafficUpRate))
                     setTextIfChanged(trafficTotalDownView, valueOnly(Engine.trafficDownTotal))
@@ -2499,6 +2529,7 @@ class MainActivity : Activity() {
                 ),
             )
             dialog = Dialog(this@MainActivity)
+            localeTextDirection(root)
             dialog.setContentView(root)
             // Not framework-cancelable: back and outside touches reach
             // the animated exit through our own handlers, never an
@@ -3430,6 +3461,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(1, dp(DesignTokens.Space.S3)),
             )
             dialog = Dialog(this@MainActivity)
+            localeTextDirection(root)
             dialog.setContentView(root)
             // Not framework-cancelable, and no framework
             // cancel-on-touch-outside either: back reaches the
@@ -3828,12 +3860,14 @@ class MainActivity : Activity() {
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
             text = L10n.t(title)
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniSemiBold
             setTextColor(palette.onSurface)
         })
         texts.addView(TextView(this).apply {
             text = L10n.t(subtitle)
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
         })
@@ -3868,6 +3902,7 @@ class MainActivity : Activity() {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(TextView(this).apply {
             text = "WayOut " + BuildConfig.VERSION_NAME
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(2), 0, 0)
@@ -3888,6 +3923,7 @@ class MainActivity : Activity() {
             }
         fun sectionLabel(text: String): TextView = TextView(this).apply {
             this.text = L10n.t(text)
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Label
             typeface = rajdhaniBold
             letterSpacing = if (L10n.isFa) 0f else 0.12f
@@ -3910,6 +3946,7 @@ class MainActivity : Activity() {
                 "let Automatic choose. The first config that answers " +
                 "and proves its exit serves, spares stay ready, and " +
                 "a stalled exit is switched without dropping the tunnel.")
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.25f)
@@ -3971,6 +4008,7 @@ class MainActivity : Activity() {
         content.addView(TextView(this).apply {
             text = L10n.t("Update checks talk only to GitHub. While connected " +
                 "they ride the tunnel, never beside it.")
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(dp(4), dp(14), dp(4), dp(8))
@@ -4958,9 +4996,10 @@ class MainActivity : Activity() {
                     TextView(this).apply {
                         text = "🇬🇧"
                         textSize = DesignTokens.Type.Body
+                        gravity = Gravity.CENTER
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     },
-                    LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    LinearLayout.LayoutParams(dp(30), dp(20)).apply {
                         marginEnd = dp(DesignTokens.Space.S1)
                     },
                 )
@@ -4968,15 +5007,25 @@ class MainActivity : Activity() {
             row.addView(
                 TextView(this).apply {
                     text = label
+                    // Same start alignment both rows: Persian
+                    // and English labels sit at the same edge
+                    // (right in Persian) under the locale
+                    // paragraph direction, flag leading and
+                    // radio trailing in both.
+                    gravity = Gravity.START
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurface)
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
-            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            val mark = TextView(this).apply {
+                textSize = DesignTokens.Type.Detail
+                gravity = Gravity.CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
             languageMarks.add(mark)
             languageRows.add(row)
-            row.addView(mark)
+            row.addView(mark, LinearLayout.LayoutParams(dp(24), LinearLayout.LayoutParams.WRAP_CONTENT))
             languageBody.addView(row)
         }
         markLanguages()
@@ -5301,10 +5350,11 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
-        shareCard.addView(
-            shareTexts,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-        )
+        // Leading sign, like every other settings row: in
+        // Persian it stands at the right where the text
+        // begins. Trailing, it sat stranded at the left with
+        // the body text running into it (user report
+        // 2026-12-13, screenshot).
         val shareIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_share)
             setColorFilter(palette.onSurfaceVariant)
@@ -5312,6 +5362,11 @@ class MainActivity : Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         shareCard.addView(shareIcon, LinearLayout.LayoutParams(dp(32), dp(32)))
+        shareCard.addView(
+            shareTexts,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(DesignTokens.Space.S1) },
+        )
         addPressScale(shareCard)
         content.addView(shareCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -5557,12 +5612,14 @@ class MainActivity : Activity() {
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = L10n.t("Exit country")
+            gravity = Gravity.START
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         sheet.addView(TextView(this).apply {
             text = L10n.t("Exits are tried in random order. The first that answers serves.")
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
@@ -5571,45 +5628,17 @@ class MainActivity : Activity() {
         list.addView(savedExitsEntry(session))
         list.addView(subscriptionsEntry(session))
         list.addView(countryRow(session, null, "🌐 Automatic", "Any country. Random order, first that answers serves."))
-        // Country rows render in pages: building every row on open
-        // paid the whole list before the sheet could rise. The
-        // first page covers the visible sheet; scrolling near the
-        // end is one tap on Show more, in chunks.
+        // Every country row loaded at once (user order
+        // 2026-12-13): no Show more collapse step.
         val countries = Countries.selectable(this)
-        var shownCountries = 0
-        val countryPage = 40
-        fun addCountryPage() {
-            // Remove the previous Show more row, if present.
-            if (list.childCount > 0) {
-                val last = list.getChildAt(list.childCount - 1)
-                if (last.tag == "show-more-countries") list.removeView(last)
-            }
-            val end = minOf(shownCountries + countryPage, countries.size)
-            for (i in shownCountries until end) {
-                val (country, count) = countries[i]
-                list.addView(
-                    countryRow(
-                        session, country.code, "${country.flag}  ${country.name}",
-                        if (count > 0) "$count configs in cached list" else null,
-                    ),
-                )
-            }
-            shownCountries = end
-            if (shownCountries < countries.size) {
-                list.addView(TextView(this).apply {
-                    tag = "show-more-countries"
-                    text = L10n.t("Show more countries (${countries.size - shownCountries} more)")
-                    textSize = DesignTokens.Type.Body
-                    typeface = rajdhaniBold
-                    gravity = Gravity.CENTER
-                    minHeight = dp(DesignTokens.Component.MinTouchDp)
-                    setTextColor(palette.primary)
-                    contentDescription = L10n.t("Show more countries")
-                    setOnClickListener { addCountryPage() }
-                })
-            }
+        for ((country, count) in countries) {
+            list.addView(
+                countryRow(
+                    session, country.code, "${country.flag}  ${country.name}",
+                    if (count > 0) "$count configs in cached list" else null,
+                ),
+            )
         }
-        addCountryPage()
         val scroll = SheetScrollView(session).apply { addView(list) }
         // Windscribe copy: HandleScrollHaptic ticks TextHandleMove
         // only after the first visible item moves by a threshold of
@@ -6377,25 +6406,34 @@ class MainActivity : Activity() {
         addPressScale(row)
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
+            // Flag first in the string, name after it: under
+            // the RTL paragraph the flag stands at the right
+            // and the name reads right-aligned beside it.
             text = L10n.t(label)
+            gravity = Gravity.START
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
         })
         if (sub != null) {
             texts.addView(TextView(this).apply {
                 text = L10n.t(sub)
+                gravity = Gravity.START
                 textSize = DesignTokens.Type.Small
                 setTextColor(palette.onSurfaceVariant)
             })
         }
         row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (Engine.selectedCountryCode == code) {
-            row.addView(TextView(this).apply {
-                text = "✓"
-                textSize = DesignTokens.Type.Body
-                typeface = rajdhaniBold
-                setTextColor(palette.primary)
-            })
+            row.addView(
+                TextView(this).apply {
+                    text = "✓"
+                    gravity = Gravity.CENTER
+                    textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniBold
+                    setTextColor(palette.primary)
+                },
+                LinearLayout.LayoutParams(dp(24), LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
         }
         return row
     }
@@ -6559,12 +6597,13 @@ class MainActivity : Activity() {
             text = timeFormat.format(Date(step.atMs))
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
-            setPadding(dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1), 0)
+            setPaddingRelative(dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1), 0)
             runCatching { fontFeatureSettings = "tnum" }
         })
         row.addView(
             TextView(this).apply {
                 text = L10n.t(step.text)
+                gravity = Gravity.START
                 textSize = DesignTokens.Type.Detail
                 if (step.tone == StepTone.GOOD || step.tone == StepTone.BAD) {
                     typeface = rajdhaniSemiBold
@@ -6719,7 +6758,14 @@ class MainActivity : Activity() {
                 text = L10n.t(value)
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniSemiBold
-                gravity = Gravity.START
+                // All four values left-aligned, the same edge
+                // in both languages (user report 2026-12-13):
+                // exit, config and server values already sat
+                // left, the Persian route value alone hugged
+                // the label. Paragraph direction stays locale,
+                // so the Persian route text itself still reads
+                // right to left inside its left-aligned box.
+                gravity = Gravity.LEFT
                 maxLines = if (fullRoom) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(palette.onSurface)

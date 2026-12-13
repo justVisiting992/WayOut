@@ -78,6 +78,24 @@ object L10n {
     private fun faNum(text: String): String =
         text.map { c -> if (c in '0'..'9') '۰' + (c - '0') else c }.joinToString("")
 
+    /**
+     * Traffic counter in Persian: Persian digits, Persian
+     * decimal mark and Persian units, rendered in Vazirmatn
+     * by the caller (user report 2026-12-13). English mode
+     * passes the published string through untouched.
+     */
+    fun counter(text: String): String {
+        if (!isFa) return text
+        var out = text
+        for ((en, fa) in listOf(
+            "TB/s" to "ترابایت/ثانیه", "GB/s" to "گیگابایت/ثانیه",
+            "MB/s" to "مگابایت/ثانیه", "KB/s" to "کیلوبایت/ثانیه",
+            "B/s" to "بایت/ثانیه", "TB" to "ترابایت", "GB" to "گیگابایت",
+            "MB" to "مگابایت", "KB" to "کیلوبایت", "B" to "بایت",
+        )) out = out.replace(en, fa)
+        return faNum(out).replace('.', '٫')
+    }
+
     /** Translate one displayed string; English mode and unknown strings pass through. */
     fun t(text: String): String {
         if (!isFa || text.isEmpty()) return text
@@ -562,6 +580,16 @@ object L10n {
         "Subscription not found" to "اشتراک پیدا نشد",
         "Switch failed, staying" to "تعویض نشد؛ همین‌جا می‌مانیم",
         "Switch unproven, staying" to "تعویض ثابت نشد؛ همین‌جا می‌مانیم",
+        "Provisioning WARP identity" to "در حال ساخت هویت WARP",
+        "Enrolling MASQUE key" to "در حال ثبت کلید MASQUE",
+        "Registering with Cloudflare" to "در حال ثبت‌نام نزد Cloudflare",
+        "Enabling WARP" to "در حال روشن کردن WARP",
+        "Identity ready" to "هویت آماده است",
+        "Hunting for a working gateway" to "در حال پیدا کردن یک درگاه سالم",
+        "Opening the tunnel" to "در حال باز کردن تونل",
+        "Validating tunnel" to "در حال آزمودن تونل",
+        "Connecting to gateway" to "در حال وصل شدن به درگاه",
+        "Trying a different name" to "با یک اسم دیگر امتحان می‌شود",
         "Testing" to "در حال تست",
         "Proving" to "در حال اثبات",
         "Entry" to "ورودی",

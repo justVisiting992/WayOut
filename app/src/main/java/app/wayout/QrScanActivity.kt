@@ -152,6 +152,7 @@ class QrScanActivity : Activity(), LifecycleOwner {
                 topMargin = (smaller * 0.31f).toInt() + dp(24)
             },
         )
+        root.textDirection = android.view.View.TEXT_DIRECTION_LOCALE
         setContentView(root)
         // PattNG startScan(): checkAndRequestPermission(CAMERA) { start }.
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
