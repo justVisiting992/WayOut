@@ -14,15 +14,13 @@
 ورودی رد می‌شوند.
 
 [![Version](https://img.shields.io/badge/version-v0.9.1--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.1-beta)
-[![Downloads](https://img.shields.io/github/downloads/justVisiting992/WayOut/total?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases)
-[![Stars](https://img.shields.io/github/stars/justVisiting992/WayOut?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
 ![Exit](https://img.shields.io/badge/EXIT-CHAINED_CONFIGS-00C853?style=for-the-badge&labelColor=404040)
 ![Checked first](https://img.shields.io/badge/CHECKED--FIRST-THEN_SERVED-7B1FA2?style=for-the-badge&labelColor=404040)
 
-![Android](https://img.shields.io/badge/Android-10%2B_arm64--v8a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
+![Android](https://img.shields.io/badge/Android-arm64--v8a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
 ![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI-1E88E5?style=for-the-badge&labelColor=404040)
 ![Updates](https://img.shields.io/badge/UPDATES-VIA_GITHUB-FF9800?style=for-the-badge&labelColor=404040)
 
@@ -60,7 +58,7 @@
 
 <div dir="rtl">
 
-فقط گوشی‌های arm64 با اندروید ۱۰ یا تازه‌تر. نسخه‌های قبلی در
+فقط گوشی‌های arm64. نسخه‌های قبلی در
 **[صفحهٔ نسخه‌ها](https://github.com/justVisiting992/WayOut/releases)**
 هستند. نسخهٔ جدید روی نسخهٔ قبلی نصب می‌شود و تنظیمات و هویت
 ذخیره‌شدهٔ WARP می‌ماند.
