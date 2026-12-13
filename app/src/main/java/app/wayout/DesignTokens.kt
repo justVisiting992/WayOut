@@ -392,10 +392,14 @@ object DesignTokens {
         const val HandleWidthDp = 64 // twice as wide, user order 2026-12-12
         const val HandleHeightDp = 4
         const val DragZoneDp = 72 // taller touch area around the handle, user order 2026-12-12
-        // One maximum height for the country, status and cleanness
-        // sheets: the country sheet's grown height, user order
-        // 2026-12-12. Not higher, not lower, for any of the three.
+        // Bottom sheets open at the default fraction, unchanged,
+        // and drag up to completely fullscreen (user order
+        // 2026-12-13): the grown height is the whole window,
+        // margins and corners morphing away as it docks.
         const val SheetDefaultFraction = 0.55f
+        const val SheetFullscreenFraction = 1f
+        // The centered settings panel's scroll cap. It is not a
+        // bottom sheet and does not grow.
         const val SheetMaxFraction = 0.78f
         // Tablet cap: sheets and centered panels stop growing at
         // this width and center, instead of stretching edge to edge.

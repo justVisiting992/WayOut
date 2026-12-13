@@ -2286,6 +2286,25 @@ class MainActivity : Activity() {
         /** The card's bottom margin: the exit travel clears height plus margin. */
         private val bottomMarginPx: Int = dp(16)
         private var insetBottomPx: Int = 0
+        /** System bar + cutout insets, left/top/right/bottom, for the fullscreen dock. */
+        private var barInsetsPx = intArrayOf(0, 0, 0, 0)
+        /**
+         * True when this sheet may grow to the whole window
+         * (user order, 2026-12-13: every bottom menu drags up
+         * to completely fullscreen; the opening height is
+         * unchanged). Docking morphs the floating chrome away
+         * near the top: bottom and side margins, top corner
+         * radius and elevation go to zero while the system
+         * insets move inside as padding, so at maximum the
+         * sheet is the screen, handle clear of the status bar.
+         */
+        private val fullscreenCapable: Boolean = growToFraction >= 0.999f
+        /** Docking morph runs over the last stretch of growth travel. */
+        private val dockStartFraction: Float = 0.82f
+        private lateinit var sheetBackground: GradientDrawable
+        private var cornerRadiusPx: Int = dp(DesignTokens.Radius.SheetTop)
+        /** The caller's own sheet padding, captured before the dock adds insets to it. */
+        private var basePaddingPx: IntArray? = null
         /** Exit travel at the live height, so a grown sheet still clears the screen. */
         private val travelPx: Int
             get() = currentHeightPx + bottomMarginPx + insetBottomPx
@@ -2293,8 +2312,7 @@ class MainActivity : Activity() {
         private var sheetAnimator: ValueAnimator? = null
         private var animGen = 0
         private var dragStartRawY = 0f
-        private var dragStartTranslation = 0f
-        private var dragStartHeightPx = sheetHeightPx
+        private var dragStartLiftPx = 0f
         private var velocityTracker: VelocityTracker? = null
         private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
         private var countedOpen = false
@@ -2326,7 +2344,21 @@ class MainActivity : Activity() {
          * stopping under a slow finger.
          */
         private var liftPx: Float = -(sheetHeightPx + bottomMarginPx).toFloat()
-        private val maxLiftPx: Float get() = (maxHeightPx - sheetHeightPx).toFloat()
+        /**
+         * Top-edge travel from the opening rest to maximum. A
+         * fullscreen sheet's top reaches the window top, so the
+         * travel is the window minus the floating bottom
+         * margin and inset and the opening height; the height
+         * itself still ends at the full window because the
+         * margin is reclaimed as the sheet docks (applyLift).
+         */
+        private val maxLiftPx: Float
+            get() = if (fullscreenCapable) {
+                (windowHeightPx() - bottomMarginPx - insetBottomPx - sheetHeightPx)
+                    .coerceAtLeast(0).toFloat()
+            } else {
+                (maxHeightPx - sheetHeightPx).toFloat()
+            }
         /** Exit travel measured from the opening height, the lift a dismissal settles to. */
         private val dismissTravelPx: Int
             get() = sheetHeightPx + bottomMarginPx + insetBottomPx
@@ -2363,18 +2395,19 @@ class MainActivity : Activity() {
                 // Inner padding above keeps row content readable.
                 // Settings keeps its side padding: it is the
                 // CenterPanelSession below, not this sheet.
-                background = GradientDrawable().apply {
+                sheetBackground = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    val r = dp(DesignTokens.Radius.SheetTop).toFloat()
+                    val r = cornerRadiusPx.toFloat()
                     cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
                     setColor(palette.surfaceContainerLow)
                 }
+                background = sheetBackground
                 elevation = dp(8).toFloat()
                 outlineProvider = object : android.view.ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: android.graphics.Outline) {
                         outline.setRoundRect(
                             0, 0, view.width, view.height,
-                            dp(DesignTokens.Radius.SheetTop).toFloat(),
+                            cornerRadiusPx.toFloat(),
                         )
                     }
                 }
@@ -2404,12 +2437,12 @@ class MainActivity : Activity() {
             // instead of sliding under them in landscape.
             root.setOnApplyWindowInsetsListener { _, insets ->
                 val bars = barInsets(insets)
+                barInsetsPx = bars
                 insetBottomPx = bars[3]
-                val params = sheet.layoutParams as FrameLayout.LayoutParams
-                params.bottomMargin = bottomMarginPx + bars[3]
-                params.leftMargin = bars[0]
-                params.rightMargin = bars[2]
-                sheet.layoutParams = params
+                // Reapply at the live lift: a docked fullscreen
+                // sheet keeps its zero margins and takes the
+                // insets as inner padding instead.
+                applyLift(liftPx)
                 insets
             }
             // No top edge border line (user order 2026-12-12):
@@ -2587,22 +2620,100 @@ class MainActivity : Activity() {
          * grown height when the drag carried the sheet nearer it.
          */
         private fun springBack(velocityY: Float, targetHeightPx: Int = sheetHeightPx) {
-            settleToLift((targetHeightPx - sheetHeightPx).toFloat(), velocityY, null)
+            // Maximum height maps to maxLift, not to the raw
+            // height delta: a fullscreen sheet reclaims its
+            // bottom margin on the way, so settling to the
+            // height delta would overshoot into the clamp and
+            // sit docked while the scroller finished unseen.
+            val targetLiftPx = if (targetHeightPx >= maxHeightPx) {
+                maxLiftPx
+            } else {
+                (targetHeightPx - sheetHeightPx).toFloat()
+            }
+            settleToLift(targetLiftPx, velocityY, null)
         }
 
-        /** Applies an exact lift: growth above rest, translation below it, scrim in proportion. */
+        /**
+         * Applies an exact lift: growth above rest, translation
+         * below it, scrim in proportion. The top edge follows
+         * the lift 1:1 in both directions. Near maximum a
+         * fullscreen sheet docks: over the last stretch of
+         * travel the floating bottom and side margins, the
+         * top corner radius and the elevation morph to zero
+         * on a smoothstep (no velocity kink at either end of
+         * the morph), the reclaimed margin joins the height
+         * so the top edge never leaves the finger, the width
+         * cap opens to the whole window, and the system
+         * insets move inside as padding. At maximum the sheet
+         * is the screen; dragging back down undocks through
+         * the same morph in reverse, one motion.
+         */
         private fun applyLift(lift: Float) {
             liftPx = lift.coerceAtMost(maxLiftPx)
-            if (liftPx >= 0f) {
-                setSheetHeight(sheetHeightPx + liftPx.roundToInt())
-                sheet.translationY = 0f
+            val dock = if (fullscreenCapable && maxLiftPx > 0f && liftPx > 0f) {
+                val t = ((liftPx / maxLiftPx) - dockStartFraction) /
+                    (1f - dockStartFraction)
+                val clamped = t.coerceIn(0f, 1f)
+                clamped * clamped * (3f - 2f * clamped)
             } else {
-                setSheetHeight(sheetHeightPx)
-                sheet.translationY = -liftPx
+                0f
+            }
+            val restBottomMarginPx = bottomMarginPx + insetBottomPx
+            val heightPx = if (liftPx >= 0f) {
+                sheetHeightPx + liftPx.roundToInt() +
+                    (restBottomMarginPx * dock).roundToInt()
+            } else {
+                sheetHeightPx
+            }
+            sheet.translationY = if (liftPx >= 0f) 0f else -liftPx
+            val params = sheet.layoutParams as FrameLayout.LayoutParams
+            val leftMargin = (barInsetsPx[0] * (1f - dock)).roundToInt()
+            val rightMargin = (barInsetsPx[2] * (1f - dock)).roundToInt()
+            val bottomMargin = (restBottomMarginPx * (1f - dock)).roundToInt()
+            val availableWidth = (windowWidthPx() - leftMargin - rightMargin)
+                .coerceAtLeast(1)
+            val restWidthCap = dp(DesignTokens.Component.MaxSheetWidthDp)
+            val widthCap = restWidthCap +
+                ((windowWidthPx() - restWidthCap).coerceAtLeast(0) * dock).roundToInt()
+            val widthPx = minOf(availableWidth, widthCap)
+            if (heightPx != currentHeightPx || widthPx != params.width ||
+                leftMargin != params.leftMargin || rightMargin != params.rightMargin ||
+                bottomMargin != params.bottomMargin
+            ) {
+                currentHeightPx = heightPx
+                params.width = widthPx
+                params.height = heightPx
+                params.leftMargin = leftMargin
+                params.rightMargin = rightMargin
+                params.bottomMargin = bottomMargin
+                sheet.layoutParams = params
+            }
+            val radiusPx = (dp(DesignTokens.Radius.SheetTop) * (1f - dock)).roundToInt()
+            if (radiusPx != cornerRadiusPx) {
+                cornerRadiusPx = radiusPx
+                val r = radiusPx.toFloat()
+                sheetBackground.cornerRadii =
+                    floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                sheet.invalidateOutline()
+            }
+            sheet.elevation = dp(8) * (1f - dock)
+            val base = basePaddingPx ?: intArrayOf(
+                sheet.paddingLeft, sheet.paddingTop,
+                sheet.paddingRight, sheet.paddingBottom,
+            ).also { basePaddingPx = it }
+            val padLeft = base[0] + (barInsetsPx[0] * dock).roundToInt()
+            val padTop = base[1] + (barInsetsPx[1] * dock).roundToInt()
+            val padRight = base[2] + (barInsetsPx[2] * dock).roundToInt()
+            val padBottom = base[3] + (barInsetsPx[3] * dock).roundToInt()
+            if (padLeft != sheet.paddingLeft || padTop != sheet.paddingTop ||
+                padRight != sheet.paddingRight || padBottom != sheet.paddingBottom
+            ) {
+                sheet.setPadding(padLeft, padTop, padRight, padBottom)
             }
             scrim.alpha = DesignTokens.ScrimAlpha *
                 (1f - (sheet.translationY / dismissTravelPx).coerceIn(0f, 1f))
         }
+
 
         /** Stops any running settle or enter animation where it stands. */
         private fun cancelSettle() {
@@ -2718,13 +2829,6 @@ class MainActivity : Activity() {
             return kotlin.math.sin(centered)
         }
 
-        /** The live height, applied to the bottom-anchored card so its top edge moves and the scroll inside takes the room. */
-        private fun setSheetHeight(heightPx: Int) {
-            if (heightPx == currentHeightPx) return
-            currentHeightPx = heightPx
-            sheet.layoutParams = sheet.layoutParams.apply { height = heightPx }
-        }
-
         /**
          * Animates the sheet from its current translation to [toY],
          * the scrim fading in proportion. A generation counter keeps a
@@ -2735,7 +2839,6 @@ class MainActivity : Activity() {
             toY: Float,
             durationMs: Long,
             interpolator: Interpolator,
-            toHeightPx: Int = currentHeightPx,
             onEnd: (() -> Unit)?,
         ) {
             val gen = ++animGen
@@ -2743,20 +2846,15 @@ class MainActivity : Activity() {
             settleOnEnd = null
             sheetAnimator?.cancel()
             val fromY = sheet.translationY
-            val fromHeightPx = currentHeightPx
             sheetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = durationMs
                 this.interpolator = interpolator
                 addUpdateListener { animator ->
                     val fraction = animator.animatedValue as Float
                     val y = fromY + (toY - fromY) * fraction
-                    sheet.translationY = y
-                    val heightPx =
-                        (fromHeightPx + (toHeightPx - fromHeightPx) * fraction).roundToInt()
-                    setSheetHeight(heightPx)
-                    liftPx = (heightPx - sheetHeightPx) - y
-                    scrim.alpha = DesignTokens.ScrimAlpha *
-                        (1f - (y / travelPx).coerceIn(0f, 1f))
+                    // Entrance only: the sheet rises at its
+                    // opening height, which is lift below rest.
+                    applyLift(-y)
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
@@ -2779,9 +2877,7 @@ class MainActivity : Activity() {
             velocityTracker = null
             activePointerId = MotionEvent.INVALID_POINTER_ID
             if (dismissing) return
-            val grown = currentHeightPx > sheetHeightPx
-            val nearerMax = grown &&
-                currentHeightPx - sheetHeightPx > (maxHeightPx - sheetHeightPx) / 2
+            val nearerMax = liftPx > maxLiftPx / 2f
             springBack(0f, if (nearerMax) maxHeightPx else sheetHeightPx)
         }
 
@@ -2814,8 +2910,7 @@ class MainActivity : Activity() {
                     cancelSettle()
                     activePointerId = event.getPointerId(0)
                     dragStartRawY = event.rawY
-                    dragStartTranslation = sheet.translationY
-                    dragStartHeightPx = currentHeightPx
+                    dragStartLiftPx = liftPx
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().also { addRawMovement(it, event) }
                 }
@@ -2830,8 +2925,7 @@ class MainActivity : Activity() {
                             event.getRawY(oldIndex)
                     } else {
                         dragStartRawY = event.getRawY(newIndex)
-                        dragStartTranslation = sheet.translationY
-                        dragStartHeightPx = currentHeightPx
+                        dragStartLiftPx = liftPx
                     }
                     activePointerId = event.getPointerId(newIndex)
                     velocityTracker?.clear()
@@ -2863,8 +2957,8 @@ class MainActivity : Activity() {
                     // then pulls it toward closing, one motion.
                     val pointerIndex = event.findPointerIndex(activePointerId)
                     if (pointerIndex < 0) return true
-                    val liftStart = (dragStartHeightPx - sheetHeightPx) - dragStartTranslation
-                    val lift = liftStart - (event.getRawY(pointerIndex) - dragStartRawY)
+                    val lift = dragStartLiftPx -
+                        (event.getRawY(pointerIndex) - dragStartRawY)
                     applyLift(lift)
                 }
                 MotionEvent.ACTION_UP -> {
@@ -2907,7 +3001,6 @@ class MainActivity : Activity() {
          */
         fun settleRelease(velocityY: Float) {
             if (dismissing) return
-            val grown = currentHeightPx > sheetHeightPx
             // BottomSheetBehavior.shouldHide seam, named
             // adaptation: the source hides on a downward release
             // when skipCollapsed is set, with no projection at
@@ -2927,8 +3020,7 @@ class MainActivity : Activity() {
                     springBack(velocityY, if (maxHeightPx > sheetHeightPx) maxHeightPx else sheetHeightPx)
                 velocityY > minFlingVelocity -> dismiss(velocityY)
                 sheet.translationY > sheetHeightPx * 0.25f -> dismiss(velocityY)
-                grown && currentHeightPx - sheetHeightPx >
-                    (maxHeightPx - sheetHeightPx) / 2 ->
+                liftPx > maxLiftPx / 2f ->
                     springBack(velocityY, maxHeightPx)
                 else -> springBack(velocityY, sheetHeightPx)
             }
@@ -3941,7 +4033,7 @@ class MainActivity : Activity() {
         updateDialogOpen = true
         val session = SheetSession(
             DesignTokens.Component.SheetDefaultFraction,
-            DesignTokens.Component.SheetMaxFraction,
+            DesignTokens.Component.SheetFullscreenFraction,
         )
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Update available"))
@@ -5356,9 +5448,9 @@ class MainActivity : Activity() {
         countrySheetOpen = true
         // The country sheet opens at the shared default height; the
         // list scrolls inside. Dragging the handle up grows it to
-        // the shared sheet maximum, dragging down shrinks and
+        // fullscreen, dragging down shrinks and
         // then closes.
-        val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetMaxFraction)
+        val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetFullscreenFraction)
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = "Exit country"
@@ -5929,7 +6021,7 @@ class MainActivity : Activity() {
     private fun showAddSubscriptionDialog(onAdded: () -> Unit) {
         if (addSubscriptionOpen) return
         addSubscriptionOpen = true
-        val session = SheetSession(0.5f)
+        val session = SheetSession(0.5f, DesignTokens.Component.SheetFullscreenFraction)
         var cancelled = false
         session.addOnDismissStarted {
             // Dismissing is cancelling the UI side: a late fetch
@@ -6215,10 +6307,10 @@ class MainActivity : Activity() {
     private fun showHistorySheet() {
         if (historySheetOpen) return
         historySheetOpen = true
-        // Opens below the shared sheet maximum; the handle drags
-        // up to grow it to exactly that height, down to shrink
+        // Opens at the default fraction; the handle drags
+        // up to grow it to fullscreen, down to shrink
         // back and then close.
-        val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetMaxFraction)
+        val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetFullscreenFraction)
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Session steps"))
         val list = LinearLayout(this).apply {
@@ -6476,7 +6568,7 @@ class MainActivity : Activity() {
         speedSheetOpen = true
         val session = SheetSession(
             DesignTokens.Component.SheetDefaultFraction,
-            DesignTokens.Component.SheetMaxFraction,
+            DesignTokens.Component.SheetFullscreenFraction,
         )
         session.sheet.setPadding(pctW(0.04f), 0, pctW(0.04f), pctH(0.02f))
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -7040,12 +7132,12 @@ class MainActivity : Activity() {
         if (cleannessSheetOpen) return
         cleannessSheetOpen = true
         // Opens at the shared default height; the handle drags up
-        // to the shared maximum, down to shrink and then
+        // to fullscreen, down to shrink and then
         // close. The sheet itself is already edge to edge
         // (SheetSession).
         val session = SheetSession(
             DesignTokens.Component.SheetDefaultFraction,
-            DesignTokens.Component.SheetMaxFraction,
+            DesignTokens.Component.SheetFullscreenFraction,
         )
         val sheet = session.sheet
         // Fraction padding, wider cards than the other sheets (user
