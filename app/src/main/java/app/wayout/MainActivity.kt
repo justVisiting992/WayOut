@@ -2313,11 +2313,9 @@ class MainActivity : Activity() {
         // from the tracked velocity (computeSettleDuration below),
         // the same machinery BottomSheetBehavior settles with.
         private val settleScroller = OverScroller(this@MainActivity)
-        // ViewDragHelper settle constants and BottomSheetBehavior
-        // hide friction, copied values.
+        // ViewDragHelper settle constants, copied values.
         private val BASE_SETTLE_DURATION_MS = 256
         private val MAX_SETTLE_DURATION_MS = 600
-        private val HIDE_FRICTION = 0.1f
         private var settleOnEnd: (() -> Unit)? = null
         /**
          * The sheet's exact lift: how far its top edge sits above
@@ -2625,11 +2623,17 @@ class MainActivity : Activity() {
          * and the motion is its OverScroller, driven frame by
          * frame with postOnAnimation the way BottomSheetBehavior's
          * SettleRunnable drives continueSettling. Named
-         * adaptations: the parent height stands in for the parent
-         * width the source reads (this sheet moves vertically),
-         * and the motion range is the full lift range. The sheet
-         * never stops midway and restarts: one scroller run from
-         * the release position to the target.
+         * adaptation: the motion range is the full lift range.
+         * The duration reads the parent width exactly as the
+         * source does, even though this sheet moves vertically:
+         * ViewDragHelper.computeAxisDuration takes
+         * mParentView.getWidth() for both axes, and substituting
+         * the window height (the #99 adaptation) more than
+         * doubled every settle duration into the 600 ms cap, so
+         * the sheet visibly slowed against the finger on
+         * release and read as resisting close. The sheet never
+         * stops midway and restarts: one scroller run from the
+         * release position to the target.
          */
         private fun settleToLift(
             targetLiftPx: Float,
@@ -2682,7 +2686,9 @@ class MainActivity : Activity() {
                 minFlingVelocity.roundToInt(),
                 maxFlingVelocity.roundToInt(),
             )
-            val parentSize = windowHeightPx().coerceAtLeast(1)
+            // Source-exact: computeAxisDuration reads the parent
+            // width for both axes, never the height.
+            val parentSize = windowWidthPx().coerceAtLeast(1)
             val halfSize = parentSize / 2
             val distanceRatio = minOf(1f, kotlin.math.abs(deltaPx).toFloat() / parentSize)
             val distance = halfSize + halfSize *
@@ -2779,6 +2785,25 @@ class MainActivity : Activity() {
             springBack(0f, if (nearerMax) maxHeightPx else sheetHeightPx)
         }
 
+        /**
+         * Feeds the tracker raw screen coordinates, never the
+         * event's view-local ones. BottomSheetBehavior's tracker
+         * receives events in the parent's coordinates and the
+         * parent does not move; here the drag zone and the
+         * scroll view ride the sheet itself, so view-local y
+         * barely changes while the finger sweeps: the sheet
+         * follows the finger and cancels the measured velocity,
+         * which read as a near-zero or upward release velocity
+         * and sprang the sheet back open (the #99 resisting
+         * close). Raw coordinates measure the finger alone.
+         */
+        fun addRawMovement(tracker: VelocityTracker, event: MotionEvent) {
+            val raw = MotionEvent.obtain(event)
+            raw.setLocation(event.rawX, event.rawY)
+            tracker.addMovement(raw)
+            raw.recycle()
+        }
+
         private fun onDragTouch(event: MotionEvent): Boolean {
             // A sheet on its way out takes no new drags.
             if (dismissing) return true
@@ -2792,7 +2817,7 @@ class MainActivity : Activity() {
                     dragStartTranslation = sheet.translationY
                     dragStartHeightPx = currentHeightPx
                     velocityTracker?.recycle()
-                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    velocityTracker = VelocityTracker.obtain().also { addRawMovement(it, event) }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     // Switch to the new finger without a jump: the
@@ -2810,7 +2835,7 @@ class MainActivity : Activity() {
                     }
                     activePointerId = event.getPointerId(newIndex)
                     velocityTracker?.clear()
-                    velocityTracker?.addMovement(event)
+                    velocityTracker?.let { addRawMovement(it, event) }
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
                     if (event.getPointerId(event.actionIndex) ==
@@ -2821,12 +2846,12 @@ class MainActivity : Activity() {
                             event.getRawY(event.actionIndex)
                         activePointerId = event.getPointerId(newIndex)
                         velocityTracker?.clear()
-                        velocityTracker?.addMovement(event)
+                        velocityTracker?.let { addRawMovement(it, event) }
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (activePointerId == MotionEvent.INVALID_POINTER_ID) return true
-                    velocityTracker?.addMovement(event)
+                    velocityTracker?.let { addRawMovement(it, event) }
                     // 1:1 from the first pixel, no slop, no dead
                     // zone, both directions on one lift value: how
                     // far the top edge sits above the opening rest.
@@ -2846,7 +2871,7 @@ class MainActivity : Activity() {
                     if (event.getPointerId(event.actionIndex) != activePointerId) return true
                     var velocityY = 0f
                     velocityTracker?.let { tracker ->
-                        tracker.addMovement(event)
+                        addRawMovement(tracker, event)
                         tracker.computeCurrentVelocity(1000, maxFlingVelocity)
                         velocityY = tracker.yVelocity
                         tracker.recycle()
@@ -2873,33 +2898,34 @@ class MainActivity : Activity() {
          * adaptation into this custom session (no Material
          * dependency in the project). Half-expanded is the
          * default fraction, expanded is the maximum fraction.
-         * A downward flick at default closes; from the grown
-         * height it retracts to default unless its velocity
-         * projects past the closing threshold, then it closes
-         * through default in one settle; an upward flick
-         * expands; otherwise settle at the nearer rest height,
-         * continuing at the finger velocity through springBack.
+         * A downward flick closes in one settle through the
+         * default height, never stopping there midway; an
+         * upward flick expands; a slow drag closes past the
+         * founded quarter of the opening height, otherwise it
+         * settles at the nearer rest height, continuing at the
+         * finger velocity through springBack.
          */
         fun settleRelease(velocityY: Float) {
             if (dismissing) return
             val grown = currentHeightPx > sheetHeightPx
-            // BottomSheetBehavior.shouldHide projection, copied as
-            // a named adaptation: where the finger's velocity
-            // would carry the top edge, friction 0.1. A hard sweep
-            // from the grown height projects past the closing
-            // threshold and closes in one settle through the
-            // default height, never stopping there midway; a
-            // gentler flick retracts to default. The threshold is
-            // the founded quarter of the opening height, the same
-            // line a slow drag closes by position.
-            val projectedLiftPx = liftPx - velocityY * HIDE_FRICTION
+            // BottomSheetBehavior.shouldHide seam, named
+            // adaptation: the source hides on a downward release
+            // when skipCollapsed is set, with no projection at
+            // all; without it, a sheet above the collapsed
+            // offset never hides and below it must project past
+            // half the peek height. This sheet has no collapsed
+            // or peek state, open and closed are its states, so
+            // the founded equivalent is the skipCollapsed
+            // behavior: a downward flick hides. The #99
+            // adaptation invented a peek-style projection
+            // threshold measured from a state that does not
+            // exist here, and ordinary intended flicks from the
+            // grown height only retracted to default, again and
+            // again, which is the resisting close on device.
             when {
                 velocityY < -minFlingVelocity ->
                     springBack(velocityY, if (maxHeightPx > sheetHeightPx) maxHeightPx else sheetHeightPx)
-                velocityY > minFlingVelocity && !grown -> dismiss(velocityY)
-                velocityY > minFlingVelocity &&
-                    projectedLiftPx < -sheetHeightPx * 0.25f -> dismiss(velocityY)
-                velocityY > minFlingVelocity -> springBack(velocityY, sheetHeightPx)
+                velocityY > minFlingVelocity -> dismiss(velocityY)
                 sheet.translationY > sheetHeightPx * 0.25f -> dismiss(velocityY)
                 grown && currentHeightPx - sheetHeightPx >
                     (maxHeightPx - sheetHeightPx) / 2 ->
@@ -2999,18 +3025,18 @@ class MainActivity : Activity() {
                     contentScrolled = false
                     downScrollY = scrollY
                     tracker?.recycle()
-                    tracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    tracker = VelocityTracker.obtain().also { session.addRawMovement(it, event) }
                     return super.dispatchTouchEvent(event)
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     // A second finger never moves the sheet: the
                     // active pointer keeps ownership, so rawY of
                     // another finger cannot jump the drag.
-                    tracker?.addMovement(event)
+                    tracker?.let { session.addRawMovement(it, event) }
                     return if (takingOver) true else super.dispatchTouchEvent(event)
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
-                    tracker?.addMovement(event)
+                    tracker?.let { session.addRawMovement(it, event) }
                     if (event.getPointerId(event.actionIndex) == activePointerId &&
                         event.pointerCount > 1
                     ) {
@@ -3021,7 +3047,7 @@ class MainActivity : Activity() {
                         activePointerId = event.getPointerId(newIndex)
                         lastRawY = event.getRawY(newIndex)
                         tracker?.clear()
-                        tracker?.addMovement(event)
+                        tracker?.let { session.addRawMovement(it, event) }
                     }
                     return if (takingOver) true else super.dispatchTouchEvent(event)
                 }
@@ -3030,7 +3056,7 @@ class MainActivity : Activity() {
                     if (pointerIndex < 0) {
                         return if (takingOver) true else super.dispatchTouchEvent(event)
                     }
-                    tracker?.addMovement(event)
+                    tracker?.let { session.addRawMovement(it, event) }
                     val rawY = event.getRawY(pointerIndex)
                     val dy = lastRawY - rawY
                     lastRawY = rawY
@@ -3120,7 +3146,7 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     var velocityY = 0f
                     tracker?.let {
-                        it.addMovement(event)
+                        session.addRawMovement(it, event)
                         it.computeCurrentVelocity(1000, session.maxFlingVelocity)
                         velocityY = it.yVelocity
                         it.recycle()
