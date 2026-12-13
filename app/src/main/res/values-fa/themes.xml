@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Persian: the whole app typesets in Vazirmatn. The in-app
+         language choice sets the fa locale (L10n.wrap), so this
+         qualifier follows the setting, not the phone language. -->
+    <style name="Theme.WayOut" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/wayout_window_bg</item>
+        <item name="android:statusBarColor">@color/wayout_window_bg</item>
+        <item name="android:navigationBarColor">@color/wayout_window_bg</item>
+        <item name="android:fontFamily">@font/vazirmatn</item>
+    </style>
+</resources>

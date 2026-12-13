@@ -1,4 +1,5 @@
 import java.io.ByteArrayInputStream
+import java.security.MessageDigest
 import java.util.Base64
 import javax.imageio.ImageIO
 
@@ -125,6 +126,40 @@ run {
             target.parentFile.mkdirs()
             target.writeBytes(bytes)
         }
+    }
+}
+
+// Vazirmatn fonts, same self-healing road as the launcher icons:
+// binary TTFs do not survive the text push road, so the real bytes
+// live as base64 text chunks under app/font/<name>.ttf.b64.NN
+// (chunked below the size where pushed text was truncated) and
+// this decode writes them into res/font before any resource merge,
+// validating the exact sha256 so a corrupt font fails the build
+// loudly instead of shipping broken Persian text.
+run {
+    val fontDir = layout.projectDirectory.dir("font")
+    val resFontDir = layout.projectDirectory.dir("src/main/res/font")
+    mapOf(
+        "vazirmatn_regular.ttf" to
+            "ac74c5afbeec8c8284f60e0b87c1551f8dd2720b5c3c44a0d04efbcd964e1a41",
+        "vazirmatn_medium.ttf" to
+            "aefc0078da74a7f69a4bdafdf10b21ca142327e5aef13163854d59db8809eb28",
+        "vazirmatn_bold.ttf" to
+            "547eac7cc61797e2c0598e98587072835868968ef274031b12acda12c25b6e43"
+    ).forEach { (name, expectedSha256) ->
+        val encoded = generateSequence(0) { it + 1 }
+            .map { fontDir.file("$name.b64.%02d".format(it)).asFile }
+            .takeWhile { it.exists() }
+            .joinToString("") { it.readText() }
+        val bytes = Base64.getMimeDecoder().decode(encoded)
+        val sha256 = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        check(sha256 == expectedSha256) {
+            "$name decoded from base64 chunks has sha256 $sha256, expected $expectedSha256"
+        }
+        val target = resFontDir.file(name).asFile
+        target.parentFile.mkdirs()
+        target.writeBytes(bytes)
     }
 }
 

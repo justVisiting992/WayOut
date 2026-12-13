@@ -94,6 +94,7 @@ class WayOutTileService : TileService() {
     }
 
     override fun onStartListening() {
+        L10n.load(this)
         super.onStartListening()
         handler.removeCallbacks(repaint)
         lastPaintedKey = null
@@ -218,7 +219,7 @@ class WayOutTileService : TileService() {
             tile.icon = Icon.createWithResource(this, R.drawable.ic_stat_power)
             tile.label = "WayOut"
             if (Build.VERSION.SDK_INT >= 30) {
-                tile.subtitle = subtitle
+                tile.subtitle = L10n.t(subtitle)
             }
             tile.updateTile()
         }

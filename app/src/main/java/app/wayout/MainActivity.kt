@@ -111,9 +111,22 @@ import kotlin.math.roundToLong
 class MainActivity : Activity() {
     private lateinit var palette: DesignTokens.Palette
     // Rajdhani, Asha's display font: headings, labels, metrics.
-    // Body prose stays platform sans for legibility.
-    private val rajdhaniBold: Typeface by lazy { resources.getFont(R.font.rajdhani_bold) }
-    private val rajdhaniSemiBold: Typeface by lazy { resources.getFont(R.font.rajdhani_semibold) }
+    // Body prose stays platform sans for legibility. In Persian
+    // the same display spots take Vazirmatn (user order
+    // 2026-12-13): Rajdhani has no Persian glyphs, and mixing
+    // fallback Persian into Rajdhani Latin reads broken. The
+    // wordmark keeps Rajdhani through wordmarkFont below.
+    private val rajdhaniBold: Typeface by lazy {
+        resources.getFont(if (L10n.isFa) R.font.vazirmatn_bold else R.font.rajdhani_bold)
+    }
+    private val rajdhaniSemiBold: Typeface by lazy {
+        resources.getFont(if (L10n.isFa) R.font.vazirmatn_medium else R.font.rajdhani_semibold)
+    }
+    private val wordmarkFont: Typeface by lazy { resources.getFont(R.font.rajdhani_bold) }
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(L10n.wrap(newBase))
+    }
     private var darkMode: Boolean = false
     private lateinit var heroKey: HeroKeyView
     private lateinit var statusRow: LinearLayout
@@ -226,7 +239,8 @@ class MainActivity : Activity() {
 
     /** Assign text only on change: refresh runs on a cadence and unchanged text must not relayout. */
     private fun setTextIfChanged(view: TextView, text: String) {
-        if (view.text?.toString() != text) view.text = text
+        val shown = L10n.t(text)
+        if (view.text?.toString() != shown) view.text = shown
     }
 
     private fun setVisibilityIfChanged(view: View, visibility: Int) {
@@ -421,7 +435,7 @@ class MainActivity : Activity() {
             TextView(this).apply {
                 text = "WayOut"
                 textSize = ts(DesignTokens.Type.Wordmark)
-                typeface = rajdhaniBold
+                typeface = wordmarkFont
                 letterSpacing = DesignTokens.Type.WordmarkSpacing
                 gravity = Gravity.START
                 maxLines = 1
@@ -430,10 +444,10 @@ class MainActivity : Activity() {
             },
         )
         titleColumn.addView(TextView(this).apply {
-            text = "SEAMLESS CONNECTION"
+            text = L10n.t("SEAMLESS CONNECTION")
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
-            letterSpacing = 0.18f
+            letterSpacing = if (L10n.isFa) 0f else 0.18f
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, pctH(0.002f), 0, 0)
         })
@@ -447,7 +461,7 @@ class MainActivity : Activity() {
         val shareProxyButton = ImageView(this).apply {
             setImageResource(R.drawable.ic_share)
             setColorFilter(palette.onSurface)
-            contentDescription = "Share proxy"
+            contentDescription = L10n.t("Share proxy")
             setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
@@ -468,7 +482,7 @@ class MainActivity : Activity() {
         val aboutButton = ImageView(this).apply {
             setImageResource(R.drawable.ic_info)
             setColorFilter(palette.onSurface)
-            contentDescription = "About"
+            contentDescription = L10n.t("About")
             setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
@@ -486,7 +500,7 @@ class MainActivity : Activity() {
         val settingsButton = ImageView(this).apply {
             setImageResource(R.drawable.ic_settings)
             setColorFilter(palette.onSurface)
-            contentDescription = "Settings"
+            contentDescription = L10n.t("Settings")
             // A height-fraction touch box around the gear.
             setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
@@ -564,7 +578,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
         heroKey = HeroKeyView(this).apply {
-            contentDescription = "Connect"
+            contentDescription = L10n.t("Connect")
             // Windscribe copy: hapticClickable plays ContextClick, then
             // runs the click. Named adaptation, user order 2026-12-12:
             // one platform step stronger, VIRTUAL_KEY for CONTEXT_CLICK.
@@ -611,7 +625,7 @@ class MainActivity : Activity() {
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
-            contentDescription = "Status. Tap for this session's steps."
+            contentDescription = L10n.t("Status. Tap for this session's steps.")
             setOnClickListener { showHistorySheet() }
         }
         addPressScale(statusView)
@@ -623,7 +637,7 @@ class MainActivity : Activity() {
         // onSecondaryContainer text, full-round shape, sized to the
         // status pill so the row is one height throughout.
         nextExitButton = Button(this).apply {
-            text = "Next exit"
+            text = L10n.t("Next exit")
             textSize = ts(DesignTokens.Type.Detail)
             maxLines = 1
             typeface = rajdhaniBold
@@ -637,7 +651,7 @@ class MainActivity : Activity() {
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
-            contentDescription = "Next exit. Switch to another checked exit."
+            contentDescription = L10n.t("Next exit. Switch to another checked exit.")
             setOnClickListener { Engine.nextExit() }
             // The skip-next line icon, tinted to the label color.
             val nextIcon = getDrawable(R.drawable.ic_next)?.mutate()?.apply {
@@ -664,7 +678,7 @@ class MainActivity : Activity() {
         // matters. Tapping it asks again, or opens the notification
         // settings when the system will not ask anymore.
         notifNote = TextView(this).apply {
-            text = "Notifications are off, so the persistent notification cannot show. Tap to allow."
+            text = L10n.t("Notifications are off, so the persistent notification cannot show. Tap to allow.")
             textSize = ts(DesignTokens.Type.Small)
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
@@ -674,7 +688,7 @@ class MainActivity : Activity() {
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full, palette.outlineVariant)
             gravity = Gravity.CENTER
             contentDescription =
-                "Notifications are off. Tap to allow the persistent notification."
+                L10n.t("Notifications are off. Tap to allow the persistent notification.")
             setOnClickListener { askNotificationsAgain() }
         }
         // Overlay at the hero section's bottom edge: a transient
@@ -722,7 +736,7 @@ class MainActivity : Activity() {
         statusCard = filledCard().apply {
             setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
         }
-        statusCard.contentDescription = "Connection status. Tap for full IP information."
+        statusCard.contentDescription = L10n.t("Connection status. Tap for full IP information.")
         line1View = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Status)
             maxLines = 1
@@ -748,7 +762,7 @@ class MainActivity : Activity() {
             setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             minimumWidth = mainBox()
             minimumHeight = mainBox()
-            contentDescription = "Save this exit"
+            contentDescription = L10n.t("Save this exit")
             visibility = View.GONE
             setOnClickListener {
                 Engine.toggleStarActive(this@MainActivity)
@@ -762,7 +776,7 @@ class MainActivity : Activity() {
             setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             minimumWidth = mainBox()
             minimumHeight = mainBox()
-            contentDescription = "Pin this exit"
+            contentDescription = L10n.t("Pin this exit")
             visibility = View.GONE
             setOnClickListener {
                 Engine.togglePinActive(this@MainActivity)
@@ -874,7 +888,7 @@ class MainActivity : Activity() {
             setPadding(pctW(0.035f), pctH(0.011f), pctW(0.035f), pctH(0.011f))
             visibility = View.GONE
             isClickable = true
-            contentDescription = "Traffic. Tap for speed test."
+            contentDescription = L10n.t("Traffic. Tap for speed test.")
             setOnClickListener { showSpeedTestSheet() }
         }
         fun tintOf(color: Int): Int = Color.argb(
@@ -896,16 +910,16 @@ class MainActivity : Activity() {
             }
             val wordHolder = FrameLayout(this)
             wordHolder.addView(TextView(this).apply {
-                text = word
+                text = L10n.t(word)
                 textSize = ts(DesignTokens.Type.Label + 1f)
                 maxLines = 1
                 gravity = Gravity.CENTER
                 typeface = rajdhaniBold
-                letterSpacing = 0.22f
+                letterSpacing = if (L10n.isFa) 0f else 0.22f
                 setTextColor(wordColor)
                 setShadowLayer(dp(5).toFloat(), 0f, 0f, glowOf(wordColor, if (darkMode) 140 else 65))
                 rotation = 270f
-                contentDescription = word.lowercase().replaceFirstChar { it.uppercase() }
+                contentDescription = L10n.t(word)
             }, FrameLayout.LayoutParams(pctH(0.082f), pctW(0.055f), Gravity.CENTER))
             rect.addView(wordHolder, LinearLayout.LayoutParams(pctW(0.065f), LinearLayout.LayoutParams.MATCH_PARENT))
             val lines = LinearLayout(this).apply {
@@ -967,7 +981,7 @@ class MainActivity : Activity() {
         trafficRects.addView(totalRect, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         trafficCard.addView(trafficRects, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.082f)))
         trafficGraph = TrafficGraphView(trafficDownColor, trafficUpColor, palette.outlineVariant).apply {
-            contentDescription = "Traffic graph, last 60 seconds"
+            contentDescription = L10n.t("Traffic graph, last 60 seconds")
         }
         // Freed header and peak height goes to the plot.
         trafficCard.addView(
@@ -988,12 +1002,12 @@ class MainActivity : Activity() {
         }
         countryCard.orientation = LinearLayout.HORIZONTAL
         countryCard.gravity = Gravity.CENTER_VERTICAL
-        countryCard.contentDescription = "Exit country. Tap to choose."
+        countryCard.contentDescription = L10n.t("Exit country. Tap to choose.")
         val countryTexts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         countryTexts.addView(TextView(this).apply {
-            text = "EXIT COUNTRY"
+            text = L10n.t("EXIT COUNTRY")
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
             typeface = rajdhaniBold
@@ -1838,9 +1852,10 @@ class MainActivity : Activity() {
                     val restoring = trafficLastSeq == -1L
                     trafficLastSeq = seq
                     trafficGraph.setSamples(snapDown, snapUp, animate = !restoring)
-                    trafficGraph.contentDescription =
+                    trafficGraph.contentDescription = L10n.t(
                         "Traffic graph, last 60 seconds. " +
                             "Download ${trafficDownView.text}, upload ${trafficUpView.text}."
+                    )
                 }
             } else if (trafficLastSeq != -1L) {
                 trafficLastSeq = -1L
@@ -1899,7 +1914,7 @@ class MainActivity : Activity() {
         when {
             heroConnected -> {
                 heroKey.setLabel("Disconnect")
-                if (heroKey.contentDescription != "Disconnect") heroKey.contentDescription = "Disconnect"
+                if (heroKey.contentDescription != L10n.t("Disconnect")) heroKey.contentDescription = L10n.t("Disconnect")
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
@@ -1910,7 +1925,7 @@ class MainActivity : Activity() {
                 // The key reads the action it now offers, instantly:
                 // a connect press reads Disconnect while connecting.
                 heroKey.setLabel("Disconnect")
-                if (heroKey.contentDescription != "Connecting. Tap to disconnect.") heroKey.contentDescription = "Connecting. Tap to disconnect."
+                if (heroKey.contentDescription != L10n.t("Connecting. Tap to disconnect.")) heroKey.contentDescription = L10n.t("Connecting. Tap to disconnect.")
                 // No progress ring around the key while connecting:
                 // the dedicated gauge carries the percent now. The
                 // ring stays steady, the glow breathes.
@@ -1922,7 +1937,7 @@ class MainActivity : Activity() {
             }
             heroFailed -> {
                 heroKey.setLabel("Connect")
-                if (heroKey.contentDescription != "Connect") heroKey.contentDescription = "Connect"
+                if (heroKey.contentDescription != L10n.t("Connect")) heroKey.contentDescription = L10n.t("Connect")
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.error, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
@@ -1931,7 +1946,7 @@ class MainActivity : Activity() {
             }
             else -> {
                 heroKey.setLabel("Connect")
-                if (heroKey.contentDescription != "Connect") heroKey.contentDescription = "Connect"
+                if (heroKey.contentDescription != L10n.t("Connect")) heroKey.contentDescription = L10n.t("Connect")
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.outlineVariant, palette.outlineVariant, HeroKeyView.RingMode.HAIRLINE, animate = true,
@@ -1955,8 +1970,9 @@ class MainActivity : Activity() {
                     starView.setColorFilter(
                         if (starred) palette.primary else palette.onSurfaceVariant,
                     )
-                    starView.contentDescription =
+                    starView.contentDescription = L10n.t(
                         if (starred) "Saved exit. Tap to unsave." else "Save this exit"
+                    )
                 }
                 val pinned = Engine.activePinned(this)
                 if (lastPinned != pinned) {
@@ -1965,8 +1981,9 @@ class MainActivity : Activity() {
                     pinView.setColorFilter(
                         if (pinned) palette.primary else palette.onSurfaceVariant,
                     )
-                    pinView.contentDescription =
+                    pinView.contentDescription = L10n.t(
                         if (pinned) "Pinned exit. Tap to unpin." else "Pin this exit"
+                    )
                 }
                 setTextIfChanged(
                     line1View,
@@ -2472,7 +2489,7 @@ class MainActivity : Activity() {
             // run through the touch listener above.
             dragZone.isClickable = true
             dragZone.isFocusable = true
-            dragZone.contentDescription = "Close sheet"
+            dragZone.contentDescription = L10n.t("Close sheet")
             dragZone.setOnClickListener { dismiss() }
             sheet.addView(
                 dragZone,
@@ -3637,7 +3654,7 @@ class MainActivity : Activity() {
                 setPadding(dp(18), dp(16), dp(18), dp(16))
             }
             guideCard.addView(TextView(this).apply {
-                text = guide
+                text = L10n.t(guide)
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
                 setLineSpacing(0f, 1.3f)
@@ -3650,7 +3667,7 @@ class MainActivity : Activity() {
                     else -> "WayOut is connecting. Wait for Connected, then scan."
                 }
                 guideCard.addView(TextView(this).apply {
-                    text = status
+                    text = L10n.t(status)
                     textSize = DesignTokens.Type.Detail
                     typeface = rajdhaniSemiBold
                     setTextColor(
@@ -3666,7 +3683,7 @@ class MainActivity : Activity() {
                 val uri = Engine.lanShareUri(address.ip, port, auth, username, password)
                 val qrSize = minOf(pctW(0.62f), pctH(0.32f))
                 val qrView = ImageView(this).apply {
-                    contentDescription = "QR code for the local network proxy"
+                    contentDescription = L10n.t("QR code for the local network proxy")
                     setPadding(
                         dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
                         dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
@@ -3674,7 +3691,7 @@ class MainActivity : Activity() {
                     background = rounded(Color.WHITE, DesignTokens.Radius.Chip)
                 }
                 val qrNote = TextView(this).apply {
-                    text = "Making QR code"
+                    text = L10n.t("Making QR code")
                     textSize = DesignTokens.Type.Detail
                     gravity = Gravity.CENTER
                     setTextColor(palette.onSurfaceVariant)
@@ -3714,13 +3731,13 @@ class MainActivity : Activity() {
                                 qrView.setImageBitmap(bitmap)
                                 qrNote.visibility = View.GONE
                             } else {
-                                qrNote.text = "QR code could not be made. Use the address below."
+                                qrNote.text = L10n.t("QR code could not be made. Use the address below.")
                             }
                         }
                     }, "wayout-share-qr").apply { isDaemon = true }.start()
                 }
                 content.addView(TextView(this).apply {
-                    text = (if (address.hotspot) "Hotspot gateway " else "") +
+                    text = (if (address.hotspot) L10n.t("Hotspot gateway ") else "") +
                         "${address.ip}:$port"
                     textSize = DesignTokens.Type.Body
                     typeface = Typeface.MONOSPACE
@@ -3810,13 +3827,13 @@ class MainActivity : Activity() {
         )
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = title
+            text = L10n.t(title)
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniSemiBold
             setTextColor(palette.onSurface)
         })
         texts.addView(TextView(this).apply {
-            text = subtitle
+            text = L10n.t(subtitle)
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
         })
@@ -3870,10 +3887,10 @@ class MainActivity : Activity() {
                 setStroke(dp(1), palette.outlineVariant)
             }
         fun sectionLabel(text: String): TextView = TextView(this).apply {
-            this.text = text
+            this.text = L10n.t(text)
             textSize = DesignTokens.Type.Label
             typeface = rajdhaniBold
-            letterSpacing = 0.12f
+            letterSpacing = if (L10n.isFa) 0f else 0.12f
             setTextColor(palette.primary)
             setPaddingRelative(dp(2), 0, 0, dp(8))
         }
@@ -3886,13 +3903,13 @@ class MainActivity : Activity() {
         }
         explanation.addView(sectionLabel("ABOUT WAYOUT"))
         explanation.addView(TextView(this).apply {
-            text = "WayOut chains your configs through an Aether WARP " +
+            text = L10n.t("WayOut chains your configs through an Aether WARP " +
                 "MASQUE entry, so traffic reaches the exit config " +
                 "through the tunnel and never beside it. Pick a " +
                 "country, a saved exit, your own subscription, or " +
                 "let Automatic choose. The first config that answers " +
                 "and proves its exit serves, spares stay ready, and " +
-                "a stalled exit is switched without dropping the tunnel."
+                "a stalled exit is switched without dropping the tunnel.")
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.25f)
@@ -3938,7 +3955,7 @@ class MainActivity : Activity() {
             UpdatePrefs.autoCheck(this) && !networkOff,
         ) { enabled -> UpdatePrefs.setAutoCheck(this, enabled) }
         autoSwitch.isEnabled = !networkOff
-        autoSwitch.contentDescription = "Automatic update check" 
+        autoSwitch.contentDescription = L10n.t("Automatic update check")
         links.addView(
             aboutRow(
                 R.drawable.ic_autorenew, "Automatic update check",
@@ -3952,8 +3969,8 @@ class MainActivity : Activity() {
         )
         content.addView(links, topMarginParams())
         content.addView(TextView(this).apply {
-            text = "Update checks talk only to GitHub. While connected " +
-                "they ride the tunnel, never beside it."
+            text = L10n.t("Update checks talk only to GitHub. While connected " +
+                "they ride the tunnel, never beside it.")
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(dp(4), dp(14), dp(4), dp(8))
@@ -3965,7 +3982,7 @@ class MainActivity : Activity() {
     private fun checkForUpdates(subtitle: TextView) {
         if (updateChecking) return
         updateChecking = true
-        subtitle.text = "Checking..."
+        subtitle.text = L10n.t("Checking...")
         Thread({
             val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
             handler.post {
@@ -3977,18 +3994,18 @@ class MainActivity : Activity() {
                     is UpdateCheckResult.Available -> {
                         UpdatePrefs.setNetworkOff(this, false)
                         updateStatus = "Version ${result.info.version} is available"
-                        if (subtitle.isAttachedToWindow) subtitle.text = updateStatus
+                        if (subtitle.isAttachedToWindow) subtitle.text = L10n.t(updateStatus ?: "")
                         showUpdateDialog(result.info)
                     }
                     UpdateCheckResult.UpToDate -> {
                         UpdatePrefs.setNetworkOff(this, false)
                         updateStatus = "You have the latest version"
-                        if (subtitle.isAttachedToWindow) subtitle.text = updateStatus
+                        if (subtitle.isAttachedToWindow) subtitle.text = L10n.t(updateStatus ?: "")
                     }
                     is UpdateCheckResult.Failed -> {
                         if (result.noNetwork) UpdatePrefs.setNetworkOff(this, true)
                         updateStatus = result.message
-                        if (subtitle.isAttachedToWindow) subtitle.text = result.message
+                        if (subtitle.isAttachedToWindow) subtitle.text = L10n.t(result.message)
                     }
                 }
             }
@@ -4038,8 +4055,8 @@ class MainActivity : Activity() {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Update available"))
         content.addView(TextView(this).apply {
-            text = "WayOut ${info.version} is on GitHub. " +
-                "You have ${BuildConfig.VERSION_NAME}."
+            text = L10n.t("WayOut ${info.version} is on GitHub. " +
+                "You have ${BuildConfig.VERSION_NAME}.")
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
             setPadding(0, dp(8), 0, 0)
@@ -4057,7 +4074,7 @@ class MainActivity : Activity() {
             gravity = Gravity.END
         }
         buttons.addView(Button(this).apply {
-            text = "Later"
+            text = L10n.t("Later")
             textSize = DesignTokens.Type.Body
             isAllCaps = false
             minHeight = dp(DesignTokens.Component.MinTouchDp)
@@ -4067,7 +4084,7 @@ class MainActivity : Activity() {
             }
         })
         buttons.addView(Button(this).apply {
-            text = if (info.apkUrl.isNotEmpty()) "Download" else "Open release"
+            text = L10n.t(if (info.apkUrl.isNotEmpty()) "Download" else "Open release")
             textSize = DesignTokens.Type.Body
             isAllCaps = false
             minHeight = dp(DesignTokens.Component.MinTouchDp)
@@ -4093,7 +4110,7 @@ class MainActivity : Activity() {
         val button = ImageView(this).apply {
             setImageResource(iconRes)
             setColorFilter(palette.onSurface)
-            contentDescription = description
+            contentDescription = L10n.t(description)
             setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
@@ -4146,14 +4163,14 @@ class MainActivity : Activity() {
         }
         row.addView(
             TextView(this).apply {
-                text = label
+                text = L10n.t(label)
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
-        switch.contentDescription = label
-        row.contentDescription = label
+        switch.contentDescription = L10n.t(label)
+        row.contentDescription = L10n.t(label)
         row.addView(switch)
         // The label is part of the control: tapping anywhere on the
         // row toggles, and a disabled switch dims its whole row so
@@ -4295,6 +4312,7 @@ class MainActivity : Activity() {
         // The staged settings: copies of the saved values, taken as
         // the panel opens. Every control below mutates these and only
         // these; the header's tick is the single write back.
+        var stagedLanguage = L10n.language
         var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
         var stagedBypassLan = Engine.bypassLan(this@MainActivity)
         var stagedVpnMode = Engine.isVpnMode(this@MainActivity)
@@ -4325,7 +4343,7 @@ class MainActivity : Activity() {
         }
         fun updateAppsState() {
             val count = stagedPerAppSet.size
-            appsStateView.text = if (count == 0) "No apps selected" else "$count selected"
+            appsStateView.text = L10n.t(if (count == 0) "No apps selected" else "$count selected")
         }
         updateAppsState()
 
@@ -4352,7 +4370,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
-                contentDescription = "Back to settings"
+                contentDescription = L10n.t("Back to settings")
                 setOnClickListener {
                     updateAppsState()
                     swapContent(content)
@@ -4371,7 +4389,7 @@ class MainActivity : Activity() {
             }
             backRow.addView(backIcon, LinearLayout.LayoutParams(dp(24), dp(24)))
             backRow.addView(TextView(this@MainActivity).apply {
-                text = "Settings"
+                text = L10n.t("Settings")
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
                 setPaddingRelative(dp(DesignTokens.Space.S1), 0, 0, 0)
@@ -4449,7 +4467,7 @@ class MainActivity : Activity() {
                     val selected = entry.packageName in stagedPerAppSet
                     check.text = if (selected) "✓" else ""
                     row.contentDescription =
-                        entry.label + if (selected) ", selected" else ", not selected"
+                        entry.label + L10n.t(if (selected) ", selected" else ", not selected")
                 }
                 markCheck()
                 row.addView(check)
@@ -4483,7 +4501,7 @@ class MainActivity : Activity() {
                     showMoreView = null
                     if (matching.isEmpty()) {
                         rowsBox.addView(TextView(this@MainActivity).apply {
-                            text = if (sortedApps.isEmpty()) "Loading apps" else "No apps match"
+                            text = L10n.t(if (sortedApps.isEmpty()) "Loading apps" else "No apps match")
                             textSize = DesignTokens.Type.Detail
                             setTextColor(palette.onSurfaceVariant)
                             setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
@@ -4500,13 +4518,13 @@ class MainActivity : Activity() {
                 renderedRows = end
                 if (end < matching.size) {
                     val more = TextView(this@MainActivity).apply {
-                        text = "Show more apps (${matching.size - end} more)"
+                        text = L10n.t("Show more apps (${matching.size - end} more)")
                         textSize = DesignTokens.Type.Body
                         typeface = rajdhaniBold
                         gravity = Gravity.CENTER
                         minHeight = dp(DesignTokens.Component.MinTouchDp)
                         setTextColor(palette.primary)
-                        contentDescription = "Show more apps"
+                        contentDescription = L10n.t("Show more apps")
                         setOnClickListener {
                             shownCount += pageSize
                             renderRows()
@@ -4533,8 +4551,8 @@ class MainActivity : Activity() {
                 renderRows()
             }
             val search = EditText(this@MainActivity).apply {
-                hint = "Search apps"
-                contentDescription = "Search apps"
+                hint = L10n.t("Search apps")
+                contentDescription = L10n.t("Search apps")
                 textSize = DesignTokens.Type.Detail
                 setSingleLine(true)
                 setTextColor(palette.onSurface)
@@ -4631,7 +4649,7 @@ class MainActivity : Activity() {
             ) {
                 Toast.makeText(
                     this@MainActivity,
-                    "Port must be 1 to 65535, not ${CoreManager.SOCKS_PORT} or ${AetherSupervisor.PORT}",
+                    L10n.t("Port must be 1 to 65535, not ${CoreManager.SOCKS_PORT} or ${AetherSupervisor.PORT}"),
                     Toast.LENGTH_LONG,
                 ).show()
                 return@panelIconButton
@@ -4674,12 +4692,14 @@ class MainActivity : Activity() {
                 stagedPureBlack != Engine.pureBlack(this@MainActivity)
             Engine.setAppThemeId(this@MainActivity, stagedTheme.id)
             Engine.setPureBlack(this@MainActivity, stagedPureBlack)
+            val languageChanged = stagedLanguage != L10n.language
+            if (languageChanged) L10n.save(this@MainActivity, stagedLanguage)
             // Honest apply narration (slice 3): routing, bypass
             // LAN, per-app and geo source land on the next
             // connection, and the status line says so while a
             // session is running instead of implying live apply.
             if (networkSettingsChanged) Engine.narrateSettingsSaved()
-            if (themeChanged) {
+            if (themeChanged || languageChanged) {
                 // Recreate only after the panel window is gone:
                 // recreating under the exit animation orphaned the
                 // dialog and crashed on its dismiss.
@@ -4816,14 +4836,14 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
-                contentDescription = title
+                contentDescription = L10n.t(title)
                 setOnClickListener {
                     // Open state, not visibility: a collapsing
                     // section is still visible, and reading
                     // visibility made a re-tap collapse it again.
                     val opening = sectionOpen[body] != true
                     contentDescription =
-                        title + if (opening) ", expanded" else ", collapsed"
+                        L10n.t(title) + L10n.t(if (opening) ", expanded" else ", collapsed")
                     for ((index, other) in sectionBodies.withIndex()) {
                         if (other !== body && sectionOpen[other] == true) {
                             animateSectionHeight(other, open = false)
@@ -4844,7 +4864,7 @@ class MainActivity : Activity() {
             addPressScale(header)
             header.addView(
                 TextView(this).apply {
-                    text = title
+                    text = L10n.t(title)
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniBold
                     setTextColor(palette.onSurface)
@@ -4853,7 +4873,7 @@ class MainActivity : Activity() {
             )
             header.addView(chevron, LinearLayout.LayoutParams(dp(DesignTokens.Component.MinTouchDp), dp(DesignTokens.Component.MinTouchDp)))
             body.addView(TextView(this).apply {
-                text = explanation
+                text = L10n.t(explanation)
                 textSize = DesignTokens.Type.Detail
                 setTextColor(palette.onSurfaceVariant)
                 setLineSpacing(0f, 1.25f)
@@ -4877,6 +4897,89 @@ class MainActivity : Activity() {
             sectionChevrons.add(chevron)
             return body
         }
+        // Language at the very top (user order 2026-12-13):
+        // Persian with the lion and sun flag, English beside it.
+        // Staged like every other setting; the tick saves and the
+        // activity recreates in the new language, RTL and
+        // Vazirmatn included.
+        val languageBody = section(
+            "Language",
+            "Language of the app. Applies when you save.",
+        )
+        val languageMarks = ArrayList<TextView>()
+        val languageRows = ArrayList<LinearLayout>()
+        fun markLanguages() {
+            val langs = listOf(L10n.PERSIAN, L10n.ENGLISH)
+            for ((index, lang) in langs.withIndex()) {
+                val mark = languageMarks[index]
+                if (lang == stagedLanguage) {
+                    mark.text = "●"
+                    mark.setTextColor(palette.primary)
+                } else {
+                    mark.text = "○"
+                    mark.setTextColor(palette.onSurfaceVariant)
+                }
+                if (index < languageRows.size) {
+                    languageRows[index].contentDescription =
+                        (if (lang == L10n.PERSIAN) "پارسی" else "English") +
+                            if (lang == stagedLanguage) L10n.t(", selected") else ""
+                }
+            }
+        }
+        for ((lang, label) in listOf(L10n.PERSIAN to "پارسی", L10n.ENGLISH to "English")) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                contentDescription = label
+                setOnClickListener {
+                    stagedLanguage = lang
+                    markLanguages()
+                }
+            }
+            addPressScale(row)
+            if (lang == L10n.PERSIAN) {
+                row.addView(
+                    ImageView(this).apply {
+                        setImageResource(R.drawable.ic_flag_lion_sun)
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    },
+                    LinearLayout.LayoutParams(dp(30), dp(20)).apply {
+                        marginEnd = dp(DesignTokens.Space.S1)
+                    },
+                )
+            } else {
+                row.addView(
+                    TextView(this).apply {
+                        text = "🇬🇧"
+                        textSize = DesignTokens.Type.Body
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    },
+                    LinearLayout.LayoutParams(dp(30), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(DesignTokens.Space.S1)
+                    },
+                )
+            }
+            row.addView(
+                TextView(this).apply {
+                    text = label
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            languageMarks.add(mark)
+            languageRows.add(row)
+            row.addView(mark)
+            languageBody.addView(row)
+        }
+        markLanguages()
         val modeBody = section(
             "Connection mode",
             "VPN covers the whole phone. Proxy only serves the SOCKS proxy, no VPN. " +
@@ -4890,9 +4993,9 @@ class MainActivity : Activity() {
             modeMarks[1].text = if (stagedVpnMode) "\u25cb" else "\u25cf"
             if (modeRows.size == 2) {
                 modeRows[0].contentDescription =
-                    "VPN" + if (stagedVpnMode) ", selected" else ""
+                    "VPN" + if (stagedVpnMode) L10n.t(", selected") else ""
                 modeRows[1].contentDescription =
-                    "Proxy only" + if (stagedVpnMode) "" else ", selected"
+                    L10n.t("Proxy only") + if (stagedVpnMode) "" else L10n.t(", selected")
             }
         }
         for ((label, vpn) in listOf("VPN" to true, "Proxy only" to false)) {
@@ -4906,7 +5009,7 @@ class MainActivity : Activity() {
             }
             addPressScale(row)
             row.addView(TextView(this).apply {
-                text = label
+                text = L10n.t(label)
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -4934,8 +5037,8 @@ class MainActivity : Activity() {
                     mark.setTextColor(palette.onSurfaceVariant)
                 }
                 if (index < themeRows.size) {
-                    themeRows[index].contentDescription = mode.displayName +
-                        " theme" + if (mode == stagedTheme) ", selected" else ""
+                    themeRows[index].contentDescription = L10n.t(mode.displayName) +
+                        L10n.t(" theme") + if (mode == stagedTheme) L10n.t(", selected") else ""
                 }
             }
         }
@@ -4951,7 +5054,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
-                contentDescription = mode.displayName + " theme"
+                contentDescription = L10n.t(mode.displayName) + L10n.t(" theme")
                 setOnClickListener {
                     stagedTheme = mode
                     markThemes()
@@ -4972,7 +5075,7 @@ class MainActivity : Activity() {
             }
             row.addView(
                 TextView(this).apply {
-                    text = mode.displayName
+                    text = L10n.t(mode.displayName)
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurface)
                     setPaddingRelative(dp(DesignTokens.Space.S1), 0, 0, 0)
@@ -5001,8 +5104,8 @@ class MainActivity : Activity() {
         )
         fun lanField(hint: String, initial: String, password: Boolean, numeric: Boolean, onChange: (String) -> Unit): EditText =
             EditText(this).apply {
-                this.hint = hint
-                contentDescription = hint
+                this.hint = L10n.t(hint)
+                contentDescription = L10n.t(hint)
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 setText(initial)
                 textSize = DesignTokens.Type.Body
@@ -5057,7 +5160,7 @@ class MainActivity : Activity() {
             stagedLanPort = it
         }
         lanBody.addView(TextView(this).apply {
-            text = "Port"
+            text = L10n.t("Port")
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
             setPadding(0, dp(DesignTokens.Space.S1), 0, dp(4))
@@ -5094,18 +5197,18 @@ class MainActivity : Activity() {
             background = rounded(
                 palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
             )
-            contentDescription = "Bypass LAN"
+            contentDescription = L10n.t("Bypass LAN")
             setOnClickListener { bypassLanSwitch.isChecked = !bypassLanSwitch.isChecked }
         }
         val bypassTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bypassTexts.addView(TextView(this).apply {
-            text = "Bypass LAN"
+            text = L10n.t("Bypass LAN")
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         bypassTexts.addView(TextView(this).apply {
-            text = "Local network goes direct. Applies on the next connection."
+            text = L10n.t("Local network goes direct. Applies on the next connection.")
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
@@ -5141,7 +5244,7 @@ class MainActivity : Activity() {
             background = rounded(
                 palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
             )
-            contentDescription = "Share log. Addresses and destinations redacted."
+            contentDescription = L10n.t("Share log. Addresses and destinations redacted.")
             setOnClickListener {
                 val stagedSnapshot = listOf(
                     stagedRoutingEnabled, stagedBypassLan, stagedVpnMode,
@@ -5172,7 +5275,7 @@ class MainActivity : Activity() {
                     armedShareSnapshot = stagedSnapshot
                     Toast.makeText(
                         this@MainActivity,
-                        "Unsaved settings will be discarded. Tap Share log again to continue.",
+                        L10n.t("Unsaved settings will be discarded. Tap Share log again to continue."),
                         Toast.LENGTH_LONG,
                     ).show()
                     return@setOnClickListener
@@ -5183,7 +5286,7 @@ class MainActivity : Activity() {
         }
         val shareTexts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         shareTexts.addView(TextView(this).apply {
-            text = "Share log"
+            text = L10n.t("Share log")
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
@@ -5193,8 +5296,8 @@ class MainActivity : Activity() {
             // candidate endpoints, the Wi-Fi or carrier name and
             // the device model. The warning names what still
             // rides along before the chooser opens.
-            text = "IPs, destinations and network name are redacted. " +
-                "It still holds config names, countries, timing and error text."
+            text = L10n.t("IPs, destinations and network name are redacted. " +
+                "It still holds config names, countries, timing and error text.")
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
@@ -5223,7 +5326,7 @@ class MainActivity : Activity() {
         }
         routingRow.addView(
             TextView(this).apply {
-                text = "Routing"
+                text = L10n.t("Routing")
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
             },
@@ -5243,8 +5346,8 @@ class MainActivity : Activity() {
                 stagedRoutingEnabled = isChecked
             }
         }
-        routingSwitch.contentDescription = "Routing"
-        routingRow.contentDescription = "Routing"
+        routingSwitch.contentDescription = L10n.t("Routing")
+        routingRow.contentDescription = L10n.t("Routing")
         routingRow.addView(routingSwitch)
         routingRow.setOnClickListener { routingSwitch.isChecked = !routingSwitch.isChecked }
         routingBody.addView(routingRow)
@@ -5252,7 +5355,7 @@ class MainActivity : Activity() {
         // The routing data source rows, the country rows' shape with a
         // radio mark for the staged source.
         routingBody.addView(TextView(this).apply {
-            text = "ROUTING DATA"
+            text = L10n.t("ROUTING DATA")
             textSize = DesignTokens.Type.Label
             typeface = rajdhaniBold
             setTextColor(palette.onSurfaceVariant)
@@ -5271,8 +5374,8 @@ class MainActivity : Activity() {
                     mark.setTextColor(palette.onSurfaceVariant)
                 }
                 if (index < sourceRows.size) {
-                    sourceRows[index].contentDescription = source.displayName +
-                        if (source.id == stagedGeoSource) ", selected" else ""
+                    sourceRows[index].contentDescription = L10n.t(source.displayName) +
+                        if (source.id == stagedGeoSource) L10n.t(", selected") else ""
                 }
             }
         }
@@ -5286,7 +5389,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
-                contentDescription = source.displayName
+                contentDescription = L10n.t(source.displayName)
                 setOnClickListener {
                     stagedGeoSource = source.id
                     markSources()
@@ -5295,7 +5398,7 @@ class MainActivity : Activity() {
             addPressScale(row)
             row.addView(
                 TextView(this).apply {
-                    text = source.displayName
+                    text = L10n.t(source.displayName)
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurface)
                 },
@@ -5315,10 +5418,10 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
         }
-        status.text = geoStatusLine(failed = false)
+        status.text = L10n.t(geoStatusLine(failed = false))
         var updating = false
         val updateButton = Button(this).apply {
-            text = "Update routing data"
+            text = L10n.t("Update routing data")
             textSize = DesignTokens.Type.Body
             isAllCaps = false
             setTextColor(palette.onPrimary)
@@ -5329,18 +5432,18 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (updating) return@setOnClickListener
                 if (stagedGeoSource != Engine.geoSource(this@MainActivity)) {
-                    status.text = "Save settings first, then update routing data."
+                    status.text = L10n.t("Save settings first, then update routing data.")
                     return@setOnClickListener
                 }
                 updating = true
                 isEnabled = false
-                status.text = "Updating..."
+                status.text = L10n.t("Updating...")
                 GeoAssets.update(this@MainActivity) { ok ->
                     runOnUiThread {
                         if (!alive() || session.isDismissed) return@runOnUiThread
                         updating = false
                         isEnabled = true
-                        status.text = geoStatusLine(failed = !ok)
+                        status.text = L10n.t(geoStatusLine(failed = !ok))
                     }
                 }
             }
@@ -5363,11 +5466,11 @@ class MainActivity : Activity() {
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, 0)
         }
         fun markBypassNote() {
-            bypassNote.text = if (stagedPerAppBypass) {
+            bypassNote.text = L10n.t(if (stagedPerAppBypass) {
                 "Selected apps skip WayOut and use your network directly."
             } else {
                 "Only selected apps use WayOut. Others use your network directly."
-            }
+            })
         }
         markBypassNote()
         // The bypass switch's change also refreshes the explanation
@@ -5410,7 +5513,7 @@ class MainActivity : Activity() {
         addPressScale(appsRow)
         appsRow.addView(
             TextView(this).apply {
-                text = "Apps"
+                text = L10n.t("Apps")
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
             },
@@ -5429,8 +5532,8 @@ class MainActivity : Activity() {
      */
     private fun geoStatusLine(failed: Boolean): String {
         val updatedAt = Engine.geoUpdatedAt(this)
-        val date = SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(updatedAt))
-        val source = GeoAssets.SOURCES.firstOrNull { it.id == Engine.geoSource(this) }?.displayName
+        val date = SimpleDateFormat("d MMM yyyy", if (L10n.isFa) Locale("fa") else Locale.US).format(Date(updatedAt))
+        val source = GeoAssets.SOURCES.firstOrNull { it.id == Engine.geoSource(this) }?.displayName?.let { L10n.t(it) }
             ?: Engine.geoSource(this)
         return when {
             failed && updatedAt == 0L -> "Update failed. Data downloads at connect. Saved source: $source, latest release."
@@ -5453,13 +5556,13 @@ class MainActivity : Activity() {
         val session = SheetSession(DesignTokens.Component.SheetDefaultFraction, DesignTokens.Component.SheetFullscreenFraction)
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
-            text = "Exit country"
+            text = L10n.t("Exit country")
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         sheet.addView(TextView(this).apply {
-            text = "Exits are tried in random order. The first that answers serves."
+            text = L10n.t("Exits are tried in random order. The first that answers serves.")
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S1))
@@ -5495,13 +5598,13 @@ class MainActivity : Activity() {
             if (shownCountries < countries.size) {
                 list.addView(TextView(this).apply {
                     tag = "show-more-countries"
-                    text = "Show more countries (${countries.size - shownCountries} more)"
+                    text = L10n.t("Show more countries (${countries.size - shownCountries} more)")
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniBold
                     gravity = Gravity.CENTER
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.primary)
-                    contentDescription = "Show more countries"
+                    contentDescription = L10n.t("Show more countries")
                     setOnClickListener { addCountryPage() }
                 })
             }
@@ -5562,13 +5665,13 @@ class MainActivity : Activity() {
             val saved = SavedExits.all(this)
             lastRemovedSaved?.let { removed ->
                 body.addView(TextView(this).apply {
-                    text = "Removed saved exit. Undo"
+                    text = L10n.t("Removed saved exit. Undo")
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniBold
                     gravity = Gravity.CENTER
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.primary)
-                    contentDescription = "Undo removing saved exit"
+                    contentDescription = L10n.t("Undo removing saved exit")
                     setOnClickListener {
                         if (!SavedExits.isStarred(this@MainActivity, removed.raw)) {
                             SavedExits.toggleStar(this@MainActivity, removed)
@@ -5582,7 +5685,7 @@ class MainActivity : Activity() {
             }
             if (saved.isEmpty()) {
                 body.addView(TextView(this).apply {
-                    text = "No saved exits yet. Tap the star on a connected exit to save it."
+                    text = L10n.t("No saved exits yet. Tap the star on a connected exit to save it.")
                     textSize = DesignTokens.Type.Detail
                     setTextColor(palette.onSurfaceVariant)
                     setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
@@ -5599,7 +5702,7 @@ class MainActivity : Activity() {
                     states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                     states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                     background = states
-                    contentDescription = "Use this saved exit"
+                    contentDescription = L10n.t("Use this saved exit")
                     // Exact pick: this starred config, checked
                     // and proven live, or remembered for next
                     // connect when off. Header still selects
@@ -5638,7 +5741,7 @@ class MainActivity : Activity() {
                     minWidth = dp(DesignTokens.Component.MinTouchDp)
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.onSurfaceVariant)
-                    contentDescription = "Remove from saved exits"
+                    contentDescription = L10n.t("Remove from saved exits")
                     setOnClickListener {
                         lastRemovedSaved = entry
                         val wasPool =
@@ -5666,7 +5769,7 @@ class MainActivity : Activity() {
             setColorFilter(palette.onSurfaceVariant)
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
-            contentDescription = "Show saved exits"
+            contentDescription = L10n.t("Show saved exits")
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -5680,13 +5783,13 @@ class MainActivity : Activity() {
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = "⭐ Saved exits"
+            text = L10n.t("⭐ Saved exits")
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         texts.addView(TextView(this).apply {
-            text = "Starred exits only, checked first"
+            text = L10n.t("Starred exits only, checked first")
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
@@ -5709,8 +5812,9 @@ class MainActivity : Activity() {
             val opening = body.visibility != View.VISIBLE
             if (opening) renderBody()
             body.visibility = if (opening) View.VISIBLE else View.GONE
-            chevron.contentDescription =
+            chevron.contentDescription = L10n.t(
                 if (opening) "Hide saved exits" else "Show saved exits"
+            )
             chevron.animate().rotation(if (opening) 180f else 0f)
                 .setDuration(
                     if (opening) DesignTokens.Motion.ExpandMs
@@ -5756,7 +5860,7 @@ class MainActivity : Activity() {
     }
 
     private fun toast(text: String) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, L10n.t(text), Toast.LENGTH_SHORT).show()
     }
 
     /**
@@ -5800,7 +5904,7 @@ class MainActivity : Activity() {
                 }
             if (entries.isEmpty()) {
                 body.addView(TextView(this).apply {
-                    text = "Nothing here yet. Tap + to add a subscription link or a single config."
+                    text = L10n.t("Nothing here yet. Tap + to add a subscription link or a single config.")
                     textSize = DesignTokens.Type.Detail
                     setTextColor(palette.onSurfaceVariant)
                     setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
@@ -5821,10 +5925,10 @@ class MainActivity : Activity() {
                     states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                     states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                     background = states
-                    contentDescription = when (entry.kind) {
+                    contentDescription = L10n.t(when (entry.kind) {
                         Subscriptions.Kind.SUB -> "Use this subscription"
                         Subscriptions.Kind.SINGLE -> "Use this config"
-                    }
+                    })
                     setOnClickListener {
                         when (entry.kind) {
                             Subscriptions.Kind.SUB ->
@@ -5849,7 +5953,7 @@ class MainActivity : Activity() {
                 val detail = when (entry.kind) {
                     Subscriptions.Kind.SUB -> listOf(
                         entry.detail,
-                        if (entry.count == 1) "1 config" else "${entry.count} configs",
+                        L10n.t(if (entry.count == 1) "1 config" else "${entry.count} configs"),
                     ).filter { it.isNotEmpty() }.joinToString(" \u00b7 ")
                     Subscriptions.Kind.SINGLE -> entry.detail
                 }
@@ -5874,16 +5978,17 @@ class MainActivity : Activity() {
                 }
                 row.addView(TextView(this).apply {
                     val armed = armedRemoveId == entry.id
-                    text = if (armed) "Remove?" else "\u2715"
+                    text = if (armed) L10n.t("Remove?") else "\u2715"
                     textSize = DesignTokens.Type.Body
                     typeface = if (armed) rajdhaniBold else null
                     gravity = Gravity.CENTER
                     minWidth = dp(DesignTokens.Component.MinTouchDp)
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(if (armed) palette.error else palette.onSurfaceVariant)
-                    contentDescription =
+                    contentDescription = L10n.t(
                         if (armed) "Confirm removing " + entry.name
                         else "Remove " + entry.name
+                    )
                     setOnClickListener {
                         if (armedRemoveId != entry.id) {
                             armedRemoveId = entry.id
@@ -5915,14 +6020,15 @@ class MainActivity : Activity() {
             setColorFilter(palette.onSurfaceVariant)
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
-            contentDescription = "Show subscriptions"
+            contentDescription = L10n.t("Show subscriptions")
         }
         fun toggle() {
             val opening = body.visibility != View.VISIBLE
             if (opening) renderBody()
             body.visibility = if (opening) View.VISIBLE else View.GONE
-            chevron.contentDescription =
+            chevron.contentDescription = L10n.t(
                 if (opening) "Hide subscriptions" else "Show subscriptions"
+            )
             chevron.animate().rotation(if (opening) 180f else 0f)
                 .setDuration(
                     if (opening) DesignTokens.Motion.ExpandMs
@@ -5932,7 +6038,7 @@ class MainActivity : Activity() {
         }
         val plus = FrameLayout(this).apply {
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
-            contentDescription = "Add subscription or config"
+            contentDescription = L10n.t("Add subscription or config")
             setOnClickListener {
                 showAddSubscriptionDialog {
                     // The sheet behind refreshes with the new entry
@@ -5960,13 +6066,13 @@ class MainActivity : Activity() {
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = "📚 Subscriptions"
+            text = L10n.t("📚 Subscriptions")
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         texts.addView(TextView(this).apply {
-            text = "Your links and single configs, checked first"
+            text = L10n.t("Your links and single configs, checked first")
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
@@ -6034,20 +6140,20 @@ class MainActivity : Activity() {
         session.addOnDismissed { addSubscriptionOpen = false }
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
-            text = "Add subscription"
+            text = L10n.t("Add subscription")
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
         })
         sheet.addView(TextView(this).apply {
-            text = "Paste or scan a subscription link, or a single config link."
+            text = L10n.t("Paste or scan a subscription link, or a single config link.")
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S2))
         })
         val blank = EditText(this).apply {
-            hint = "Subscription link or config link"
-            contentDescription = "Subscription link or config link"
+            hint = L10n.t("Subscription link or config link")
+            contentDescription = L10n.t("Subscription link or config link")
             textSize = DesignTokens.Type.Detail
             gravity = Gravity.TOP or Gravity.START
             setTextColor(palette.onSurface)
@@ -6080,7 +6186,7 @@ class MainActivity : Activity() {
                     states.addState(intArrayOf(), rounded(palette.surfaceContainer, DesignTokens.Radius.Full, palette.outlineVariant))
                 }
                 background = states
-                contentDescription = label
+                contentDescription = L10n.t(label)
                 setOnClickListener { action() }
             }
             addPressScale(button)
@@ -6092,7 +6198,7 @@ class MainActivity : Activity() {
                 },
             )
             button.addView(TextView(this).apply {
-                text = label
+                text = L10n.t(label)
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniSemiBold
                 setTextColor(tint)
@@ -6260,8 +6366,8 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
             states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
             background = states
-            contentDescription = label +
-                if (Engine.selectedCountryCode == code) ", selected" else ""
+            contentDescription = L10n.t(label) +
+                if (Engine.selectedCountryCode == code) L10n.t(", selected") else ""
             setOnClickListener {
                 Engine.setCountry(this@MainActivity, code)
                 session.dismiss()
@@ -6271,13 +6377,13 @@ class MainActivity : Activity() {
         addPressScale(row)
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = label
+            text = L10n.t(label)
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
         })
         if (sub != null) {
             texts.addView(TextView(this).apply {
-                text = sub
+                text = L10n.t(sub)
                 textSize = DesignTokens.Type.Small
                 setTextColor(palette.onSurfaceVariant)
             })
@@ -6372,7 +6478,7 @@ class MainActivity : Activity() {
             list.removeAllViews()
             if (steps.isEmpty()) {
                 list.addView(TextView(this).apply {
-                    text = "Nothing yet this session."
+                    text = L10n.t("Nothing yet this session.")
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurfaceVariant)
                     setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
@@ -6458,7 +6564,7 @@ class MainActivity : Activity() {
         })
         row.addView(
             TextView(this).apply {
-                text = step.text
+                text = L10n.t(step.text)
                 textSize = DesignTokens.Type.Detail
                 if (step.tone == StepTone.GOOD || step.tone == StepTone.BAD) {
                     typeface = rajdhaniSemiBold
@@ -6601,7 +6707,7 @@ class MainActivity : Activity() {
             // the free space after it, no fixed label column
             // eating the room a long config name needs.
             row.addView(TextView(this).apply {
-                text = label
+                text = L10n.t(label)
                 textSize = DesignTokens.Type.Detail
                 maxLines = 1
                 setTextColor(palette.onSurfaceVariant)
@@ -6610,7 +6716,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { marginEnd = pctW(0.03f) })
             val valueView = TextView(this).apply {
-                text = value
+                text = L10n.t(value)
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniSemiBold
                 gravity = Gravity.START
@@ -6660,8 +6766,8 @@ class MainActivity : Activity() {
                     if (selected) palette.primary else palette.surfaceContainerHigh,
                     DesignTokens.Radius.Full,
                 )
-                chip.contentDescription = chipProvider.label +
-                    if (selected) ", selected test provider" else ", test provider"
+                chip.contentDescription = L10n.t(chipProvider.label +
+                    if (selected) ", selected test provider" else ", test provider")
             }
         }
         for (chipProvider in SpeedTest.Provider.entries) {
@@ -6696,7 +6802,7 @@ class MainActivity : Activity() {
         // Gauge card: gauge, phase legend, Start Test.
         val gaugeCard = cleanCard()
         val gauge = SpeedGaugeView(delayColor, downloadColor, uploadColor).apply {
-            contentDescription = "Speed gauge. Ready."
+            contentDescription = L10n.t("Speed gauge. Ready.")
         }
         gaugeCard.addView(
             gauge,
@@ -6726,7 +6832,7 @@ class MainActivity : Activity() {
                 marginEnd = dp(DesignTokens.Space.S1 / 2)
             })
             legend.addView(TextView(this).apply {
-                text = label
+                text = L10n.t(label)
                 textSize = DesignTokens.Type.Detail
                 setTextColor(palette.onSurfaceVariant)
                 setPaddingRelative(0, 0, dp(DesignTokens.Space.S2), 0)
@@ -6734,7 +6840,7 @@ class MainActivity : Activity() {
         }
         gaugeCard.addView(legend)
         val startButton = Button(this).apply {
-            text = "▶  Start Test"
+            text = L10n.t("▶  Start Test")
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             isAllCaps = false
@@ -6760,7 +6866,7 @@ class MainActivity : Activity() {
         fun tile(label: String, color: Int): TextView {
             val tileCard = cleanCard()
             tileCard.addView(TextView(this).apply {
-                text = label
+                text = L10n.t(label)
                 textSize = DesignTokens.Type.Detail
                 typeface = rajdhaniBold
                 setTextColor(color)
@@ -6798,8 +6904,8 @@ class MainActivity : Activity() {
         content.addView(tileRow2, topMarginParams())
 
         val noteView = TextView(this).apply {
-            text = "Speed test servers are provided by public third parties. " +
-                "Special thanks to Apple, Cloudflare and Speedtest by Ookla."
+            text = L10n.t("Speed test servers are provided by public third parties. " +
+                "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.3f)
@@ -6823,9 +6929,9 @@ class MainActivity : Activity() {
             jitterTile.text = "-"
             lastState = SpeedTest.State()
             gauge.setState(lastState)
-            gauge.contentDescription = "Speed gauge. Ready."
-            startButton.text = "▶  Start Test"
-            startButton.contentDescription = "Start speed test"
+            gauge.contentDescription = L10n.t("Speed gauge. Ready.")
+            startButton.text = L10n.t("▶  Start Test")
+            startButton.contentDescription = L10n.t("Start speed test")
         }
         fun render(state: SpeedTest.State) {
             lastState = state
@@ -6862,7 +6968,7 @@ class MainActivity : Activity() {
                 delayTile.text = "-"
                 jitterTile.text = "-"
             }
-            gauge.contentDescription = "Speed gauge. " + when (state.phase) {
+            gauge.contentDescription = L10n.t("Speed gauge. " + when (state.phase) {
                 SpeedTest.Phase.CONNECTING -> "Ready."
                 SpeedTest.Phase.LATENCY -> "Measuring delay."
                 SpeedTest.Phase.DOWNLOAD -> "Download ${formatSpeed(state.speedBps)}."
@@ -6871,24 +6977,24 @@ class MainActivity : Activity() {
                     "Done. Download ${formatSpeed(state.downloadBps)}, " +
                         "upload ${formatSpeed(state.uploadBps)}."
                 SpeedTest.Phase.FAILED -> "Failed."
-            }
+            })
             if (state.phase == SpeedTest.Phase.DONE ||
                 state.phase == SpeedTest.Phase.FAILED
             ) {
                 ownsRun = false
             }
-            startButton.text = when {
+            startButton.text = L10n.t(when {
                 SpeedTest.running -> "■  Stop"
                 state.phase == SpeedTest.Phase.DONE || state.phase == SpeedTest.Phase.FAILED -> "▶  Test Again"
                 else -> "▶  Start Test"
-            }
-            startButton.contentDescription = when {
+            })
+            startButton.contentDescription = L10n.t(when {
                 SpeedTest.running -> "Stop speed test"
                 state.phase == SpeedTest.Phase.DONE ||
                     state.phase == SpeedTest.Phase.FAILED -> "Run speed test again"
                 else -> "Start speed test"
-            }
-            if (state.error.isNotEmpty()) noteView.text = state.error
+            })
+            if (state.error.isNotEmpty()) noteView.text = L10n.t(state.error)
         }
 
         startButton.setOnClickListener {
@@ -6897,17 +7003,17 @@ class MainActivity : Activity() {
                 SpeedTest.cancel()
                 ownsRun = false
                 render(SpeedTest.State())
-                noteView.text = "Speed test servers are provided by public third parties. " +
-                    "Special thanks to Apple, Cloudflare and Speedtest by Ookla."
+                noteView.text = L10n.t("Speed test servers are provided by public third parties. " +
+                    "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
             } else if (Engine.phase != Engine.Phase.CONNECTED) {
-                noteView.text = "Connect first. The test runs through the chained exit."
+                noteView.text = L10n.t("Connect first. The test runs through the chained exit.")
             } else {
                 downloadTile.text = "-"
                 uploadTile.text = "-"
                 delayTile.text = "-"
                 jitterTile.text = "-"
-                noteView.text = "Speed test servers are provided by public third parties. " +
-                    "Special thanks to Apple, Cloudflare and Speedtest by Ookla."
+                noteView.text = L10n.t("Speed test servers are provided by public third parties. " +
+                    "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
                 ownsRun = true
                 SpeedTest.start(provider) { state ->
                     runOnUiThread {
@@ -7174,13 +7280,13 @@ class MainActivity : Activity() {
                 setPaddingRelative(pctW(0.035f), 0, 0, 0)
             }
             texts.addView(TextView(this).apply {
-                text = "Not connected"
+                text = L10n.t("Not connected")
                 textSize = DesignTokens.Type.Status
                 typeface = rajdhaniBold
                 setTextColor(palette.onSurface)
             })
             texts.addView(TextView(this).apply {
-                text = "Connect first. The exit's IP information appears here."
+                text = L10n.t("Connect first. The exit's IP information appears here.")
                 textSize = DesignTokens.Type.Detail
                 setTextColor(palette.onSurfaceVariant)
                 setLineSpacing(0f, 1.25f)
@@ -7201,14 +7307,14 @@ class MainActivity : Activity() {
             if (Engine.exitIp.isNotEmpty()) content.addView(ipCard(Engine.exitIp))
             val card = cleanCard()
             val unscoredNote = TextView(this).apply {
-                text = "This exit has not been scored yet."
+                text = L10n.t("This exit has not been scored yet.")
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniSemiBold
                 setTextColor(palette.onSurface)
             }
             card.addView(unscoredNote)
             val checkNow = Button(this).apply {
-                text = "Check now"
+                text = L10n.t("Check now")
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniBold
                 isAllCaps = false
@@ -7225,8 +7331,8 @@ class MainActivity : Activity() {
                     // lands. The wait is bounded near the engine's
                     // own proof timeout, then the button returns.
                     isEnabled = false
-                    text = "Checking..."
-                    unscoredNote.text = "Checking this exit through the connection."
+                    text = L10n.t("Checking...")
+                    unscoredNote.text = L10n.t("Checking this exit through the connection.")
                     var tries = 0
                     val polledIp = Engine.exitIp
                     var pollCancelled = false
@@ -7257,8 +7363,8 @@ class MainActivity : Activity() {
                                 Engine.phase != Engine.Phase.CONNECTED || tries >= 30 -> {
                                     checking = false
                                     isEnabled = true
-                                    text = "Check now"
-                                    unscoredNote.text = "No score came back. This exit has not been scored yet."
+                                    text = L10n.t("Check now")
+                                    unscoredNote.text = L10n.t("No score came back. This exit has not been scored yet.")
                                 }
                                 else -> handler.postDelayed(this, 700)
                             }
@@ -7284,7 +7390,7 @@ class MainActivity : Activity() {
         content.addView(infoCard(risk), topMarginParams())
         // Bettbox's IpRiskSource: right aligned, small, quiet.
         content.addView(TextView(this).apply {
-            text = "Source: Scamalytics"
+            text = L10n.t("Source: Scamalytics")
             textSize = DesignTokens.Type.Small
             gravity = Gravity.END
             setTextColor(palette.onSurfaceVariant)
@@ -7371,7 +7477,7 @@ class MainActivity : Activity() {
     }
 
     private fun sheetTitle(text: String): TextView = TextView(this).apply {
-        this.text = text
+        this.text = L10n.t(text)
         textSize = DesignTokens.Type.SheetTitle
         typeface = rajdhaniBold
         setTextColor(palette.onSurface)
@@ -7440,10 +7546,10 @@ class MainActivity : Activity() {
 
     /** Letterspaced caps eyebrow, the sheet's label voice. */
     private fun eyebrow(text: String, color: Int = palette.onSurfaceVariant): TextView = TextView(this).apply {
-        this.text = text
+        this.text = L10n.t(text)
         textSize = DesignTokens.Type.Label
         typeface = rajdhaniBold
-        letterSpacing = 0.14f
+        letterSpacing = if (L10n.isFa) 0f else 0.14f
         setTextColor(color)
     }
 
@@ -7622,12 +7728,12 @@ class MainActivity : Activity() {
             gravity = Gravity.END
         }
         right.addView(TextView(this).apply {
-            text = when (risk.level) {
+            text = L10n.t(when (risk.level) {
                 Cleanness.Level.LOW -> "Low risk"
                 Cleanness.Level.MEDIUM -> "Medium risk"
                 Cleanness.Level.HIGH -> "High risk"
                 Cleanness.Level.VERY_HIGH -> "Very high risk"
-            }
+            })
             textSize = DesignTokens.Type.Detail
             typeface = rajdhaniBold
             setTextColor(tone)
@@ -7635,7 +7741,7 @@ class MainActivity : Activity() {
             background = rounded(alphaOf(scoreColor, 0.16f), DesignTokens.Radius.Full, alphaOf(scoreColor, 0.5f))
         })
         right.addView(TextView(this).apply {
-            text = "Fraud score ${risk.fraudScore}"
+            text = L10n.t("Fraud score ${risk.fraudScore}")
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
             gravity = Gravity.END
@@ -7661,12 +7767,12 @@ class MainActivity : Activity() {
             setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
         }
         ends.addView(TextView(this).apply {
-            text = "High risk"
+            text = L10n.t("High risk")
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         ends.addView(TextView(this).apply {
-            text = "Low risk"
+            text = L10n.t("Low risk")
             textSize = DesignTokens.Type.Small
             gravity = Gravity.END
             setTextColor(palette.onSurfaceVariant)
@@ -7745,16 +7851,16 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             headRow.addView(
-                eyebrow(title.uppercase(Locale.US)),
+                eyebrow(if (L10n.isFa) L10n.t(title) else title.uppercase(Locale.US)),
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
             val hits = checks.count { it.hit == true }
             headRow.addView(TextView(this).apply {
-                text = when {
+                text = L10n.t(when {
                     isHomeCase -> "Residential"
                     hits > 0 -> "$hits flagged"
                     else -> "Clear"
-                }
+                })
                 textSize = DesignTokens.Type.Small
                 typeface = rajdhaniBold
                 setTextColor(
@@ -7847,7 +7953,7 @@ class MainActivity : Activity() {
             )
         }
         chip.addView(TextView(this).apply {
-            text = label
+            text = L10n.t(label)
             textSize = DesignTokens.Type.Detail
             if (hit == true || home) typeface = rajdhaniBold
             setTextColor(textColor)
@@ -7865,7 +7971,7 @@ class MainActivity : Activity() {
     private fun infoCard(risk: Cleanness.Result): View {
         fun cell(label: String, value: String): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(eyebrow(label.uppercase(Locale.US)))
+            addView(eyebrow(if (L10n.isFa) L10n.t(label) else label.uppercase(Locale.US)))
             addView(TextView(this@MainActivity).apply {
                 text = value
                 textSize = DesignTokens.Type.Detail

@@ -58,6 +58,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class QrScanActivity : Activity(), LifecycleOwner {
 
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(L10n.wrap(newBase))
+    }
+
     private val registry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = registry
 
@@ -116,11 +120,11 @@ class QrScanActivity : Activity(), LifecycleOwner {
         )
         root.addView(
             TextView(this).apply {
-                text = "Scan QR code"
+                text = L10n.t("Scan QR code")
                 textSize = DesignTokens.Type.Body
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
-                contentDescription = "Scan QR code. Point the camera at the code."
+                contentDescription = L10n.t("Scan QR code. Point the camera at the code.")
             },
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -198,7 +202,7 @@ class QrScanActivity : Activity(), LifecycleOwner {
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             startCamera()
         } else {
-            Toast.makeText(this, "Camera permission is needed to scan.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, L10n.t("Camera permission is needed to scan."), Toast.LENGTH_SHORT).show()
             finish()
         }
     }
@@ -251,7 +255,7 @@ class QrScanActivity : Activity(), LifecycleOwner {
                 } catch (e: Exception) {
                     cameraStarted.set(false)
                     if (!isFinishing && !isDestroyed) {
-                        Toast.makeText(this, "Camera could not start.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, L10n.t("Camera could not start."), Toast.LENGTH_SHORT).show()
                         finish()
                     }
                 }

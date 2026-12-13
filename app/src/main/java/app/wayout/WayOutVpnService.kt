@@ -595,6 +595,7 @@ class WayOutVpnService : VpnService() {
      * next session. False means stood down as stale.
      */
     private fun setupSession(gen: Int): Boolean {
+        L10n.load(this)
         createNotificationChannel()
         screenInteractive = runCatching {
             getSystemService(PowerManager::class.java)?.isInteractive ?: true
@@ -2000,7 +2001,7 @@ class WayOutVpnService : VpnService() {
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(CHANNEL_ID, "WayOut", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "Connection status and live speeds"
+            description = L10n.t("Connection status and live speeds")
             setShowBadge(false)
             enableVibration(false)
             setSound(null, null)
@@ -2061,14 +2062,14 @@ class WayOutVpnService : VpnService() {
         }
     }
 
-    private fun phaseWord(phase: Engine.Phase): String = when (phase) {
+    private fun phaseWord(phase: Engine.Phase): String = L10n.t(when (phase) {
         Engine.Phase.CONNECTED -> "Connected"
         Engine.Phase.FAILED -> "Failed"
         Engine.Phase.LIST -> "List"
         Engine.Phase.TESTING -> "Testing"
         Engine.Phase.PROVING -> "Proving"
         else -> "Entry"
-    }
+    })
 
     /** startForeground with the API 34 type; caller holds notifyLock. */
     private fun startForegroundLocked(notification: Notification) {
@@ -2113,7 +2114,7 @@ class WayOutVpnService : VpnService() {
                         .setCategory(Notification.CATEGORY_SERVICE)
                         .setVisibility(Notification.VISIBILITY_PUBLIC)
                         .setShowWhen(false)
-                        .addAction(stopAction("Stop"))
+                        .addAction(stopAction(L10n.t("Stop")))
                         .build()
                     startForegroundLocked(notification)
                     // The generic post is not the display state:
@@ -2162,7 +2163,7 @@ class WayOutVpnService : VpnService() {
             }
             Engine.Phase.FAILED -> {
                 title = "WayOut"
-                text = Engine.statusLine.ifBlank { "Failed" }
+                text = L10n.t(Engine.statusLine.ifBlank { "Failed" })
                 sub = null
                 bigText = null
                 connectedAt = 0L
@@ -2205,7 +2206,7 @@ class WayOutVpnService : VpnService() {
             .setColor(if (phase == Engine.Phase.FAILED) palette.danger else palette.accent)
             .setContentTitle(title)
             .setContentText(text)
-            .addAction(stopAction("Stop"))
+            .addAction(stopAction(L10n.t("Stop")))
         if (phase == Engine.Phase.CONNECTED) {
             if (bigText != null) builder.setStyle(Notification.BigTextStyle().bigText(bigText))
             if (sub != null) builder.setSubText(sub)
@@ -2413,7 +2414,7 @@ class WayOutVpnService : VpnService() {
     }
 
     private fun nextExitAction(): Notification.Action =
-        Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_next), "Next exit", nextExitIntent()).build()
+        Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_next), L10n.t("Next exit"), nextExitIntent()).build()
 
     /**
      * Claims and tears down exactly session [gen]. The claim

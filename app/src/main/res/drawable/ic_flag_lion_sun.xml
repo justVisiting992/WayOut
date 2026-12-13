@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The lion and sun flag (user order 2026-12-13) for the Persian
+     language entry: green, white and red stripes, the gold sun
+     with its rays rising behind the lion. Drawn as a vector so it
+     stays crisp at row size; the lion is a simplified standing
+     silhouette in the emblem's gold. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="60dp"
+    android:height="40dp"
+    android:viewportWidth="60"
+    android:viewportHeight="40">
+    <path
+        android:fillColor="#239F40"
+        android:pathData="M0,0h60v13.33h-60z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,13.33h60v13.34h-60z" />
+    <path
+        android:fillColor="#DA0000"
+        android:pathData="M0,26.67h60V40h-60z" />
+    <!-- Sun rays -->
+    <path
+        android:fillColor="#C9A227"
+        android:pathData="M30,6.5 L31.4,11 L28.6,11 Z M22,8.5 L25.2,12 L23,13.6 Z M38,8.5 L37,13.6 L34.8,12 Z M16.5,14 L21,15.4 L19.4,17.6 Z M43.5,14 L40.6,17.6 L39,15.4 Z" />
+    <!-- Sun disc -->
+    <path
+        android:fillColor="#E3B93C"
+        android:pathData="M30,10.5 a6.5,6.5 0 1,0 0.01,0 Z" />
+    <!-- Lion, standing, tail up, facing the sun -->
+    <path
+        android:fillColor="#8A6D1F"
+        android:pathData="M21,27.5 L22.2,22.5 L20.5,20.5 L22,19.8 L21.6,17.8 L23.4,18.4 L24.2,16.6 L25.4,18.2 L27,17.2 L27.2,19.2 L29,18.8 L28.2,20.6 L30,21 L28.6,22.4 L31,23.2 L35.5,23.4 L38,21.5 L39.6,22.6 L38.4,24.6 L39.4,27.5 L37.8,27.5 L36.8,25.2 L33,25.4 L32.6,27.5 L31,27.5 L30.6,25.4 L25.5,25.2 L24.6,27.5 L23,27.5 L23.2,25 L21.8,27.5 Z" />
+    <!-- Tail -->
+    <path
+        android:fillColor="#8A6D1F"
+        android:pathData="M38.6,23.4 C41.5,22.8 42.8,20.4 42.2,17.6 L43.6,17.4 C44.4,21 42.6,24.2 39.2,25 Z" />
+</vector>

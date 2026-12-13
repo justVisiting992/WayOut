@@ -99,7 +99,7 @@ class HeroKeyView(context: Context) : View(context) {
     // its whole meaning in one place.
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        typeface = resources.getFont(R.font.rajdhani_bold)
+        typeface = resources.getFont(if (L10n.isFa) R.font.vazirmatn_bold else R.font.rajdhani_bold)
         textSize = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP,
             DesignTokens.Type.KeyLabel,
@@ -118,8 +118,9 @@ class HeroKeyView(context: Context) : View(context) {
     )
 
     fun setLabel(text: String) {
-        if (text == labelText) return
-        labelText = text
+        val shown = L10n.t(text)
+        if (shown == labelText) return
+        labelText = shown
         invalidate()
     }
 

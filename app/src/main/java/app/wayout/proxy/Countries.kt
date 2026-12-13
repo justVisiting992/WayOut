@@ -1,6 +1,7 @@
 package app.wayout.proxy
 
 import android.content.Context
+import app.wayout.L10n
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -12,7 +13,9 @@ import java.util.concurrent.Executors
  * two can never drift apart.
  */
 object Countries {
-    data class Country(val code: String, val name: String) {
+    data class Country(val code: String, val englishName: String) {
+        /** Shown name: Persian from platform locale data in Persian mode. */
+        val name: String get() = L10n.countryName(code, englishName)
         val flag: String
             get() = buildString {
                 for (letter in code) {
@@ -141,7 +144,7 @@ object Countries {
                     }
                 }
             }
-            return counted ?: defaultSorted
+            return (counted ?: defaultSorted).sortedBy { it.first.name }
         }
     }
 
@@ -184,7 +187,8 @@ object Countries {
      */
     fun nameOf(code: String): String {
         val upper = code.uppercase()
-        return byCode[upper]?.name ?: CountryNames.nameOf(upper) ?: code
+        val english = byCode[upper]?.englishName ?: CountryNames.nameOf(upper) ?: return code
+        return L10n.countryName(upper, english)
     }
 
     /**
