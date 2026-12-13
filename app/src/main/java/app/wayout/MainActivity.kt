@@ -942,7 +942,10 @@ class MainActivity : Activity() {
                 letterSpacing = if (L10n.isFa) 0f else 0.22f
                 setTextColor(wordColor)
                 setShadowLayer(dp(5).toFloat(), 0f, 0f, glowOf(wordColor, if (darkMode) 140 else 65))
-                rotation = 270f
+                // Persian vertical words flip 180 degrees
+                // from English so they read in RTL direction
+                // (user order 2026-12-13).
+                rotation = if (L10n.isFa) 90f else 270f
                 contentDescription = L10n.t(word)
             }, FrameLayout.LayoutParams(pctH(0.082f), pctW(0.055f), Gravity.CENTER))
             rect.addView(wordHolder, LinearLayout.LayoutParams(pctW(0.065f), LinearLayout.LayoutParams.MATCH_PARENT))
@@ -956,8 +959,8 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                     // Signs at the left in both languages
                     // (user report 2026-12-13); the counter
-                    // follows the sign, Persian digits and
-                    // units inside it.
+                    // follows the sign: Persian number, then
+                    // English unit.
                     layoutDirection = View.LAYOUT_DIRECTION_LTR
                 }
                 row.addView(TextView(this).apply {
@@ -970,6 +973,12 @@ class MainActivity : Activity() {
                 })
                 val value = TextView(this).apply {
                     text = "0 B"
+                    // Counter paragraph is LTR in both
+                    // languages so the visual order is sign,
+                    // Persian number, English unit, never
+                    // bidi-reordered (user order 2026-12-13).
+                    textDirection = View.TEXT_DIRECTION_LTR
+                    gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
                     textSize = ts(DesignTokens.Type.Status + 2f)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END

@@ -79,21 +79,16 @@ object L10n {
         text.map { c -> if (c in '0'..'9') '۰' + (c - '0') else c }.joinToString("")
 
     /**
-     * Traffic counter in Persian: Persian digits, Persian
-     * decimal mark and Persian units, rendered in Vazirmatn
-     * by the caller (user report 2026-12-13). English mode
-     * passes the published string through untouched.
+     * Traffic counter in Persian: Persian digits and decimal
+     * mark, unit stays English (user order 2026-12-13:
+     * sign, then Persian number, then English unit). The
+     * LTR isolate keeps that visual order inside the RTL
+     * paragraph; without it bidi puts the unit before the
+     * number. English mode passes the string through.
      */
     fun counter(text: String): String {
         if (!isFa) return text
-        var out = text
-        for ((en, fa) in listOf(
-            "TB/s" to "ترابایت/ثانیه", "GB/s" to "گیگابایت/ثانیه",
-            "MB/s" to "مگابایت/ثانیه", "KB/s" to "کیلوبایت/ثانیه",
-            "B/s" to "بایت/ثانیه", "TB" to "ترابایت", "GB" to "گیگابایت",
-            "MB" to "مگابایت", "KB" to "کیلوبایت", "B" to "بایت",
-        )) out = out.replace(en, fa)
-        return faNum(out).replace('.', '٫')
+        return "\u2066" + faNum(text).replace('.', '٫') + "\u2069"
     }
 
     /** Translate one displayed string; English mode and unknown strings pass through. */
@@ -336,7 +331,7 @@ object L10n {
         "Other devices on this network, or on your hotspot, can use WayOut as their SOCKS proxy while connected. Tap the share button at the top for the QR. Applies on the next connection." to
             "دستگاه‌های دیگر این شبکه، یا آن‌هایی که به هات‌اسپات شما وصل‌اند، وقتی وصل هستید می‌توانند از WayOut به‌عنوان پروکسی SOCKS استفاده کنند. برای QR دکمهٔ اشتراک‌گذاری بالای صفحه را بزنید. از اتصال بعدی اعمال می‌شود.",
         "Share on local network" to "اشتراک‌گذاری در شبکهٔ محلی",
-        "Require username and password" to "نام کاربری و رمز بخواه",
+        "Require username and password" to "نام کاربری و رمز دلخواه",
         "Username" to "نام کاربری",
         "Password" to "رمز عبور",
         "Port" to "پورت",
