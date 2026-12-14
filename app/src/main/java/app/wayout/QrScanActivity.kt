@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import app.wayout.engine.Engine
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -109,8 +110,15 @@ class QrScanActivity : Activity(), LifecycleOwner {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        // Corner brackets ride the set theme's primary, dark
+        // variant so they stay luminous over the camera feed in
+        // every accent and mode.
+        val cornerColor = DesignTokens.themedPalette(
+            DesignTokens.ThemeMode.DARK, Engine.pureBlack(this), systemDark = true,
+            DesignTokens.accentById(Engine.appAccentId(this)), this,
+        ).primary
         root.addView(
-            ScannerOverlayView(this).apply {
+            ScannerOverlayView(this, cornerColor).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             },
             FrameLayout.LayoutParams(
@@ -378,15 +386,18 @@ internal fun createYPlaneLuminanceSource(
 
 /**
  * PattNG ScannerOverlay in Views: dimmed field, clear center box,
- * green corner brackets. Named adaptation: the box is a fraction
+ * themed corner brackets. Named adaptation: the box is a fraction
  * (62% of the smaller side) per WayOut's fraction layout rule,
  * where PattNG fixes 250dp; corner length and width keep PattNG's
  * 24dp and 3dp proportions of that box.
  */
-private class ScannerOverlayView(context: android.content.Context) : View(context) {
+private class ScannerOverlayView(
+    context: android.content.Context,
+    cornerColor: Int,
+) : View(context) {
     private val dimPaint = Paint().apply { color = Color.argb(0x80, 0, 0, 0) }
     private val cornerPaint = Paint().apply {
-        color = 0xFF4CAF50.toInt()
+        color = cornerColor
         style = Paint.Style.FILL
     }
 

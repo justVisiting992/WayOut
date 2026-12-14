@@ -587,11 +587,11 @@ class MainActivity : Activity() {
         // center. Hidden until refresh() runs them; they draw one
         // static circle each and are animated by properties only.
         pulseRing = PulseRingView(this).apply {
-            ringColor = palette.connectedGreen
+            ringColor = palette.primary
             visibility = View.GONE
         }
         burstRing = PulseRingView(this).apply {
-            ringColor = palette.connectedGreen
+            ringColor = palette.primary
             visibility = View.GONE
         }
         for (ring in listOf(pulseRing, burstRing)) {
@@ -841,7 +841,7 @@ class MainActivity : Activity() {
         liveDot = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(palette.connectedGreen)
+                setColor(palette.primary)
             }
             visibility = View.GONE
         }
@@ -909,12 +909,12 @@ class MainActivity : Activity() {
         // rectangles, SPEED and TOTAL, each with its word rotated
         // 270 degrees at the left and two horizontal signed lines
         // in front of it. No Traffic header, no Last 60 seconds;
-        // the freed height goes to the plot. Download green and
-        // upload sky everywhere: palette.primary equals
-        // connectedGreen in the shipped themes, so upload never
-        // uses primary here or in the graph.
-        val trafficDownColor = palette.connectedGreen
-        val trafficUpColor = toneOf(palette.secondary)
+        // the freed height goes to the plot. Download rides the
+        // theme primary and upload its secondary everywhere, the
+        // counters, the rectangles and the graph alike, so a
+        // chosen accent recolors the whole widget in harmony.
+        val trafficDownColor = palette.primary
+        val trafficUpColor = palette.secondary
         trafficCard = filledCard().apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -1032,7 +1032,7 @@ class MainActivity : Activity() {
         trafficTotalUpView = totalValues.second
         trafficRects.addView(totalRect, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         trafficCard.addView(trafficRects, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.082f)))
-        trafficGraph = TrafficGraphView(trafficDownColor, trafficUpColor, palette.outlineVariant).apply {
+        trafficGraph = TrafficGraphView(trafficDownColor, trafficUpColor, palette.tertiary, palette.outlineVariant).apply {
             contentDescription = L10n.t("Traffic graph, last 60 seconds")
         }
         // Freed header and peak height goes to the plot.
@@ -1519,6 +1519,7 @@ class MainActivity : Activity() {
     private inner class TrafficGraphView(
         private val downColor: Int,
         private val upColor: Int,
+        private val peakColor: Int,
         private val gridColor: Int,
     ) : View(this@MainActivity) {
         private val windowSeconds = 59f
@@ -1552,9 +1553,10 @@ class MainActivity : Activity() {
             alpha = 70
         }
         private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        // Peak value only, value and unit, yellow glow
-        // (user order, 2026-12-13). Nothing else.
-        private val peakColor = toneOf(Color.rgb(0xFA, 0xCC, 0x15))
+        // Peak value only, value and unit, glowing in the theme
+        // tertiary (user orders 2026-12-13 and 2026-12-14: the
+        // peak takes the set theme's colors like the counters).
+        // Nothing else.
         private val peakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = peakColor
             typeface = rajdhaniBold
@@ -1982,7 +1984,7 @@ class MainActivity : Activity() {
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
                 )
-                setGlow(palette.connectedGreen, animate = true)
+                setGlow(palette.primary, animate = true)
             }
             heroConnecting -> {
                 // The key reads the action it now offers, instantly:
@@ -1994,9 +1996,9 @@ class MainActivity : Activity() {
                 // ring stays steady, the glow breathes.
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
+                    palette.secondary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
                 )
-                setGlow(palette.primary, animate = true)
+                setGlow(palette.secondary, animate = true)
             }
             heroFailed -> {
                 heroKey.setLabel("Connect")
@@ -3736,7 +3738,7 @@ class MainActivity : Activity() {
                     textSize = DesignTokens.Type.Detail
                     typeface = rajdhaniSemiBold
                     setTextColor(
-                        if (phase == Engine.Phase.CONNECTED) palette.connectedGreen
+                        if (phase == Engine.Phase.CONNECTED) palette.primary
                         else palette.onSurfaceVariant,
                     )
                     setPadding(0, dp(10), 0, 0)
@@ -4184,9 +4186,9 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(64, 255, 255, 255)),
+                ColorStateList.valueOf(rippleOf(palette.onPrimary)),
                 states,
-                rounded(Color.WHITE, DesignTokens.Radius.Full),
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
             )
             setOnClickListener {
                 openExternal(info.apkUrl.ifEmpty { info.releaseUrl })
@@ -5224,14 +5226,24 @@ class MainActivity : Activity() {
             "Appearance",
             "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and Material You recolor every element.",
         )
+        val systemDarkNow = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
         val themeMarks = ArrayList<TextView>()
         val themeRows = ArrayList<LinearLayout>()
+        val themeDots = ArrayList<View>()
         fun markThemes() {
+            // The selected circle previews the staged accent's
+            // primary, the set theme's color, not the saved one.
+            val stagedPrimary = DesignTokens.accentSwatch(
+                stagedAccent,
+                DesignTokens.themeIsDark(stagedTheme, systemDarkNow),
+                stagedPureBlack, this@MainActivity,
+            ).first
             for ((index, mode) in DesignTokens.ThemeMode.entries.withIndex()) {
                 val mark = themeMarks[index]
                 if (mode == stagedTheme) {
                     mark.text = "\u25cf"
-                    mark.setTextColor(palette.primary)
+                    mark.setTextColor(stagedPrimary)
                 } else {
                     mark.text = "\u25cb"
                     mark.setTextColor(palette.onSurfaceVariant)
@@ -5242,8 +5254,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val systemDarkNow = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
         for (mode in DesignTokens.ThemeMode.entries) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -5262,15 +5272,19 @@ class MainActivity : Activity() {
                 }
             }
             addPressScale(row)
-            val swatch = DesignTokens.themeSwatch(mode, stagedPureBlack, systemDarkNow)
+            val swatch = DesignTokens.themeSwatch(
+                mode, stagedPureBlack, systemDarkNow, stagedAccent, this@MainActivity,
+            )
             for (dotColor in listOf(swatch.first, swatch.second, swatch.third)) {
-                row.addView(View(this).apply {
+                val dot = View(this).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(dotColor)
                         setStroke(dp(1), palette.outlineVariant)
                     }
-                }, LinearLayout.LayoutParams(dp(14), dp(14)).apply {
+                }
+                themeDots.add(dot)
+                row.addView(dot, LinearLayout.LayoutParams(dp(14), dp(14)).apply {
                     marginEnd = dp(DesignTokens.Space.S1 / 2)
                 })
             }
@@ -5313,8 +5327,27 @@ class MainActivity : Activity() {
         val accentMarks = ArrayList<TextView>()
         val accentRows = ArrayList<LinearLayout>()
         val accentSwatches = ArrayList<View>()
+        val accentMarkColors = ArrayList<Int>()
         fun accentDarkNow(): Boolean =
             DesignTokens.themeIsDark(stagedTheme, systemDarkNow)
+        fun markAccents() {
+            for ((index, accent) in DesignTokens.Accent.entries.withIndex()) {
+                val mark = accentMarks[index]
+                val ownColor = accentMarkColors.getOrElse(index) { palette.primary }
+                if (accent == stagedAccent) {
+                    mark.text = "\u25cf"
+                    mark.setTextColor(ownColor)
+                } else {
+                    mark.text = "\u25cb"
+                    mark.setTextColor(ownColor)
+                }
+                if (index < accentRows.size) {
+                    accentRows[index].contentDescription =
+                        L10n.t(accent.displayName) + L10n.t(" color theme") +
+                            if (accent == stagedAccent) L10n.t(", selected") else ""
+                }
+            }
+        }
         fun refreshAccentSwatches() {
             for ((index, accent) in DesignTokens.Accent.entries.withIndex()) {
                 if (index >= accentSwatches.size) break
@@ -5328,24 +5361,30 @@ class MainActivity : Activity() {
                     shape = GradientDrawable.OVAL
                     setStroke(dp(1), palette.outlineVariant)
                 }
+                // The selection circle takes its own row theme
+                // primary too, every row, not the current palette.
+                if (index < accentMarkColors.size) accentMarkColors[index] = triple.first
+                else accentMarkColors.add(triple.first)
             }
-        }
-        fun markAccents() {
-            for ((index, accent) in DesignTokens.Accent.entries.withIndex()) {
-                val mark = accentMarks[index]
-                if (accent == stagedAccent) {
-                    mark.text = "\u25cf"
-                    mark.setTextColor(palette.primary)
-                } else {
-                    mark.text = "\u25cb"
-                    mark.setTextColor(palette.onSurfaceVariant)
+            // Mode row circles preview the staged accent too:
+            // canvas, card and primary per mode, refreshed on
+            // every accent, mode and pure black change.
+            if (themeDots.size == DesignTokens.ThemeMode.entries.size * 3) {
+                for ((index, mode) in DesignTokens.ThemeMode.entries.withIndex()) {
+                    val swatch = DesignTokens.themeSwatch(
+                        mode, stagedPureBlack, systemDarkNow, stagedAccent, this@MainActivity,
+                    )
+                    for ((offset, dotColor) in listOf(swatch.first, swatch.second, swatch.third).withIndex()) {
+                        themeDots[index * 3 + offset].background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(dotColor)
+                            setStroke(dp(1), palette.outlineVariant)
+                        }
+                    }
                 }
-                if (index < accentRows.size) {
-                    accentRows[index].contentDescription =
-                        L10n.t(accent.displayName) + L10n.t(" color theme") +
-                            if (accent == stagedAccent) L10n.t(", selected") else ""
-                }
+                markThemes()
             }
+            if (accentMarks.size == DesignTokens.Accent.entries.size) markAccents()
         }
         for (accent in DesignTokens.Accent.entries) {
             val row = LinearLayout(this).apply {
@@ -5361,6 +5400,7 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     stagedAccent = accent
                     markAccents()
+                    refreshAccentSwatchesHook()
                 }
             }
             addPressScale(row)
@@ -5728,7 +5768,7 @@ class MainActivity : Activity() {
             val states = StateListDrawable()
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
-            background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
+            background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.onPrimary, DesignTokens.Radius.Full))
             setOnClickListener {
                 if (updating) return@setOnClickListener
                 if (stagedGeoSource != Engine.geoSource(this@MainActivity)) {
@@ -6877,32 +6917,33 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Each stage its relevant accent (user order, 2026-12-12):
-     * entry teal, list violet, test sky, pool indigo, proof
-     * emerald, chain copper, cleanness mint, network cyan, state
-     * slate blue, warn amber. toneOf clamps lightness per theme,
-     * so the same hues pop on Obsidian and AMOLED and stay
-     * readable on Daylight.
+     * Each stage its accent inside the set theme's harmony (user
+     * orders 2026-12-12 and 2026-12-14): the three palette hues
+     * and their pairwise blends, so ten stages stay distinct
+     * without leaving the theme. State stays neutral, warn keeps
+     * semantic amber. Blends of contrast-tuned hues keep their
+     * lightness, so chips read in light, dark and pure black.
      */
-    private fun stepAccent(kind: StepKind): Int = toneOf(
-        when (kind) {
-            StepKind.ENTRY -> Color.rgb(0x14, 0xB8, 0xA6)
-            StepKind.LIST -> Color.rgb(0x8B, 0x5C, 0xF6)
-            StepKind.TEST -> Color.rgb(0x0E, 0xA5, 0xE9)
-            StepKind.POOL -> Color.rgb(0x63, 0x66, 0xF1)
-            StepKind.PROOF -> Color.rgb(0x10, 0xB9, 0x81)
-            StepKind.CHAIN -> Color.rgb(0xF5, 0x9E, 0x0B)
-            StepKind.CLEAN -> Color.rgb(0x34, 0xD3, 0x99)
-            StepKind.NET -> Color.rgb(0x06, 0xB6, 0xD4)
-            StepKind.STATE -> Color.rgb(0x64, 0x74, 0x8B)
-            StepKind.WARN -> Color.rgb(0xF5, 0x9E, 0x0B)
-        },
-    )
+    private fun stepAccent(kind: StepKind): Int {
+        fun blend(a: Int, b: Int): Int = DesignTokens.stateLayer(a, b, 0.5f)
+        return when (kind) {
+            StepKind.ENTRY -> palette.primary
+            StepKind.LIST -> blend(palette.secondary, palette.tertiary)
+            StepKind.TEST -> palette.secondary
+            StepKind.POOL -> palette.tertiary
+            StepKind.PROOF -> blend(palette.primary, palette.secondary)
+            StepKind.CHAIN -> blend(palette.primary, palette.tertiary)
+            StepKind.CLEAN -> palette.tertiary
+            StepKind.NET -> blend(palette.secondary, palette.tertiary)
+            StepKind.STATE -> palette.onSurfaceVariant
+            StepKind.WARN -> toneOf(Cleanness.gradientColors()[1])
+        }
+    }
 
-    /** Success and recovery green, warnings amber, failures the error color, progress its stage accent. */
+    /** Success the theme primary, warnings amber, failures the error color, progress its stage accent. */
     private fun stepTint(step: NarrationStep): Int = when (step.tone) {
-        StepTone.GOOD -> palette.connectedGreen
-        StepTone.WARN -> Cleanness.gradientColors()[1]
+        StepTone.GOOD -> palette.primary
+        StepTone.WARN -> toneOf(Cleanness.gradientColors()[1])
         StepTone.BAD -> palette.error
         StepTone.NEUTRAL -> stepAccent(step.kind)
     }
@@ -6973,13 +7014,12 @@ class MainActivity : Activity() {
         // surface owns.
         var ownsRun = false
         // Legend, gauge and tiles share these three exact
-        // colors per phase. Upload is sky, never palette
-        // primary: in every shipped theme primary equals
-        // connectedGreen, so the upload gauge read as the
-        // same green as download on device.
-        val delayColor = toneOf(Color.rgb(0xF5, 0x9E, 0x0B))
-        val downloadColor = palette.connectedGreen
-        val uploadColor = toneOf(Color.rgb(0x0E, 0xA5, 0xE9))
+        // colors per phase, the theme harmony itself: download
+        // primary, upload secondary, delay tertiary. Distinct
+        // in every accent, never unicolor.
+        val delayColor = palette.tertiary
+        val downloadColor = palette.primary
+        val uploadColor = palette.secondary
 
         // Exit node and test server card, Bettbox's top card.
         val exitCard = cleanCard()
@@ -7142,9 +7182,9 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(64, 255, 255, 255)),
+                ColorStateList.valueOf(rippleOf(palette.onPrimary)),
                 states,
-                rounded(Color.WHITE, DesignTokens.Radius.Full),
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
             )
         }
         gaugeCard.addView(startButton, LinearLayout.LayoutParams(
@@ -7387,7 +7427,7 @@ class MainActivity : Activity() {
         private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
-            color = palette.connectedGreen
+            color = downloadColor
         }
         private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.onSurfaceVariant
@@ -7615,7 +7655,7 @@ class MainActivity : Activity() {
                 val states = StateListDrawable()
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
                 states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
-                background = RippleDrawable(ColorStateList.valueOf(Color.argb(64, 255, 255, 255)), states, rounded(Color.WHITE, DesignTokens.Radius.Full))
+                background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.onPrimary, DesignTokens.Radius.Full))
                 setOnClickListener {
                     Engine.checkCleannessNow()
                     checking = true

@@ -141,13 +141,15 @@ object DesignTokens {
         val onErrorContainer: Int,
         val scrim: Int,
         /**
-         * The one signal green: the connected state's color for the
-         * pulse ring, the burst, the glow and the live dot. Like the
-         * error roles it is NOT wallpaper-derived (Material You could
-         * hand back any hue, and connected must always read green), so
-         * both resolutions use the fixed values in paletteOf.
+         * The connected state's color for the pulse ring, the burst,
+         * the glow and the live dot: the theme's own primary, so a
+         * chosen accent recolors the connected state with everything
+         * else (user order 2026-12-14, after the amber theme kept a
+         * green glow). Secondary and tertiary carry upload, the
+         * connecting state, peak and delay, so the app reads as a
+         * harmony of three hues, never unicolor.
          */
-        val connectedGreen: Int,
+        val connectedColor: Int,
     ) {
         /** The accent gradient: primary into secondary into tertiary. */
         val gradientColors: IntArray get() = intArrayOf(primary, secondary, tertiary)
@@ -165,7 +167,6 @@ object DesignTokens {
         onSurface: Int, onSurfaceVariant: Int, outline: Int, outlineVariant: Int,
         dark: Boolean,
         error: Int? = null,
-        connectedGreen: Int? = null,
         secondary: Int? = null,
         onSecondary: Int? = null,
         tertiary: Int? = null,
@@ -200,10 +201,7 @@ object DesignTokens {
         errorContainer = if (dark) M3Error.DarkContainer else M3Error.LightContainer,
         onErrorContainer = if (dark) M3Error.OnDarkContainer else M3Error.OnLightContainer,
         scrim = ScrimColor,
-        // Dark: the seed's tone-80 green, luminous on the tone-6
-        // surface. Light: a mid green that keeps its contrast on the
-        // tone-98 surface.
-        connectedGreen = connectedGreen ?: if (dark) Seed.P80 else Color.rgb(0x16, 0xA3, 0x4A),
+        connectedColor = primary,
     )
 
     /** The seed scheme (API < 31, or dynamic resolution failed). M3 tone assignments. */
@@ -255,14 +253,20 @@ object DesignTokens {
         ThemeMode.SYSTEM -> systemDark
     }
 
-    /** Swatch triple for the settings rows: canvas, card, accent. */
-    fun themeSwatch(mode: ThemeMode, pureBlack: Boolean, systemDark: Boolean): Triple<Int, Int, Int> {
-        val dark = themeIsDark(mode, systemDark)
-        return when {
-            !dark -> Triple(0xFFF3F6FA.toInt(), 0xFFFFFFFF.toInt(), 0xFF059669.toInt())
-            pureBlack -> Triple(0xFF000000.toInt(), 0xFF000000.toInt(), 0xFF00FFA6.toInt())
-            else -> Triple(0xFF0B0F17.toInt(), 0xFF131926.toInt(), 0xFF10E59B.toInt())
-        }
+    /**
+     * Swatch triple for a mode row: that mode's canvas, card and
+     * primary under the staged accent, so System, Light and Dark
+     * preview the set theme's colors, never the default emerald.
+     */
+    fun themeSwatch(
+        mode: ThemeMode,
+        pureBlack: Boolean,
+        systemDark: Boolean,
+        accent: Accent = Accent.DEFAULT,
+        context: Context? = null,
+    ): Triple<Int, Int, Int> {
+        val p = themedPalette(mode, pureBlack, systemDark, accent, context)
+        return Triple(p.surface, p.surfaceContainer, p.primary)
     }
 
     fun themedPalette(
@@ -291,7 +295,7 @@ object DesignTokens {
         tertiary, onTertiary, tertiaryContainer, onTertiaryContainer,
         Color.BLACK, Color.BLACK, Color.BLACK, surfaceContainerHigh,
         onSurface, onSurfaceVariant, outline, outlineVariant,
-        error, onError, errorContainer, onErrorContainer, scrim, connectedGreen,
+        error, onError, errorContainer, onErrorContainer, scrim, connectedColor,
     )
 
     private fun obsidianPalette(): Palette = paletteOf(
@@ -303,7 +307,7 @@ object DesignTokens {
         surfaceContainer = 0xFF131926.toInt(), surfaceContainerHigh = 0xFF1B2436.toInt(),
         onSurface = 0xFFF1F5F9.toInt(), onSurfaceVariant = 0xFF94A3B8.toInt(),
         outline = 0xFF475569.toInt(), outlineVariant = 0xFF253247.toInt(),
-        dark = true, error = 0xFFF43F5E.toInt(), connectedGreen = 0xFF10E59B.toInt(),
+        dark = true, error = 0xFFF43F5E.toInt(),
         secondary = 0xFF38BDF8.toInt(), onSecondary = 0xFF04121F.toInt(),
         tertiary = 0xFFA78BFA.toInt(), onTertiary = 0xFF150A2E.toInt(),
     )
@@ -317,7 +321,7 @@ object DesignTokens {
         surfaceContainer = 0xFFFFFFFF.toInt(), surfaceContainerHigh = 0xFFE9EFF6.toInt(),
         onSurface = 0xFF0F172A.toInt(), onSurfaceVariant = 0xFF475569.toInt(),
         outline = 0xFF94A3B8.toInt(), outlineVariant = 0xFFD5E0EC.toInt(),
-        dark = false, error = 0xFFDC2626.toInt(), connectedGreen = 0xFF059669.toInt(),
+        dark = false, error = 0xFFDC2626.toInt(),
         secondary = 0xFF0284C7.toInt(), onSecondary = 0xFFFFFFFF.toInt(),
         tertiary = 0xFF7C3AED.toInt(), onTertiary = 0xFFFFFFFF.toInt(),
     )
@@ -334,7 +338,7 @@ object DesignTokens {
         surfaceContainer = 0xFF000000.toInt(), surfaceContainerHigh = 0xFF0B0F16.toInt(),
         onSurface = 0xFFFFFFFF.toInt(), onSurfaceVariant = 0xFFB4C5D8.toInt(),
         outline = 0xFF52667C.toInt(), outlineVariant = 0xFF1E2A3D.toInt(),
-        dark = true, error = 0xFFFF4D6D.toInt(), connectedGreen = 0xFF00FFA6.toInt(),
+        dark = true, error = 0xFFFF4D6D.toInt(),
         secondary = 0xFF38BDF8.toInt(), onSecondary = 0xFF04121F.toInt(),
         tertiary = 0xFFC4B5FD.toInt(), onTertiary = 0xFF150A2E.toInt(),
     )
@@ -351,8 +355,11 @@ object DesignTokens {
     // Palettes are generated in HSL at the lightness ladder below,
     // tuned so every text pair clears 4.5:1 in light, dark and pure
     // black (verified numerically for all seven accents: worst pair
-    // 4.65 or better). Connected stays signal green in every accent,
-    // the same rule the error roles already follow.
+    // 4.65 or better). Every element rides the three hues: primary
+    // connected and download, secondary upload and connecting,
+    // tertiary peak and delay. Only semantic data colors stay
+    // fixed: the cleanness green-amber-red scale, warning amber
+    // and the error roles.
 
     enum class Accent(
         val id: String,
@@ -426,7 +433,6 @@ object DesignTokens {
                 onSurface = hsl(nh, 45f, 10f), onSurfaceVariant = hsl(nh, 25f, 34f),
                 outline = hsl(nh, 20f, 58f), outlineVariant = hsl(nh, 35f, 87f),
                 dark = false, error = 0xFFDC2626.toInt(),
-                connectedGreen = 0xFF059669.toInt(),
             )
         } else {
             val surface = if (pureBlack) Color.BLACK else hsl(nh, 35f, 6.5f)
@@ -452,7 +458,6 @@ object DesignTokens {
                 onSurfaceVariant = hsl(nh, 22f, if (pureBlack) 68f else 65f),
                 outline = hsl(nh, 18f, 42f), outlineVariant = hsl(nh, 30f, 20f),
                 dark = true, error = if (pureBlack) 0xFFFF4D6D.toInt() else 0xFFF43F5E.toInt(),
-                connectedGreen = if (pureBlack) 0xFF00FFA6.toInt() else 0xFF10E59B.toInt(),
             )
         }
     }

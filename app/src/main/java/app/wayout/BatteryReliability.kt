@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.usage.UsageStatsManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -35,18 +36,61 @@ import app.wayout.engine.LivingLog
  * guess). The resume recheck is ZedSecure's SettingsScreen
  * LifecycleEventEffect ON_RESUME, adapted to MainActivity.
  * Vendor autostart screens have no public API to query or
- * grant, so nothing here claims they are set; the standard
- * exemption state is the one fact Android exposes, and it is
- * the fact the settings entry hides on.
+ * grant, so nothing here claims they are set.
+ *
+ * HyperOS distinction (user device proof 2026-12-14, entry
+ * still shown after setting No restrictions): Xiaomi's
+ * per-app Battery saver No restrictions is PowerKeeper
+ * policy, separate from the AOSP Doze whitelist that
+ * isIgnoringBatteryOptimizations reads, so the standard API
+ * alone stays false and the entry never hides. PowerKeeper
+ * writes every No restrictions app into the hidden
+ * Settings.System list MILLET_NO_RESTRICT_APP, which the
+ * HyperOS freezer checks before freezing an app; reading
+ * that comma-separated list needs no privilege (copied from
+ * qhsailing/vigil SettingsGuard and PackageList, read
+ * 2026-12-14). The entry therefore hides when either road
+ * stands: AOSP exemption or Xiaomi no-restrict listing.
+ * Diagnostics log both facts separately so a screen-off
+ * failure still names its exact layer.
  */
 object BatteryReliability {
 
-    /** True when Android exempts WayOut from battery optimization. Unknown reads exempt: never nag on a guess. */
-    fun isUnrestricted(context: Context): Boolean = runCatching {
+    private const val XIAOMI_NO_RESTRICT_KEY = "MILLET_NO_RESTRICT_APP"
+
+    private fun isXiaomiFamily(): Boolean {
+        val maker = Build.MANUFACTURER.lowercase()
+        val brand = Build.BRAND.lowercase()
+        return listOf("xiaomi", "redmi", "poco").any {
+            maker.contains(it) || brand.contains(it)
+        }
+    }
+
+    /** AOSP Doze whitelist fact alone. Unknown reads exempt: never nag on a guess. */
+    fun isAospExempt(context: Context): Boolean = runCatching {
         val pm = context.getSystemService(PowerManager::class.java)
             ?: return@runCatching true
         pm.isIgnoringBatteryOptimizations(context.packageName)
     }.getOrDefault(true)
+
+    /**
+     * Xiaomi PowerKeeper No restrictions fact alone: true when
+     * WayOut is listed in MILLET_NO_RESTRICT_APP, false when
+     * the list is readable and omits it or this is not a
+     * Xiaomi-family phone, null when the list is absent or
+     * unreadable on this ROM.
+     */
+    fun isXiaomiNoRestrict(context: Context): Boolean? {
+        if (!isXiaomiFamily()) return false
+        val raw = runCatching {
+            Settings.System.getString(context.contentResolver, XIAOMI_NO_RESTRICT_KEY)
+        }.getOrNull() ?: return null
+        return raw.split(",").any { it.trim() == context.packageName }
+    }
+
+    /** True when either exemption road stands, so the settings entry hides. */
+    fun isUnrestricted(context: Context): Boolean =
+        isAospExempt(context) || isXiaomiNoRestrict(context) == true
 
     /**
      * Send the user to the battery screen that sets no
@@ -58,7 +102,27 @@ object BatteryReliability {
      * in the next diagnosis, not a guess.
      */
     fun openBatterySettings(activity: Activity) {
-        val candidates = listOf(
+        // On Xiaomi-family phones the screen the user knows
+        // as No restrictions is PowerKeeper's per-app battery
+        // saver page (community-founded component, package
+        // name and label extras); it leads, and the standard
+        // roads below remain the fallback when the component
+        // is absent or refuses. Everywhere else the direct
+        // exemption dialog leads exactly as before.
+        val xiaomiRoad = if (isXiaomiFamily()) listOf(
+            "xiaomi-powerkeeper" to Intent().apply {
+                component = ComponentName(
+                    "com.miui.powerkeeper",
+                    "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+                )
+                putExtra("package_name", activity.packageName)
+                putExtra(
+                    "package_label",
+                    activity.applicationInfo.loadLabel(activity.packageManager).toString(),
+                )
+            },
+        ) else emptyList()
+        val candidates = xiaomiRoad + listOf(
             "direct-request" to Intent(
                 Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:${activity.packageName}"),
@@ -100,6 +164,9 @@ object BatteryReliability {
             "model" to Build.MODEL,
             "sdk" to Build.VERSION.SDK_INT.toString(),
             "batteryUnrestricted" to isUnrestricted(context).toString(),
+            "batteryAospExempt" to isAospExempt(context).toString(),
+            "batteryXiaomiNoRestrict" to
+                (isXiaomiNoRestrict(context)?.toString() ?: "unknown"),
             "backgroundRestricted" to runCatching {
                 am?.isBackgroundRestricted?.toString() ?: "unknown"
             }.getOrDefault("unknown"),
