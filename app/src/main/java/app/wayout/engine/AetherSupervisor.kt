@@ -223,7 +223,25 @@ object AetherSupervisor {
         @Volatile var tlsEstablished: Boolean = false
         @Volatile var noGatewayVerdict: Boolean = false
         @Volatile var tunnelEndedBeforeValidation: Int = 0
+        // connect-ip 400 is the gateway refusing this session
+        // before validation (device logs 2026-12-13/14, three
+        // times). Left alone the core retries the same dead
+        // gateway internally for seconds, then rescans with
+        // the same forced peer. First 400 ends the attempt;
+        // the start retries the same SNI and fingerprint
+        // endpoint-less, the road that cured log 2.
+        @Volatile var connectIp400: Boolean = false
+        // Aether's own exitloc road figure, milliseconds to
+        // Cloudflare through the MASQUE exit. Log 1 read
+        // 2400 ms and every candidate handshake timed out;
+        // log 2 read 382 ms and spares filled in 3 s. The
+        // engine reads this before burning a selection batch
+        // on a seconds-class road.
+        @Volatile var entryRttMs: Long = -1L
     }
+
+    /** Running entry's exitloc road figure, or -1 before Aether prints it. */
+    fun entryRttMs(): Long = currentSpawn?.entryRttMs ?: -1L
 
     @Volatile
     private var currentSpawn: SpawnState? = null
@@ -295,6 +313,9 @@ object AetherSupervisor {
     // Capturing the first alone left the endpoint unknown on every
     // cached connect, so nothing was ever saved to pin.
     private val gatewayReg = Regex("""(?:selected MASQUE gateway|using cloudflare edge) ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:\d+)""")
+
+    // "[+] masque exit: <ip>, IR via FRA, 2400ms to cloudflare, warp on"
+    private val exitlocReg = Regex("""masque exit:.*?, (\d+)ms to cloudflare""")
 
     /** The full endpoint (host:port) of the gateway last selected, PattNG's scanner capture. */
     @Volatile
@@ -587,6 +608,7 @@ object AetherSupervisor {
               // combination endpoint-less before any rotation: the
               // endpoint died, not the fingerprint or the SNI.
               var pinRetry = pinnedGateway != null
+              var gatewayRetry = true
               while (true) {
                 val elapsedMs = SystemClock.elapsedRealtime() - startStartedAt
                 if (elapsedMs >= TOTAL_BUDGET_MS) {
@@ -757,6 +779,22 @@ object AetherSupervisor {
                     )
                     continue
                 }
+                if (end == AttemptEnd.CONNECT_IP_400 && gatewayRetry) {
+                    // The gateway refused, not the name: same
+                    // SNI and fingerprint, endpoint-less scan,
+                    // never the core's internal retry of the
+                    // dead gateway and never a name rotation
+                    // for a gateway verdict.
+                    gatewayRetry = false
+                    LivingLog.log(
+                        "ENTRY", "connect-ip 400, rescanning endpoint-less same name",
+                        mapOf(
+                            "sni" to sni, "seq" to seq.toString(),
+                            "attempt" to attempt.toString(), "reason" to reason,
+                        ),
+                    )
+                    continue
+                }
                 runCatching { stageListener?.invoke("Trying a different name") }
                 break
               }
@@ -775,7 +813,7 @@ object AetherSupervisor {
     }
 
     /** How one greeting wait ended; every value but GREETING rotates to the next attempt. */
-    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED, REFUSED, NO_CANDIDATE }
+    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED, REFUSED, NO_CANDIDATE, CONNECT_IP_400 }
 
     // ------------------------------------------------------------ per-network learning
 
@@ -1075,6 +1113,12 @@ object AetherSupervisor {
                             if (line.contains("tunnel failed before validation")) {
                                 state.tunnelEndedBeforeValidation++
                             }
+                            if (line.contains("connect-ip status: 400")) {
+                                state.connectIp400 = true
+                            }
+                            exitlocReg.find(line)?.let {
+                                state.entryRttMs = it.groupValues[1].toLong()
+                            }
                             // Never verbatim: Aether lines carry
                             // gateway addresses and can carry
                             // identity paths and tokens. Redacted
@@ -1228,6 +1272,7 @@ object AetherSupervisor {
                 // Left alone the core rescans and reconnects
                 // with the same refused name indefinitely.
                 if (state.noGatewayVerdict) return AttemptEnd.REFUSED
+                if (state.connectIp400) return AttemptEnd.CONNECT_IP_400
                 if (state.tunnelEndedBeforeValidation >= 2) return AttemptEnd.REFUSED
                 val nowMs = SystemClock.elapsedRealtime()
                 if (state.scanStartedAtMs != 0L && state.candidateCount == 0 &&

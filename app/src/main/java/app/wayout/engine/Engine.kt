@@ -2280,18 +2280,81 @@ object Engine {
         noteConnectFloor(45)
         if (!sessionAlive(gen)) return false
         setPhase(Phase.TESTING, "Checking configs")
-        // One scan budget for the whole connect selection,
-        // across pool-change re-picks: 48 tested, 36 s of
-        // network-up time, never reset per pickChecked call.
-        val scanBudget = ScanBudget()
+        // One scan budget per selection round, across
+        // pool-change re-picks: 48 tested, 36 s of network-up
+        // time, never reset per pickChecked call. A round
+        // that answers nothing on a poor entry road does not
+        // fail the connect: the gateway is rescanned
+        // endpoint-less and a fresh round runs, bounded by
+        // the incident verdict count, Mullvad's establish
+        // sequence length. Pinned and exact picks are exempt:
+        // their failure is honest, no pool fallback. Device
+        // log 2026-12-13: 2400 ms road, zero of 41 answered,
+        // connect failed with thousands untried.
+        var scanBudget = ScanBudget()
         var picked: Picked? = null
         var first: ProxyCandidate? = null
         var selectionAttempts = 0
+        var selectionRounds = 0
+        var poorRoadRescanned = false
         var geoChecked = false
+        fun rescanGateway(reason: String): Boolean {
+            if (!sessionAlive(gen) || networkDown) return false
+            LivingLog.log(
+                "ENTRY", "selection gateway rescan",
+                mapOf(
+                    "reason" to reason,
+                    "entryRttMs" to AetherSupervisor.entryRttMs().toString(),
+                    "round" to selectionRounds.toString(),
+                ),
+            )
+            narrate("Hunting for a working gateway", StepKind.ENTRY, StepTone.WARN)
+            setPhase(Phase.ENTRY, "Connecting entry")
+            clearDeadMemory("gateway rescan, $reason")
+            val started = startEntryOwned(
+                gen, context, "selection gateway rescan, $reason",
+                forgetRememberedGateway = true,
+            )
+            if (!sessionAlive(gen)) return false
+            if (!started) return false
+            scanBudget = ScanBudget()
+            setPhase(Phase.TESTING, "Checking configs")
+            return true
+        }
         while (first == null && selectionAttempts < SPARE_TARGET + 1) {
+            val solePick = SavedExits.pinned(context) != null ||
+                SavedExits.exactPick(context) != null
+            if (!solePick && !poorRoadRescanned &&
+                AetherSupervisor.entryRttMs() > ENTRY_POOR_ROAD_MS
+            ) {
+                poorRoadRescanned = true
+                if (rescanGateway("poor entry road before selection")) continue
+                if (!sessionAlive(gen)) return false
+                if (networkDown) {
+                    if (!waitForNetwork(gen)) return false
+                    continue
+                }
+                setPhase(Phase.FAILED, "Entry down")
+                return false
+            }
             selectionAttempts++
             picked = pickChecked(gen, exclude = null, budget = scanBudget)
-            if (picked == null) break
+            if (picked == null) {
+                if (!solePick && lastPickZeroAnswer &&
+                    selectionRounds < INCIDENT_MAX_VERDICTS - 1 &&
+                    sessionAlive(gen) && !networkDown
+                ) {
+                    selectionRounds++
+                    selectionAttempts = 0
+                    if (rescanGateway("zero-answer selection round")) continue
+                    if (!sessionAlive(gen)) return false
+                    if (networkDown) {
+                        if (!waitForNetwork(gen)) return false
+                        continue
+                    }
+                }
+                break
+            }
             if (routingEnabled(context) && !geoChecked) {
                 geoChecked = true
                 // Geo wait hook: offline during the geo ensure
@@ -4218,6 +4281,16 @@ object Engine {
     @Volatile
     private var lastPickGateBusy = false
 
+    /**
+     * Last pickChecked ran a full batch and nothing answered.
+     * Connect selection reads this to rescan the gateway and
+     * retry instead of failing on a poor entry road (device
+     * log 2026-12-13: 2400 ms exitloc road, 41 tested, zero
+     * answered, thousands untried, connect failed).
+     */
+    @Volatile
+    private var lastPickZeroAnswer = false
+
     private class ScanBudget {
         var tested = 0
         var upTimeMs = 0L
@@ -4289,6 +4362,7 @@ object Engine {
         // no spare ready tears serving down first and only
         // then batches, never a fallback batch beside serving.
         lastPickGateBusy = false
+        lastPickZeroAnswer = false
         if (servingRunning()) {
             LivingLog.log(
                 "POOL", "checked selection beside live serving refused, ready spares only",
@@ -4386,6 +4460,26 @@ object Engine {
                 commitBudgetSegment()
                 return null
             }
+            // Entry quality gate: Aether's exitloc road past
+            // PattNG's 1 s tcping budget (RealPingWorkerService
+            // socketConnectTime 1000) is a seconds-class road;
+            // 15 concurrent handshakes through it pile up and
+            // every one times out (2026-12-13 log, 2400 ms).
+            // Batch width drops to the spare-fill shape,
+            // need times two, named adaptation from copied
+            // values. Excess permits return to the gate.
+            val entryRttMs = AetherSupervisor.entryRttMs()
+            if (entryRttMs > ENTRY_POOR_ROAD_MS && permits > SPARE_TARGET * 2) {
+                releaseProbePermits(permits - SPARE_TARGET * 2, "poor entry road batch cap")
+                permits = SPARE_TARGET * 2
+                LivingLog.log(
+                    "CHAIN", "poor entry road, checked batch width capped",
+                    mapOf(
+                        "entryRttMs" to entryRttMs.toString(),
+                        "permits" to permits.toString(),
+                    ),
+                )
+            }
             val batch = UUID.randomUUID().toString()
             checkBatches.add(batch)
             logBatchStart(
@@ -4393,6 +4487,7 @@ object Engine {
                 mapOf(
                     "candidates" to ordered.size.toString(),
                     "permits" to permits.toString(),
+                    "entryRttMs" to entryRttMs.toString(),
                     "budgetTested" to budget.tested.toString(),
                     "budgetUpTimeMs" to budget.upTimeMs.toString(),
                     "exclude" to (exclude?.name ?: "none"),
@@ -4501,6 +4596,7 @@ object Engine {
                     if (Thread.currentThread().isInterrupted) return null
                     if (networkDown || handoverDuringConnect.get()) { networkLost = true; break }
                     if (budgetRemainingMs() <= CONNECTIVITY_CHECK_INTERVAL_MS) {
+                        lastPickZeroAnswer = tested > 0
                         LivingLog.log(
                             "CHAIN", "checked selection batch deadline, no answer yet",
                             mapOf(
@@ -4560,6 +4656,7 @@ object Engine {
                     if (submitNext()) inFlight++
                 }
                 if (!networkLost) {
+                    lastPickZeroAnswer = tested > 0
                     LivingLog.log(
                         "CHAIN",
                         "no config answered the real delay test",
@@ -4946,7 +5043,7 @@ object Engine {
             // probe passes flowGuard false: its whole
             // purpose is probing while TUN counters stand
             // still and only core totals move.
-            if (flowGuard) {
+            if (flowGuard && !watcherSuspicion) {
                 val counterRx = lastCounterRxMs
                 val coreDown = lastCoreDownMs
                 val nowGuard = nowMs()
@@ -4984,7 +5081,7 @@ object Engine {
             }
             lastRequestMs = nowMs()
             val delay = try {
-                CoreManager.measureServingDelay()
+                CoreManager.measureServingDelay(singleAttempt = true)
             } catch (e: Throwable) {
                 // A throwing measure is one unanswered ping,
                 // never a dead watcher.
@@ -5049,7 +5146,15 @@ object Engine {
                     LivingLog.log("NET", "watcher connection established")
                 }
             } else {
+                // An unanswered ping cancels flow suspension:
+                // trickle retry bytes after a no-reply are not
+                // proof of life (2026-12-14 log: heartbeat
+                // re-suspended one second after the second
+                // no-reply and no verdict ever fell). Mullvad
+                // suspends only when idle; our flow suspension
+                // stands only with no suspicion outstanding.
                 watcherSuspicion = true
+                heartbeatSuspended = false
                 LivingLog.log(
                     "NET", "watcher ping no reply",
                     mapOf(
@@ -5207,7 +5312,18 @@ object Engine {
             // exit. Probe failure is the chain's own stall
             // and the normal evaluation below judges it.
             if (countersReadable && !networkDown) {
-                if (tx != frozenTx || rx != frozenRx) {
+                // Baseline resets only on real movement past
+                // the core-flow floor. Trickle retry bytes
+                // moved the counters every few seconds in
+                // the 2026-12-14 log and restarted the freeze
+                // clock each time, so the bridge verdict
+                // waited on a probe reply instead of its own
+                // timer. Movement under the floor inside one
+                // ping timeout is frozen for this watch.
+                val counterMoved = frozenTx < 0L || frozenRx < 0L ||
+                    tx < frozenTx || rx < frozenRx ||
+                    (tx - frozenTx) + (rx - frozenRx) >= CORE_FLOW_MIN_BYTES
+                if (counterMoved) {
                     frozenTx = tx
                     frozenRx = rx
                     frozenSinceMs = now
@@ -5382,9 +5498,19 @@ object Engine {
                 // suspension stands beside it.
                 val counterRxSeen = lastCounterRxMs
                 val coreDownSeenEval = lastCoreDownMs
-                val receivedFresh =
+                // Suspicion outstanding cancels flow proof: a
+                // ping unanswered past Mullvad's heartbeat
+                // reply timeout means trickle bytes are
+                // retries, not life, and the retry and
+                // ping-timeout evaluations below must run.
+                val pingUnanswered = watcherSuspicion ||
+                    (lastRequestMs != null &&
+                        (lastReplyMs == null || lastRequestMs!! > lastReplyMs!!) &&
+                        now - lastRequestMs!! >= HEARTBEAT_REPLY_TIMEOUT_MS)
+                val receivedFresh = !pingUnanswered && (
                     (counterRxSeen != null && now - counterRxSeen <= TRAFFIC_FLOW_TIMEOUT_MS) ||
                         (coreDownSeenEval != null && now - coreDownSeenEval <= PING_TIMEOUT_MS)
+                    )
                 val evaluation = if (connecting) {
                     when {
                         receivedFresh ->
@@ -5422,13 +5548,15 @@ object Engine {
                     when {
                         receivedFresh ->
                             WatchEvaluation.SUSPEND_HEARTBEAT
-                        now - timeoutReferenceMs >= pingTimeoutMs && !heartbeatSuspended ->
+                        now - timeoutReferenceMs >= pingTimeoutMs &&
+                            (!heartbeatSuspended || pingUnanswered) ->
                             WatchEvaluation.PING_TIMEOUT
                         lastRequest == null ->
                             WatchEvaluation.SEND_INITIAL_PING
                         lastReplyMs != null &&
                             lastRequest - lastReplyMs!! >= HEARTBEAT_REPLY_TIMEOUT_MS &&
-                            now - lastRequest >= PING_DELAY_MS && !heartbeatSuspended ->
+                            now - lastRequest >= PING_DELAY_MS &&
+                            (!heartbeatSuspended || pingUnanswered) ->
                             WatchEvaluation.RETRY_HEARTBEAT_PING
                         seenRx == null || seenTx == null ->
                             WatchEvaluation.OK
@@ -5515,7 +5643,13 @@ object Engine {
                     else -> {
                         if (heartbeatSuspended) {
                             heartbeatSuspended = false
-                            timeoutReferenceMs = now
+                            // Mullvad's timeout reference moves
+                            // on reply only. Resuming under an
+                            // unanswered ping must not restart
+                            // the verdict clock, or trickle
+                            // suspend-resume cycles postpone the
+                            // verdict forever.
+                            if (!pingUnanswered) timeoutReferenceMs = now
                             LivingLog.log("NET", "watcher heartbeat resumed")
                         }
                         LivingLog.log(
@@ -8188,6 +8322,11 @@ object Engine {
     // three concurrency rounds, three PattNG 12 s test budgets.
     private const val MAX_TESTED_CANDIDATES = REAL_PING_CONCURRENCY * 3
     private const val BATCH_DEADLINE_MS = 36_000L
+    // Poor entry road: Aether exitloc past PattNG's 1 s
+    // tcping budget (RealPingWorkerService socketConnectTime
+    // 1000). Selection rescans the gateway and caps batch
+    // width on such a road instead of failing the connect.
+    private const val ENTRY_POOR_ROAD_MS = 1_000L
     // Country proof trace bound: PattNG's 12 s test budget,
     // never past the batch deadline still standing. The
     // minimum is three trace hosts at their 2 s floor.

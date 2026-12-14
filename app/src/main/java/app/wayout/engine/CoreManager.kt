@@ -1091,7 +1091,7 @@ object CoreManager {
         return runCatching { ctrl.isRunning }.getOrDefault(false)
     }
 
-    fun measureServingDelay(): Long {
+    fun measureServingDelay(singleAttempt: Boolean = false): Long {
         val probeStart = System.currentTimeMillis()
         val measureId = servingMeasureSeq.incrementAndGet()
         val ctrlAtStart = controller
@@ -1154,7 +1154,12 @@ object CoreManager {
                         ) + measureFields(),
                     )
                 }
-                if (time == -1L) {
+                // PattNG measureV2rayDelay tries the second
+                // URL; the watcher ping is one Mullvad
+                // heartbeat, single attempt, so a dead chain
+                // is judged at one test budget and the
+                // abandoned worker never stacks a second dial.
+                if (time == -1L && !singleAttempt) {
                     try {
                         time = ctrl.measureDelay(DELAY_TEST_URL2)
                     } catch (e: Exception) {
