@@ -234,6 +234,11 @@ class MainActivity : Activity() {
     private var openOverlayCount = 0
     private var updateDialogOpen = false
     private var settingsPanelOpen = false
+    // The battery entry at the top of settings, while the panel
+    // stands: onResume rechecks the exemption (ZedSecure's
+    // ON_RESUME road) and hides it the moment the user set no
+    // restriction in system settings. Cleared on dismiss.
+    private var batteryEntry: View? = null
     private var sharePanelOpen = false
     private var aboutPanelOpen = false
     private var countrySheetOpen = false
@@ -1094,6 +1099,11 @@ class MainActivity : Activity() {
         super.onResume()
         // Audit C5: returning to the app rechecks the chain.
         Engine.onWake()
+        // Returning from the battery settings: the entry hides
+        // itself as soon as the exemption stands, no reopening
+        // the panel, no nagging after the fix.
+        batteryEntry?.visibility =
+            if (BatteryReliability.isUnrestricted(this)) View.GONE else View.VISIBLE
     }
 
     override fun onStart() {
@@ -4258,7 +4268,7 @@ class MainActivity : Activity() {
         if (settingsPanelOpen) return
         settingsPanelOpen = true
         val session = CenterPanelSession()
-        session.addOnDismissed { settingsPanelOpen = false }
+        session.addOnDismissed { settingsPanelOpen = false; batteryEntry = null }
         val panel = session.panel
         // The swappable content box: the chrome (highlight, top spacer)
         // is the panel's own; everything below it is one of two views.
@@ -4953,6 +4963,80 @@ class MainActivity : Activity() {
             sectionChevrons.add(chevron)
             return body
         }
+        // Battery reliability above everything (user order
+        // 2026-12-14): while Android still optimizes WayOut, a
+        // reddish entry tells the user to disable battery
+        // optimization and sends them to that screen; the
+        // moment the exemption stands it hides itself (the
+        // onResume recheck), so a fixed phone never sees it.
+        // Not a staged setting: it is a system state, applied
+        // in system settings, the tick neither saves nor
+        // discards it.
+        val batteryCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1))
+            background = rounded(
+                palette.errorContainer, DesignTokens.Radius.Card, palette.error,
+            )
+            visibility =
+                if (BatteryReliability.isUnrestricted(this@MainActivity)) View.GONE
+                else View.VISIBLE
+            contentDescription = L10n.t("Disable battery optimization")
+            setOnClickListener {
+                BatteryReliability.openBatterySettings(this@MainActivity)
+            }
+        }
+        addPressScale(batteryCard)
+        batteryCard.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_step_warn)
+                setColorFilter(palette.error)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LinearLayout.LayoutParams(dp(24), dp(24)).apply {
+                marginEnd = dp(DesignTokens.Space.S1)
+            },
+        )
+        val batteryTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        batteryTexts.addView(TextView(this).apply {
+            text = L10n.t("Disable battery optimization")
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.error)
+        })
+        batteryTexts.addView(TextView(this).apply {
+            text = L10n.t(
+                "Android can pause WayOut with the screen off, and the " +
+                    "local network proxy stops. Set battery use to " +
+                    "unrestricted (no restrictions).",
+            )
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+        })
+        batteryCard.addView(
+            batteryTexts,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        batteryCard.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_open_new)
+                setColorFilter(palette.error)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                marginStart = dp(DesignTokens.Space.S1)
+            },
+        )
+        content.addView(batteryCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(DesignTokens.Space.S1) })
+        batteryEntry = batteryCard
         // Language at the very top (user order 2026-12-13):
         // Persian with the lion and sun flag, English beside it.
         // Staged like every other setting; the tick saves and the

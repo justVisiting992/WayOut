@@ -7,6 +7,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Battery exemption request only: the settings entry sends
+         the user to the system dialog that sets no restriction,
+         so vendor battery managers stop freezing WayOut with the
+         screen off. Hiddify and sing-box declare the same. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- LAN sharing only: while the local proxy serves other
+         phones, a partial wake lock keeps the CPU forwarding
+         with the screen off. Never held without sharing. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Split tunneling only: the app picker lists installed apps
          so the user can choose which ones use WayOut. Nothing else
          reads the package list. -->

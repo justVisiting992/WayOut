@@ -245,6 +245,9 @@ object L10n {
             "۱. به همان Wi-Fi این گوشی وصل شوید.\n۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n۳. در همان برنامه وصل شوید.",
         ", expanded" to "، باز شده",
         ", collapsed" to "، بسته شده",
+        "Disable battery optimization" to "بهینه‌سازی باتری را خاموش کنید",
+        "Android can pause WayOut with the screen off, and the local network proxy stops. Set battery use to unrestricted (no restrictions)." to
+            "اندروید می‌تواند وقتی صفحه خاموش است WayOut را متوقف کند و پروکسی شبکهٔ محلی هم از کار می‌افتد. مصرف باتری را روی بدون محدودیت بگذارید.",
         "Language" to "زبان",
         "Language of the app. Applies when you save." to "زبان برنامه. با ذخیره کردن اعمال می‌شود.",
         " theme" to "، حالت ظاهر",

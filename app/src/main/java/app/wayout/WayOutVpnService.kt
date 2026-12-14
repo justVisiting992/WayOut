@@ -154,6 +154,28 @@ class WayOutVpnService : VpnService() {
     /** Wakes the stats thread early on screen-on and on teardown. */
     private val statsWakeLock = java.lang.Object()
 
+    /**
+     * LAN-sharing wake lock (user report 2026-12-14): the local
+     * proxy serves other phones perfectly with the screen on
+     * and ceases with it off, because CPU suspend stops Xray
+     * forwarding. A partial wake lock is held only while a
+     * session stands AND LAN sharing is on: other devices
+     * depend on this phone then, screen off is the expected
+     * state. Sharing off, no lock ever: a permanent lock for
+     * the whole session is not the founded road (PattNG and
+     * ZedSecure hold none) and would burn battery against the
+     * purpose axiom. Guarded by lifecycleLock; released in
+     * teardownClaimed, so stop, failure, revoke and destroy
+     * all land it.
+     */
+    private var lanWakeLock: PowerManager.WakeLock? = null
+
+    /** Screen-off stamps (elapsed, uptime) for the suspend arithmetic on screen-on. */
+    @Volatile
+    private var screenOffElapsedMs = 0L
+    @Volatile
+    private var screenOffUptimeMs = 0L
+
     /** TUN descriptors retained because a bridge stop is unproven; identity set, guarded by itself. */
     private val retainedDescriptors: MutableSet<ParcelFileDescriptor> =
         java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
@@ -649,6 +671,26 @@ class WayOutVpnService : VpnService() {
         refreshNotification(gen)
         registerNetworkCallback(gen)
         registerWakeReceiver(gen)
+        if (isCurrent(gen)) {
+            // Power facts first, before any symptom: which layer
+            // could pause this session with the screen off is
+            // read from these lines, never guessed later.
+            LivingLog.log(
+                "APP", "power state at session start",
+                BatteryReliability.diagnostics(this) + mapOf(
+                    "alwaysOn" to runCatching { isAlwaysOn.toString() }
+                        .getOrDefault("unknown"),
+                    "lockdown" to runCatching { isLockdownEnabled.toString() }
+                        .getOrDefault("unknown"),
+                    "lanSharing" to Engine.lanSharing(this).toString(),
+                    "vpnMode" to Engine.isVpnMode(this).toString(),
+                ),
+            )
+            BatteryReliability.previousExit(this)?.let { exit ->
+                LivingLog.log("APP", "previous process exit", exit)
+            }
+            acquireLanWakeLock(gen)
+        }
         return isCurrent(gen)
     }
 
@@ -1844,6 +1886,50 @@ class WayOutVpnService : VpnService() {
      * lockscreen, and runs the founded wake recheck. Unlock
      * runs the recheck as before.
      */
+    /**
+     * Take the LAN wake lock for this session when sharing is
+     * on. Claimed under the lifecycle lock with the generation
+     * judged inside it, so a stale setup finishing after a
+     * stop can never leave a lock standing over no session.
+     */
+    private fun acquireLanWakeLock(gen: Int) {
+        if (!Engine.lanSharing(this)) return
+        synchronized(lifecycleLock) {
+            if (!isCurrent(gen) || lanWakeLock?.isHeld == true) return
+            val lock = runCatching {
+                getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "WayOut:lan-sharing",
+                    )
+                    ?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+            }.getOrNull()
+            lanWakeLock = lock
+            LivingLog.log(
+                "APP",
+                if (lock?.isHeld == true) {
+                    "LAN wake lock held, local proxy serves with screen off"
+                } else {
+                    "LAN wake lock unavailable on this ROM"
+                },
+            )
+        }
+    }
+
+    /** Release the LAN wake lock; teardown is the only caller, every ending lands here. */
+    private fun releaseLanWakeLock() {
+        val lock = synchronized(lifecycleLock) {
+            val captured = lanWakeLock
+            lanWakeLock = null
+            captured
+        } ?: return
+        runCatching { if (lock.isHeld) lock.release() }
+        LivingLog.log("APP", "LAN wake lock released")
+    }
+
     private fun registerWakeReceiver(gen: Int) {
         synchronized(lifecycleLock) {
             if (!isCurrent(gen) || wakeReceiver != null || wakeRegisteringGen != 0) return
@@ -1853,9 +1939,49 @@ class WayOutVpnService : VpnService() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (!isCurrent(gen)) return
                 when (intent?.action) {
-                    Intent.ACTION_SCREEN_OFF -> screenInteractive = false
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenInteractive = false
+                        screenOffElapsedMs = SystemClock.elapsedRealtime()
+                        screenOffUptimeMs = SystemClock.uptimeMillis()
+                        LivingLog.log(
+                            "APP", "screen off",
+                            mapOf(
+                                "batteryUnrestricted" to
+                                    BatteryReliability.isUnrestricted(this@WayOutVpnService)
+                                        .toString(),
+                                "lanWakeLockHeld" to
+                                    (lanWakeLock?.isHeld == true).toString(),
+                            ),
+                        )
+                    }
                     Intent.ACTION_SCREEN_ON -> {
                         screenInteractive = true
+                        // Suspend arithmetic: elapsed includes
+                        // deep sleep, uptime does not. The gap is
+                        // how long the CPU actually slept while
+                        // the screen was off, the exact fact that
+                        // separates CPU suspend from a vendor
+                        // kill or a dead tunnel.
+                        if (screenOffElapsedMs > 0L) {
+                            val offMs =
+                                SystemClock.elapsedRealtime() - screenOffElapsedMs
+                            val awakeMs =
+                                SystemClock.uptimeMillis() - screenOffUptimeMs
+                            LivingLog.log(
+                                "APP", "screen on after off period",
+                                mapOf(
+                                    "screenOffMs" to offMs.toString(),
+                                    "cpuAwakeMs" to awakeMs.toString(),
+                                    "cpuSuspendedMs" to
+                                        (offMs - awakeMs).coerceAtLeast(0L).toString(),
+                                    "batteryUnrestricted" to
+                                        BatteryReliability.isUnrestricted(
+                                            this@WayOutVpnService,
+                                        ).toString(),
+                                ),
+                            )
+                            screenOffElapsedMs = 0L
+                        }
                         synchronized(statsWakeLock) { statsWakeLock.notifyAll() }
                         refreshNotificationAsync(gen)
                         runCatching { Engine.onWake() }
@@ -2557,6 +2683,7 @@ class WayOutVpnService : VpnService() {
         preserveFailure: Boolean,
         reason: String,
     ) {
+        releaseLanWakeLock()
         statsToStop?.interrupt()
         synchronized(statsWakeLock) { statsWakeLock.notifyAll() }
         // Wake a prepare or bridge proof still running for
