@@ -758,6 +758,146 @@ object Engine {
         incidentBudget = null
     }
 
+    /**
+     * Shitty-network waiting (user order 2026-12-14): the
+     * outside-tunnel witness (NetworkWitness, mirarr copied
+     * sequential) judged every witness dead in two rounds,
+     * so the app stops burning battery scanning a dead road
+     * and waits plainly instead of failing. One meaning per
+     * state, same family as networkDown: while this stands,
+     * the watcher suspends, wake rechecks skip, no probe
+     * competes, stale numbers clear. It is temporary by
+     * construction: backoff re-witnesses on Mullvad's
+     * establish sequence (4 s, 8 s, 15 s cap, the incident
+     * sequence above), and any received traffic, network
+     * ground change or session end clears it at once. The
+     * witness is invoked only at repeated-tunnel-failure
+     * gates, never beside live traffic, never routine.
+     */
+    private val networkShitWaiting = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private enum class ShitWait {
+        /** Witness answered again; retry the tunnel road. */
+        RECOVERED,
+
+        /** Outside road lives; the fault is ours, fail honestly. */
+        ONLINE_FAULT_OURS,
+
+        /** Device network went down; the offline road owns it. */
+        NETWORK_DOWN,
+
+        /** Session ended while judging or waiting. */
+        SESSION_ENDED,
+    }
+
+    /**
+     * Judge the outside road after repeated tunnel failure,
+     * and if it is dead, wait it out with backoff instead
+     * of failing. Blocks the calling gate thread, which is
+     * the point: that gate's probing stops while waiting,
+     * no competing probes anywhere. Single-flight: a second
+     * gate arriving while waiting joins the same wait by
+     * polling the flag, never a second witness.
+     */
+    private fun witnessAndWait(gen: Int, reason: String): ShitWait {
+        val context = appContext ?: return ShitWait.ONLINE_FAULT_OURS
+        if (!sessionAlive(gen)) return ShitWait.SESSION_ENDED
+        if (networkDown) return ShitWait.NETWORK_DOWN
+        if (!networkShitWaiting.compareAndSet(false, true)) {
+            LivingLog.log("NET", "network witness already waiting, joining", mapOf("reason" to reason))
+            while (networkShitWaiting.get()) {
+                if (!sessionAlive(gen)) return ShitWait.SESSION_ENDED
+                if (networkDown) return ShitWait.NETWORK_DOWN
+                try {
+                    Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return ShitWait.SESSION_ENDED
+                }
+            }
+            return if (sessionAlive(gen) && !networkDown) {
+                ShitWait.RECOVERED
+            } else if (networkDown) {
+                ShitWait.NETWORK_DOWN
+            } else {
+                ShitWait.SESSION_ENDED
+            }
+        }
+        try {
+            narrate("Checking network outside tunnel", StepKind.NET, StepTone.WARN)
+            val verdict = NetworkWitness.judge(context, PING_DELAY_MS)
+            LivingLog.log(
+                "NET", "outside network witness verdict",
+                mapOf(
+                    "reason" to reason,
+                    "state" to verdict.state.name,
+                    "target" to verdict.target,
+                    "latencyMs" to verdict.latencyMs.toString(),
+                    "attempts" to verdict.attempts,
+                ),
+            )
+            if (!sessionAlive(gen)) return ShitWait.SESSION_ENDED
+            if (networkDown) return ShitWait.NETWORK_DOWN
+            when (verdict.state) {
+                NetworkWitness.State.ONLINE, NetworkWitness.State.UNKNOWN ->
+                    return ShitWait.ONLINE_FAULT_OURS
+                NetworkWitness.State.ONLINE_SLOW -> {
+                    narrate("Network slow outside tunnel too", StepKind.NET, StepTone.WARN)
+                    return ShitWait.ONLINE_FAULT_OURS
+                }
+                NetworkWitness.State.OFFLINE_DEAD,
+                NetworkWitness.State.INTERNATIONAL_DEAD -> Unit
+            }
+            // Dead outside too: plain waiting, stale numbers
+            // cleared like the offline road, incident reset
+            // so recovery starts from a clean slate.
+            clearOfflineNumbers()
+            resetIncident()
+            narrate(
+                if (verdict.state == NetworkWitness.State.INTERNATIONAL_DEAD) {
+                    "International network unreachable, waiting"
+                } else {
+                    "Network unreachable outside tunnel, waiting"
+                },
+                StepKind.NET, StepTone.WARN,
+            )
+            fireStateListener()
+            var delayMs = INITIAL_ESTABLISH_TIMEOUT_MS
+            while (true) {
+                var sleptMs = 0L
+                while (sleptMs < delayMs) {
+                    if (!sessionAlive(gen)) return ShitWait.SESSION_ENDED
+                    if (networkDown) return ShitWait.NETWORK_DOWN
+                    // Real received traffic is proof the road
+                    // lives, whatever the witness said: clear
+                    // the verdict at once, never wait over a
+                    // working chain.
+                    if (tunUp && lastReceivedFlowMs > 0L &&
+                        nowMs() - lastReceivedFlowMs <= HEARTBEAT_PING_INTERVAL_MS
+                    ) {
+                        LivingLog.log("NET", "network waiting cleared by received traffic")
+                        return ShitWait.RECOVERED
+                    }
+                    try {
+                        Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return ShitWait.SESSION_ENDED
+                    }
+                    sleptMs += CONNECTIVITY_CHECK_INTERVAL_MS
+                }
+                if (NetworkWitness.probeOnce(context)) {
+                    LivingLog.log("NET", "outside network witness recovered", mapOf("reason" to reason))
+                    narrate("Network back", StepKind.NET, StepTone.GOOD)
+                    return ShitWait.RECOVERED
+                }
+                delayMs = minOf(delayMs * ESTABLISH_TIMEOUT_MULTIPLIER, PING_TIMEOUT_MS)
+            }
+        } finally {
+            networkShitWaiting.set(false)
+        }
+    }
+
     /** Offline honesty: stale ping and rates never stand while the network is down. */
     private fun clearOfflineNumbers() {
         pingMs = -1
@@ -2240,8 +2380,20 @@ object Engine {
                     narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
                     continue
                 }
-                setPhase(Phase.FAILED, "Entry down")
-                return false
+                // Entry start already rotated names and
+                // fingerprints repeatedly before failing. If
+                // the outside road is dead too, wait it out
+                // and retry instead of failing the connect
+                // over a shitty network; if the outside road
+                // lives, the fault is ours and fails honestly.
+                when (witnessAndWait(gen, "connect entry start failed")) {
+                    ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> continue
+                    ShitWait.SESSION_ENDED -> return false
+                    ShitWait.ONLINE_FAULT_OURS -> {
+                        setPhase(Phase.FAILED, "Entry down")
+                        return false
+                    }
+                }
             }
             noteConnectFloor(30)
             if (!sessionAlive(gen)) return false
@@ -2351,6 +2503,39 @@ object Engine {
                     if (networkDown) {
                         if (!waitForNetwork(gen)) return false
                         continue
+                    }
+                }
+                // Selection exhausted after repeated rounds:
+                // before failing, the outside witness splits
+                // a dead network from dead configs. Dead
+                // outside waits and retries selection fresh;
+                // a live outside road keeps the honest
+                // failure below. Empty pools never reach the
+                // witness: lastPickZeroAnswer is false when
+                // nothing was tested.
+                if (lastPickZeroAnswer && sessionAlive(gen) && !networkDown) {
+                    when (witnessAndWait(gen, "selection exhausted zero answers")) {
+                        ShitWait.RECOVERED -> {
+                            selectionRounds = 0
+                            selectionAttempts = 0
+                            poorRoadRescanned = false
+                            scanBudget = ScanBudget()
+                            if (rescanGateway("network recovered after waiting")) continue
+                            if (!sessionAlive(gen)) return false
+                            if (networkDown) {
+                                if (!waitForNetwork(gen)) return false
+                                continue
+                            }
+                        }
+                        ShitWait.NETWORK_DOWN -> {
+                            if (!waitForNetwork(gen)) return false
+                            selectionRounds = 0
+                            selectionAttempts = 0
+                            scanBudget = ScanBudget()
+                            continue
+                        }
+                        ShitWait.SESSION_ENDED -> return false
+                        ShitWait.ONLINE_FAULT_OURS -> Unit
                     }
                 }
                 break
@@ -5222,7 +5407,11 @@ object Engine {
                     restartMonitoring()
                 }
             }
-            if (networkDown) {
+            // Shitty-network waiting suspends the watcher
+            // exactly like device network down: one waiting
+            // meaning, no heartbeat, no competing probes
+            // while the witness backoff owns the road.
+            if (networkDown || networkShitWaiting.get()) {
                 if (!wasNetworkDown) {
                     wasNetworkDown = true
                     LivingLog.log(
@@ -5752,7 +5941,9 @@ object Engine {
             LivingLog.log("NET", "watcher verdict deferred, tun not up yet")
             return
         }
-        if (networkDown || reloading.get() || recoveringEntry.get()) {
+        if (networkDown || reloading.get() || recoveringEntry.get() ||
+            networkShitWaiting.get()
+        ) {
             LivingLog.log("NET", "watcher verdict deferred, network down or rebuild under way")
             return
         }
@@ -5773,6 +5964,19 @@ object Engine {
         val pinnedNow = current != null && appContext != null &&
             SavedExits.pinned(appContext!!) == current.raw
         if (!pinnedNow && incidentVerdicts >= INCIDENT_MAX_VERDICTS) {
+            // Incident bound spent after repeated verdicts:
+            // the outside witness decides whether this is a
+            // shitty network to wait out or a stall to fail
+            // honestly. Waiting blocks this watcher thread,
+            // so heartbeat and probing suspend with it, one
+            // state, no competing probes. Recovery resets
+            // the incident inside the wait and the watcher
+            // resumes judging from a clean slate.
+            when (witnessAndWait(gen, "stall incident bound spent")) {
+                ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> return
+                ShitWait.SESSION_ENDED -> return
+                ShitWait.ONLINE_FAULT_OURS -> Unit
+            }
             LivingLog.log(
                 "NET", "stall incident bound spent, failing honestly",
                 mapOf("verdicts" to incidentVerdicts.toString()),
@@ -6130,6 +6334,28 @@ object Engine {
                     LivingLog.log("NET", "entry recovery paused, device network down")
                     return false
                 }
+                // Recovery already rotated the entry
+                // repeatedly before failing. Dead outside
+                // road waits instead of failing the session:
+                // watchdog disarmed first so the wait is not
+                // read as a hung recovery, and on recovery
+                // the owed-restart drain in the finally
+                // below runs the entry restart fresh.
+                recoveryDone.set(true)
+                when (witnessAndWait(gen, "entry recovery failed")) {
+                    ShitWait.RECOVERED -> {
+                        entryRestartPending.set(true)
+                        narrate("Entry down, reconnecting", StepKind.ENTRY, StepTone.WARN)
+                        return false
+                    }
+                    ShitWait.NETWORK_DOWN -> {
+                        entryPausedOffline = true
+                        narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
+                        return false
+                    }
+                    ShitWait.SESSION_ENDED -> return false
+                    ShitWait.ONLINE_FAULT_OURS -> Unit
+                }
                 setPhase(
                     Phase.FAILED,
                     if (timedOut.get()) "Reconnect timed out" else "Entry down",
@@ -6185,7 +6411,9 @@ object Engine {
             val now = nowMs()
             if (now - lastWakeMs < HEARTBEAT_PING_INTERVAL_MS) return
             val epoch = ownershipEpoch.get()
-            if (switching.get() || recoveringEntry.get() || reloading.get()) {
+            if (switching.get() || recoveringEntry.get() || reloading.get() ||
+                networkShitWaiting.get()
+            ) {
                 LivingLog.log("NET", "wake recheck skipped, rebuild under way")
                 return
             }
@@ -7777,12 +8005,30 @@ object Engine {
                 narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
                 LivingLog.log("NET", "handover reload paused, device network down")
             } else {
-                setPhase(
-                    Phase.FAILED,
-                    if (timedOut.get()) "Reconnect timed out" else "Entry down",
-                )
-                val listener = reloadFailureListener
-                if (listener != null) listener() else shutdown(preserveFailure = true)
+                // Same repeated-failure gate as entry
+                // recovery: dead outside road waits, then
+                // the owed entry restart runs fresh; a live
+                // outside road fails honestly below.
+                when (witnessAndWait(gen, "handover reload failed")) {
+                    ShitWait.RECOVERED -> {
+                        entryRestartPending.set(true)
+                        narrate("Entry down, reconnecting", StepKind.ENTRY, StepTone.WARN)
+                        drainPendingSwitch(gen)
+                    }
+                    ShitWait.NETWORK_DOWN -> {
+                        entryPausedOffline = true
+                        narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
+                    }
+                    ShitWait.SESSION_ENDED -> Unit
+                    ShitWait.ONLINE_FAULT_OURS -> {
+                        setPhase(
+                            Phase.FAILED,
+                            if (timedOut.get()) "Reconnect timed out" else "Entry down",
+                        )
+                        val listener = reloadFailureListener
+                        if (listener != null) listener() else shutdown(preserveFailure = true)
+                    }
+                }
             }
         } else if (sessionAlive(gen) && servingPhase() && networkDown) {
             narrate("Network down, waiting", StepKind.NET, StepTone.WARN)

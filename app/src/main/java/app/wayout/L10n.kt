@@ -543,6 +543,12 @@ object L10n {
         "Network changed, reconnected" to "شبکه عوض شد و دوباره وصل شدیم",
         "Network changed, reconnecting" to "شبکه عوض شد؛ دوباره وصل می‌شویم",
         "Network down, waiting" to "شبکه قطع است؛ منتظریم",
+        "Checking network outside tunnel" to "شبکه بیرون از تونل بررسی می‌شود",
+        "Network unreachable outside tunnel, waiting" to
+            "شبکه بیرون از تونل هم جواب نمی‌دهد؛ منتظریم",
+        "International network unreachable, waiting" to
+            "شبکهٔ بین‌المللی جواب نمی‌دهد؛ منتظریم",
+        "Network slow outside tunnel too" to "شبکه بیرون از تونل هم کند است",
         "No answering config" to "کانفیگی جواب نداد",
         "No answering config, staying" to "کانفیگی جواب نداد؛ همین‌جا می‌مانیم",
         "No configs for chosen country, checking all" to "برای کشور انتخاب‌شده کانفیگی نیست؛ همه بررسی می‌شوند",
