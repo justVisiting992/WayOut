@@ -2056,6 +2056,16 @@ object Engine {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_APP_THEME, "system") ?: "system"
 
+    fun appAccentId(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_APP_ACCENT, "default") ?: "default"
+
+    fun setAppAccentId(context: Context, id: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_APP_ACCENT, id).apply()
+        LivingLog.log("APP", "accent set to $id")
+    }
+
     fun pureBlack(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PURE_BLACK, false)
 
@@ -8552,6 +8562,7 @@ object Engine {
     const val DEFAULT_LAN_PORT = 11080
     private const val KEY_APP_THEME = "app_theme"
     private const val KEY_PURE_BLACK = "pure_black"
+    private const val KEY_APP_ACCENT = "app_accent"
     private const val KEY_GEO_SOURCE = "geo_source"
     private const val KEY_GEO_UPDATED_AT = "geo_updated_at"
     private const val KEY_PER_APP_ENABLED = "per_app_enabled"

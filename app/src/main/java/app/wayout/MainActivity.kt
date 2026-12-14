@@ -397,7 +397,10 @@ class MainActivity : Activity() {
         val themeMode = DesignTokens.themeModeById(Engine.appThemeId(this))
         val dark = DesignTokens.themeIsDark(themeMode, systemDark)
         darkMode = dark
-        palette = DesignTokens.themedPalette(themeMode, Engine.pureBlack(this), systemDark)
+        palette = DesignTokens.themedPalette(
+            themeMode, Engine.pureBlack(this), systemDark,
+            DesignTokens.accentById(Engine.appAccentId(this)), this,
+        )
         val space = DesignTokens.Space
 
         // One uniform background for the whole app: the window
@@ -911,7 +914,7 @@ class MainActivity : Activity() {
         // connectedGreen in the shipped themes, so upload never
         // uses primary here or in the graph.
         val trafficDownColor = palette.connectedGreen
-        val trafficUpColor = toneOf(Color.rgb(0x0E, 0xA5, 0xE9))
+        val trafficUpColor = toneOf(palette.secondary)
         trafficCard = filledCard().apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -1352,10 +1355,15 @@ class MainActivity : Activity() {
         orientation = LinearLayout.VERTICAL
         val pad = DesignTokens.Component.CardPaddingDp
         setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
-        background = GradientDrawable().apply {
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                palette.surfaceContainer,
+                DesignTokens.stateLayer(palette.surfaceContainer, palette.tertiary, 0.07f),
+            ),
+        ).apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
-            setColor(palette.surfaceContainer)
             setStroke(dp(1), palette.outlineVariant)
         }
         elevation = dp(DesignTokens.Component.CardElevationDp).toFloat()
@@ -1404,7 +1412,7 @@ class MainActivity : Activity() {
      */
     private fun ambientBackground(): android.graphics.drawable.LayerDrawable {
         val accent = palette.primary
-        val sky = if (darkMode) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
+        val sky = palette.secondary
         val pureBlack = palette.surface == Color.BLACK
         val topAlpha = when {
             pureBlack -> 18
@@ -4132,30 +4140,67 @@ class MainActivity : Activity() {
                 setPadding(0, dp(10), 0, 0)
             })
         }
+        // Centered pair in the app's own button language, the same
+        // shapes the rest of the app wears: Later is the tonal
+        // secondaryContainer button (Next exit's shape), Download
+        // is the filled primary button (Start Test, Check now).
+        // Palette colors carry every theme; rajdhaniBold carries
+        // Vazirmatn in Persian, so both languages stay themed.
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
+            gravity = Gravity.CENTER
         }
-        buttons.addView(Button(this).apply {
+        val laterButton = Button(this).apply {
             text = L10n.t("Later")
             textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
             isAllCaps = false
+            setTextColor(palette.onSecondaryContainer)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.06f), 0, pctW(0.06f), 0)
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
+                rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
             setOnClickListener {
                 UpdatePrefs.setDismissedVersion(this@MainActivity, info.version)
                 session.dismiss()
             }
-        })
-        buttons.addView(Button(this).apply {
+        }
+        addPressScale(laterButton)
+        buttons.addView(laterButton)
+        val downloadButton = Button(this).apply {
             text = L10n.t(if (info.apkUrl.isNotEmpty()) "Download" else "Open release")
             textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
             isAllCaps = false
+            setTextColor(palette.onPrimary)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.06f), 0, pctW(0.06f), 0)
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+            states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(64, 255, 255, 255)),
+                states,
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
             setOnClickListener {
                 openExternal(info.apkUrl.ifEmpty { info.releaseUrl })
                 session.dismiss()
             }
-        })
+        }
+        addPressScale(downloadButton)
+        buttons.addView(
+            downloadButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(DesignTokens.Space.S2) },
+        )
         content.addView(buttons, topMarginParams())
         session.addOnDismissed { updateDialogOpen = false }
         finishSheet(session, content)
@@ -4386,6 +4431,8 @@ class MainActivity : Activity() {
         var stagedLanPort = Engine.lanPort(this@MainActivity).toString()
         var stagedTheme = DesignTokens.themeModeById(Engine.appThemeId(this@MainActivity))
         var stagedPureBlack = Engine.pureBlack(this@MainActivity)
+        var stagedAccent = DesignTokens.accentById(Engine.appAccentId(this@MainActivity))
+        var refreshAccentSwatchesHook: () -> Unit = {}
         var stagedGeoSource = Engine.geoSource(this@MainActivity)
         var stagedPerAppEnabled = Engine.perAppEnabled(this@MainActivity)
         var stagedPerAppBypass = Engine.perAppBypass(this@MainActivity)
@@ -4755,9 +4802,11 @@ class MainActivity : Activity() {
             Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
             Engine.setPerAppSet(this@MainActivity, stagedPerAppSet.toSet())
             val themeChanged = stagedTheme.id != Engine.appThemeId(this@MainActivity) ||
-                stagedPureBlack != Engine.pureBlack(this@MainActivity)
+                stagedPureBlack != Engine.pureBlack(this@MainActivity) ||
+                stagedAccent.id != Engine.appAccentId(this@MainActivity)
             Engine.setAppThemeId(this@MainActivity, stagedTheme.id)
             Engine.setPureBlack(this@MainActivity, stagedPureBlack)
+            Engine.setAppAccentId(this@MainActivity, stagedAccent.id)
             val languageChanged = stagedLanguage != L10n.language
             if (languageChanged) L10n.save(this@MainActivity, stagedLanguage)
             // Honest apply narration (slice 3): routing, bypass
@@ -5173,7 +5222,7 @@ class MainActivity : Activity() {
         markModes()
         val appearanceBody = section(
             "Appearance",
-            "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline.",
+            "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and Material You recolor every element.",
         )
         val themeMarks = ArrayList<TextView>()
         val themeRows = ArrayList<LinearLayout>()
@@ -5209,6 +5258,7 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     stagedTheme = mode
                     markThemes()
+                    refreshAccentSwatchesHook()
                 }
             }
             addPressScale(row)
@@ -5242,8 +5292,100 @@ class MainActivity : Activity() {
         markThemes()
         val pureBlackSwitch = paletteSwitch(stagedPureBlack) { isChecked ->
             stagedPureBlack = isChecked
+            refreshAccentSwatchesHook()
         }
         appearanceBody.addView(switchRow("Pure black", pureBlackSwitch))
+        // Color themes under Light, Dark, System and Pure black
+        // (user order 2026-12-14): the current look is the default,
+        // seven accents plus Material You. Each row carries its
+        // primary into secondary into tertiary gradient as one
+        // swatch, so the row itself proves the theme is not
+        // unicolor. Staged like every setting; the tick saves and
+        // recreates.
+        appearanceBody.addView(TextView(this).apply {
+            text = L10n.t("Color theme")
+            textSize = DesignTokens.Type.Detail
+            typeface = rajdhaniBold
+            letterSpacing = if (L10n.isFa) 0f else 0.08f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(dp(DesignTokens.Space.S1), dp(16), dp(DesignTokens.Space.S1), dp(4))
+        })
+        val accentMarks = ArrayList<TextView>()
+        val accentRows = ArrayList<LinearLayout>()
+        val accentSwatches = ArrayList<View>()
+        fun accentDarkNow(): Boolean =
+            DesignTokens.themeIsDark(stagedTheme, systemDarkNow)
+        fun refreshAccentSwatches() {
+            for ((index, accent) in DesignTokens.Accent.entries.withIndex()) {
+                if (index >= accentSwatches.size) break
+                val triple = DesignTokens.accentSwatch(
+                    accent, accentDarkNow(), stagedPureBlack, this@MainActivity,
+                )
+                accentSwatches[index].background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(triple.first, triple.second, triple.third),
+                ).apply {
+                    shape = GradientDrawable.OVAL
+                    setStroke(dp(1), palette.outlineVariant)
+                }
+            }
+        }
+        fun markAccents() {
+            for ((index, accent) in DesignTokens.Accent.entries.withIndex()) {
+                val mark = accentMarks[index]
+                if (accent == stagedAccent) {
+                    mark.text = "\u25cf"
+                    mark.setTextColor(palette.primary)
+                } else {
+                    mark.text = "\u25cb"
+                    mark.setTextColor(palette.onSurfaceVariant)
+                }
+                if (index < accentRows.size) {
+                    accentRows[index].contentDescription =
+                        L10n.t(accent.displayName) + L10n.t(" color theme") +
+                            if (accent == stagedAccent) L10n.t(", selected") else ""
+                }
+            }
+        }
+        for (accent in DesignTokens.Accent.entries) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                contentDescription = L10n.t(accent.displayName) + L10n.t(" color theme")
+                setOnClickListener {
+                    stagedAccent = accent
+                    markAccents()
+                }
+            }
+            addPressScale(row)
+            val swatchView = View(this)
+            accentSwatches.add(swatchView)
+            row.addView(swatchView, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginEnd = dp(DesignTokens.Space.S1)
+            })
+            row.addView(
+                TextView(this).apply {
+                    text = L10n.t(accent.displayName)
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            accentMarks.add(mark)
+            accentRows.add(row)
+            row.addView(mark)
+            appearanceBody.addView(row)
+        }
+        refreshAccentSwatchesHook = { refreshAccentSwatches() }
+        refreshAccentSwatches()
+        markAccents()
         // Local network proxy: PattNG proxy sharing settings.
         // Settings keeps the switch, credentials and port. The
         // QR lives behind the top Share proxy button.
