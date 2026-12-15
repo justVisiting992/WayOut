@@ -13,7 +13,7 @@ A WARP entry over MASQUE, your proxy config chained behind it as the
 exit. The exit is never dialed directly. Everything passes through
 the entry first.
 
-[![Version](https://img.shields.io/badge/version-v0.9.6--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.6-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.7--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.7-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -44,7 +44,7 @@ unless you want to.
 
 <div align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.6-beta"><img alt="Download WayOut v0.9.6-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.6--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.7-beta"><img alt="Download WayOut v0.9.7-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.7--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
