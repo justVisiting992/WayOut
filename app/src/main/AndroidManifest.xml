@@ -48,6 +48,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Quick Settings tile long-press: Android opens
+                 App info by default; this founded override
+                 sends the long-press to WayOut's main window
+                 instead. Tile tap road is untouched. -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
         </activity>
         <activity
             android:name=".QrScanActivity"

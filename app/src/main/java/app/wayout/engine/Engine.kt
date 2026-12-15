@@ -651,6 +651,31 @@ object Engine {
     var bridgeIsHev: Boolean = false
 
     /**
+     * Kill-switch blocking hold (Windscribe adaptation): the
+     * session failed, cores stopped, but the TUN and bridge
+     * stay up so other apps' traffic is held instead of
+     * leaking direct. Set and cleared by the service, which
+     * owns the TUN; the UI and tile read it to offer Retry
+     * instead of pretending the session ended.
+     */
+    @Volatile
+    var blockingHold: Boolean = false
+
+    /**
+     * Android Always-on VPN state for the running service,
+     * published by the service (isAlwaysOn is only readable
+     * inside it). While it stands, a user stop would only be
+     * restarted by Android, so the stop roads explain and
+     * offer system VPN settings instead of pretending.
+     */
+    @Volatile
+    var alwaysOnActive: Boolean = false
+
+    /** Android "Block connections without VPN" state, published beside [alwaysOnActive]. */
+    @Volatile
+    var lockdownActive: Boolean = false
+
+    /**
      * Dead bridge signal (slice 2, item 7): the watcher judges
      * bridge liveness separately from the core probe, because
      * the probe dials inside the core and never crosses the
@@ -1305,6 +1330,80 @@ object Engine {
         if (phase != Phase.OFF) setPhase(Phase.FAILED, reason)
     }
 
+    /**
+     * Kill-switch failure hold, engine side: claim the
+     * session dead for every actor (generation bumped,
+     * stopped set, watcher and cores stopped) while the
+     * service keeps the TUN and bridge standing, so traffic
+     * stays held instead of leaking. Unlike [shutdown] the
+     * bridges are never stopped here and the failure reason
+     * stands; Retry is a fresh [prepare] against the same
+     * TUN, Disconnect is the service teardown. Returns the
+     * retained failure reason.
+     */
+    fun enterBlockingHold(): String {
+        val reason = statusLine.ifBlank { "Failed" }
+        synchronized(lifecycleLock) {
+            if (blockingHold) return reason
+            blockingHold = true
+            synchronized(coreStartLock) {
+                sessionGen.incrementAndGet()
+                stopped = true
+            }
+            pendingHandover.set(false)
+            handoverDuringConnect.set(false)
+            pendingSwitch.set(null)
+            entryPausedOffline = false
+            entryRestartPending.set(false)
+            pendingReturnChanged = false
+            resetIncident()
+            switching.set(false)
+            recoveringEntry.set(false)
+            reloading.set(false)
+            proofRetryClaim.set(null)
+            wakeClaim.set(null)
+            bumpEpoch("state transition")
+            AetherSupervisor.deathListener = null
+            cancelAllBatches("kill switch blocking hold")
+            val dyingPrepare = prepareThread
+            if (dyingPrepare != null && dyingPrepare !== Thread.currentThread()) {
+                dyingPrepare.interrupt()
+            }
+        }
+        // Core stops outside the lifecycle lock, the shutdown
+        // order: a serve in flight aborts on its generation
+        // checks, and no stop here can deadlock a start that
+        // is waiting to claim.
+        stopWatcher("kill switch blocking hold")
+        watcherThread = null
+        synchronized(coreStartLock) { servingOwnerGen = 0 }
+        entryOwnerGen = 0
+        runCatching { CoreManager.stopServing("kill switch blocking hold") }
+        runCatching { AetherSupervisor.stop("kill switch blocking hold") }
+        synchronized(lifecycleLock) {
+            activeCandidate = null
+            activeName = ""
+            exitIp = ""
+            exitCountry = ""
+            pingMs = -1
+            connectedSinceMs = 0
+            clearCleanness()
+            setPhase(Phase.FAILED, reason)
+        }
+        LivingLog.log(
+            "APP", "kill switch blocking hold, traffic held, retry or disconnect",
+            mapOf("reason" to reason),
+        )
+        return reason
+    }
+
+    /** Retry from the blocking hold: the hold lifts, the TUN stays. */
+    fun clearBlockingHold() {
+        if (!blockingHold) return
+        blockingHold = false
+        LivingLog.log("APP", "kill switch blocking hold lifted for retry")
+    }
+
     /** TUN raised by the service; CONNECTED requires this plus exit proof (slice 3). */
     @Volatile
     private var tunUp = false
@@ -1867,6 +1966,26 @@ object Engine {
         LivingLog.log("APP", if (vpn) "mode set to VPN" else "mode set to proxy only")
     }
 
+    /**
+     * Kill switch (Windscribe's Auto-Connect blocking,
+     * adapted): in VPN mode the TUN is raised before the
+     * search and held through failure, so other apps'
+     * traffic cannot leak direct while WayOut searches,
+     * rotates exits, or sits failed. Default off: a blocking
+     * failure holds the phone until the user retries or
+     * disconnects, so it is a chosen posture, never a
+     * surprise. Proxy only has no TUN to hold and ignores it.
+     */
+    fun killSwitch(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_KILL_SWITCH, false)
+
+    fun setKillSwitch(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_KILL_SWITCH, enabled).apply()
+        LivingLog.log("APP", if (enabled) "kill switch turned on" else "kill switch turned off")
+    }
+
     // PattNG proxy sharing copy: PREF_PROXY_SHARING gates the LAN
     // listen, PREF_SOCKS_PORT, PREF_SOCKS_USERNAME and
     // PREF_SOCKS_PASSWORD carry the shared inbound's port and
@@ -2239,6 +2358,7 @@ object Engine {
             cleannessFailAtMs.clear()
             clearTrafficNumbers()
             tunUp = false
+            blockingHold = false
             appContext = context.applicationContext
             LivingLog.init(context)
             loadSelection(context)
@@ -2769,10 +2889,12 @@ object Engine {
         }
         logLanPosture(context, "tun up")
         LivingLog.log("TUN", "tun up, stall watcher starting")
-        if (bypassLan(context)) {
+        if (bypassLan(context) && !(isVpnMode(context) && killSwitch(context))) {
             // Named leak surface (slice 3): bypass LAN is the
             // user's setting, and its meaning is recorded where
-            // the steps are read, not hidden.
+            // the steps are read, not hidden. Kill switch
+            // overrides it to full routes, so the step would
+            // lie there and stays silent.
             noteStep("Bypass LAN on, local traffic direct", StepKind.NET)
         }
         markConnectedIfProven(gen)
@@ -8311,6 +8433,9 @@ object Engine {
                 return
             }
             shutdownInFlight = true
+            blockingHold = false
+            alwaysOnActive = false
+            lockdownActive = false
             failedReason = if (preserveFailure && phase == Phase.FAILED) statusLine else null
             val previousGen: Int
             val genAfter: Int
@@ -8554,6 +8679,7 @@ object Engine {
     private const val KEY_ROUTING_ENABLED = "routing_enabled"
     private const val KEY_BYPASS_LAN = "bypass_lan"
     private const val KEY_MODE = "pref_mode"
+    private const val KEY_KILL_SWITCH = "pref_kill_switch"
     private const val KEY_LAN_SHARING = "pref_proxy_sharing_enabled"
     private const val KEY_LAN_AUTH = "pref_socks_auth_enabled"
     private const val KEY_LAN_USERNAME = "pref_socks_username"

@@ -327,6 +327,17 @@ object L10n {
             "VPN همهٔ گوشی را پوشش می‌دهد. در حالت «فقط پروکسی» فقط پروکسی SOCKS کار می‌کند و VPNی در کار نیست. در هر دو حالت، وقتی وصل هستید می‌توانید پروکسی SOCKS را در شبکهٔ محلی به اشتراک بگذارید؛ تنظیمش پایین‌تر است. از اتصال بعدی اعمال می‌شود.",
         "VPN" to "VPN",
         "Proxy only" to "فقط پروکسی",
+        "Kill switch" to "قطع‌کنندهٔ اضطراری",
+        "Blocks other apps' traffic while WayOut searches or has failed, until you retry or disconnect. Apps split tunneling leaves out stay direct. Bypass LAN is off while this is on. Captive portal sign-in is blocked too. VPN mode only." to
+            "وقتی WayOut در حال جستجوست یا وصل نشده، ترافیک بقیهٔ برنامه‌ها را نگه می‌دارد تا دوباره تلاش کنید یا قطع کنید. برنامه‌هایی که «پروکسی به تفکیک برنامه» بیرون می‌گذارد مستقیم می‌مانند. وقتی این روشن است، «شبکهٔ محلی مستقیم» خاموش می‌شود. ورود به صفحهٔ ورود شبکه هم بسته می‌شود. فقط در حالت VPN.",
+        "Always-on VPN" to "VPN همیشه روشن",
+        "Android keeps WayOut connected and restarts it after reboot. Turn on Always-on VPN and Block connections without VPN for WayOut in Android VPN settings." to
+            "اندروید WayOut را وصل نگه می‌دارد و بعد از راه‌اندازی دوباره هم وصلش می‌کند. در تنظیمات VPN اندروید، «VPN همیشه روشن» و «مسدود کردن اتصال‌ها بدون VPN» را برای WayOut روشن کنید.",
+        "Android keeps WayOut connected and will restart it. Turn off Always-on VPN for WayOut in Android VPN settings to disconnect." to
+            "اندروید WayOut را وصل نگه می‌دارد و دوباره وصلش می‌کند. برای قطع کردن، در تنظیمات VPN اندروید «VPN همیشه روشن» را برای WayOut خاموش کنید.",
+        "VPN settings" to "تنظیمات VPN",
+        "Traffic blocked" to "ترافیک نگه داشته شده",
+        "Retry" to "تلاش دوباره",
         "Appearance" to "پوسته",
         "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and Material You recolor every element." to
             "حالت تیره همان سرمه‌ای عمیق Obsidian است و حالت روشن، Daylight مرواریدی. «مشکی مطلق» حالت تیره را مشکی واقعی می‌کند و دور کارت‌ها خط باریکی می‌کشد. پایین آن‌ها تم رنگی را انتخاب کنید: ظاهر فعلی پیش‌فرض می‌ماند و هفت رنگ و Material You همهٔ بخش‌ها را رنگ می‌کنند.",

@@ -103,6 +103,27 @@ object AetherSupervisor {
     /** Data-plane drop reports in one attempt that end it early for the rotation. */
     private const val DROP_ROTATE_THRESHOLD = 2
 
+    /**
+     * Asha Scanner's winner gate, exact constant: a greeting
+     * alone never learns. The pending winner commits only
+     * after 4096 received bytes through the serving chain,
+     * RX only, TX proves nothing. The 2026-12-15 logs are
+     * why: grok.com plus Firefox greeted, validated, then
+     * the data plane blackholed about 14 s later, and the
+     * greeting-time save relearned the dying combination
+     * every round. 4096 clears keepalive drip and proves
+     * the road carries.
+     */
+    private const val RX_GATE_BYTES = 4096L
+
+    /**
+     * Asha's proven clean-peer list, bounded adaptation: at
+     * most four proven gateways per network, tried in order
+     * inside the one existing pinned budget, so the worst
+     * peer phase costs no more than the single pin did.
+     */
+    private const val MAX_PROVEN_PEERS = 4
+
     private val SOCKS_GREETING = byteArrayOf(0x05, 0x01, 0x00)
 
     /**
@@ -250,6 +271,94 @@ object AetherSupervisor {
 
     @Volatile
     private var currentSpawn: SpawnState? = null
+
+    /** A greeted winner waiting for its 4096 received bytes. */
+    private class PendingWinner(
+        val workDir: File,
+        val key: String,
+        val fingerprint: AetherFingerprint,
+        val sni: String,
+        val gateway: String?,
+        val spawnGen: Int,
+        var baselineRx: Long,
+    )
+
+    private val pendingLock = Any()
+    private var pendingWinner: PendingWinner? = null
+
+    /**
+     * Serving downlink total from the service stats poll.
+     * Commits the pending winner once 4096 bytes arrived
+     * since its greeting, judged against the same spawn and
+     * network; anything else discards it. Entry, list and
+     * candidate bytes never reach this counter.
+     */
+    fun noteReceivedBytes(totalDownBytes: Long) {
+        synchronized(pendingLock) {
+            val pending = pendingWinner ?: return
+            if (networkKey != pending.key ||
+                currentSpawn?.gen != pending.spawnGen ||
+                process?.isAlive != true
+            ) {
+                pendingWinner = null
+                LivingLog.log(
+                    "ENTRY", "pending winner discarded, spawn or network moved",
+                    mapOf("sni" to pending.sni, "fingerprint" to pending.fingerprint.type),
+                )
+                return
+            }
+            if (totalDownBytes < pending.baselineRx) {
+                // Counter reset under the same spawn: rebase,
+                // never let the reset itself fake the gate.
+                pending.baselineRx = totalDownBytes
+                return
+            }
+            val delta = totalDownBytes - pending.baselineRx
+            if (delta < RX_GATE_BYTES) return
+            pendingWinner = null
+            // Gateway attribution: Aether may have reconnected
+            // internally to another gateway since greeting.
+            // Bytes cannot be credited to either peer then, so
+            // fingerprint and SNI commit and the peer list
+            // stands preserved.
+            val currentGateway = currentSpawn?.gatewayEndpoint
+            val gatewayMoved = pending.gateway != null &&
+                currentGateway != null && currentGateway != pending.gateway
+            if (gatewayMoved) {
+                LivingLog.log(
+                    "ENTRY", "gateway moved since greeting, peer not credited",
+                    mapOf("sni" to pending.sni),
+                )
+            }
+            saveLearned(
+                pending.workDir, pending.key, pending.fingerprint,
+                pending.sni, if (gatewayMoved) null else pending.gateway,
+            )
+            LivingLog.log(
+                "ENTRY", "pending winner committed after received bytes",
+                mapOf(
+                    "sni" to pending.sni,
+                    "fingerprint" to pending.fingerprint.type,
+                    "rxDelta" to delta.toString(),
+                    "rxGate" to RX_GATE_BYTES.toString(),
+                ),
+            )
+        }
+    }
+
+    private fun discardPendingWinner(reason: String) {
+        synchronized(pendingLock) {
+            val pending = pendingWinner ?: return
+            pendingWinner = null
+            LivingLog.log(
+                "ENTRY", "pending winner discarded",
+                mapOf(
+                    "reason" to reason, "sni" to pending.sni,
+                    "fingerprint" to pending.fingerprint.type,
+                ),
+            )
+        }
+    }
 
     private fun isCurrentSpawn(state: SpawnState, proc: Process): Boolean =
         currentSpawn === state && state.gen == spawnGen.get() && process === proc
@@ -556,12 +665,12 @@ object AetherSupervisor {
         val startMciNetwork = mciNetwork
         val learned = startNetworkKey?.let { learnedFor(workDir, it) }
         val fingerprints = AetherFingerprint.ROTATION.toMutableList()
-        learned?.first?.let { winner ->
+        learned?.fingerprint?.let { winner ->
             fingerprints.remove(winner)
             fingerprints.add(0, winner)
         }
         val snis = SNIS.toMutableList()
-        learned?.second?.let { winner ->
+        learned?.sni?.let { winner ->
             if (snis.remove(winner)) snis.add(0, winner)
         }
         if (startMciNetwork) {
@@ -587,8 +696,9 @@ object AetherSupervisor {
         // budget kill mid-recovery before the scan that cured
         // it. PattNG's scan shape names no peer; the scan here
         // selects and saves the replacement gateway the same way.
-        var pinnedGateway = if (forgetRememberedGateway) null else learned?.third
-        if (forgetRememberedGateway && learned?.third != null) {
+        var provenPeers: List<String> =
+            if (forgetRememberedGateway) emptyList() else learned?.peers ?: emptyList()
+        if (forgetRememberedGateway && learned?.peers?.isNotEmpty() == true) {
             LivingLog.log(
                 "ENTRY", "remembered gateway forgotten, scanning endpoint-less",
                 mapOf("seq" to seq.toString(), "reason" to reason),
@@ -612,8 +722,14 @@ object AetherSupervisor {
               // A pinned attempt that fails retries this same winning
               // combination endpoint-less before any rotation: the
               // endpoint died, not the fingerprint or the SNI.
-              var pinRetry = pinnedGateway != null
+              // Proven peers ride only the first combination,
+              // in order, inside one pinned budget total.
+              val peerQueue = provenPeers.toMutableList()
+              provenPeers = emptyList()
+              var pinRetry = peerQueue.isNotEmpty()
               var gatewayRetry = true
+              var peerPhaseDeadlineMs = 0L
+              var peerAttempt = 0
               while (true) {
                 val elapsedMs = SystemClock.elapsedRealtime() - startStartedAt
                 if (elapsedMs >= TOTAL_BUDGET_MS) {
@@ -639,8 +755,23 @@ object AetherSupervisor {
                     return false
                 }
                 attempt++
-                val peer = pinnedGateway
-                pinnedGateway = null
+                var peer: String? = null
+                if (peerQueue.isNotEmpty()) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (peerPhaseDeadlineMs == 0L) {
+                        peerPhaseDeadlineMs = nowMs + PINNED_BUDGET_MS
+                    }
+                    if (nowMs < peerPhaseDeadlineMs) {
+                        peer = peerQueue.removeAt(0)
+                        peerAttempt++
+                    } else {
+                        LivingLog.log(
+                            "ENTRY", "proven peer phase budget spent, scanning endpoint-less",
+                            mapOf("seq" to seq.toString(), "attempt" to attempt.toString()),
+                        )
+                        peerQueue.clear()
+                    }
+                }
                 LivingLog.log(
                     "ENTRY",
                     "starting aether",
@@ -650,6 +781,8 @@ object AetherSupervisor {
                         "fingerprint" to fingerprint.type,
                         "port" to PORT.toString(),
                         "peer" to if (peer != null) "remembered" else "scan",
+                        "peerAttempt" to peerAttempt.toString(),
+                        "peersLeft" to peerQueue.size.toString(),
                         "seq" to seq.toString(), "attempt" to attempt.toString(),
                         "reason" to reason, "callerFn" to callerFn,
                         "spawnGen" to spawnGen.get().toString(),
@@ -678,8 +811,14 @@ object AetherSupervisor {
                 val spawnState = spawned.second
                 val remainingMs = TOTAL_BUDGET_MS -
                     (SystemClock.elapsedRealtime() - startStartedAt)
+                val peerRemainingMs = if (peer != null) {
+                    (peerPhaseDeadlineMs - SystemClock.elapsedRealtime())
+                        .coerceAtLeast(1L)
+                } else {
+                    ATTEMPT_BUDGET_MS
+                }
                 val attemptBudgetMs = minOf(
-                    if (peer != null) PINNED_BUDGET_MS else ATTEMPT_BUDGET_MS,
+                    peerRemainingMs,
                     remainingMs.coerceAtLeast(1L),
                 )
                 val end = awaitGreeting(
@@ -711,9 +850,26 @@ object AetherSupervisor {
                     // moved during the start, nothing is learned
                     // under either name from this tunnel.
                     if (startNetworkKey != null && networkKey == startNetworkKey) {
-                        saveLearned(
-                            workDir, startNetworkKey, fingerprint, sni,
-                            spawnState.gatewayEndpoint ?: peer,
+                        // RX gate: greeting holds the winner
+                        // pending only. It commits after 4096
+                        // received serving bytes, or is
+                        // discarded with this spawn. The old
+                        // learned winner stands until then.
+                        synchronized(pendingLock) {
+                            pendingWinner = PendingWinner(
+                                workDir, startNetworkKey, fingerprint, sni,
+                                spawnState.gatewayEndpoint ?: peer,
+                                spawnState.gen, Engine.trafficDownTotalBytes,
+                            )
+                        }
+                        LivingLog.log(
+                            "ENTRY", "winner pending received-bytes gate",
+                            mapOf(
+                                "sni" to sni,
+                                "fingerprint" to fingerprint.type,
+                                "rxGate" to RX_GATE_BYTES.toString(),
+                                "spawnGen" to spawnState.gen.toString(),
+                            ),
                         )
                     } else if (startNetworkKey != null) {
                         LivingLog.log("ENTRY", "network changed during aether start, winner not saved")
@@ -773,8 +929,26 @@ object AetherSupervisor {
                     if (spawnState.interrupted) Thread.currentThread().interrupt()
                     return false
                 }
+                if (peer != null && peerQueue.isNotEmpty() &&
+                    SystemClock.elapsedRealtime() < peerPhaseDeadlineMs
+                ) {
+                    // Gateway verdict, not a name verdict: the
+                    // next proven peer, same combination, same
+                    // bounded peer phase.
+                    LivingLog.log(
+                        "ENTRY", "proven peer did not greet, trying next proven peer",
+                        mapOf(
+                            "peerAttempt" to peerAttempt.toString(),
+                            "peersLeft" to peerQueue.size.toString(),
+                            "seq" to seq.toString(),
+                            "attempt" to attempt.toString(), "reason" to reason,
+                        ),
+                    )
+                    continue
+                }
                 if (peer != null && pinRetry) {
                     pinRetry = false
+                    peerQueue.clear()
                     LivingLog.log(
                         "ENTRY", "pinned gateway did not greet, rescanning endpoint-less",
                         mapOf(
@@ -851,8 +1025,18 @@ object AetherSupervisor {
 
     private fun learnedFile(workDir: File) = File(workDir, "aether-networks.json")
 
-    /** The learned (fingerprint, SNI, gateway endpoint) for [key], or null when this network has no winner yet. */
-    private fun learnedFor(workDir: File, key: String): Triple<AetherFingerprint, String?, String?>? {
+    /** One network's learned winner and its proven peer list, newest first. */
+    private class Learned(
+        val fingerprint: AetherFingerprint,
+        val sni: String?,
+        val peers: List<String>,
+    )
+
+    private fun validGateway(gateway: String): Boolean =
+        gatewayReg.matchEntire("selected MASQUE gateway $gateway") != null
+
+    /** The learned winner for [key], or null when this network has none yet. */
+    private fun learnedFor(workDir: File, key: String): Learned? {
         val file = learnedFile(workDir)
         if (!file.exists()) return null
         if (file.length() > 256 * 1024) {
@@ -875,14 +1059,26 @@ object AetherSupervisor {
             val root = org.json.JSONObject(file.readText())
             val entry = root.optJSONObject(key) ?: return null
             val fingerprint = AetherFingerprint.fromString(entry.optString("fingerprint")) ?: return null
-            Triple(
+            // Proven peers, newest first. Only endpoint shapes
+            // this supervisor itself captures may be pinned
+            // with --peer. A pre-list store's single gateway
+            // migrates to the head of the list.
+            val peers = ArrayList<String>()
+            val array = entry.optJSONArray("peers")
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    val gateway = array.optString(i)
+                    if (validGateway(gateway) && gateway !in peers) peers.add(gateway)
+                    if (peers.size >= MAX_PROVEN_PEERS) break
+                }
+            }
+            entry.optString("gateway").takeIf { validGateway(it) }?.let { gateway ->
+                if (gateway !in peers) peers.add(0, gateway)
+            }
+            Learned(
                 fingerprint,
                 entry.optString("sni").takeIf { it in SNIS },
-                entry.optString("gateway").takeIf { gateway ->
-                    // Only an endpoint shape this supervisor itself
-                    // captures may be pinned with --peer.
-                    gatewayReg.matchEntire("selected MASQUE gateway $gateway") != null
-                },
+                peers.take(MAX_PROVEN_PEERS),
             )
         }.getOrNull()
     }
@@ -902,11 +1098,30 @@ object AetherSupervisor {
             } else {
                 org.json.JSONObject()
             }
+            // Proven peer list: the newly proven gateway takes
+            // the head, older proven peers keep their order
+            // behind it, bounded. A commit with no captured
+            // gateway preserves the standing list.
+            val peers = ArrayList<String>()
+            if (!gateway.isNullOrEmpty() && validGateway(gateway)) peers.add(gateway)
+            val old = root.optJSONObject(key)
+            val oldArray = old?.optJSONArray("peers")
+            if (oldArray != null) {
+                for (i in 0 until oldArray.length()) {
+                    val peer = oldArray.optString(i)
+                    if (validGateway(peer) && peer !in peers) peers.add(peer)
+                }
+            }
+            old?.optString("gateway")?.takeIf { validGateway(it) }?.let { peer ->
+                if (peer !in peers) peers.add(peer)
+            }
+            val boundedPeers = peers.take(MAX_PROVEN_PEERS)
             val entry = org.json.JSONObject()
                 .put("fingerprint", fingerprint.type)
                 .put("sni", sni)
                 .put("learnedAtMs", System.currentTimeMillis())
-            if (!gateway.isNullOrEmpty()) entry.put("gateway", gateway)
+                .put("peers", org.json.JSONArray(boundedPeers))
+            if (boundedPeers.isNotEmpty()) entry.put("gateway", boundedPeers.first())
             root.put(key, entry)
             // Bounded store: at most 32 networks remembered, the
             // oldest learned entries pruned first, so a life of
@@ -929,7 +1144,10 @@ object AetherSupervisor {
             }
             // Atomic write (slice 3): temp file plus rename, so a
             // kill mid-save can never tear the learned store.
-            val temp = File(workDir, "aether-networks.json.tmp")
+            val temp = File(
+                workDir,
+                "aether-networks.json.${Thread.currentThread().id}.tmp",
+            )
             temp.writeText(root.toString())
             if (!temp.renameTo(file)) {
                 temp.delete()
@@ -945,6 +1163,7 @@ object AetherSupervisor {
                 mapOf(
                     "fingerprint" to fingerprint.type, "sni" to sni,
                     "gatewayLearned" to (!gateway.isNullOrEmpty()).toString(),
+                    "provenPeers" to boundedPeers.size.toString(),
                 ),
             )
         }
@@ -1533,6 +1752,7 @@ object AetherSupervisor {
      * the end.
      */
     private fun stopProcess(reason: String = "unspecified", callerFn: String = "unknown"): Boolean {
+        discardPendingWinner("process stop: $reason")
         val stopStartedAt = SystemClock.elapsedRealtime()
         intentionalStop = true
         val genAfter = spawnGen.incrementAndGet()

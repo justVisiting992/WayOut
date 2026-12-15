@@ -120,10 +120,25 @@ class WayOutTileService : TileService() {
         // opens the app when a start does not land.
         runCatching {
             val phase = Engine.phase
+            if (Engine.blockingHold && !Engine.alwaysOnActive) {
+                // Held traffic: tile tap disconnects and
+                // releases, Retry lives on the main screen
+                // pill and the notification.
+                if (isLocked) unlockAndRun { stopFromTile() } else stopFromTile()
+                return
+            }
             if (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.ENTRY ||
                 phase == Engine.Phase.LIST || phase == Engine.Phase.TESTING ||
                 phase == Engine.Phase.PROVING
             ) {
+                // Always-on is Android's switch: a tile stop
+                // would only be restarted by the system, so
+                // open the app, which explains and offers VPN
+                // settings.
+                if (Engine.alwaysOnActive) {
+                    openApp()
+                    return
+                }
                 // ZedSecure's runSafely: stopping the VPN from a
                 // locked panel takes an unlock first.
                 if (isLocked) {
@@ -194,7 +209,8 @@ class WayOutTileService : TileService() {
             val connected = phase == Engine.Phase.CONNECTED
             // Connecting counts as on: a tap in that state stops, so
             // the tile must not read as off while it is coming up.
-            val on = phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED
+            val on = (phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED) ||
+                Engine.blockingHold
             val state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             val subtitle = when {
                 // ZedSecure's secure rule: no exit country on a
@@ -203,6 +219,7 @@ class WayOutTileService : TileService() {
                 connected && Engine.exitCountry.isNotEmpty() ->
                     Countries.nameOf(Engine.exitCountry)
                 connected -> "Connected"
+                Engine.blockingHold -> "Traffic blocked"
                 phase == Engine.Phase.OFF -> "Off"
                 // FAILED carries its retained reason; connecting
                 // phases carry their honest status, never

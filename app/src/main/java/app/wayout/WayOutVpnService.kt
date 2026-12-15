@@ -22,7 +22,9 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.service.quicksettings.TileService
+import app.wayout.engine.AetherSupervisor
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.HevBridge
@@ -42,8 +44,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * The VPN service. The TUN is raised only after the chain is proven, so it
- * never points at a dead SOCKS. The bridge follows ZedSecure's arrangement
+ * The VPN service. Normally the TUN is raised only after the chain is
+ * proven, so it never points at a dead SOCKS. With the kill switch on
+ * (Windscribe's Auto-Connect blocking, adapted) the TUN and bridge are
+ * raised before the search and held through failure instead: traffic
+ * dies against the not-yet-listening serving SOCKS rather than leaking
+ * direct, and the same TUN carries the chain once it proves. The
+ * bridge follows ZedSecure's arrangement
  * exactly: Zeptun first; if it refuses to start, Hev takes the same TUN fd
  * at once; if Zeptun started, its counters are read after 6 seconds and
  * only a "carried nothing" verdict stops it and starts Hev on the same fd
@@ -87,6 +94,32 @@ class WayOutVpnService : VpnService() {
     /** Latest start intent recorded during teardown; runs after it. */
     private var pendingStartId = 0
     private var pendingNextExit = false
+    private var pendingSystemStart = false
+
+    /**
+     * This session's snapshot, taken at setup: effective VPN
+     * mode (a system always-on start forces VPN even when the
+     * saved mode is Proxy only), kill switch, and whether
+     * Android started us. Settings apply next connection, so
+     * mid-session pref reads never move a standing session.
+     */
+    @Volatile
+    private var sessionVpnMode = true
+    @Volatile
+    private var sessionKillSwitch = false
+    @Volatile
+    private var sessionSystemStart = false
+
+    /** Generation standing in the kill-switch blocking hold, 0 when none. */
+    @Volatile
+    private var blockingGen = 0
+
+    /** Generation whose retry engine thread is claimed, 0 when none. */
+    private var retryClaimGen = 0
+
+    /** The blocking hold was entered with a dead bridge; retry restarts it on the same TUN. */
+    @Volatile
+    private var bridgeDeadHold = false
     private var nextExitAfterTunGen = 0
 
     /** stopSelf id deferred while a pending start or old engine thread stands. */
@@ -370,7 +403,59 @@ class WayOutVpnService : VpnService() {
         // no startForeground and the system killed the app with
         // ForegroundServiceDidNotStartInTimeException.
         ensureForeground()
+        // Android's always-on start arrives with no app action:
+        // a null intent on process restart, or the VpnService
+        // interface action. Our own starts always carry
+        // ACTION_START, so anything else unnamed is the system.
+        val systemStart = intent == null || intent.action == null ||
+            intent.action == SERVICE_INTERFACE
+        if (intent?.action == ACTION_REPOST_NOTIFICATION) {
+            // Windscribe's blocking notification reposts itself
+            // when dismissed: the hold must stay visible with
+            // its Retry and Disconnect roads.
+            synchronized(notifyLock) { lastShownKey = null }
+            if (working && !destroyed) refreshNotification(serviceGen.get())
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_RETRY) {
+            var retryGen = 0
+            synchronized(lifecycleLock) {
+                claimSeq.incrementAndGet()
+                if (working && !destroyed && blockingGen == serviceGen.get() &&
+                    retryClaimGen == 0
+                ) {
+                    retryClaimGen = serviceGen.get()
+                    sessionStartId = startId
+                    retryGen = serviceGen.get()
+                } else if (working && !destroyed) {
+                    sessionStartId = startId
+                }
+            }
+            if (retryGen != 0) {
+                LivingLog.log("APP", "retry from kill switch blocking hold")
+                beginSession(retryGen, retry = true)
+            } else {
+                LivingLog.log("APP", "retry with no blocking hold, ignored")
+            }
+            return START_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
+            // Always-on is Android's switch: a stop here would
+            // only be restarted by the system, so refuse it
+            // plainly and point at VPN settings instead of
+            // pretending. Judged live, so turning always-on off
+            // in system settings restores the stop at once.
+            val alwaysOnNow = runCatching { isAlwaysOn }.getOrDefault(false)
+            if (alwaysOnNow && working && !destroyed) {
+                Engine.alwaysOnActive = true
+                LivingLog.log(
+                    "APP",
+                    "stop refused, always-on VPN is on, Android would restart WayOut",
+                )
+                refreshNotification(serviceGen.get())
+                return START_STICKY
+            }
+            if (!alwaysOnNow) Engine.alwaysOnActive = false
             var shell = false
             var liveGen = 0
             var guardSeq = 0
@@ -383,12 +468,14 @@ class WayOutVpnService : VpnService() {
                         // wins, and stopSelf names this intent.
                         pendingStartId = 0
                         pendingNextExit = false
+                        pendingSystemStart = false
                         teardownStopStartId = maxOf(teardownStopStartId, startId)
                     }
                     working -> liveGen = serviceGen.get()
                     else -> {
                         pendingStartId = 0
                         pendingNextExit = false
+                        pendingSystemStart = false
                         shell = true
                     }
                 }
@@ -431,10 +518,16 @@ class WayOutVpnService : VpnService() {
                 // fresh start.
                 runCatching {
                     deferred.execute {
-                        if (isCurrent(liveGen)) runCatching { Engine.nextExit() }
+                        if (isCurrent(liveGen) && blockingGen != liveGen) {
+                            runCatching { Engine.nextExit() }
+                        } else if (blockingGen == liveGen) {
+                            LivingLog.log("APP", "next exit ignored in blocking hold, retry first")
+                        }
                     }
                 }.onFailure {
-                    if (isCurrent(liveGen)) runCatching { Engine.nextExit() }
+                    if (isCurrent(liveGen) && blockingGen != liveGen) {
+                        runCatching { Engine.nextExit() }
+                    }
                 }
                 return START_STICKY
             }
@@ -453,19 +546,33 @@ class WayOutVpnService : VpnService() {
         var gen = 0
         var recordedPending = false
         var guardSeq = 0
+        var retryGen = 0
         synchronized(lifecycleLock) {
             guardSeq = claimSeq.incrementAndGet()
             when {
                 destroyed -> Unit
-                working -> sessionStartId = startId
+                working -> {
+                    sessionStartId = startId
+                    // A start against the blocking hold is the
+                    // retry road (main power key, tile): same
+                    // session, same TUN, fresh search.
+                    if (blockingGen == serviceGen.get() && retryClaimGen == 0) {
+                        retryClaimGen = serviceGen.get()
+                        retryGen = serviceGen.get()
+                    }
+                }
                 teardownPending || engineThread?.isAlive == true -> {
                     pendingStartId = startId
+                    pendingSystemStart = pendingSystemStart || systemStart
                     recordedPending = true
                 }
                 else -> {
                     working = true
                     gen = serviceGen.incrementAndGet()
                     sessionStartId = startId
+                    sessionSystemStart = systemStart
+                    blockingGen = 0
+                    retryClaimGen = 0
                     bridgeIsHev = false
                     Engine.bridgeIsHev = false
                     deferredStopStartId = 0
@@ -473,6 +580,11 @@ class WayOutVpnService : VpnService() {
             }
         }
         if (recordedPending) LivingLog.log("APP", "start recorded behind teardown")
+        if (retryGen != 0) {
+            LivingLog.log("APP", "start against blocking hold, retrying")
+            beginSession(retryGen, retry = true)
+            return START_STICKY
+        }
         if (gen == 0) {
             if (destroyed) {
                 stopForegroundAndClear(guardSeq)
@@ -493,7 +605,7 @@ class WayOutVpnService : VpnService() {
      * stands this begin down without leaking listeners,
      * callbacks or an engine thread into the next session.
      */
-    private fun beginSession(gen: Int) {
+    private fun beginSession(gen: Int, retry: Boolean = false) {
         // Early return here is safe only because the caller
         // already ensured foreground for this start intent and a
         // stop or destroy that made the gen stale owns teardown
@@ -505,7 +617,7 @@ class WayOutVpnService : VpnService() {
             return
         }
         try {
-            beginSessionClaimed(gen)
+            beginSessionClaimed(gen, retry)
         } catch (e: Throwable) {
             // Setup failure (notification, registration, thread
             // start) fails the session closed through the normal
@@ -532,31 +644,71 @@ class WayOutVpnService : VpnService() {
      * deadline. The main thread now only claims and starts; the
      * caller already ensured foreground for this intent.
      */
-    private fun beginSessionClaimed(gen: Int) {
+    private fun beginSessionClaimed(gen: Int, retry: Boolean = false) {
         val thread = Thread({
             try {
-                if (!setupSession(gen)) return@Thread
+                if (!setupSession(gen, retry)) return@Thread
+                if (retry && bridgeDeadHold && !restartBridgeOnHeldTun(gen)) {
+                    markFailedIfCurrent(gen, "Bridge failed")
+                    failOrHold(gen, bridgeDead = true)
+                    return@Thread
+                }
+                // Kill switch (Windscribe's beginBlocking,
+                // adapted): the TUN and bridge stand before the
+                // search, so other apps' traffic dies against
+                // the serving SOCKS that is not listening yet
+                // instead of leaking direct while WayOut
+                // searches. Our own package stays disallowed,
+                // so the Aether entry, list fetch and witness
+                // keep their founded roads. On retry the same
+                // TUN already stands and raiseTun returns Up
+                // without re-establishing. Without the kill
+                // switch the founded order is untouched: TUN
+                // only after the chain proves.
+                if (sessionVpnMode && sessionKillSwitch) {
+                    when (val tun = raiseTun(gen)) {
+                        is TunResult.Stale -> {
+                            LivingLog.log("APP", "early tun raise stood down, session no longer current")
+                            return@Thread
+                        }
+                        is TunResult.Failed -> {
+                            // Descriptor standing means the TUN
+                            // captured traffic and only the bridge
+                            // failed: hold, retry restarts it.
+                            // No descriptor, nothing can be held:
+                            // honest failure, service stops.
+                            markFailedIfCurrent(gen, tun.reason)
+                            failOrHold(gen, bridgeDead = descriptor != null)
+                            return@Thread
+                        }
+                        TunResult.Up -> LivingLog.log(
+                            "APP", "kill switch tun standing before search",
+                        )
+                    }
+                }
                 val prepared = Engine.prepare(this)
                 if (!isCurrent(gen)) {
                     LivingLog.log("APP", "prepare finished after stop, standing down")
                     return@Thread
                 }
                 if (!prepared) {
-                    LivingLog.log("APP", "prepare failed, service stopping")
-                    stopAll(gen, preserveFailure = true)
+                    LivingLog.log("APP", "prepare failed")
+                    failOrHold(gen)
                     return@Thread
                 }
                 // PattNG LauncherManager copy: VPN mode starts the VPN
                 // service road, proxy only skips TUN and VPN permission,
                 // entry and exit chain serve the LAN SOCKS alone.
-                if (Engine.isVpnMode(this)) when (val tun = raiseTun(gen)) {
+                // Under the kill switch the TUN already stands
+                // and this returns Up at once.
+                if (sessionVpnMode) when (val tun = raiseTun(gen)) {
                     is TunResult.Stale -> {
                         LivingLog.log("APP", "tun raise stood down, session no longer current")
                         return@Thread
                     }
                     is TunResult.Failed -> {
                         markFailedIfCurrent(gen, tun.reason)
-                        stopAll(gen, preserveFailure = true)
+                        failOrHold(gen, bridgeDead = descriptor != null)
                         return@Thread
                     }
                     TunResult.Up -> Unit
@@ -573,12 +725,12 @@ class WayOutVpnService : VpnService() {
                     }
                 }
                 if (runNext && isCurrent(gen)) Engine.nextExit()
-                if (Engine.isVpnMode(this)) runBridgeProof(gen)
+                if (sessionVpnMode) runBridgeProof(gen)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 if (isCurrent(gen)) {
-                    LivingLog.log("APP", "engine thread interrupted, service stopping")
-                    stopAll(gen, preserveFailure = true)
+                    LivingLog.log("APP", "engine thread interrupted")
+                    failOrHold(gen)
                 }
             } catch (e: Throwable) {
                 LivingLog.log(
@@ -587,11 +739,12 @@ class WayOutVpnService : VpnService() {
                     mapOf("error" to (e.message ?: e.javaClass.simpleName)),
                 )
                 if (markFailedIfCurrent(gen, "Engine error")) {
-                    runCatching { stopAll(gen, preserveFailure = true) }
+                    runCatching { failOrHold(gen) }
                 }
             } finally {
                 synchronized(lifecycleLock) {
                     if (engineThread === Thread.currentThread()) engineThread = null
+                    if (retry && retryClaimGen == gen) retryClaimGen = 0
                 }
                 runPendingStartIfReady()
             }
@@ -608,6 +761,90 @@ class WayOutVpnService : VpnService() {
     }
 
     /**
+     * Failure road, one door for every failure caller
+     * (Windscribe's Failed(blocking), adapted): with the kill
+     * switch on and the TUN standing, the session enters the
+     * blocking hold, cores stopped, TUN and bridge kept,
+     * notification offering Retry and Disconnect, traffic held
+     * until the user chooses. Every other failure keeps the
+     * founded road, stopAll with the failure retained. A
+     * revoked TUN can never hold: Android already tore it
+     * down, and onRevoke goes straight to stopAll.
+     */
+    private fun failOrHold(gen: Int, bridgeDead: Boolean = false) {
+        val hold = synchronized(lifecycleLock) {
+            if (!isCurrent(gen)) return
+            if (sessionVpnMode && sessionKillSwitch && descriptor != null) {
+                blockingGen = gen
+                if (bridgeDead) bridgeDeadHold = true
+                true
+            } else {
+                false
+            }
+        }
+        if (!hold) {
+            stopAll(gen, preserveFailure = true)
+            return
+        }
+        Engine.enterBlockingHold()
+        synchronized(notifyLock) { lastShownKey = null }
+        refreshNotification(gen)
+        refreshTile()
+    }
+
+    /**
+     * Engine reload failure (handover, entry recovery, stall
+     * incident spent): same door as every failure. Under the
+     * kill switch the TUN already stands from the connected
+     * session, so the hold keeps traffic captured; without
+     * it, PattNG's STOP_SERVICE road stands unchanged.
+     */
+    private fun onReloadFailure(gen: Int) {
+        if (!isCurrent(gen)) return
+        LivingLog.log("APP", "reload failure, kill switch decides hold or stop")
+        failOrHold(gen)
+    }
+
+    /**
+     * Retry after a bridge-dead hold: both bridges stopped on
+     * proof, Hev started on the same TUN fd (the one-way
+     * fallback is already spent), latch cleared so a later
+     * death can signal again. False leaves the hold standing:
+     * the TUN still captures traffic even with no bridge.
+     */
+    private fun restartBridgeOnHeldTun(gen: Int): Boolean {
+        var restarted = false
+        val acquired = withBridgeLock(BRIDGE_LOCK_WAIT_MS) {
+            if (!isCurrent(gen)) return@withBridgeLock
+            val tun = descriptor ?: return@withBridgeLock
+            val zeptunDown = stopZeptunBounded("bridge restart on held tun", gen)
+            val hevDown = stopHevBounded("bridge restart on held tun")
+            if (!zeptunDown || !hevDown) {
+                LivingLog.log("TUN", "bridge stop unproven at restart, hold stands")
+                return@withBridgeLock
+            }
+            if (!isCurrent(gen) || descriptor !== tun) return@withBridgeLock
+            val started = startHevBounded(tun, "bridge restart on held tun")
+            if (started == true && publishBridgeMode(gen, tun, hev = true)) {
+                synchronized(lifecycleLock) {
+                    bridgeFailureLatchedGen = 0
+                    bridgeFailureLatchedHev = null
+                    bridgeDeadHold = false
+                }
+                restarted = true
+                LivingLog.log("TUN", "hev bridge restarted on held tun")
+            } else {
+                LivingLog.log(
+                    "TUN", "hev restart failed on held tun, hold stands",
+                    mapOf("startInFlight" to (started == null).toString()),
+                )
+            }
+        }
+        if (!acquired) LivingLog.log("TUN", "bridge lock busy at restart, hold stands")
+        return restarted
+    }
+
+    /**
      * Session setup on the engine thread, founded order: channel,
      * display and stats reset, bridge latch reset, listeners,
      * first refresh, network callback, wake receiver, then
@@ -616,9 +853,42 @@ class WayOutVpnService : VpnService() {
      * leaking listeners, callbacks or a stats reset into the
      * next session. False means stood down as stale.
      */
-    private fun setupSession(gen: Int): Boolean {
+    private fun setupSession(gen: Int, retry: Boolean = false): Boolean {
         L10n.load(this)
         createNotificationChannel()
+        // Session snapshot. Always-on and lockdown are
+        // Android's switches, readable only here on the
+        // running service; publish them for the main screen,
+        // tile and notification. A system start, or always-on
+        // standing, forces VPN mode for this session even when
+        // the saved mode is Proxy only: Android started a VPN
+        // service and lockdown would otherwise block the whole
+        // phone behind a proxy-only session with no TUN.
+        val alwaysOn = runCatching { isAlwaysOn }.getOrDefault(false)
+        val lockdown = runCatching { isLockdownEnabled }.getOrDefault(false)
+        synchronized(lifecycleLock) {
+            if (!isCurrent(gen)) return false
+            Engine.alwaysOnActive = alwaysOn
+            Engine.lockdownActive = lockdown
+            sessionVpnMode = Engine.isVpnMode(this) || sessionSystemStart || alwaysOn
+            sessionKillSwitch = sessionVpnMode && Engine.killSwitch(this)
+            if (retry) {
+                blockingGen = 0
+                Engine.clearBlockingHold()
+            }
+        }
+        LivingLog.log(
+            "APP", "session snapshot",
+            mapOf(
+                "vpnMode" to sessionVpnMode.toString(),
+                "savedVpnMode" to Engine.isVpnMode(this).toString(),
+                "killSwitch" to sessionKillSwitch.toString(),
+                "systemStart" to sessionSystemStart.toString(),
+                "alwaysOn" to alwaysOn.toString(),
+                "lockdown" to lockdown.toString(),
+                "retry" to retry.toString(),
+            ),
+        )
         screenInteractive = runCatching {
             getSystemService(PowerManager::class.java)?.isInteractive ?: true
         }.getOrDefault(true)
@@ -626,7 +896,7 @@ class WayOutVpnService : VpnService() {
             // Only the newest generation resets and owns the
             // totals; a stale setup finishing after a stop and a
             // fresh claim must not zero the new session.
-            if (gen > statsOwnerGen) {
+            if (gen > statsOwnerGen || (retry && gen == statsOwnerGen)) {
                 statsOwnerGen = gen
                 cachedSpeeds = null
                 lastStatsAtMs = 0L
@@ -649,12 +919,14 @@ class WayOutVpnService : VpnService() {
         }
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return false
-            bridgeFailureLatchedGen = 0
-            bridgeFailureLatchedHev = null
-            bridgePublishedAtMs = 0L
+            if (!retry) {
+                bridgeFailureLatchedGen = 0
+                bridgeFailureLatchedHev = null
+                bridgePublishedAtMs = 0L
+            }
         }
         val stateListener: () -> Unit = { refreshNotificationAsync(gen) }
-        val reloadListener: () -> Unit = { stopAll(gen, preserveFailure = true) }
+        val reloadListener: () -> Unit = { onReloadFailure(gen) }
         val bridgeListener: () -> Unit = { onBridgeDead(gen) }
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return false
@@ -684,6 +956,9 @@ class WayOutVpnService : VpnService() {
                         .getOrDefault("unknown"),
                     "lanSharing" to Engine.lanSharing(this).toString(),
                     "vpnMode" to Engine.isVpnMode(this).toString(),
+                    "effectiveVpnMode" to sessionVpnMode.toString(),
+                    "killSwitch" to sessionKillSwitch.toString(),
+                    "systemStart" to sessionSystemStart.toString(),
                 ),
             )
             BatteryReliability.previousExit(this)?.let { exit ->
@@ -738,6 +1013,7 @@ class WayOutVpnService : VpnService() {
             if (destroyed) {
                 pendingStartId = 0
                 pendingNextExit = false
+                pendingSystemStart = false
                 deferredStopStartId = 0
                 teardownStopStartId = 0
                 clearForeground = true
@@ -749,6 +1025,11 @@ class WayOutVpnService : VpnService() {
                 pendingStartId = 0
                 if (pendingNextExit) nextExitAfterTunGen = gen
                 pendingNextExit = false
+                sessionSystemStart = pendingSystemStart
+                pendingSystemStart = false
+                blockingGen = 0
+                bridgeDeadHold = false
+                retryClaimGen = 0
                 bridgeIsHev = false
                 Engine.bridgeIsHev = false
                 deferredStopStartId = 0
@@ -1084,7 +1365,7 @@ class WayOutVpnService : VpnService() {
             if (!stopZeptunBounded("bridge switch to hev: $reason", gen)) {
                 LivingLog.log("TUN", "zeptun stop unproven at bridge switch, failing closed")
                 if (markFailedIfCurrent(gen, "Bridge failed")) {
-                    stopAll(gen, preserveFailure = true)
+                    failOrHold(gen, bridgeDead = true)
                 }
                 return@withBridgeLock
             }
@@ -1102,7 +1383,7 @@ class WayOutVpnService : VpnService() {
                     mapOf("startInFlight" to (hevStarted == null).toString()),
                 )
                 if (markFailedIfCurrent(gen, "Bridge failed")) {
-                    stopAll(gen, preserveFailure = true)
+                    failOrHold(gen, bridgeDead = true)
                 }
             }
         }
@@ -1119,13 +1400,13 @@ class WayOutVpnService : VpnService() {
                     )
                 }.onFailure {
                     if (markFailedIfCurrent(gen, "Bridge failed")) {
-                        stopAll(gen, preserveFailure = true)
+                        failOrHold(gen, bridgeDead = true)
                     }
                 }
             } else {
                 LivingLog.log("TUN", "bridge lock never freed at switch, failing closed")
                 if (markFailedIfCurrent(gen, "Bridge failed")) {
-                    stopAll(gen, preserveFailure = true)
+                    failOrHold(gen, bridgeDead = true)
                 }
             }
         }
@@ -1215,7 +1496,7 @@ class WayOutVpnService : VpnService() {
             }
             LivingLog.log("TUN", "hev bridge dead, failing closed")
             if (markFailedIfCurrent(gen, "Bridge failed")) {
-                stopAll(gen, preserveFailure = true)
+                failOrHold(gen, bridgeDead = true)
             }
         } else {
             if (rejudgeGrace) {
@@ -1250,7 +1531,22 @@ class WayOutVpnService : VpnService() {
      */
     private fun raiseTun(gen: Int): TunResult {
         if (!isCurrent(gen)) return TunResult.Stale
-        val bypassLan = Engine.bypassLan(this)
+        // Kill switch retry and the post-prepare raise meet
+        // the TUN already standing: same descriptor, same
+        // bridge, no re-establish, no traffic gap.
+        if (descriptor != null) {
+            LivingLog.log("TUN", "tun already standing, raise is a no-op")
+            return TunResult.Up
+        }
+        // Kill switch captures everything: Bypass LAN routes
+        // would let private traffic leave direct while the
+        // chain is down, so full routes stand while it is on.
+        // Split-tunneling bypass apps stay the one explicit
+        // exception, named in settings copy.
+        val bypassLan = Engine.bypassLan(this) && !sessionKillSwitch
+        if (sessionKillSwitch && Engine.bypassLan(this)) {
+            LivingLog.log("TUN", "bypass lan overridden by kill switch, full routes")
+        }
         val builder = Builder()
             .setSession("WayOut")
             .setMetered(false)
@@ -2240,7 +2536,10 @@ class WayOutVpnService : VpnService() {
                         .setCategory(Notification.CATEGORY_SERVICE)
                         .setVisibility(Notification.VISIBILITY_PUBLIC)
                         .setShowWhen(false)
-                        .addAction(stopAction(L10n.t("Stop")))
+                        .addAction(
+                            if (Engine.alwaysOnActive) vpnSettingsAction()
+                            else stopAction(L10n.t("Stop")),
+                        )
                         .build()
                     startForegroundLocked(notification)
                     // The generic post is not the display state:
@@ -2284,16 +2583,29 @@ class WayOutVpnService : VpnService() {
                 sub = exitSubText(titleIsCountry = countryName != null)
                 bigText = "${speeds.first}\n${speeds.second}"
                 connectedAt = Engine.connectedAtMs
-                key = listOf(phase.name, title, sub ?: "", speeds.first, speeds.second, connectedAt.toString())
-                    .joinToString("|")
+                key = listOf(
+                    phase.name, title, sub ?: "", speeds.first, speeds.second,
+                    connectedAt.toString(), Engine.alwaysOnActive.toString(),
+                ).joinToString("|")
             }
             Engine.Phase.FAILED -> {
                 title = "WayOut"
-                text = L10n.t(Engine.statusLine.ifBlank { "Failed" })
+                val reason = L10n.t(Engine.statusLine.ifBlank { "Failed" })
+                if (Engine.blockingHold) {
+                    // Windscribe's blocking failure: say traffic
+                    // is held, keep the honest reason under it.
+                    text = L10n.t("Traffic blocked")
+                    bigText = "$text\n$reason"
+                } else {
+                    text = reason
+                    bigText = null
+                }
                 sub = null
-                bigText = null
                 connectedAt = 0L
-                key = listOf(phase.name, text).joinToString("|")
+                key = listOf(
+                    phase.name, text, Engine.blockingHold.toString(),
+                    Engine.alwaysOnActive.toString(),
+                ).joinToString("|")
             }
             else -> {
                 // OFF only in the instant before prepare enters ENTRY;
@@ -2332,7 +2644,23 @@ class WayOutVpnService : VpnService() {
             .setColor(if (phase == Engine.Phase.FAILED) palette.danger else palette.accent)
             .setContentTitle(title)
             .setContentText(text)
-            .addAction(stopAction(L10n.t("Stop")))
+        // Actions tell the truth per state: blocking hold
+        // offers Retry and Disconnect; always-on offers VPN
+        // settings instead of a Stop Android would undo;
+        // everything else keeps Stop.
+        when {
+            Engine.blockingHold && phase == Engine.Phase.FAILED -> {
+                builder.addAction(retryAction())
+                if (Engine.alwaysOnActive) builder.addAction(vpnSettingsAction())
+                else builder.addAction(stopAction(L10n.t("Disconnect")))
+                builder.setDeleteIntent(repostIntent())
+                if (bigText != null) {
+                    builder.setStyle(Notification.BigTextStyle().bigText(bigText))
+                }
+            }
+            Engine.alwaysOnActive -> builder.addAction(vpnSettingsAction())
+            else -> builder.addAction(stopAction(L10n.t("Stop")))
+        }
         if (phase == Engine.Phase.CONNECTED) {
             if (bigText != null) builder.setStyle(Notification.BigTextStyle().bigText(bigText))
             if (sub != null) builder.setSubText(sub)
@@ -2478,6 +2806,11 @@ class WayOutVpnService : VpnService() {
             // never by parsing formatted text back.
             Engine.trafficDownTotalBytes = sessionDownBytes
             Engine.trafficUpTotalBytes = sessionUpBytes
+            // RX-gated winner learning: serving downlink is
+            // the received-bytes proof Asha gates on. Entry,
+            // list and candidate bytes never reach this
+            // counter, so a greeting alone cannot commit.
+            AetherSupervisor.noteReceivedBytes(sessionDownBytes)
             Engine.trafficDownBps = downBps
             Engine.trafficUpBps = upBps
             // One ring point per elapsed second. Screen-on the
@@ -2542,6 +2875,43 @@ class WayOutVpnService : VpnService() {
     private fun nextExitAction(): Notification.Action =
         Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat_next), L10n.t("Next exit"), nextExitIntent()).build()
 
+    /** Retry from the blocking hold: same session, same TUN, fresh search. */
+    private fun retryAction(): Notification.Action {
+        val intent = Intent(this, WayOutVpnService::class.java).setAction(ACTION_RETRY)
+        val pending = PendingIntent.getService(
+            this, REQ_RETRY, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_stat_power),
+            L10n.t("Retry"), pending,
+        ).build()
+    }
+
+    /** Dismissal of the blocking notification reposts it, Windscribe's road. */
+    private fun repostIntent(): PendingIntent {
+        val intent = Intent(this, WayOutVpnService::class.java)
+            .setAction(ACTION_REPOST_NOTIFICATION)
+        return PendingIntent.getService(
+            this, REQ_REPOST, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    /** Always-on lives in Android VPN settings; the action goes there, never a fake Stop. */
+    private fun vpnSettingsAction(): Notification.Action {
+        val intent = Intent(Settings.ACTION_VPN_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pending = PendingIntent.getActivity(
+            this, REQ_VPN_SETTINGS, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_stat_power),
+            L10n.t("VPN settings"), pending,
+        ).build()
+    }
+
     /**
      * Claims and tears down exactly session [gen]. The claim
      * is atomic under the lifecycle lock and the teardown
@@ -2598,6 +2968,13 @@ class WayOutVpnService : VpnService() {
                 statsThread = null
                 claimedEngine = engineThread
                 if (nextExitAfterTunGen == gen) nextExitAfterTunGen = 0
+                // Explicit stop releases the hold at the claim:
+                // no surface may keep reading blocked over a
+                // session already tearing down.
+                if (blockingGen == gen) blockingGen = 0
+                bridgeDeadHold = false
+                retryClaimGen = 0
+                Engine.blockingHold = false
             }
         }
         if (stale) {
@@ -2805,6 +3182,7 @@ class WayOutVpnService : VpnService() {
             claimSeq.incrementAndGet()
             pendingStartId = 0
             pendingNextExit = false
+            pendingSystemStart = false
             if (working && !teardownPending) liveGen = serviceGen.get()
             if (teardownPending) teardownStopStartId = maxOf(teardownStopStartId, sessionStartId)
         }
@@ -2834,6 +3212,7 @@ class WayOutVpnService : VpnService() {
             claimSeq.incrementAndGet()
             pendingStartId = 0
             pendingNextExit = false
+            pendingSystemStart = false
             nextExitAfterTunGen = 0
             if (teardownPending) {
                 // Queued deferred work re-judges its generation
@@ -2887,11 +3266,16 @@ class WayOutVpnService : VpnService() {
         const val ACTION_START = "app.wayout.START"
         const val ACTION_STOP = "app.wayout.STOP"
         const val ACTION_NEXT_EXIT = "app.wayout.NEXT_EXIT"
+        const val ACTION_RETRY = "app.wayout.RETRY"
+        private const val ACTION_REPOST_NOTIFICATION = "app.wayout.REPOST_NOTIFICATION"
         private const val CHANNEL_ID = "wayout"
         private const val NOTIFICATION_ID = 1
         private const val REQ_OPEN = 0
         private const val REQ_STOP = 1
         private const val REQ_NEXT_EXIT = 2
+        private const val REQ_RETRY = 3
+        private const val REQ_REPOST = 4
+        private const val REQ_VPN_SETTINGS = 5
         private const val TUN_MTU = 1500
 
         /** ZedSecure's STOP_JOIN_MS: the bound on every bridge stop join. */

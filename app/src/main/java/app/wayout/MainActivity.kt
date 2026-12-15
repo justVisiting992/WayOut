@@ -686,7 +686,23 @@ class MainActivity : Activity() {
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
             contentDescription = L10n.t("Next exit. Switch to another checked exit.")
-            setOnClickListener { Engine.nextExit() }
+            setOnClickListener {
+                if (Engine.blockingHold) {
+                    // The pill is Retry while traffic is held;
+                    // the hero key disconnects. Both roads stay
+                    // on the main screen, nobody is trapped.
+                    optimisticFrom = Engine.Phase.FAILED
+                    optimisticPhase = Engine.Phase.ENTRY
+                    optimisticAtMs = android.os.SystemClock.elapsedRealtime()
+                    refresh()
+                    startForegroundService(
+                        Intent(this@MainActivity, WayOutVpnService::class.java)
+                            .setAction(WayOutVpnService.ACTION_RETRY),
+                    )
+                } else {
+                    Engine.nextExit()
+                }
+            }
             // The skip-next line icon, tinted to the label color.
             val nextIcon = getDrawable(R.drawable.ic_next)?.mutate()?.apply {
                 setTint(palette.onSecondaryContainer)
@@ -2010,8 +2026,9 @@ class MainActivity : Activity() {
                 setGlow(palette.secondary, animate = true)
             }
             heroFailed -> {
-                heroKey.setLabel("Connect")
-                if (heroKey.contentDescription != L10n.t("Connect")) heroKey.contentDescription = L10n.t("Connect")
+                val heldLabel = if (Engine.blockingHold) "Disconnect" else "Connect"
+                heroKey.setLabel(heldLabel)
+                if (heroKey.contentDescription != L10n.t(heldLabel)) heroKey.contentDescription = L10n.t(heldLabel)
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
                     palette.error, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
@@ -2132,9 +2149,14 @@ class MainActivity : Activity() {
             failed -> {
                 stopPingTween()
                 setVisibilityIfChanged(liveDot, View.GONE)
-                setTextIfChanged(line1View, Engine.statusLine)
+                if (Engine.blockingHold) {
+                    setTextIfChanged(line1View, "Traffic blocked")
+                    setTextIfChanged(line2View, Engine.statusLine)
+                } else {
+                    setTextIfChanged(line1View, Engine.statusLine)
+                    setTextIfChanged(line2View, "")
+                }
                 line1View.setTextColor(palette.error)
-                setTextIfChanged(line2View, "")
                 dimGauge()
             }
             else -> {
@@ -2146,10 +2168,19 @@ class MainActivity : Activity() {
                 dimGauge()
             }
         }
-        // Next exit pill: live only while connected.
+        // Next exit pill: live while connected, Retry while
+        // the kill switch holds traffic.
         if (::nextExitButton.isInitialized) {
-            nextExitButton.isEnabled = connected
-            nextExitButton.alpha = if (connected) 1f else 0.45f
+            val held = Engine.blockingHold && failed
+            nextExitButton.isEnabled = connected || held
+            nextExitButton.alpha = if (connected || held) 1f else 0.45f
+            val pillLabel = if (held) "Retry" else "Next exit"
+            if (nextExitButton.text?.toString() != L10n.t(pillLabel)) {
+                nextExitButton.text = L10n.t(pillLabel)
+            }
+            nextExitButton.contentDescription = L10n.t(
+                if (held) "Retry" else "Next exit. Switch to another checked exit.",
+            )
         }
         // Country card.
         val selected = Countries.of(Engine.selectedCountryCode)
@@ -4506,6 +4537,7 @@ class MainActivity : Activity() {
         var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
         var stagedBypassLan = Engine.bypassLan(this@MainActivity)
         var stagedVpnMode = Engine.isVpnMode(this@MainActivity)
+        var stagedKillSwitch = Engine.killSwitch(this@MainActivity)
         var stagedLanSharing = Engine.lanSharing(this@MainActivity)
         var stagedLanAuth = Engine.lanAuthEnabled(this@MainActivity)
         var stagedLanUsername = Engine.lanUsername(this@MainActivity)
@@ -4867,6 +4899,7 @@ class MainActivity : Activity() {
                     stagedPerAppBypass != Engine.perAppBypass(this@MainActivity) ||
                     stagedPerAppSet.toSet() != Engine.perAppSet(this@MainActivity) ||
                     stagedVpnMode != Engine.isVpnMode(this@MainActivity) ||
+                    stagedKillSwitch != Engine.killSwitch(this@MainActivity) ||
                     stagedLanSharing != Engine.lanSharing(this@MainActivity) ||
                     stagedLanAuth != Engine.lanAuthEnabled(this@MainActivity) ||
                     stagedLanUsername != Engine.lanUsername(this@MainActivity) ||
@@ -4875,6 +4908,7 @@ class MainActivity : Activity() {
             Engine.setRoutingEnabled(this@MainActivity, stagedRoutingEnabled)
             Engine.setBypassLan(this@MainActivity, stagedBypassLan)
             Engine.setVpnMode(this@MainActivity, stagedVpnMode)
+            Engine.setKillSwitch(this@MainActivity, stagedKillSwitch)
             Engine.setLanProxy(
                 this@MainActivity, stagedLanSharing, stagedLanAuth,
                 stagedLanUsername.trim(), stagedLanPassword, lanPortValue,
@@ -5262,46 +5296,6 @@ class MainActivity : Activity() {
             languageBody.addView(row)
         }
         markLanguages()
-        val modeBody = section(
-            "Connection mode",
-            "VPN covers the whole phone. Proxy only serves the SOCKS proxy, no VPN. " +
-                "Both can share the SOCKS proxy on your local network while " +
-                "connected, set below. Applies on the next connection.",
-        )
-        val modeMarks = ArrayList<TextView>()
-        val modeRows = ArrayList<LinearLayout>()
-        fun markModes() {
-            modeMarks[0].text = if (stagedVpnMode) "\u25cf" else "\u25cb"
-            modeMarks[1].text = if (stagedVpnMode) "\u25cb" else "\u25cf"
-            if (modeRows.size == 2) {
-                modeRows[0].contentDescription =
-                    "VPN" + if (stagedVpnMode) L10n.t(", selected") else ""
-                modeRows[1].contentDescription =
-                    L10n.t("Proxy only") + if (stagedVpnMode) "" else L10n.t(", selected")
-            }
-        }
-        for ((label, vpn) in listOf("VPN" to true, "Proxy only" to false)) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
-                contentDescription = label
-                setOnClickListener { stagedVpnMode = vpn; markModes() }
-            }
-            addPressScale(row)
-            row.addView(TextView(this).apply {
-                text = L10n.t(label)
-                textSize = DesignTokens.Type.Body
-                setTextColor(palette.onSurface)
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; setTextColor(palette.primary); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-            modeMarks.add(mark)
-            modeRows.add(row)
-            row.addView(mark)
-            modeBody.addView(row)
-        }
-        markModes()
         val appearanceBody = section(
             "Appearance",
             "Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and Material You recolor every element.",
@@ -5506,6 +5500,135 @@ class MainActivity : Activity() {
         refreshAccentSwatchesHook = { refreshAccentSwatches() }
         refreshAccentSwatches()
         markAccents()
+        val modeBody = section(
+            "Connection mode",
+            "VPN covers the whole phone. Proxy only serves the SOCKS proxy, no VPN. " +
+                "Both can share the SOCKS proxy on your local network while " +
+                "connected, set below. Applies on the next connection.",
+        )
+        val modeMarks = ArrayList<TextView>()
+        val modeRows = ArrayList<LinearLayout>()
+        fun markModes() {
+            modeMarks[0].text = if (stagedVpnMode) "\u25cf" else "\u25cb"
+            modeMarks[1].text = if (stagedVpnMode) "\u25cb" else "\u25cf"
+            if (modeRows.size == 2) {
+                modeRows[0].contentDescription =
+                    "VPN" + if (stagedVpnMode) L10n.t(", selected") else ""
+                modeRows[1].contentDescription =
+                    L10n.t("Proxy only") + if (stagedVpnMode) "" else L10n.t(", selected")
+            }
+        }
+        for ((label, vpn) in listOf("VPN" to true, "Proxy only" to false)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                contentDescription = label
+                setOnClickListener { stagedVpnMode = vpn; markModes() }
+            }
+            addPressScale(row)
+            row.addView(TextView(this).apply {
+                text = L10n.t(label)
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; setTextColor(palette.primary); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            modeMarks.add(mark)
+            modeRows.add(row)
+            row.addView(mark)
+            modeBody.addView(row)
+        }
+        markModes()
+        // Kill switch inside Connection (user order
+        // 2026-12-15, Windscribe adapted): staged like the
+        // mode, tick saves, applies next connection. Greyed
+        // in Proxy only, which has no TUN to hold.
+        val killSwitchSwitch = paletteSwitch(stagedKillSwitch) { isChecked ->
+            stagedKillSwitch = isChecked
+        }
+        val killSwitchRow = switchRow("Kill switch", killSwitchSwitch)
+        modeBody.addView(killSwitchRow)
+        val killSwitchNote = TextView(this).apply {
+            text = L10n.t(
+                "Blocks other apps' traffic while WayOut searches or has " +
+                    "failed, until you retry or disconnect. Apps split " +
+                    "tunneling leaves out stay direct. Bypass LAN is off " +
+                    "while this is on. Captive portal sign-in is blocked " +
+                    "too. VPN mode only.",
+            )
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+        }
+        modeBody.addView(killSwitchNote)
+        // Always-on guidance: Android owns the switch, so this
+        // row opens Android VPN settings at once, not staged,
+        // and claims no On or Off state it cannot read here.
+        val alwaysOnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+            setPadding(0, dp(12), 0, dp(12))
+            contentDescription = L10n.t("Always-on VPN")
+            setOnClickListener {
+                val opened = runCatching {
+                    startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                }.isSuccess
+                if (!opened) {
+                    runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                }
+            }
+        }
+        addPressScale(alwaysOnRow)
+        val alwaysOnTexts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        alwaysOnTexts.addView(TextView(this).apply {
+            text = L10n.t("Always-on VPN")
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+        })
+        alwaysOnTexts.addView(TextView(this).apply {
+            text = L10n.t(
+                "Android keeps WayOut connected and restarts it after " +
+                    "reboot. Turn on Always-on VPN and Block connections " +
+                    "without VPN for WayOut in Android VPN settings.",
+            )
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+        })
+        alwaysOnRow.addView(
+            alwaysOnTexts,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        alwaysOnRow.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_open_new)
+                setColorFilter(palette.onSurfaceVariant)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                marginStart = dp(DesignTokens.Space.S1)
+            },
+        )
+        modeBody.addView(alwaysOnRow)
+        fun refreshKillSwitchRow() {
+            killSwitchSwitch.isEnabled = stagedVpnMode
+            killSwitchRow.alpha = if (stagedVpnMode) 1f else 0.45f
+            killSwitchNote.alpha = if (stagedVpnMode) 1f else 0.45f
+        }
+        // Mode clicks refresh the kill switch row beside the
+        // radio marks.
+        for ((index, row) in modeRows.withIndex()) {
+            row.setOnClickListener {
+                stagedVpnMode = index == 0
+                markModes()
+                refreshKillSwitchRow()
+            }
+        }
+        refreshKillSwitchRow()
         // Local network proxy: PattNG proxy sharing settings.
         // Settings keeps the switch, credentials and port. The
         // QR lives behind the top Share proxy button.
@@ -5625,6 +5748,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val stagedSnapshot = listOf(
                     stagedRoutingEnabled, stagedBypassLan, stagedVpnMode,
+                    stagedKillSwitch,
                     stagedLanSharing, stagedLanAuth, stagedLanUsername,
                     stagedLanPassword, stagedLanPort, stagedTheme.id,
                     stagedPureBlack, stagedGeoSource, stagedPerAppEnabled,
@@ -5634,6 +5758,7 @@ class MainActivity : Activity() {
                     Engine.routingEnabled(this@MainActivity),
                     Engine.bypassLan(this@MainActivity),
                     Engine.isVpnMode(this@MainActivity),
+                    Engine.killSwitch(this@MainActivity),
                     Engine.lanSharing(this@MainActivity),
                     Engine.lanAuthEnabled(this@MainActivity),
                     Engine.lanUsername(this@MainActivity),
@@ -7109,9 +7234,12 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, pctH(0.004f), 0, pctH(0.004f))
             }
-            // Values lean left against their label and take all
-            // the free space after it, no fixed label column
-            // eating the room a long config name needs.
+            // Two columns (user ruling 2026-12-15): labels on
+            // the start edge, values on the end edge. English
+            // labels left, values right; Persian labels right,
+            // values left. The value takes all free space after
+            // the label, no fixed label column eating the room
+            // a long config name needs.
             row.addView(TextView(this).apply {
                 text = L10n.t(label)
                 textSize = DesignTokens.Type.Detail
@@ -7125,14 +7253,13 @@ class MainActivity : Activity() {
                 text = L10n.t(value)
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniSemiBold
-                // All four values left-aligned, the same edge
-                // in both languages (user report 2026-12-13):
-                // exit, config and server values already sat
-                // left, the Persian route value alone hugged
-                // the label. Paragraph direction stays locale,
-                // so the Persian route text itself still reads
-                // right to left inside its left-aligned box.
-                gravity = Gravity.LEFT
+                // Gravity.END is the value column edge in both
+                // languages: right in English, left in Persian,
+                // opposite the label's start edge. Paragraph
+                // direction stays locale, so the Persian route
+                // text itself still reads right to left inside
+                // its left-aligned box.
+                gravity = Gravity.END
                 maxLines = if (fullRoom) 2 else 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(palette.onSurface)
@@ -8454,6 +8581,89 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- misc
 
+    /**
+     * Always-on is Android's switch: disconnecting here would
+     * only be undone by the system restarting WayOut, so the
+     * power key explains and offers VPN settings instead of
+     * painting a disconnect that never lands.
+     */
+    private fun showAlwaysOnDialog() {
+        if (!alive()) return
+        val session = CenterPanelSession()
+        val panel = session.panel
+        panel.addView(sheetTitle("Always-on VPN"))
+        panel.addView(TextView(this).apply {
+            text = L10n.t(
+                "Android keeps WayOut connected and will restart it. " +
+                    "Turn off Always-on VPN for WayOut in Android VPN " +
+                    "settings to disconnect.",
+            )
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(8), 0, 0)
+        })
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val laterButton = Button(this).apply {
+            text = L10n.t("Later")
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            isAllCaps = false
+            setTextColor(palette.onSecondaryContainer)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.06f), 0, pctW(0.06f), 0)
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
+                rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
+                rounded(Color.WHITE, DesignTokens.Radius.Full),
+            )
+            setOnClickListener { session.dismiss() }
+        }
+        addPressScale(laterButton)
+        buttons.addView(laterButton)
+        val settingsButton = Button(this).apply {
+            text = L10n.t("VPN settings")
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            isAllCaps = false
+            setTextColor(palette.onPrimary)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.06f), 0, pctW(0.06f), 0)
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+            states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onPrimary)),
+                states,
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
+            )
+            setOnClickListener {
+                val opened = runCatching {
+                    startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                }.isSuccess
+                if (!opened) {
+                    runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                }
+                session.dismiss()
+            }
+        }
+        addPressScale(settingsButton)
+        buttons.addView(
+            settingsButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(DesignTokens.Space.S2) },
+        )
+        panel.addView(buttons, topMarginParams())
+        session.show()
+    }
+
     private fun toggle() {
         // Decor first, job behind it: the key repaints in this same
         // press, reading Connect and off after a disconnect press,
@@ -8473,6 +8683,9 @@ class MainActivity : Activity() {
         val optimisticAgeMs =
             android.os.SystemClock.elapsedRealtime() - optimisticAtMs
         val active = when {
+            // Blocking hold reads active: the key disconnects
+            // and releases traffic, Retry is the pill.
+            phase == Engine.Phase.FAILED && Engine.blockingHold -> true
             phase == Engine.Phase.FAILED -> false
             optimistic != null && optimisticAgeMs > 1500L &&
                 phase == Engine.Phase.OFF -> false
@@ -8482,6 +8695,10 @@ class MainActivity : Activity() {
                 val shown = optimistic ?: phase
                 shown != Engine.Phase.OFF && shown != Engine.Phase.FAILED
             }
+        }
+        if (active && Engine.alwaysOnActive) {
+            showAlwaysOnDialog()
+            return
         }
         optimisticFrom = phase
         optimisticPhase = if (active) Engine.Phase.OFF else Engine.Phase.ENTRY
