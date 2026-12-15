@@ -22,6 +22,15 @@ package hev.htproxy
 // it. A library that never loaded is not running, and checking
 // must not load it just to ask.
 object TProxyService {
+    // ZedSecure's flow-guard seam, copied with the hev-r6 upgrade:
+    // the patched binary looks these two static methods up by name
+    // in JNI_OnLoad and only starts its guard thread when
+    // TProxyHasFlowCheck answers true at start time. WayOut keeps
+    // flowCheck null (HevBridge resets it before every start), so
+    // the guard stays fully off and every flow is allowed.
+    @Volatile
+    var flowCheck: FlowCheck? = null
+
     @Suppress("FunctionName")
     external fun TProxyStartService(configPath: String, fd: Int): Boolean
 
@@ -33,6 +42,15 @@ object TProxyService {
 
     @Suppress("FunctionName")
     external fun TProxyGetStats(): LongArray?
+
+    @JvmStatic
+    @Suppress("FunctionName")
+    fun TProxyHasFlowCheck(): Boolean = flowCheck != null
+
+    @JvmStatic
+    @Suppress("FunctionName")
+    fun TProxyAllowFlow(protocol: Int, source: ByteArray, sourcePort: Int, destination: ByteArray, destinationPort: Int): Boolean =
+        flowCheck?.allow(protocol, source, sourcePort, destination, destinationPort) ?: true
 
     @Volatile
     private var loaded = false

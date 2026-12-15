@@ -271,8 +271,8 @@ WayOut روی کار ثابت‌شدهٔ دیگران ایستاده است، ب
 </table>
 
 اجزای همراه هنگام ساخت با نسخه‌های ثابت گرفته می‌شوند:
-AndroidLibXrayLite v26.12.6 و Aether v2.4.0 و Zeptun v1.1.3 و
-hev-socks5-tunnel (hev-r4). متن مجوزهایشان در پوشهٔ
+AndroidLibXrayLite v26.12.15 و Aether v2.5.2 و Zeptun v1.1.3 و
+hev-socks5-tunnel 2.20.0 (hev-r6). متن مجوزهایشان در پوشهٔ
 [`licenses/`](licenses/) است.
 
 ## 📄 مجوز

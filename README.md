@@ -152,8 +152,8 @@ credit:
 | Windscribe | The haptics |
 
 Bundled components are fetched at build time at pinned versions:
-AndroidLibXrayLite v26.12.6, Aether v2.4.0, Zeptun v1.1.3 and
-hev-socks5-tunnel (hev-r4). Their license texts are in the
+AndroidLibXrayLite v26.12.15, Aether v2.5.2, Zeptun v1.1.3 and
+hev-socks5-tunnel 2.20.0 (hev-r6). Their license texts are in the
 [`licenses/`](licenses/) folder.
 
 ## 📄 License

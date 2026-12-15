@@ -104,6 +104,20 @@ object AetherSupervisor {
     private const val DROP_ROTATE_THRESHOLD = 2
 
     /**
+     * Aether 2.5.2's own connect-ip retry count, exact from
+     * masque_h2.rs CONNECT_IP_TRIES: on a 400 (or a certificate
+     * verify failure) the core reconnects inside the same
+     * process, up to four tries, because a 400 can come from a
+     * server without MASQUE behind the same address. The reader
+     * therefore lets the first three 400s play out and ends the
+     * attempt only on the fourth, when the core's founded retry
+     * is spent and its next move is reconnecting to the same
+     * forced peer. Ending on the first 400 was the 2.4.0 rule
+     * and would pre-empt the new core.
+     */
+    private const val CONNECT_IP_TRIES = 4
+
+    /**
      * Asha Scanner's winner gate, exact constant: a greeting
      * alone never learns. The pending winner commits only
      * after 4096 received bytes through the serving chain,
@@ -123,6 +137,50 @@ object AetherSupervisor {
      * peer phase costs no more than the single pin did.
      */
     private const val MAX_PROVEN_PEERS = 4
+
+    /**
+     * The two MASQUE carriers. H2 is the founded primary road.
+     * H3_STUN is Patt post 266's road (masque-h3 IPv4, opener
+     * STUN): the same 2.5.2 core, --h2 dropped and
+     * --opener stun added in PattNG's buildArguments place,
+     * after the fingerprint arguments. The opener sends two
+     * ICE-style STUN binding requests on the UDP flow before
+     * the QUIC handshake, so a firewall that drops an
+     * unrecognised UDP flow after a dozen packets lets the
+     * whole flow through (CluvexStudio Aether docs, Openers).
+     * It is a fallback, never primary: UDP can be blocked or
+     * throttled where TCP passes. The one exception is a
+     * network whose last RX-proven winner was h3, or a road
+     * just condemned (selection zero answers, watcher entry
+     * death): there the proven or uncondemned carrier leads,
+     * because greeting alone proved nothing on 2026-12-15.
+     */
+    enum class Carrier(val type: String) { H2("h2"), H3_STUN("h3-stun") }
+
+    /**
+     * Lead-attempt budget when evidence is positive. Healthy
+     * greetings in the logs took 7 to 50 s, candidate pings
+     * median 1.5 s and nine of ten inside 10 s, selection
+     * finalizing about 20 s after the candidate target. A
+     * lead attempt still ungreeted at 60 s is not the fast
+     * road this start is hunting, so the other carrier gets
+     * its lead turn; the deep pass retests leading
+     * combinations at the full 120 s attempt budget, so a
+     * slow-but-working road is deferred, never condemned.
+     * Silent attempts end far sooner on the evidence windows
+     * above: 12 s with no candidate, 45 s with no evidence.
+     */
+    private const val LEAD_ATTEMPT_BUDGET_MS = 60_000L
+
+    /** One planned rotation attempt; peers ride only a carrier's first plan. */
+    private class AttemptPlan(
+        val carrier: Carrier,
+        val fingerprint: AetherFingerprint,
+        val sni: String,
+        val pass: Int,
+        val peers: List<String>,
+        val budgetMs: Long,
+    )
 
     private val SOCKS_GREETING = byteArrayOf(0x05, 0x01, 0x00)
 
@@ -228,7 +286,7 @@ object AetherSupervisor {
      * The network key is captured at spawn, so a gateway is saved
      * only for the network and spawn that selected it.
      */
-    private class SpawnState(val gen: Int, val networkKey: String?) {
+    private class SpawnState(val gen: Int, val networkKey: String?, val carrier: Carrier = Carrier.H2) {
         @Volatile var gatewayEndpoint: String? = null
         @Volatile var dataPlaneDrops: Int = 0
         @Volatile var stage: String? = null
@@ -249,14 +307,16 @@ object AetherSupervisor {
         @Volatile var tlsEstablished: Boolean = false
         @Volatile var noGatewayVerdict: Boolean = false
         @Volatile var tunnelEndedBeforeValidation: Int = 0
-        // connect-ip 400 is the gateway refusing this session
-        // before validation (device logs 2026-12-13/14, three
-        // times). Left alone the core retries the same dead
-        // gateway internally for seconds, then rescans with
-        // the same forced peer. First 400 ends the attempt;
-        // the start retries the same SNI and fingerprint
-        // endpoint-less, the road that cured log 2.
-        @Volatile var connectIp400: Boolean = false
+        // Consecutive connect-ip 400s this spawn has printed.
+        // Aether 2.5.2 retries a 400 inside the process up to
+        // CONNECT_IP_TRIES tries (masque_h2.rs), so the count,
+        // not the first 400, is the verdict: at the core's own
+        // try count its retry is spent, and the start retries
+        // the same SNI and fingerprint endpoint-less, the road
+        // that cured the 2026-12-14 log. A 200 resets the
+        // count, so only an unbroken run of refusals ends the
+        // attempt.
+        @Volatile var connectIp400Count: Int = 0
         // Aether's own exitloc road figure, milliseconds to
         // Cloudflare through the MASQUE exit. Log 1 read
         // 2400 ms and every candidate handshake timed out;
@@ -279,6 +339,7 @@ object AetherSupervisor {
         val fingerprint: AetherFingerprint,
         val sni: String,
         val gateway: String?,
+        val carrier: Carrier,
         val spawnGen: Int,
         var baselineRx: Long,
     )
@@ -333,11 +394,13 @@ object AetherSupervisor {
             saveLearned(
                 pending.workDir, pending.key, pending.fingerprint,
                 pending.sni, if (gatewayMoved) null else pending.gateway,
+                pending.carrier,
             )
             LivingLog.log(
                 "ENTRY", "pending winner committed after received bytes",
                 mapOf(
                     "sni" to pending.sni,
+                    "carrier" to pending.carrier.type,
                     "fingerprint" to pending.fingerprint.type,
                     "rxDelta" to delta.toString(),
                     "rxGate" to RX_GATE_BYTES.toString(),
@@ -380,7 +443,7 @@ object AetherSupervisor {
     var stageListener: ((String) -> Unit)? = null
 
     /**
-     * Maps one Aether 2.4.0 output line to its stage text, or null when
+     * Maps one Aether 2.5.2 output line to its stage text, or null when
      * the line carries no stage change. The patterns are the lines
      * Aether actually prints (checked against exported session logs):
      * the account ladder's registration and key-enrollment lines, the
@@ -425,8 +488,30 @@ object AetherSupervisor {
     // Both lines name the serving gateway: a fresh scan selects it,
     // a remembered-gateway reuse only says which edge it is using.
     // Capturing the first alone left the endpoint unknown on every
-    // cached connect, so nothing was ever saved to pin.
-    private val gatewayReg = Regex("""(?:selected MASQUE gateway|using cloudflare edge) ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:\d+)""")
+    // cached connect, so nothing was ever saved to pin. Capture
+    // shape copied from PattNG's AetherScanner: the whole token,
+    // then endpointOf below. The old IPv4-only capture never saw
+    // an IPv6 winner, which is exactly the MCI road Patt's post
+    // 266 says is open (masque-h2 IPv6), so it never entered the
+    // proven peer list.
+    private val gatewayReg = Regex("""(?:selected MASQUE gateway|using cloudflare edge) (\S+)""")
+
+    /**
+     * PattNG AetherScanner.endpointOf, copied: try the bracketed
+     * parse first, then split at the last colon, which is what
+     * reads the selected-gateway line's unbracketed IPv6 form
+     * (host:port with colons inside the host). The endpoint's
+     * toString re-brackets IPv6, the form --peer takes.
+     */
+    private fun endpointOf(text: String): AetherEndpoint? {
+        AetherEndpoint.parse(text)?.let { return it }
+        val separator = text.lastIndexOf(':')
+        if (separator <= 0) return null
+        return AetherEndpoint.of(text.substring(0, separator), text.substring(separator + 1))
+    }
+
+    /** Canonical stored form of a gateway string, or null when it is not an endpoint. */
+    private fun canonicalGateway(gateway: String): String? = endpointOf(gateway)?.toString()
 
     // "[+] masque exit: <ip>, IR via FRA, 2400ms to cloudflare, warp on"
     private val exitlocReg = Regex("""masque exit:.*?, (\d+)ms to cloudflare""")
@@ -621,6 +706,9 @@ object AetherSupervisor {
         forgetRememberedGateway: Boolean = false,
     ): Boolean {
         val startStartedAt = SystemClock.elapsedRealtime()
+        // Captured before the stop clears it: a condemned-road
+        // restart must know which carrier just failed.
+        val carrierBeforeStop = runningCarrier
         if (!stopProcess("aether restart before spawn: $reason")) {
             LivingLog.log(
                 "ENTRY", "aether start aborted, previous process did not stop",
@@ -664,72 +752,153 @@ object AetherSupervisor {
         val startNetworkKey = networkKey
         val startMciNetwork = mciNetwork
         val learned = startNetworkKey?.let { learnedFor(workDir, it) }
-        val fingerprints = AetherFingerprint.ROTATION.toMutableList()
-        learned?.fingerprint?.let { winner ->
-            fingerprints.remove(winner)
-            fingerprints.add(0, winner)
+        // Carrier order, from evidence only. A condemned road
+        // (forgetRememberedGateway: selection answered nothing,
+        // watcher entry death, poor-road rescan) flips to the
+        // other carrier first, because the 2026-12-15 h2 road
+        // greeted and validated, then blackholed: retrying it
+        // first relearns the same death. Otherwise the last
+        // RX-proven carrier on this network leads, h2 when
+        // nothing is proven yet.
+        val condemnedCarrier = if (forgetRememberedGateway) carrierBeforeStop else null
+        val leadCarrier = when {
+            condemnedCarrier != null ->
+                if (condemnedCarrier == Carrier.H2) Carrier.H3_STUN else Carrier.H2
+            learned?.lastCarrier == Carrier.H3_STUN -> Carrier.H3_STUN
+            else -> Carrier.H2
         }
-        val snis = SNIS.toMutableList()
-        learned?.sni?.let { winner ->
-            if (snis.remove(winner)) snis.add(0, winner)
+        val otherCarrier =
+            if (leadCarrier == Carrier.H2) Carrier.H3_STUN else Carrier.H2
+        fun fingerprintsFor(carrier: Carrier): List<AetherFingerprint> {
+            val list = AetherFingerprint.ROTATION.toMutableList()
+            learned?.winnerFor(carrier)?.fingerprint?.let { winner ->
+                list.remove(winner)
+                list.add(0, winner)
+            }
+            return list
         }
-        if (startMciNetwork) {
-            // Post 258: grok.com is the MCI firewall's name, first
-            // on MCI even over an SNI learned there before the
-            // prescription changed. The learned winner stays
-            // second, so a grok refusal falls back to what last
-            // passed on this network before the rest of the list.
-            snis.remove("grok.com")
-            snis.add(0, "grok.com")
+        fun snisFor(carrier: Carrier): List<String> {
+            val list = SNIS.toMutableList()
+            learned?.winnerFor(carrier)?.sni?.let { winner ->
+                if (list.remove(winner)) list.add(0, winner)
+            }
+            if (startMciNetwork) {
+                // Post 258: grok.com is the MCI h2 name, first
+                // there even over a learned name, learned
+                // second. Post 266: www.chess.com is the MCI
+                // h3 name, same rule on that carrier.
+                val prescribed =
+                    if (carrier == Carrier.H2) "grok.com" else "www.chess.com"
+                list.remove(prescribed)
+                list.add(0, prescribed)
+            }
+            return list
         }
-        // PattNG's profile endpoint: the gateway this network last
-        // served through, named with --peer on the first attempt so
-        // the core connects straight to it with no scan. Only the
-        // first attempt pins; a pin that does not greet inside its
-        // budget falls through to the endpoint-less scan below, and
-        // the gateway that scan selects is saved in its place.
-        // Entry-dead verdict recovery forgets it instead: the
-        // remembered gateway is the one that just died, and
-        // forcing it again with the probe skipped cost the
-        // 2026-12-12 log a data-plane validation timeout, the
-        // core's own last-known-good retry, and a 20 s pinned
-        // budget kill mid-recovery before the scan that cured
-        // it. PattNG's scan shape names no peer; the scan here
-        // selects and saves the replacement gateway the same way.
-        var provenPeers: List<String> =
-            if (forgetRememberedGateway) emptyList() else learned?.peers ?: emptyList()
-        if (forgetRememberedGateway && learned?.peers?.isNotEmpty() == true) {
+        // Proven peers are carrier-separated: a gateway proven
+        // on TCP may not answer UDP, and the core's own
+        // lastconn ring is carrier-gated for the same reason.
+        // Forgetting condemns only the condemned carrier's
+        // peers; the other carrier keeps its proven list, so
+        // the flip can pin straight to a known gateway inside
+        // the one 20 s peer phase. With no running carrier to
+        // condemn, forgetting clears both, the old rule.
+        fun peersFor(carrier: Carrier): List<String> = when {
+            !forgetRememberedGateway -> learned?.winnerFor(carrier)?.peers ?: emptyList()
+            condemnedCarrier == null -> emptyList()
+            carrier == condemnedCarrier -> emptyList()
+            else -> learned?.winnerFor(carrier)?.peers ?: emptyList()
+        }
+        if (forgetRememberedGateway) {
             LivingLog.log(
-                "ENTRY", "remembered gateway forgotten, scanning endpoint-less",
-                mapOf("seq" to seq.toString(), "reason" to reason),
+                "ENTRY", "remembered gateway forgotten, other carrier leads",
+                mapOf(
+                    "seq" to seq.toString(), "reason" to reason,
+                    "condemnedCarrier" to (condemnedCarrier?.type ?: "none"),
+                    "leadCarrier" to leadCarrier.type,
+                ),
             )
         }
+        // The plan, fastest honest road first. Lead: three
+        // combinations of the lead carrier (top fingerprint
+        // over the top two names, second fingerprint over the
+        // top name), then the same three of the other carrier.
+        // A refused hello usually declares itself inside a
+        // second; a silent one is cut at the 12 s no-candidate
+        // window, so the other carrier is reached in seconds
+        // on a refusing road and inside about 36 s of pure
+        // silence, never after the whole 40-combination h2
+        // rotation. Then every remaining quick combination,
+        // fingerprint outer, carriers interleaved per
+        // fingerprint. Then the deep pass: leading two
+        // fingerprints and names per carrier, 45 s
+        // no-candidate window, full 120 s budget, for the
+        // slow network the quick pass misjudged. The 600 s
+        // total bound still caps the whole start.
+        val plans = ArrayList<AttemptPlan>()
+        val planned = HashSet<Triple<Carrier, AetherFingerprint, String>>()
+        fun addPlan(carrier: Carrier, fingerprint: AetherFingerprint, sni: String, pass: Int, budgetMs: Long) {
+            if (pass == 0 && !planned.add(Triple(carrier, fingerprint, sni))) return
+            plans.add(
+                AttemptPlan(
+                    carrier, fingerprint, sni, pass,
+                    peers = if (plans.none { it.carrier == carrier }) peersFor(carrier) else emptyList(),
+                    budgetMs = budgetMs,
+                ),
+            )
+        }
+        fun leadPlans(carrier: Carrier) {
+            val fingerprints = fingerprintsFor(carrier)
+            val snis = snisFor(carrier)
+            addPlan(carrier, fingerprints[0], snis[0], 0, LEAD_ATTEMPT_BUDGET_MS)
+            addPlan(carrier, fingerprints[0], snis[1], 0, LEAD_ATTEMPT_BUDGET_MS)
+            addPlan(carrier, fingerprints[1], snis[0], 0, LEAD_ATTEMPT_BUDGET_MS)
+        }
+        leadPlans(leadCarrier)
+        leadPlans(otherCarrier)
+        for (fingerprint in fingerprintsFor(leadCarrier)) {
+            for (carrier in listOf(leadCarrier, otherCarrier)) {
+                for (sni in snisFor(carrier)) {
+                    addPlan(carrier, fingerprint, sni, 0, LEAD_ATTEMPT_BUDGET_MS)
+                }
+            }
+        }
+        for (carrier in listOf(leadCarrier, otherCarrier)) {
+            for (fingerprint in fingerprintsFor(carrier).take(2)) {
+                for (sni in snisFor(carrier).take(2)) {
+                    addPlan(carrier, fingerprint, sni, 1, ATTEMPT_BUDGET_MS)
+                }
+            }
+        }
+        LivingLog.log(
+            "ENTRY", "aether carrier plan",
+            mapOf(
+                "seq" to seq.toString(), "reason" to reason,
+                "leadCarrier" to leadCarrier.type,
+                "mciNetwork" to startMciNetwork.toString(),
+                "plans" to plans.size.toString(),
+                "leadBudgetMs" to LEAD_ATTEMPT_BUDGET_MS.toString(),
+                "noCandidateQuickMs" to NO_CANDIDATE_QUICK_MS.toString(),
+                "pinnedBudgetMs" to PINNED_BUDGET_MS.toString(),
+                "totalBudgetMs" to TOTAL_BUDGET_MS.toString(),
+            ),
+        )
         var attempt = 0
-        // Smart rotation order: fingerprint outer, SNI inner, so
-        // the learned fingerprint walks every SNI name before any
-        // other fingerprint is tried. The old SNI-outer order
-        // burned every fingerprint on one refused name first,
-        // and at the attempt budget the second name might never
-        // be reached. Pass 0 is the quick evidence pass over
-        // every combination; pass 1 is the deep pass, leading
-        // names and fingerprints only, long evidence window,
-        // for a slow network the quick pass misjudged.
-        for (pass in 0..1) {
-          val passSnis = if (pass == 0) snis else snis.take(2)
-          val passFingerprints = if (pass == 0) fingerprints else fingerprints.take(2)
-          for (fingerprint in passFingerprints) {
-            for (sni in passSnis) {
-              // A pinned attempt that fails retries this same winning
-              // combination endpoint-less before any rotation: the
-              // endpoint died, not the fingerprint or the SNI.
-              // Proven peers ride only the first combination,
-              // in order, inside one pinned budget total.
-              val peerQueue = provenPeers.toMutableList()
-              provenPeers = emptyList()
-              var pinRetry = peerQueue.isNotEmpty()
-              var gatewayRetry = true
-              var peerPhaseDeadlineMs = 0L
-              var peerAttempt = 0
+        for (plan in plans) {
+            val carrier = plan.carrier
+            val fingerprint = plan.fingerprint
+            val sni = plan.sni
+            val pass = plan.pass
+            // A pinned attempt that fails retries this same
+            // winning combination endpoint-less before any
+            // rotation: the endpoint died, not the carrier,
+            // fingerprint or SNI. Proven peers ride only the
+            // carrier's first combination, in order, inside
+            // one pinned budget total.
+            val peerQueue = plan.peers.toMutableList()
+            var pinRetry = peerQueue.isNotEmpty()
+            var gatewayRetry = true
+            var peerPhaseDeadlineMs = 0L
+            var peerAttempt = 0
               while (true) {
                 val elapsedMs = SystemClock.elapsedRealtime() - startStartedAt
                 if (elapsedMs >= TOTAL_BUDGET_MS) {
@@ -777,6 +946,9 @@ object AetherSupervisor {
                     "starting aether",
                     mapOf(
                         "sni" to sni,
+                        "carrier" to carrier.type,
+                        "pass" to pass.toString(),
+                        "budgetMs" to plan.budgetMs.toString(),
                         "mciNetwork" to startMciNetwork.toString(),
                         "fingerprint" to fingerprint.type,
                         "port" to PORT.toString(),
@@ -790,7 +962,7 @@ object AetherSupervisor {
                 )
                 val attemptStartedAt = SystemClock.elapsedRealtime()
                 val spawned = spawn(
-                    context, binary, workDir, sni, fingerprint, peer, startNetworkKey,
+                    context, binary, workDir, sni, fingerprint, peer, startNetworkKey, carrier,
                     seq, attempt, reason, callerFn,
                 ) ?: run {
                     // A spawn failure is local (binary, resources),
@@ -815,7 +987,7 @@ object AetherSupervisor {
                     (peerPhaseDeadlineMs - SystemClock.elapsedRealtime())
                         .coerceAtLeast(1L)
                 } else {
-                    ATTEMPT_BUDGET_MS
+                    plan.budgetMs
                 }
                 val attemptBudgetMs = minOf(
                     peerRemainingMs,
@@ -844,6 +1016,7 @@ object AetherSupervisor {
                     }
                     runningSni = sni
                     runningFingerprint = fingerprint
+                    runningCarrier = carrier
                     // Saved only for the network this spawn ran on,
                     // and only the gateway this spawn selected (or
                     // the peer it was pinned to). If the network
@@ -859,13 +1032,14 @@ object AetherSupervisor {
                             pendingWinner = PendingWinner(
                                 workDir, startNetworkKey, fingerprint, sni,
                                 spawnState.gatewayEndpoint ?: peer,
-                                spawnState.gen, Engine.trafficDownTotalBytes,
+                                carrier, spawnState.gen, Engine.trafficDownTotalBytes,
                             )
                         }
                         LivingLog.log(
                             "ENTRY", "winner pending received-bytes gate",
                             mapOf(
                                 "sni" to sni,
+                                "carrier" to carrier.type,
                                 "fingerprint" to fingerprint.type,
                                 "rxGate" to RX_GATE_BYTES.toString(),
                                 "spawnGen" to spawnState.gen.toString(),
@@ -879,6 +1053,7 @@ object AetherSupervisor {
                         "aether tunnel up",
                         mapOf(
                             "sni" to sni,
+                            "carrier" to carrier.type,
                             "fingerprint" to fingerprint.type,
                             "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                             "totalMs" to (SystemClock.elapsedRealtime() - startStartedAt).toString(),
@@ -895,6 +1070,7 @@ object AetherSupervisor {
                     "aether attempt ended, rotating",
                     mapOf(
                         "sni" to sni,
+                        "carrier" to carrier.type,
                         "fingerprint" to fingerprint.type,
                         "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                         "outcome" to end.name.lowercase(),
@@ -959,10 +1135,10 @@ object AetherSupervisor {
                     continue
                 }
                 if (end == AttemptEnd.CONNECT_IP_400 && gatewayRetry) {
-                    // The gateway refused, not the name: same
-                    // SNI and fingerprint, endpoint-less scan,
-                    // never the core's internal retry of the
-                    // dead gateway and never a name rotation
+                    // The gateway refused through every one of
+                    // the core's own connect-ip tries, not the
+                    // name: same SNI and fingerprint,
+                    // endpoint-less scan, never a name rotation
                     // for a gateway verdict.
                     gatewayRetry = false
                     LivingLog.log(
@@ -977,11 +1153,9 @@ object AetherSupervisor {
                 runCatching { stageListener?.invoke("Trying a different name") }
                 break
               }
-            }
-          }
         }
         LivingLog.log(
-            "ENTRY", "aether failed on every sni and fingerprint",
+            "ENTRY", "aether failed on every carrier, sni and fingerprint",
             mapOf(
                 "seq" to seq.toString(), "attempts" to attempt.toString(),
                 "reason" to reason, "callerFn" to callerFn,
@@ -1023,17 +1197,43 @@ object AetherSupervisor {
     var runningFingerprint: AetherFingerprint? = null
         private set
 
+    /** The carrier the running tunnel was established on. */
+    @Volatile
+    var runningCarrier: Carrier? = null
+        private set
+
     private fun learnedFile(workDir: File) = File(workDir, "aether-networks.json")
 
     /** One network's learned winner and its proven peer list, newest first. */
-    private class Learned(
+    private class LearnedWinner(
         val fingerprint: AetherFingerprint,
         val sni: String?,
         val peers: List<String>,
     )
 
-    private fun validGateway(gateway: String): Boolean =
-        gatewayReg.matchEntire("selected MASQUE gateway $gateway") != null
+    /**
+     * One network's learned winners, carrier-separated. The
+     * store's top-level fingerprint, sni and peers remain the
+     * h2 winner, exactly the pre-h3 shape, so an old store
+     * reads unchanged and a downgrade still finds its winner.
+     * The h3 winner lives in its own "h3" object with its own
+     * proven peers: a TCP-proven gateway is never pinned into
+     * a UDP spawn. "carrier" names the last RX-proven carrier.
+     */
+    private class Learned(
+        val h2: LearnedWinner?,
+        val h3: LearnedWinner?,
+        val lastCarrier: Carrier?,
+    ) {
+        fun winnerFor(carrier: Carrier): LearnedWinner? =
+            if (carrier == Carrier.H2) h2 else h3
+    }
+
+    // Stored peers are canonical endpoint strings: plain
+    // host:port for IPv4, [host]:port for IPv6, PattNG's
+    // AetherEndpoint form. Read-back canonicalizes, so an old
+    // IPv4 entry parses unchanged and no spelling of the same
+    // IPv6 gateway can enter the list twice.
 
     /** The learned winner for [key], or null when this network has none yet. */
     private fun learnedFor(workDir: File, key: String): Learned? {
@@ -1058,33 +1258,44 @@ object AetherSupervisor {
         return runCatching {
             val root = org.json.JSONObject(file.readText())
             val entry = root.optJSONObject(key) ?: return null
-            val fingerprint = AetherFingerprint.fromString(entry.optString("fingerprint")) ?: return null
-            // Proven peers, newest first. Only endpoint shapes
-            // this supervisor itself captures may be pinned
-            // with --peer. A pre-list store's single gateway
-            // migrates to the head of the list.
-            val peers = ArrayList<String>()
-            val array = entry.optJSONArray("peers")
-            if (array != null) {
-                for (i in 0 until array.length()) {
-                    val gateway = array.optString(i)
-                    if (validGateway(gateway) && gateway !in peers) peers.add(gateway)
-                    if (peers.size >= MAX_PROVEN_PEERS) break
+            fun parseWinner(obj: org.json.JSONObject?): LearnedWinner? {
+                if (obj == null) return null
+                val fingerprint =
+                    AetherFingerprint.fromString(obj.optString("fingerprint")) ?: return null
+                // Proven peers, newest first. Only endpoint
+                // shapes this supervisor itself captures may be
+                // pinned with --peer. A pre-list store's single
+                // gateway migrates to the head of the list.
+                val peers = ArrayList<String>()
+                val array = obj.optJSONArray("peers")
+                if (array != null) {
+                    for (i in 0 until array.length()) {
+                        val gateway = canonicalGateway(array.optString(i))
+                        if (gateway != null && gateway !in peers) peers.add(gateway)
+                        if (peers.size >= MAX_PROVEN_PEERS) break
+                    }
                 }
+                canonicalGateway(obj.optString("gateway"))?.let { gateway ->
+                    if (gateway !in peers) peers.add(0, gateway)
+                }
+                return LearnedWinner(
+                    fingerprint,
+                    obj.optString("sni").takeIf { it in SNIS },
+                    peers.take(MAX_PROVEN_PEERS),
+                )
             }
-            entry.optString("gateway").takeIf { validGateway(it) }?.let { gateway ->
-                if (gateway !in peers) peers.add(0, gateway)
-            }
+            val h2 = parseWinner(entry)
+            val h3 = parseWinner(entry.optJSONObject("h3"))
+            if (h2 == null && h3 == null) return null
             Learned(
-                fingerprint,
-                entry.optString("sni").takeIf { it in SNIS },
-                peers.take(MAX_PROVEN_PEERS),
+                h2, h3,
+                Carrier.values().firstOrNull { it.type == entry.optString("carrier") },
             )
         }.getOrNull()
     }
 
     /** Records [fingerprint], [sni] and the serving [gateway] endpoint as the winners on the network named [key]. */
-    private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String, gateway: String?) {
+    private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String, gateway: String?, carrier: Carrier) {
         runCatching {
             val file = learnedFile(workDir)
             val root = if (file.exists()) {
@@ -1098,30 +1309,47 @@ object AetherSupervisor {
             } else {
                 org.json.JSONObject()
             }
-            // Proven peer list: the newly proven gateway takes
-            // the head, older proven peers keep their order
-            // behind it, bounded. A commit with no captured
-            // gateway preserves the standing list.
-            val peers = ArrayList<String>()
-            if (!gateway.isNullOrEmpty() && validGateway(gateway)) peers.add(gateway)
+            // Proven peer list for this carrier only: the
+            // newly proven gateway takes the head, older
+            // proven peers of the same carrier keep their
+            // order behind it, bounded. A commit with no
+            // captured gateway preserves the standing list.
+            // The other carrier's winner and peers stand
+            // untouched.
             val old = root.optJSONObject(key)
-            val oldArray = old?.optJSONArray("peers")
+            val oldCarrierObj =
+                if (carrier == Carrier.H2) old else old?.optJSONObject("h3")
+            val peers = ArrayList<String>()
+            gateway?.let { canonicalGateway(it) }?.let { peers.add(it) }
+            val oldArray = oldCarrierObj?.optJSONArray("peers")
             if (oldArray != null) {
                 for (i in 0 until oldArray.length()) {
-                    val peer = oldArray.optString(i)
-                    if (validGateway(peer) && peer !in peers) peers.add(peer)
+                    val peer = canonicalGateway(oldArray.optString(i))
+                    if (peer != null && peer !in peers) peers.add(peer)
                 }
             }
-            old?.optString("gateway")?.takeIf { validGateway(it) }?.let { peer ->
+            canonicalGateway(oldCarrierObj?.optString("gateway").orEmpty())?.let { peer ->
                 if (peer !in peers) peers.add(peer)
             }
             val boundedPeers = peers.take(MAX_PROVEN_PEERS)
-            val entry = org.json.JSONObject()
+            val winnerObj = org.json.JSONObject()
                 .put("fingerprint", fingerprint.type)
                 .put("sni", sni)
                 .put("learnedAtMs", System.currentTimeMillis())
                 .put("peers", org.json.JSONArray(boundedPeers))
-            if (boundedPeers.isNotEmpty()) entry.put("gateway", boundedPeers.first())
+            if (boundedPeers.isNotEmpty()) winnerObj.put("gateway", boundedPeers.first())
+            val entry = if (carrier == Carrier.H2) {
+                // Top level stays the h2 winner, legacy shape;
+                // the standing h3 winner rides along preserved.
+                old?.optJSONObject("h3")?.let { winnerObj.put("h3", it) }
+                winnerObj
+            } else {
+                val preserved = old ?: org.json.JSONObject()
+                preserved.put("h3", winnerObj)
+                preserved
+            }
+            entry.put("carrier", carrier.type)
+            entry.put("learnedAtMs", System.currentTimeMillis())
             root.put(key, entry)
             // Bounded store: at most 32 networks remembered, the
             // oldest learned entries pruned first, so a life of
@@ -1162,6 +1390,7 @@ object AetherSupervisor {
                 // log verbatim, only that a gateway was learned.
                 mapOf(
                     "fingerprint" to fingerprint.type, "sni" to sni,
+                    "carrier" to carrier.type,
                     "gatewayLearned" to (!gateway.isNullOrEmpty()).toString(),
                     "provenPeers" to boundedPeers.size.toString(),
                 ),
@@ -1177,6 +1406,7 @@ object AetherSupervisor {
         fingerprint: AetherFingerprint,
         peer: String? = null,
         spawnNetworkKey: String? = null,
+        carrier: Carrier = Carrier.H2,
         seq: Int = 0,
         attempt: Int = 0,
         reason: String = "unspecified",
@@ -1216,14 +1446,25 @@ object AetherSupervisor {
                             "--scan", "balanced",
                             "--ip", "both",
                             "--masque-sni", sni,
-                            "--h2",
                         ),
                     )
+                    // Carrier, PattNG's exact shape: h2 is the
+                    // explicit flag; h3 is its absence, with
+                    // --opener stun after the fingerprint
+                    // arguments below (post 266's prescription,
+                    // not auto: no QUIC v2 bait, no no-STUN
+                    // scan variant). --ip both stays on both
+                    // carriers, one variable changed at a time;
+                    // post 266 proves IPv4 and both includes it.
+                    if (carrier == Carrier.H2) add("--h2")
                     // The attempt's ClientHello shape: PattNG's
                     // fingerprint arguments, in its MASQUE section,
                     // shaping the MASQUE handshakes and the WARP API
                     // calls alike.
                     addAll(fingerprint.arguments)
+                    if (carrier == Carrier.H3_STUN) {
+                        addAll(listOf("--opener", "stun"))
+                    }
                     // PattNG's endpoint, in its buildArguments place:
                     // after the fingerprint arguments, before
                     // quick-reconnect. Named, the core skips the scan
@@ -1245,16 +1486,17 @@ object AetherSupervisor {
                 "ENTRY", "aether spawn",
                 mapOf(
                     "sni" to sni,
+                    "carrier" to carrier.type,
                     "fingerprint" to fingerprint.name,
                     "peer" to if (peer != null) "remembered" else "scan",
-                    "args" to "bind,masque,scan-balanced,ip-both,masque-sni,h2,fingerprint,quick-reconnect",
+                    "args" to if (carrier == Carrier.H2) "bind,masque,scan-balanced,ip-both,masque-sni,h2,fingerprint,quick-reconnect" else "bind,masque,scan-balanced,ip-both,masque-sni,fingerprint,opener-stun,quick-reconnect",
                     "seq" to seq.toString(), "attempt" to attempt.toString(),
                     "reason" to reason, "callerFn" to callerFn,
                 ),
             )
             val proc = builder.start()
             spawnedProc = proc
-            val state = SpawnState(spawnGen.incrementAndGet(), spawnNetworkKey)
+            val state = SpawnState(spawnGen.incrementAndGet(), spawnNetworkKey, carrier)
             spawnedState = state
             LivingLog.log(
                 "ENTRY", "aether spawned",
@@ -1294,10 +1536,12 @@ object AetherSupervisor {
                             if (line.contains("address already in use", ignoreCase = true)) {
                                 state.bindFailed = true
                             }
-                            gatewayReg.find(line)?.let {
-                                state.gatewayEndpoint = it.groupValues[1]
-                                lastGatewayEndpoint = it.groupValues[1]
-                                lastGatewayHost = it.groupValues[1].substringBefore(':')
+                            gatewayReg.find(line)?.let { match ->
+                                endpointOf(match.groupValues[1])?.let { endpoint ->
+                                    state.gatewayEndpoint = endpoint.toString()
+                                    lastGatewayEndpoint = endpoint.toString()
+                                    lastGatewayHost = endpoint.host
+                                }
                             }
                             // The core's own verdict that this
                             // ClientHello's traffic is being dropped
@@ -1337,8 +1581,16 @@ object AetherSupervisor {
                             if (line.contains("tunnel failed before validation")) {
                                 state.tunnelEndedBeforeValidation++
                             }
-                            if (line.contains("connect-ip status: 400")) {
-                                state.connectIp400 = true
+                            // 400 counting is h2-only
+                            // (masque_h2.rs); an h3 attempt
+                            // never ends on it.
+                            if (state.carrier == Carrier.H2 &&
+                                line.contains("connect-ip status: 400")
+                            ) {
+                                state.connectIp400Count++
+                            }
+                            if (line.contains("connect-ip status: 200")) {
+                                state.connectIp400Count = 0
                             }
                             exitlocReg.find(line)?.let {
                                 state.entryRttMs = it.groupValues[1].toLong()
@@ -1496,7 +1748,7 @@ object AetherSupervisor {
                 // Left alone the core rescans and reconnects
                 // with the same refused name indefinitely.
                 if (state.noGatewayVerdict) return AttemptEnd.REFUSED
-                if (state.connectIp400) return AttemptEnd.CONNECT_IP_400
+                if (state.connectIp400Count >= CONNECT_IP_TRIES) return AttemptEnd.CONNECT_IP_400
                 if (state.tunnelEndedBeforeValidation >= 2) return AttemptEnd.REFUSED
                 val nowMs = SystemClock.elapsedRealtime()
                 if (state.scanStartedAtMs != 0L && state.candidateCount == 0 &&
@@ -1769,6 +2021,7 @@ object AetherSupervisor {
         }
         runningSni = null
         runningFingerprint = null
+        runningCarrier = null
         var interrupted = false
         runCatching { proc.destroy() }
         if (!waitForExit(proc, 2_000L) { interrupted = true }) {

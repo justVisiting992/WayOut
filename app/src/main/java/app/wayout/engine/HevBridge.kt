@@ -258,6 +258,12 @@ object HevBridge {
      * like the stop join.
      */
     private fun startNativeBounded(path: String, fd: Int, reason: String, callerFn: String): Boolean? {
+        // ZedSecure's HevTunCore assigns the flow check before every
+        // native start. WayOut's check is always null, so the hev-r6
+        // flow guard never starts; assigning it here, on the start
+        // road itself, means a stale check can never survive across
+        // starts even if one is ever installed by mistake.
+        TProxyService.flowCheck = null
         val stateLock = Any()
         var finished = false
         var abandoned = false

@@ -1,0 +1,7 @@
+Geo asset notice
+
+The geoip.dat and geosite.dat assets bundled inside the
+AndroidLibXrayLite library come from FDeghy's Iran-v2ray-rules.
+The geoip-only-cn-private.dat asset comes from Loyalsoldier's
+geoip rules. Both are fetched by AndroidLibXrayLite's own asset
+generation at build time and ship inside its release archive.

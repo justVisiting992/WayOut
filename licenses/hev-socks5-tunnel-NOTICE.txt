@@ -1,0 +1,10 @@
+hev-socks5-tunnel notice
+
+The bundled Android library is heiher/hev-socks5-tunnel 2.20.0,
+built by CluvexStudio/ZedSecure-Cores as release hev-r6 with two
+patches applied: patches/hev-2.21-fixes.patch and
+patches/hev-flow-guard.patch.
+Source: https://github.com/CluvexStudio/ZedSecure-Cores
+
+hev-socks5-tunnel itself is MIT licensed; see
+hev-socks5-tunnel-LICENSE.txt in this folder.
