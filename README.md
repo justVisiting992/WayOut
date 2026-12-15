@@ -75,6 +75,7 @@ WARP identity.
 | 🌍 | **Exit choice** | Automatic, any country found in the list, your saved exits, or your own subscriptions and single configs. Star to save, pin to keep. |
 | 📚 | **Subscriptions** | Add a subscription link or a single config by paste or QR scan. They join Automatic, or rotate inside themselves when selected. |
 | 🛡️ | **VPN or proxy only** | Whole-phone VPN, or just a local SOCKS proxy with no VPN permission. |
+| 🔒 | **Kill switch and always-on** | In VPN mode, traffic is held while searching, rotating or failed, instead of leaking direct. Always-on guidance opens Android VPN settings. Split-tunnel bypass apps stay direct by your choice. |
 | 📶 | **Share on your network** | Other phones on the same Wi-Fi or hotspot join through a QR code. Port and username/password are yours to set. |
 | 🧭 | **Routing and split tunneling** | Iranian and local sites can go direct, ads are blocked, you choose which apps use the tunnel. Bypass LAN lives inside routing. |
 | 💧 | **IP cleanness** | Every exit is scored. The full check list is one tap away: safety score, risk, country, city, organization and ASN. |
@@ -82,21 +83,23 @@ WARP identity.
 | 📈 | **Live traffic** | Speed and total counters with a graph, right on the main screen. |
 | 🪜 | **Session steps and log** | Every stage of the connection in plain words, and a full log to share when something goes wrong. |
 | 🦁 | **English and پارسی** | Full Persian translation with Vazirmatn, proper RTL layout, lion and sun flag in the language picker. |
-| 🎨 | **Themes** | Dark, light, AMOLED true black, and system. |
-| 🔄 | **Updates and tile** | Checks GitHub releases, prereleases included, and offers the new APK. A Quick Settings tile connects without opening the app. |
+| 🎨 | **Themes** | Dark, light, AMOLED true black, system, seven color accents and Material You. |
+| 🔄 | **Updates and tile** | Checks GitHub releases, prereleases included, and offers the new APK. A Quick Settings tile connects without opening the app, and long-press opens the main window. |
 
 ## <a id="how-it-works"></a>🔗 How it works
 
 ```mermaid
 flowchart LR
-    A["📱 Your phone"] --> B["🚪 WARP entry<br/>MASQUE HTTP/2"]
+    A["📱 Your phone"] --> B["🚪 WARP entry<br/>MASQUE HTTP/2 + HTTP/3 STUN"]
     B --> C["🌍 Exit config<br/>checked, country proven"]
     C --> D["🌐 Internet"]
 ```
 
-1. **Entry.** Aether opens a WARP tunnel over MASQUE (HTTP/2), with
-   SNI and fingerprint choices that adapt to the network. The saved
-   WARP identity is kept between sessions, so reconnects are fast.
+1. **Entry.** Aether opens a WARP tunnel over MASQUE. HTTP/2 leads
+   on a fresh network, HTTP/3 with the STUN opener is the fallback,
+   and the carrier that carried real traffic leads next time. SNI,
+   fingerprint and proven IPv4 or IPv6 gateways adapt per network.
+   The saved WARP identity is kept, so reconnects are fast.
 2. **Exit.** Configs from the built-in list, your subscriptions, or
    your saved exits are checked through the entry. The first that
    answers, and proves the chosen country when one is set, becomes
@@ -149,7 +152,7 @@ credit:
 | [Zeptun](https://github.com/Noisemux/Zeptun) by Noisemux | The TUN layer, hev-socks5-tunnel as fallback |
 | [Bettbox](https://github.com/appshubcc/Bettbox) | IP cleanness and the speed test design |
 | Mullvad's TunnelMonitor | The stall watcher |
-| Windscribe | The haptics |
+| Windscribe | The haptics, kill switch and always-on model |
 
 Bundled components are fetched at build time at pinned versions:
 AndroidLibXrayLite v26.12.15, Aether v2.5.2, Zeptun v1.1.3 and
