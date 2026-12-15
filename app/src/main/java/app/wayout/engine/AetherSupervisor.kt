@@ -72,7 +72,7 @@ object AetherSupervisor {
 
     /**
      * The whole start's bound across every rotation attempt.
-     * Seven SNIs times five fingerprints at the attempt budget
+     * Eight SNIs times five fingerprints at the attempt budget
      * alone was a worst case near an hour of connecting with
      * no verdict. Ten minutes is five full attempt budgets:
      * the learned winner and the early evidence (process death,
@@ -110,12 +110,17 @@ object AetherSupervisor {
      * Irancell name, post 258), grok.com second so a network whose
      * firewall is MCI's while its SIM or Wi-Fi says otherwise still
      * reaches the MCI name on the second SNI instead of after the
-     * whole chatgpt family. On a known MCI network the start moves
-     * grok.com to the front; see [mciNetwork].
+     * whole chatgpt family, www.chess.com third (the author's
+     * standing MASQUE SNI in the edited post 223, and PattNG's
+     * current default; added 2026-12-15 on the user's order, the
+     * proven firewall names keep their places ahead of it). On a
+     * known MCI network the start moves grok.com to the front; see
+     * [mciNetwork].
      */
     private val SNIS = listOf(
         "chatgpt.com",
         "grok.com",
+        "www.chess.com",
         "www.chatgpt.com",
         "chat.openai.com",
         "ws.chatgpt.com",

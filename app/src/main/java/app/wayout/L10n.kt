@@ -227,6 +227,10 @@ object L10n {
         "Remove?" to "حذف شود؟",
         "Undo" to "برگردان",
         "Later" to "بعداً",
+        "First connection" to "اتصال اول",
+        "The first tries can take longer. WayOut tests every way to find a way out, then downloads the config list and routing rules through the tunnel. One or two slow or failed first tries are normal." to
+            "تلاش‌های اول ممکن است بیشتر طول بکشند. WayOut همهٔ راه‌ها را امتحان می‌کند تا راه خروج را پیدا کند؛ بعد فهرست کانفیگ‌ها و قوانین مسیریابی را از داخل تونل دانلود می‌کند. یک یا دو تلاش اول کند یا ناموفق، طبیعی است.",
+        "Got it" to "فهمیدم",
         "Download" to "دانلود",
         "Upload" to "آپلود",
         "↓ Download" to "↓ دانلود",

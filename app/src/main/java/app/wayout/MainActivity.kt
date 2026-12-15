@@ -233,6 +233,7 @@ class MainActivity : Activity() {
     private val livePanels = HashSet<CenterPanelSession>()
     private var openOverlayCount = 0
     private var updateDialogOpen = false
+    private var firstRunNoticeOpen = false
     private var settingsPanelOpen = false
     // The battery entry at the top of settings, while the panel
     // stands: onResume rechecks the exemption (ZedSecure's
@@ -1095,6 +1096,14 @@ class MainActivity : Activity() {
         localeTextDirection(root)
         setContentView(root)
         refresh()
+        // First run only: the notice explains why the first tries
+        // can be slow or fail, before the user ever taps connect.
+        // Posted so the activity is resumed when the panel opens;
+        // the once-ever flag inside keeps recreation, theme and
+        // language switches from ever showing it twice. It opens
+        // before the update check can stack anything over it: the
+        // check's own overlay guard keeps it quiet meanwhile.
+        handler.post { maybeShowFirstRunNotice() }
         maybeAutoUpdateCheck()
     }
 
@@ -4116,6 +4125,77 @@ class MainActivity : Activity() {
                 }
             }
         }, "wayout-update-auto").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * The first-run notice (user order 2026-12-15): one centered
+     * dialogue on the very first run, concise and obvious, in the
+     * app's language. It says the first tries can take longer
+     * because the app tests every way to find a way out and then
+     * downloads the config list and routing rules through the
+     * tunnel, and that one or two slow or failed first tries are
+     * normal. Shown once ever: the flag is written the moment the
+     * panel actually opens, so recreation or a language switch
+     * never repeats it, and a failed open retries next launch.
+     * An existing install meeting this version sees it once too,
+     * which is the same first run of the notice itself. The one
+     * button wears the filled primary shape (Download, Start
+     * Test) and sits centered, palette colors in every theme,
+     * rajdhaniBold carrying Vazirmatn in Persian. Scrim and back
+     * dismiss through the panel's own road, same as settings.
+     */
+    private fun maybeShowFirstRunNotice() {
+        if (!alive() || firstRunNoticeOpen) return
+        val prefs = getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("first_run_notice_shown", false)) return
+        firstRunNoticeOpen = true
+        val session = CenterPanelSession()
+        session.addOnDismissed { firstRunNoticeOpen = false }
+        val panel = session.panel
+        panel.addView(sheetTitle("First connection"))
+        panel.addView(TextView(this).apply {
+            text = L10n.t(
+                "The first tries can take longer. WayOut tests every way " +
+                    "to find a way out, then downloads the config list and " +
+                    "routing rules through the tunnel. One or two slow or " +
+                    "failed first tries are normal.",
+            )
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(8), 0, 0)
+        })
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val gotItButton = Button(this).apply {
+            text = L10n.t("Got it")
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            isAllCaps = false
+            setTextColor(palette.onPrimary)
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+            states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onPrimary)),
+                states,
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
+            )
+            setOnClickListener { session.dismiss() }
+        }
+        addPressScale(gotItButton)
+        buttons.addView(gotItButton)
+        panel.addView(buttons, topMarginParams())
+        if (session.show()) {
+            prefs.edit().putBoolean("first_run_notice_shown", true).apply()
+        } else {
+            firstRunNoticeOpen = false
+        }
     }
 
     private fun showUpdateDialog(info: UpdateInfo) {
