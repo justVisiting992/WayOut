@@ -48,7 +48,7 @@ unless you want to.
 
 </div>
 
-arm64 phones only. Older versions live on the
+Android 10 (API 29) and up, arm64 phones only. Older versions live on the
 **[releases page](https://github.com/justVisiting992/WayOut/releases)**.
 Updates install over the old version and keep your settings and saved
 WARP identity.

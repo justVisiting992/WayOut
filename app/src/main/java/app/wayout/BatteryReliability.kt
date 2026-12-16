@@ -36,7 +36,38 @@ import app.wayout.engine.LivingLog
  * guess). The resume recheck is ZedSecure's SettingsScreen
  * LifecycleEventEffect ON_RESUME, adapted to MainActivity.
  * Vendor autostart screens have no public API to query or
- * grant, so nothing here claims they are set.
+ * grant, so nothing here claims they are set. The vendor
+ * component table is copied from judemanutd/AutoStarter
+ * AutoStartPermissionHelper.kt (read 2026-12-16), adapted:
+ * manufacturer and brand both classify (realme rides the
+ * ColorOS road, iQOO the vivo road), every candidate is
+ * tried in order and falls through on failure, and the
+ * standard AOSP roads remain after the vendor road. A
+ * vendor road that opened once is remembered per family so
+ * the next tap leads with the AOSP exemption instead of
+ * looping the user through the same vendor screen while
+ * Android still optimizes WayOut; that memory claims only
+ * that the screen opened, never that the switch was set.
+ * The Xiaomi per-app battery page is qhsailing/vigil
+ * HyperOsSettings.openBatterySettings (read 2026-12-16):
+ * com.miui.securitycenter PowerDetailActivity with
+ * package_name, package_label and uid extras, the page
+ * HyperOS 2 exposes as Battery, then the app-manager
+ * details page, then the standard roads.
+ *
+ * Older Android: the AOSP exemption API exists since
+ * API 23, so detection itself is old-Android safe. The
+ * diagnostics facts that arrived later are guarded by
+ * their exact API levels (background restriction and
+ * standby bucket API 28, previous-exit API 30) and read
+ * unknown below them instead of touching a missing
+ * method. The app floor itself stays minSdk 29: the
+ * bundled Aether, AndroidLibXrayLite and Zeptun native
+ * libraries carry Android API 29 in their ELF notes, and
+ * VpnService.Builder.setMetered plus isAlwaysOn and
+ * isLockdownEnabled are API 29, so an Android 8 claim
+ * would be false until the cores are rebuilt for API 26
+ * and proven on such a device.
  *
  * HyperOS distinction (user device proof 2026-12-14, entry
  * still shown after setting No restrictions): Xiaomi's
@@ -58,13 +89,27 @@ object BatteryReliability {
 
     private const val XIAOMI_NO_RESTRICT_KEY = "MILLET_NO_RESTRICT_APP"
 
-    private fun isXiaomiFamily(): Boolean {
+    private fun vendorFamily(): String {
         val maker = Build.MANUFACTURER.lowercase()
         val brand = Build.BRAND.lowercase()
-        return listOf("xiaomi", "redmi", "poco").any {
-            maker.contains(it) || brand.contains(it)
+        fun anyOf(vararg names: String): Boolean =
+            names.any { maker.contains(it) || brand.contains(it) }
+        return when {
+            anyOf("xiaomi", "redmi", "poco") -> "xiaomi"
+            anyOf("huawei") -> "huawei"
+            anyOf("honor") -> "honor"
+            anyOf("oppo", "realme") -> "oppo"
+            anyOf("vivo", "iqoo") -> "vivo"
+            anyOf("samsung") -> "samsung"
+            anyOf("oneplus") -> "oneplus"
+            anyOf("asus") -> "asus"
+            anyOf("nokia", "hmd") -> "nokia"
+            anyOf("letv", "leeco") -> "letv"
+            else -> "other"
         }
     }
+
+    private fun isXiaomiFamily(): Boolean = vendorFamily() == "xiaomi"
 
     /** AOSP Doze whitelist fact alone. Unknown reads exempt: never nag on a guess. */
     fun isAospExempt(context: Context): Boolean = runCatching {
@@ -94,35 +139,22 @@ object BatteryReliability {
 
     /**
      * Send the user to the battery screen that sets no
-     * restriction, on every vendor: the direct exemption
-     * dialog first (Hiddify), then the optimization list, app
-     * details and system settings (ZedSecure). Each candidate
-     * that throws or resolves to nothing falls through; the
-     * road that opened is logged so a vendor quirk is a fact
-     * in the next diagnosis, not a guess.
+     * restriction, on every vendor: the vendor road first
+     * (AutoStarter component table, Xiaomi page from
+     * vigil), then the direct exemption dialog (Hiddify),
+     * the optimization list, app details and system
+     * settings (ZedSecure). Each candidate that throws or
+     * resolves to nothing falls through; the road that
+     * opened is logged so a vendor quirk is a fact in the
+     * next diagnosis, not a guess.
      */
     fun openBatterySettings(activity: Activity) {
-        // On Xiaomi-family phones the screen the user knows
-        // as No restrictions is PowerKeeper's per-app battery
-        // saver page (community-founded component, package
-        // name and label extras); it leads, and the standard
-        // roads below remain the fallback when the component
-        // is absent or refuses. Everywhere else the direct
-        // exemption dialog leads exactly as before.
-        val xiaomiRoad = if (isXiaomiFamily()) listOf(
-            "xiaomi-powerkeeper" to Intent().apply {
-                component = ComponentName(
-                    "com.miui.powerkeeper",
-                    "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
-                )
-                putExtra("package_name", activity.packageName)
-                putExtra(
-                    "package_label",
-                    activity.applicationInfo.loadLabel(activity.packageManager).toString(),
-                )
-            },
-        ) else emptyList()
-        val candidates = xiaomiRoad + listOf(
+        val family = vendorFamily()
+        val prefs = activity.getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
+        val vendorRoadOpenedKey = "battery_vendor_road_opened_$family"
+        val vendorRoadOpened = prefs.getBoolean(vendorRoadOpenedKey, false)
+        val vendorRoads = vendorCandidates(activity, family)
+        val standardRoads = listOf(
             "direct-request" to Intent(
                 Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:${activity.packageName}"),
@@ -136,17 +168,201 @@ object BatteryReliability {
             ),
             "system-settings" to Intent(Settings.ACTION_SETTINGS),
         )
+        // Xiaomi detection can prove No restrictions through
+        // MILLET_NO_RESTRICT_APP, so its page always leads.
+        // Other vendor switches cannot be read back: after
+        // that screen opened once, lead with the AOSP road
+        // so the user is never looped through one screen
+        // while Android still optimizes WayOut.
+        val candidates = if (family == "xiaomi" || !vendorRoadOpened) {
+            vendorRoads + standardRoads
+        } else {
+            standardRoads + vendorRoads
+        }
         for ((road, intent) in candidates) {
             val opened = runCatching { activity.startActivity(intent) }.isSuccess
             if (opened) {
+                if (road.startsWith("vendor-")) {
+                    prefs.edit().putBoolean(vendorRoadOpenedKey, true).apply()
+                }
                 LivingLog.log(
                     "APP", "battery settings opened",
-                    mapOf("road" to road, "manufacturer" to Build.MANUFACTURER),
+                    mapOf(
+                        "road" to road,
+                        "manufacturer" to Build.MANUFACTURER,
+                        "brand" to Build.BRAND,
+                        "family" to family,
+                    ),
                 )
                 return
             }
         }
         LivingLog.log("APP", "battery settings: no road opened on this ROM")
+    }
+
+    private fun componentIntent(
+        road: String,
+        packageName: String,
+        className: String,
+    ): Pair<String, Intent> = road to Intent().apply {
+        component = ComponentName(packageName, className)
+        addCategory(Intent.CATEGORY_DEFAULT)
+    }
+
+    private fun vendorCandidates(
+        activity: Activity,
+        family: String,
+    ): List<Pair<String, Intent>> = when (family) {
+        "xiaomi" -> listOf(
+            "vendor-xiaomi-power-detail" to Intent().apply {
+                component = ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.powercenter.legacypowerrank.PowerDetailActivity",
+                )
+                putExtra("package_name", activity.packageName)
+                putExtra(
+                    "package_label",
+                    activity.applicationInfo.loadLabel(activity.packageManager).toString(),
+                )
+                putExtra("uid", activity.applicationInfo.uid)
+            },
+            "vendor-xiaomi-app-details" to Intent(
+                "miui.intent.action.APP_MANAGER_APPLICATION_DETAIL",
+            ).apply {
+                component = ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.appmanager.ApplicationsDetailsActivity",
+                )
+                putExtra("package_name", activity.packageName)
+                putExtra(
+                    "miui.intent.extra.USER_ID",
+                    android.os.Process.myUid() / 100000,
+                )
+            },
+            componentIntent(
+                "vendor-xiaomi-autostart",
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            ),
+        )
+        "huawei" -> listOf(
+            componentIntent(
+                "vendor-huawei-startup",
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            ),
+            componentIntent(
+                "vendor-huawei-protect",
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.optimize.process.ProtectActivity",
+            ),
+        )
+        "honor" -> listOf(
+            componentIntent(
+                "vendor-honor-protect",
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.optimize.process.ProtectActivity",
+            ),
+            componentIntent(
+                "vendor-honor-startup",
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            ),
+        )
+        "oppo" -> listOf(
+            componentIntent(
+                "vendor-oppo-startup",
+                "com.coloros.safecenter",
+                "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            ),
+            componentIntent(
+                "vendor-oppo-safe-startup",
+                "com.oppo.safe",
+                "com.oppo.safe.permission.startup.StartupAppListActivity",
+            ),
+            componentIntent(
+                "vendor-oppo-startup-app",
+                "com.coloros.safecenter",
+                "com.coloros.safecenter.startupapp.StartupAppListActivity",
+            ),
+        )
+        "vivo" -> listOf(
+            componentIntent(
+                "vendor-vivo-whitelist",
+                "com.iqoo.secure",
+                "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+            ),
+            componentIntent(
+                "vendor-vivo-bg-startup",
+                "com.vivo.permissionmanager",
+                "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+            ),
+            componentIntent(
+                "vendor-vivo-bg-startup-manager",
+                "com.iqoo.secure",
+                "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+            ),
+        )
+        "samsung" -> listOf(
+            componentIntent(
+                "vendor-samsung-battery",
+                "com.samsung.android.lool",
+                "com.samsung.android.sm.ui.battery.BatteryActivity",
+            ),
+            componentIntent(
+                "vendor-samsung-checkable-apps",
+                "com.samsung.android.lool",
+                "com.samsung.android.sm.battery.ui.usage.CheckableAppListActivity",
+            ),
+            componentIntent(
+                "vendor-samsung-battery-ui",
+                "com.samsung.android.lool",
+                "com.samsung.android.sm.battery.ui.BatteryActivity",
+            ),
+        )
+        "oneplus" -> listOf(
+            componentIntent(
+                "vendor-oneplus-chain-launch",
+                "com.oneplus.security",
+                "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity",
+            ),
+            "vendor-oneplus-background-optimize" to Intent(
+                "com.android.settings.action.BACKGROUND_OPTIMIZE",
+            ).addCategory(Intent.CATEGORY_DEFAULT),
+            // Newer OnePlus runs ColorOS, so its road follows.
+            componentIntent(
+                "vendor-oneplus-coloros-startup",
+                "com.coloros.safecenter",
+                "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            ),
+        )
+        "asus" -> listOf(
+            componentIntent(
+                "vendor-asus-power-saver",
+                "com.asus.mobilemanager",
+                "com.asus.mobilemanager.powersaver.PowerSaverSettings",
+            ),
+            componentIntent(
+                "vendor-asus-autostart",
+                "com.asus.mobilemanager",
+                "com.asus.mobilemanager.autostart.AutoStartActivity",
+            ),
+        )
+        "nokia" -> listOf(
+            componentIntent(
+                "vendor-nokia-power-saver",
+                "com.evenwell.powersaving.g3",
+                "com.evenwell.powersaving.g3.exception.PowerSaverExceptionActivity",
+            ),
+        )
+        "letv" -> listOf(
+            componentIntent(
+                "vendor-letv-autoboot",
+                "com.letv.android.letvsafe",
+                "com.letv.android.letvsafe.AutobootManageActivity",
+            ),
+        )
+        else -> emptyList()
     }
 
     /**
@@ -167,19 +383,32 @@ object BatteryReliability {
             "batteryAospExempt" to isAospExempt(context).toString(),
             "batteryXiaomiNoRestrict" to
                 (isXiaomiNoRestrict(context)?.toString() ?: "unknown"),
-            "backgroundRestricted" to runCatching {
-                am?.isBackgroundRestricted?.toString() ?: "unknown"
-            }.getOrDefault("unknown"),
+            "backgroundRestricted" to if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            ) {
+                runCatching {
+                    am?.isBackgroundRestricted?.toString() ?: "unknown"
+                }.getOrDefault("unknown")
+            } else {
+                "unknown"
+            },
             "powerSave" to runCatching {
                 pm?.isPowerSaveMode?.toString() ?: "unknown"
             }.getOrDefault("unknown"),
             "deviceIdle" to runCatching {
                 pm?.isDeviceIdleMode?.toString() ?: "unknown"
             }.getOrDefault("unknown"),
-            "standbyBucket" to runCatching {
-                val usm = context.getSystemService(UsageStatsManager::class.java)
-                usm?.appStandbyBucket?.toString() ?: "unknown"
-            }.getOrDefault("unknown"),
+            "standbyBucket" to if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            ) {
+                runCatching {
+                    val usm = context.getSystemService(UsageStatsManager::class.java)
+                    usm?.appStandbyBucket?.toString() ?: "unknown"
+                }.getOrDefault("unknown")
+            } else {
+                "unknown"
+            },
+            "batteryVendorFamily" to vendorFamily(),
         )
         return fields
     }
