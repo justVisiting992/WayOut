@@ -879,10 +879,17 @@ class MainActivity : Activity() {
                     optimisticFrom = Engine.Phase.FAILED
                     optimisticPhase = Engine.Phase.ENTRY
                     optimisticAtMs = android.os.SystemClock.elapsedRealtime()
+                    optimisticPowerGen = Engine.claimPowerIntent(true)
+                    optimisticEngineGen = Engine.sessionGeneration()
+                    stopConnectGauge()
                     refresh()
                     startForegroundService(
                         Intent(this@MainActivity, WayOutVpnService::class.java)
-                            .setAction(WayOutVpnService.ACTION_RETRY),
+                            .setAction(WayOutVpnService.ACTION_RETRY)
+                            .putExtra(
+                                WayOutVpnService.EXTRA_POWER_GENERATION,
+                                optimisticPowerGen,
+                            ),
                     )
                 } else {
                     Engine.nextExit()
@@ -1455,7 +1462,7 @@ class MainActivity : Activity() {
         if (::heroKey.isInitialized) heroKey.setMotionEnabled(true)
         handler.removeCallbacks(ticker)
         handler.post(ticker)
-        if (::pulseRing.isInitialized) updateRings(force = true)
+        if (::pulseRing.isInitialized) updateRings(force = true, displayPhase = apparentPhase())
     }
 
     override fun onDestroy() {
@@ -1538,9 +1545,12 @@ class MainActivity : Activity() {
      * Both animate view properties only (scale and alpha, composited),
      * so the cost is the compositor's, not the app's.
      */
-    private fun updateRings(force: Boolean = false) {
+    private fun updateRings(
+        force: Boolean = false,
+        displayPhase: Engine.Phase = Engine.phase,
+    ) {
         if (!::pulseRing.isInitialized) return
-        val phase = Engine.phase
+        val phase = displayPhase
         val entering = phase == Engine.Phase.CONNECTED && lastRingPhase != Engine.Phase.CONNECTED
         if (!force && !entering && phase == lastRingPhase) return
         lastRingPhase = phase
@@ -2231,8 +2241,57 @@ class MainActivity : Activity() {
 
     // -------------------------------------------------------------- refresh
 
+    /**
+     * The apparent state: the last power press paints the whole
+     * screen at once, key, status, traffic and rings, while
+     * teardown or startup runs behind it (user order
+     * 2026-12-16). The paint stands until the engine truth
+     * lands in the session the press claimed, or a newer
+     * power claim from another surface supersedes it. No
+     * timer hands paint back: a slow teardown never resurrects
+     * a connected screen over a disconnect press, and a slow
+     * startup never resurrects off over a connect press.
+     */
+    private fun apparentPhase(): Engine.Phase {
+        val phase = Engine.phase
+        val optimistic = optimisticPhase
+        if (optimistic == null) {
+            // Another surface pressed: tile, notification or
+            // system. The screen follows the standing intent
+            // the same way, apparent off over a teardown,
+            // apparent connecting over a pending start. A
+            // failure with the intent still connected is
+            // truth and stands.
+            return when {
+                !Engine.powerDesiredActive &&
+                    phase != Engine.Phase.OFF -> Engine.Phase.OFF
+                Engine.powerDesiredActive &&
+                    phase == Engine.Phase.OFF -> Engine.Phase.ENTRY
+                else -> phase
+            }
+        }
+        if (Engine.powerIntentGeneration() != optimisticPowerGen) {
+            optimisticPhase = null
+            optimisticFrom = null
+            return phase
+        }
+        val newSession = Engine.sessionGeneration() != optimisticEngineGen
+        val caughtUp = when (optimistic) {
+            Engine.Phase.OFF ->
+                phase == Engine.Phase.OFF || phase == Engine.Phase.FAILED
+            else -> newSession && phase != Engine.Phase.OFF
+        }
+        if (caughtUp) {
+            optimisticPhase = null
+            optimisticFrom = null
+            return phase
+        }
+        return optimistic
+    }
+
     private fun refresh() {
         val phase = Engine.phase
+        val displayPhase = apparentPhase()
         // Windscribe copy: handleConnectionHapticFeedback drops the
         // first state and AppConnectButton plays LongPress when the
         // state lands on Connected or Disconnected. Named adaptation:
@@ -2248,14 +2307,26 @@ class MainActivity : Activity() {
             heroKey.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
         lastHapticPhase = phase
-        val connected = phase == Engine.Phase.CONNECTED
-        val connecting = phase == Engine.Phase.ENTRY || phase == Engine.Phase.LIST ||
-            phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING
-        val failed = phase == Engine.Phase.FAILED
+        val connected = displayPhase == Engine.Phase.CONNECTED
+        val connecting = displayPhase == Engine.Phase.ENTRY || displayPhase == Engine.Phase.LIST ||
+            displayPhase == Engine.Phase.TESTING || displayPhase == Engine.Phase.PROVING
+        val failed = displayPhase == Engine.Phase.FAILED
         // The status line narrates the engine's current action at all
-        // times; it is hidden only while Off.
-        setTextIfChanged(statusView, Engine.displayStatus)
-        setVisibilityIfChanged(statusRow, if (phase == Engine.Phase.OFF) View.GONE else View.VISIBLE)
+        // times; it is hidden only while Off. Apparent off hides
+        // it in the disconnect press itself, teardown behind it.
+        // Apparent connecting over the old session still tearing
+        // down reads plain Connecting, never the old exit's line.
+        setTextIfChanged(
+            statusView,
+            if (optimisticPhase == Engine.Phase.ENTRY &&
+                Engine.sessionGeneration() == optimisticEngineGen
+            ) {
+                "Connecting"
+            } else {
+                Engine.displayStatus
+            },
+        )
+        setVisibilityIfChanged(statusRow, if (displayPhase == Engine.Phase.OFF) View.GONE else View.VISIBLE)
         // The traffic widget lives only while connected, the one
         // state where the stats samples exist. Sampling stops with
         // the service stats thread on disconnect; here a fresh
@@ -2352,35 +2423,8 @@ class MainActivity : Activity() {
         }
         speedSheetSync?.invoke()
         cleannessSheetSync?.invoke()
-        updateRings()
-        // Instant decor: the key paints the optimistic phase from the
-        // press until the engine phase agrees with it. Agreement for
-        // a connect press is any live phase, for a disconnect press
-        // OFF or FAILED. A lapsed window hands paint back to truth.
-        val optimistic = optimisticPhase
-        if (optimistic != null) {
-            // A failure is truth the moment it lands: the painted
-            // connecting key must not contradict it for the rest of
-            // the optimistic window.
-            // FAILED clears a connect paint only when the failure
-            // is new. A reconnect press from FAILED paints ENTRY
-            // while the phase still reads FAILED until the engine
-            // moves; clearing on that same FAILED snapped the key
-            // straight back to Connect and the next tap read the
-            // wrong direction.
-            val caughtUp = when (optimistic) {
-                Engine.Phase.OFF -> phase == Engine.Phase.OFF ||
-                    phase == Engine.Phase.FAILED
-                else -> phase != Engine.Phase.OFF &&
-                    !(phase == Engine.Phase.FAILED &&
-                        optimisticFrom == Engine.Phase.FAILED)
-            }
-            if (caughtUp || android.os.SystemClock.elapsedRealtime() - optimisticAtMs > 10_000L) {
-                optimisticPhase = null
-                optimisticFrom = null
-            }
-        }
-        val heroPhase = optimisticPhase ?: phase
+        updateRings(displayPhase = displayPhase)
+        val heroPhase = displayPhase
         val heroConnected = heroPhase == Engine.Phase.CONNECTED
         val heroConnecting = heroPhase == Engine.Phase.ENTRY || heroPhase == Engine.Phase.LIST ||
             heroPhase == Engine.Phase.TESTING || heroPhase == Engine.Phase.PROVING
@@ -2608,13 +2652,23 @@ class MainActivity : Activity() {
      * the next phase's floor takes over from wherever the creep got.
      */
     private fun renderConnectGauge() {
-        val floor = Engine.connectPercent.toFloat()
-        val ceiling = when (Engine.phase) {
+        // Apparent connecting over the old session: the new
+        // session has earned no percent yet, so the gauge
+        // starts at zero and creeps the entry range while
+        // teardown and the pending start run behind it. The
+        // old session's 100 never stands over a fresh press.
+        val apparentEntry = optimisticPhase == Engine.Phase.ENTRY &&
+            Engine.sessionGeneration() == optimisticEngineGen
+        val floor = if (apparentEntry) 0f else Engine.connectPercent.toFloat()
+        val ceiling = when {
+            apparentEntry -> 29f
+            else -> when (Engine.phase) {
             Engine.Phase.ENTRY -> 29f
             Engine.Phase.LIST -> 44f
             Engine.Phase.TESTING -> 84f
             Engine.Phase.PROVING -> 99f
             else -> floor
+            }
         }
         if (connectShown < floor) connectShown = floor
         val target = maxOf(floor, ceiling)
@@ -9873,36 +9927,36 @@ class MainActivity : Activity() {
     }
 
     private fun toggle() {
-        // Decor first, job behind it: the key repaints in this same
-        // press, reading Connect and off after a disconnect press,
-        // Disconnect and connecting after a connect press. The
-        // engine phase catches up in the background, the UI never
-        // waits for it.
+        // Apparent state first, job behind it (user order
+        // 2026-12-16): the whole screen takes the pressed
+        // state in this same press. Disconnect reads initial
+        // off at once, status, traffic and rings included,
+        // while teardown runs in the background, whether the
+        // session was connected, still connecting, or in the
+        // middle of changing exit. Connect reads connecting
+        // at once while startup, or a pending start behind
+        // teardown, runs behind it.
         //
-        // Direction reads truth where paint and truth disagree
-        // past a short grace: a FAILED engine always reconnects
-        // (START, never a STOP into a dead session), a connect
-        // paint over a still-OFF engine retries START, and a
-        // disconnect paint over a still-CONNECTED engine retries
-        // STOP. Inside the grace a second press reverses the
-        // painted intent at once, as founded.
+        // Direction is the apparent state, always: repeated
+        // consecutive pushes reverse the standing intent no
+        // matter how long teardown or startup takes, and the
+        // power intent generation makes the last push the
+        // only one that stands. The service executes it
+        // exactly: a start behind teardown is recorded
+        // pending, a stop cancels that pending start, and a
+        // stale generation can never move intent backward.
+        // A FAILED engine with no paint standing reconnects,
+        // never a STOP into a dead session; the blocking
+        // hold reads active, the key disconnects and releases
+        // traffic, Retry is the pill.
         val phase = Engine.phase
-        val optimistic = optimisticPhase
-        val optimisticAgeMs =
-            android.os.SystemClock.elapsedRealtime() - optimisticAtMs
+        val shown = apparentPhase()
         val active = when {
-            // Blocking hold reads active: the key disconnects
-            // and releases traffic, Retry is the pill.
+            optimisticPhase != null ->
+                shown != Engine.Phase.OFF && shown != Engine.Phase.FAILED
             phase == Engine.Phase.FAILED && Engine.blockingHold -> true
             phase == Engine.Phase.FAILED -> false
-            optimistic != null && optimisticAgeMs > 1500L &&
-                phase == Engine.Phase.OFF -> false
-            optimistic != null && optimisticAgeMs > 1500L &&
-                phase == Engine.Phase.CONNECTED -> true
-            else -> {
-                val shown = optimistic ?: phase
-                shown != Engine.Phase.OFF && shown != Engine.Phase.FAILED
-            }
+            else -> shown != Engine.Phase.OFF
         }
         if (active && Engine.alwaysOnActive) {
             showAlwaysOnDialog()
@@ -9911,17 +9965,35 @@ class MainActivity : Activity() {
         optimisticFrom = phase
         optimisticPhase = if (active) Engine.Phase.OFF else Engine.Phase.ENTRY
         optimisticAtMs = android.os.SystemClock.elapsedRealtime()
+        optimisticPowerGen = Engine.claimPowerIntent(!active)
+        optimisticEngineGen = Engine.sessionGeneration()
+        if (active) {
+            // The speed test belonged to the exit being left:
+            // it resets in the disconnect press itself, not
+            // when teardown lands behind it.
+            SpeedTest.cancel()
+        } else {
+            stopConnectGauge()
+        }
         refresh()
         if (active) {
-            startService(Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_STOP))
+            startService(
+                Intent(this, WayOutVpnService::class.java)
+                    .setAction(WayOutVpnService.ACTION_STOP)
+                    .putExtra(
+                        WayOutVpnService.EXTRA_POWER_GENERATION,
+                        optimisticPowerGen,
+                    ),
+            )
             return
         }
         // Proxy only needs no VPN permission, PattNG mode road.
         val prepare = if (Engine.isVpnMode(this)) VpnService.prepare(this) else null
         if (prepare != null) {
+            pendingPermissionPowerGen = optimisticPowerGen
             startActivityForResult(prepare, 1)
         } else {
-            startEngine()
+            startEngine(optimisticPowerGen)
         }
     }
 
@@ -9945,19 +10017,33 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == 1 && resultCode == RESULT_OK) {
-            startEngine()
+            // Only the standing intent starts: a newer push
+            // from tile or notification while the permission
+            // sheet stood supersedes this grant.
+            if (pendingPermissionPowerGen == Engine.powerIntentGeneration() &&
+                Engine.powerDesiredActive
+            ) {
+                startEngine(pendingPermissionPowerGen)
+            }
+            pendingPermissionPowerGen = 0
         } else if (requestCode == 1) {
             // Permission refused: the painted connecting state was
-            // never real, hand paint back to the engine phase.
-            optimisticPhase = null
-            optimisticFrom = null
+            // never real, hand paint back to the engine phase,
+            // unless a newer intent already superseded it.
+            if (pendingPermissionPowerGen == Engine.powerIntentGeneration()) {
+                optimisticPhase = null
+                optimisticFrom = null
+            }
+            pendingPermissionPowerGen = 0
             refresh()
         }
     }
 
-    private fun startEngine() {
+    private fun startEngine(powerGen: Int) {
         requestNotificationsIfNeeded()
-        val intent = Intent(this, WayOutVpnService::class.java).setAction(WayOutVpnService.ACTION_START)
+        val intent = Intent(this, WayOutVpnService::class.java)
+            .setAction(WayOutVpnService.ACTION_START)
+            .putExtra(WayOutVpnService.EXTRA_POWER_GENERATION, powerGen)
         startForegroundService(intent)
     }
 
@@ -9993,6 +10079,15 @@ class MainActivity : Activity() {
         private var optimisticPhase: Engine.Phase? = null
         private var optimisticAtMs: Long = 0L
         private var optimisticFrom: Engine.Phase? = null
+        // The power intent generation this paint claimed, and
+        // the engine session generation standing at the press.
+        // A newer claim from tile, notification or system
+        // supersedes the paint; the session generation tells
+        // a new session's live phase from the old session
+        // still tearing down behind a reversal.
+        private var optimisticPowerGen: Int = 0
+        private var optimisticEngineGen: Int = 0
+        private var pendingPermissionPowerGen: Int = 0
         private var pingShown: Long = -1
         private var pingTarget: Long = -1
 

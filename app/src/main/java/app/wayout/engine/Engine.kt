@@ -976,6 +976,49 @@ object Engine {
 
     private val sessionGen = AtomicInteger(0)
 
+    fun sessionGeneration(): Int = sessionGen.get()
+
+    // Power intent, generation claimed (user order 2026-12-16):
+    // every surface that can start or stop WayOut, main key,
+    // tile, notification, system always-on, claims the next
+    // generation with its desired state. The latest claim is
+    // the only intent that stands, so repeated consecutive
+    // pushes, however fast or slow the teardown behind them,
+    // resolve to the last push and never to a stale retry of
+    // an earlier one. The service lifecycle generation then
+    // executes exactly that intent: a start behind teardown
+    // is recorded pending, a stop cancels the pending start.
+    private val powerIntentLock = Any()
+    private val powerIntentGen = AtomicInteger(0)
+
+    @Volatile
+    var powerDesiredActive: Boolean = false
+        private set
+
+    fun powerIntentGeneration(): Int = powerIntentGen.get()
+
+    /**
+     * Claims [active] as the standing power intent and returns
+     * its generation. A caller that already claimed (the main
+     * key paints first, then sends the service intent) passes
+     * its [generation] back so the service claim is the same
+     * claim, never a second one; a stale generation cannot
+     * move the standing intent backward.
+     */
+    fun claimPowerIntent(active: Boolean, generation: Int? = null): Int =
+        synchronized(powerIntentLock) {
+            if (generation == null) {
+                powerDesiredActive = active
+                powerIntentGen.incrementAndGet()
+            } else if (generation >= powerIntentGen.get()) {
+                powerIntentGen.set(generation)
+                powerDesiredActive = active
+                generation
+            } else {
+                powerIntentGen.get()
+            }
+        }
+
     /**
      * The one engine lifecycle lock. Prepare claim and
      * shutdown claim are atomic under it, ownership judged

@@ -418,6 +418,10 @@ class WayOutVpnService : VpnService() {
             return START_STICKY
         }
         if (intent?.action == ACTION_RETRY) {
+            Engine.claimPowerIntent(
+                true,
+                intent.getIntExtra(EXTRA_POWER_GENERATION, 0).takeIf { it > 0 },
+            )
             var retryGen = 0
             synchronized(lifecycleLock) {
                 claimSeq.incrementAndGet()
@@ -447,6 +451,9 @@ class WayOutVpnService : VpnService() {
             // in system settings restores the stop at once.
             val alwaysOnNow = runCatching { isAlwaysOn }.getOrDefault(false)
             if (alwaysOnNow && working && !destroyed) {
+                // The refused stop never stood: the standing
+                // intent stays connected, newest generation.
+                Engine.claimPowerIntent(true)
                 Engine.alwaysOnActive = true
                 LivingLog.log(
                     "APP",
@@ -456,6 +463,10 @@ class WayOutVpnService : VpnService() {
                 return START_STICKY
             }
             if (!alwaysOnNow) Engine.alwaysOnActive = false
+            Engine.claimPowerIntent(
+                false,
+                intent.getIntExtra(EXTRA_POWER_GENERATION, 0).takeIf { it > 0 },
+            )
             var shell = false
             var liveGen = 0
             var guardSeq = 0
@@ -539,6 +550,10 @@ class WayOutVpnService : VpnService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        Engine.claimPowerIntent(
+            true,
+            intent?.getIntExtra(EXTRA_POWER_GENERATION, 0)?.takeIf { it > 0 },
+        )
         // Atomic start claim: working, generation and startId
         // move together. A duplicate start updates startId. A
         // start during teardown, or while the old engine
@@ -3175,6 +3190,7 @@ class WayOutVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        Engine.claimPowerIntent(false)
         // Revoke names the live session at delivery, like a
         // stop intent, and cancels a recorded pending start.
         var liveGen = 0
@@ -3267,6 +3283,7 @@ class WayOutVpnService : VpnService() {
         const val ACTION_STOP = "app.wayout.STOP"
         const val ACTION_NEXT_EXIT = "app.wayout.NEXT_EXIT"
         const val ACTION_RETRY = "app.wayout.RETRY"
+        const val EXTRA_POWER_GENERATION = "app.wayout.POWER_GENERATION"
         private const val ACTION_REPOST_NOTIFICATION = "app.wayout.REPOST_NOTIFICATION"
         private const val CHANNEL_ID = "wayout"
         private const val NOTIFICATION_ID = 1

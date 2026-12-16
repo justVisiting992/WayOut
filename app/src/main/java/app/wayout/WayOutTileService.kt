@@ -64,7 +64,9 @@ class WayOutTileService : TileService() {
             val phase = updateTile()
             repaintsLeft--
             val transitional = phase == Engine.Phase.ENTRY || phase == Engine.Phase.LIST ||
-                phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING
+                phase == Engine.Phase.TESTING || phase == Engine.Phase.PROVING ||
+                (Engine.powerDesiredActive && phase == Engine.Phase.OFF) ||
+                (!Engine.powerDesiredActive && phase != Engine.Phase.OFF)
             if (repaintsLeft > 0 && (transitional || tapWindow)) {
                 handler.postDelayed(this, REPAINT_MS)
             } else {
@@ -120,17 +122,22 @@ class WayOutTileService : TileService() {
         // opens the app when a start does not land.
         runCatching {
             val phase = Engine.phase
-            if (Engine.blockingHold && !Engine.alwaysOnActive) {
+            // Direction is the standing power intent, not the
+            // settling phase: a second tap during teardown
+            // reverses to a pending start, a second tap during
+            // startup cancels it. Last tap wins, generation
+            // claimed in the service. A plain failure is truth:
+            // the tap starts again.
+            val intentActive = Engine.powerDesiredActive &&
+                !(phase == Engine.Phase.FAILED && !Engine.blockingHold)
+            if (Engine.blockingHold && intentActive && !Engine.alwaysOnActive) {
                 // Held traffic: tile tap disconnects and
                 // releases, Retry lives on the main screen
                 // pill and the notification.
                 if (isLocked) unlockAndRun { stopFromTile() } else stopFromTile()
                 return
             }
-            if (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.ENTRY ||
-                phase == Engine.Phase.LIST || phase == Engine.Phase.TESTING ||
-                phase == Engine.Phase.PROVING
-            ) {
+            if (intentActive && phase != Engine.Phase.FAILED) {
                 // Always-on is Android's switch: a tile stop
                 // would only be restarted by the system, so
                 // open the app, which explains and offers VPN
@@ -206,11 +213,18 @@ class WayOutTileService : TileService() {
         val phase = Engine.phase
         runCatching {
             val tile = qsTile ?: return phase
-            val connected = phase == Engine.Phase.CONNECTED
-            // Connecting counts as on: a tap in that state stops, so
-            // the tile must not read as off while it is coming up.
-            val on = (phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED) ||
-                Engine.blockingHold
+            // Apparent state, same as the main screen: the
+            // standing intent paints at once, teardown and
+            // startup behind it. A plain failure stands.
+            val apparentOff = !Engine.powerDesiredActive &&
+                phase != Engine.Phase.OFF
+            val apparentConnecting = Engine.powerDesiredActive &&
+                phase == Engine.Phase.OFF
+            val connected = phase == Engine.Phase.CONNECTED && !apparentOff
+            val on = apparentConnecting ||
+                (!apparentOff &&
+                    ((phase != Engine.Phase.OFF && phase != Engine.Phase.FAILED) ||
+                        Engine.blockingHold))
             val state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             val subtitle = when {
                 // ZedSecure's secure rule: no exit country on a
@@ -219,6 +233,8 @@ class WayOutTileService : TileService() {
                 connected && Engine.exitCountry.isNotEmpty() ->
                     Countries.nameOf(Engine.exitCountry)
                 connected -> "Connected"
+                apparentOff -> "Off"
+                apparentConnecting -> "Connecting"
                 Engine.blockingHold -> "Traffic blocked"
                 phase == Engine.Phase.OFF -> "Off"
                 // FAILED carries its retained reason; connecting
