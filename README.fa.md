@@ -13,7 +13,7 @@
 خروجی. خروجی هیچ‌وقت مستقیم گرفته نمی‌شود و همهٔ داده‌ها اول از
 ورودی رد می‌شوند.
 
-[![Version](https://img.shields.io/badge/version-v0.9.9--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.10--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.10-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -52,7 +52,7 @@
 
 <div dir="rtl" align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta"><img alt="Download WayOut v0.9.9-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.9--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.10-beta"><img alt="Download WayOut v0.9.10-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.10--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -180,6 +180,11 @@
 <td align="center">🎨</td>
 <td align="right"><b>تم‌ها</b></td>
 <td align="right">تیره، روشن، مشکی خالص AMOLED، سیستمی، هفت رنگ و Material You.</td>
+</tr>
+<tr>
+<td align="center">📐</td>
+<td align="right"><b>چیدمان واکنش‌گرا</b></td>
+<td align="right">در گوشی یک ستون است. در حالت افقی و تبلت، دکمهٔ روشن و خاموش سمت چپ است و وضعیت، ترافیک و کشور در ستون سمت راست اسکرول می‌شوند. ارتفاع منطقی بخش‌ها برای جا شدن کوچک نمی‌شود؛ پنجرهٔ کوتاه اسکرول می‌شود، نه اینکه بریده شود.</td>
 </tr>
 <tr>
 <td align="center">🔄</td>

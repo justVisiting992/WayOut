@@ -13,7 +13,7 @@ A WARP entry over MASQUE, your proxy config chained behind it as the
 exit. The exit is never dialed directly. Everything passes through
 the entry first.
 
-[![Version](https://img.shields.io/badge/version-v0.9.9--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.10--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.10-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -44,7 +44,7 @@ unless you want to.
 
 <div align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta"><img alt="Download WayOut v0.9.9-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.9--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.10-beta"><img alt="Download WayOut v0.9.10-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.10--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -85,6 +85,7 @@ WARP identity.
 | 🪜 | **Session steps and log** | Every stage of the connection in plain words, and a full log to share when something goes wrong. |
 | 🦁 | **English and پارسی** | Full Persian translation with Vazirmatn, proper RTL layout, lion and sun flag in the language picker. |
 | 🎨 | **Themes** | Dark, light, AMOLED true black, system, seven color accents and Material You. |
+| 📐 | **Responsive layout** | One column on phones. On landscape and tablets the power key sits left, with status, traffic and country in a scrollable right column. Logical heights never shrink to fit; short windows scroll instead of clipping. |
 | 🔄 | **Updates and tile** | Checks GitHub releases, prereleases included, and offers the new APK. A Quick Settings tile connects without opening the app, and long-press opens the main window. |
 
 ## <a id="how-it-works"></a>🔗 How it works

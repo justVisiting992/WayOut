@@ -16,8 +16,8 @@ android {
         applicationId = "app.wayout"
         minSdk = 29
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.9.9-beta"
+        versionCode = 14
+        versionName = "0.9.10-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
