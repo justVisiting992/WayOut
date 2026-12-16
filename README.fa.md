@@ -13,7 +13,7 @@
 خروجی. خروجی هیچ‌وقت مستقیم گرفته نمی‌شود و همهٔ داده‌ها اول از
 ورودی رد می‌شوند.
 
-[![Version](https://img.shields.io/badge/version-v0.9.13--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.13-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.14--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.14-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -52,7 +52,7 @@
 
 <div dir="rtl" align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.13-beta"><img alt="Download WayOut v0.9.13-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.13--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.14-beta"><img alt="Download WayOut v0.9.14-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.14--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -114,7 +114,7 @@ Android 10 (API 29) و بالاتر، فقط گوشی‌های arm64. نسخه�
 <tr>
 <td align="center">🚪</td>
 <td align="right"><b>دو راه ورودی</b></td>
-<td align="right">MASQUE روی HTTP/2 اول است و HTTP/3 با STUN opener جایگزین آن است. راهی که اول جواب بدهد و بعد سیاه شود، خودش به حامل دیگر می‌رود، دانلود لیست هم حساب است.</td>
+<td align="right">MASQUE روی HTTP/2 و HTTP/3 با STUN opener برابر امتحان می‌شوند و هیچ‌کدام حق تقدم ندارد. راهی که اول جواب بدهد و بعد سیاه شود، خودش به حامل دیگر می‌رود: دانلود لیست، بررسی کانفیگ‌ها، جابه‌جایی شبکه و تعویض خروجی هم حساب است.</td>
 </tr>
 <tr>
 <td align="center">👆</td>
@@ -207,7 +207,7 @@ flowchart RL
 <div dir="rtl">
 
 ۱. **ورودی.** Aether یک تونل WARP روی MASQUE باز می‌کند. در شبکهٔ تازه
-HTTP/2 اول است. جایگزین آن راه تازهٔ HTTP/3 با STUN opener است: پیش از
+HTTP/2 و HTTP/3 با STUN opener برابر امتحان می‌شوند و هیچ‌کدام اول نیست. در راه HTTP/3 پیش از
 دست‌دهی QUIC، دو درخواست STUN به سبک ICE جریان UDP را باز می‌کنند تا
 فایروالی که جریان UDP ناشناخته را بعد از چند بسته می‌بندد، کل جریان را
 رد کند. اگر راهی اول سالم جواب بدهد و بعد سیاه شود، چه هنگام دانلود

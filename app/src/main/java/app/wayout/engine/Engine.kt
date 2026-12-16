@@ -2622,6 +2622,16 @@ object Engine {
         // carrier leads with its own proven peers.
         var listRounds = 0
         var listFlipPending = false
+        // Geo overlap: routing data downloads beside list and
+        // selection, not serially after a config already
+        // answered. Fresh install log 2026-12-16: exit found
+        // in 775 ms, then 100 s of serial geo before serving.
+        // Two bulk flows through the entry (list, geo) is the
+        // founded shape; candidate measures still run after
+        // the list, and a geo round that died with a flipped
+        // entry is re-ensured serially at the join below.
+        var geoThread: Thread? = null
+        var geoResult: GeoAssets.EnsureResult? = null
         while (body == null) {
             if (!waitForNetwork(gen)) return false
             setPhase(Phase.ENTRY, "Connecting entry")
@@ -2651,6 +2661,15 @@ object Engine {
             }
             noteConnectFloor(30)
             if (!sessionAlive(gen)) return false
+            if (routingEnabled(context) && geoThread == null && geoResult?.allPresent != true) {
+                geoThread = thread(name = "wayout-geo-overlap", isDaemon = true) {
+                    geoResult = runCatching {
+                        GeoAssets.ensure(context) { name ->
+                            narrate("Downloading routing data: $name", StepKind.LIST)
+                        }
+                    }.getOrNull()
+                }
+            }
             setPhase(Phase.LIST, "Fetching list")
             val (listDeathBase, _) = AetherSupervisor.tunnelDeathEvidence()
             body = loadList(context)
@@ -2852,7 +2871,10 @@ object Engine {
                 // Honest narration while geo downloads (slice
                 // 3): the phase stays TESTING, the line names
                 // the wait and each file.
-                var geo: GeoAssets.EnsureResult? = null
+                geoThread?.join()
+                geoThread = null
+                var geo: GeoAssets.EnsureResult? =
+                    geoResult?.takeIf { it.allPresent }
                 while (geo == null || (!geo.allPresent && networkDown)) {
                     if (!waitForNetwork(gen)) return false
                     if (!ensureEntryUp(gen, context)) {
@@ -3327,6 +3349,20 @@ object Engine {
      * dead. A verdict that cannot witness defers instead of
      * condemning the entry on a busy gate.
      */
+    /**
+     * Entry data-plane condemnation after a re-serve: proof
+     * failed AND (the spare refill just tested candidates and
+     * added none, or the entry witness itself cannot cross).
+     * Greeting healthy, data plane dead, the 2026-12-15/16
+     * blackhole shape. Proof failure alone never condemns:
+     * the exit itself may have died.
+     */
+    private fun entryCondemnedAfterServe(): Boolean {
+        if (!lastServeProofFailed || networkDown) return false
+        if (lastSpareFillTested > 0 && lastSpareFillAdded == 0) return true
+        return entryAliveWitness() == false
+    }
+
     private fun entryAliveWitness(timeoutMs: Long = PING_TIMEOUT_MS): Boolean? {
         if (!entryRunning()) return false
         if (timeoutMs <= 0L) return null
@@ -3397,6 +3433,8 @@ object Engine {
         refillWindow: Boolean,
         excludeRaw: String?,
     ): Boolean {
+        lastSpareFillTested = 0
+        lastSpareFillAdded = 0
         // Total deadline from here: listening wait, permit
         // yield, batch, country proof, cancel and witness
         // all spend the same deadlineMs (finding 4).
@@ -3791,6 +3829,8 @@ object Engine {
                 "spareAges" to spareAgesField(),
             ) + stateFields(),
         )
+        lastSpareFillTested = finished
+        lastSpareFillAdded = added
         if (spareCount() < SPARE_TARGET) {
             LivingLog.log(
                 "POOL",
@@ -4779,6 +4819,25 @@ object Engine {
      */
     @Volatile
     private var lastPickZeroAnswer = false
+
+    // Last spare-fill round evidence, for entry condemnation:
+    // a refill that tested candidates and added none behind a
+    // greeted entry is data-plane death evidence, the same
+    // shape as a zero-answer selection round.
+    @Volatile
+    private var lastSpareFillTested = 0
+    @Volatile
+    private var lastSpareFillAdded = 0
+
+    // Last serve proof outcome: true only on a genuine proof
+    // failure, never on a busy proof gate.
+    @Volatile
+    private var lastServeProofFailed = false
+
+    // Owed entry restart must flip carrier (zero-answer
+    // switch condemned the standing road).
+    private val entryRestartForgetGateway =
+        java.util.concurrent.atomic.AtomicBoolean(false)
 
     private class ScanBudget {
         var tested = 0
@@ -5962,13 +6021,15 @@ object Engine {
                     frozenTx = tx
                     frozenRx = rx
                     frozenSinceMs = now
-                    // Upstream baseline refreshed at most once
-                    // per heartbeat interval while flowing, not
-                    // two counter reads every tick.
-                    if (!bridgeIsHev &&
-                        now - lastUpstreamBaselineMs >= HEARTBEAT_PING_INTERVAL_MS
-                    ) {
-                        lastUpstreamBaselineMs = now
+                    // Upstream baseline at the freeze start,
+                    // every real movement: the old once-per-
+                    // heartbeat refresh left the baseline up to
+                    // 10 s older than the freeze, so legitimate
+                    // pre-freeze movement read as movement
+                    // during the freeze and idle phones lost
+                    // Zeptun 15 s after traffic stopped
+                    // (2026-12-16 logs, both phones).
+                    if (!bridgeIsHev) {
                         val upstreamRx = counter(28)
                         val upstreamTx = counter(29)
                         frozenUpstream = if (upstreamRx >= 0L && upstreamTx >= 0L) {
@@ -5999,10 +6060,16 @@ object Engine {
                 ) {
                     val upstreamRxNow = if (bridgeIsHev) -1L else counter(28)
                     val upstreamTxNow = if (bridgeIsHev) -1L else counter(29)
-                    val upstreamMoved = frozenUpstream >= 0L &&
+                    // Same busy threshold as totalsMoved, and
+                    // fresh flow before the freeze required
+                    // for every road: any-movement upstream
+                    // bytes are keepalives on an idle phone,
+                    // not expected traffic.
+                    val upstreamMoved = frozenFlowFresh && frozenUpstream >= 0L &&
                         upstreamRxNow >= 0L && upstreamTxNow >= 0L &&
-                        upstreamRxNow + upstreamTxNow > frozenUpstream
-                    val totalsMoved = frozenTotalsBytes >= 0L &&
+                        upstreamRxNow + upstreamTxNow - frozenUpstream >
+                        SPARE_BUSY_BYTES_PER_SEC
+                    val totalsMoved = frozenFlowFresh && frozenTotalsBytes >= 0L &&
                         publishedTotalsBytes() - frozenTotalsBytes > SPARE_BUSY_BYTES_PER_SEC
                     val activeFlows = if (bridgeIsHev) 0L else counter(12) + counter(19)
                     val weakExpected = !bridgeIsHev && frozenFlowFresh && activeFlows > 0L
@@ -6734,20 +6801,26 @@ object Engine {
                 }
                 staleSpares("entry recovery")
                 clearDeadMemory("entry recovery")
-                noteNetworkKey(context)
-                if (!startEntryOwned(
-                        gen, context, "entry recovery",
-                        forgetRememberedGateway = forgetRememberedGateway,
-                    )
-                ) {
-                    LivingLog.log("NET", "entry recovery restart failed")
-                } else if (!sessionAlive(gen)) {
-                    stopEntryIfOwned(gen, "entry recovery finished after session ended")
-                } else {
-                    // Spare refill in the recovery rebuild
-                    // window: serving stops first, spares
-                    // refill bounded, then the same exit
-                    // re-serves. Never beside live serving.
+                // Same one-flip condemnation as handover: a
+                // greeted entry that carries nothing flips
+                // carrier once inside this recovery.
+                var flipTried = forgetRememberedGateway
+                while (true) {
+                    noteNetworkKey(context)
+                    if (!startEntryOwned(
+                            gen, context, "entry recovery",
+                            forgetRememberedGateway = flipTried,
+                        )
+                    ) {
+                        LivingLog.log("NET", "entry recovery restart failed")
+                        break
+                    }
+                    if (!sessionAlive(gen)) {
+                        stopEntryIfOwned(gen, "entry recovery finished after session ended")
+                        break
+                    }
+                    lastSpareFillTested = 0
+                    lastSpareFillAdded = 0
                     if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
                         stopServingForTeardown("entry recovery spare refill")
                         narrate("Checking spare exits", StepKind.POOL)
@@ -6760,6 +6833,26 @@ object Engine {
                         gen, current, null, "Entry reconnected", StepTone.GOOD,
                         guardPin = false, requireProof = false,
                     )
+                    if (!ok || flipTried || networkDown || !sessionAlive(gen) ||
+                        !entryCondemnedAfterServe()
+                    ) {
+                        break
+                    }
+                    flipTried = true
+                    LivingLog.log(
+                        "NET", "recovery entry greeted but carries nothing, flipping carrier",
+                        mapOf(
+                            "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
+                            "refillTested" to lastSpareFillTested.toString(),
+                            "refillAdded" to lastSpareFillAdded.toString(),
+                        ),
+                    )
+                    narrate(
+                        "Entry road dead, trying the other entry road",
+                        StepKind.ENTRY, StepTone.WARN,
+                    )
+                    staleSpares("entry recovery carrier flip")
+                    clearDeadMemory("entry recovery carrier flip")
                 }
             }
             if (stale) {
@@ -7090,6 +7183,27 @@ object Engine {
                 if (tornDown) {
                     restoreAfterTeardown(gen, current, "Switch failed, staying")
                     tornDownPrevious = null
+                    // Zero answers behind a greeted entry
+                    // condemns the carrier road, same as
+                    // connect selection: owe an entry restart
+                    // that flips carrier instead of rotating
+                    // exits behind a blackhole until the
+                    // incident cap spends. The drain runs it
+                    // once this switch ends.
+                    if (lastPickZeroAnswer && !networkDown && sessionAlive(gen)) {
+                        entryRestartForgetGateway.set(true)
+                        entryRestartPending.set(true)
+                        LivingLog.log(
+                            "NET", "teardown batch zero answers, carrier flip owed",
+                            mapOf(
+                                "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
+                            ),
+                        )
+                        narrate(
+                            "Entry road dead, trying the other entry road",
+                            StepKind.ENTRY, StepTone.WARN,
+                        )
+                    }
                 }
                 if (lastPickGateBusy) {
                     // Busy gate is not a verdict: refund the
@@ -7305,6 +7419,7 @@ object Engine {
         // stands unproven and the proof retry judges it.
         val proofPermit = acquireProbePermitsTimed(1, PING_DELAY_MS, "serving proof")
         if (!proofPermit) {
+            lastServeProofFailed = false
             LivingLog.log("CHAIN", "serving proof gate busy, serve stands unproven, retrying proof")
             watcherSuspicion = true
             if (phase == Phase.CONNECTED && tunUp) {
@@ -7376,6 +7491,7 @@ object Engine {
             rememberProvenCountry(next.raw, proof.country)
             consumeExactPickOnProof(context, next.raw)
             watcherSuspicion = false
+            lastServeProofFailed = false
             lastVerdictWasEntry = null
             resetIncident()
             bumpEpoch("state transition")
@@ -7401,6 +7517,7 @@ object Engine {
         // one re-probe interval.
         pingMs = -1
         watcherSuspicion = true
+        lastServeProofFailed = true
         LivingLog.log(
             "CHAIN", "switch exit proof did not land",
             mapOf(
@@ -7571,9 +7688,16 @@ object Engine {
             servingPhase() && !switching.get() && !recoveringEntry.get() &&
             !reloading.get() && entryRestartPending.compareAndSet(true, false)
         ) {
-            LivingLog.log("NET", "owed entry restart draining")
+            val forgetGateway = entryRestartForgetGateway.getAndSet(false)
+            LivingLog.log(
+                "NET", "owed entry restart draining",
+                mapOf("flipCarrier" to forgetGateway.toString()),
+            )
             thread(name = "wayout-entry-recovery", isDaemon = true) {
-                recoverEntry(gen, "Entry down, reconnecting")
+                recoverEntry(
+                    gen, "Entry down, reconnecting",
+                    forgetRememberedGateway = forgetGateway,
+                )
                 if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen, "owed entry restart drained")
             }
             return
@@ -8454,50 +8578,77 @@ object Engine {
                     setPhase(Phase.PROVING, "Network changed, reconnecting")
                 }
                 clearDeadMemory("handover reload")
-                noteNetworkKey(context)
-                if (!sessionAlive(gen)) return@withRebuildLock
-                if (!startEntryOwned(gen, context, "handover reload entry restart")) {
-                    LivingLog.log("NET", "handover reload entry restart failed")
-                    failed = true
-                    return@withRebuildLock
-                }
-                if (!sessionAlive(gen)) {
-                    // Stopped while the entry restarted: release what
-                    // the reload started, unless a new session owns
-                    // the cores now (ReloadOutcome.RELEASE_CORES).
-                    stopServingIfOwned(gen, "handover reload finished after session ended")
-                    stopEntryIfOwned(gen, "handover reload finished after session ended")
-                    return@withRebuildLock
-                }
-                // Spare refill inside the rebuild, the one
-                // window beside connect where probing is
-                // allowed: serving stops first, spares refill
-                // bounded by Mullvad's ping timeout, then
-                // serving restarts. A short set after this
-                // stays short until the next rebuild, logged,
-                // never probed beside the live session.
-                staleSpares("handover rebuild")
-                if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
-                    stopServingForTeardown("handover spare refill")
-                    narrate("Checking spare exits", StepKind.POOL)
-                    fillSpares(
-                        gen, deadlineMs = PING_TIMEOUT_MS,
-                        refillWindow = true, excludeRaw = current.raw,
+                // One carrier flip inside the reload: entry
+                // greets, refill adds none, proof fails, the
+                // road is condemned and the other carrier
+                // leads the retry, same founded road as list
+                // fetch and connect selection. Without it the
+                // 2026-12-16 handover greeted into a blackhole
+                // and rotated exits behind a dead entry until
+                // FAILED. Bounded: one flip, both roads tested.
+                var flipTried = false
+                while (true) {
+                    noteNetworkKey(context)
+                    if (!sessionAlive(gen)) return@withRebuildLock
+                    if (!startEntryOwned(
+                            gen, context, "handover reload entry restart",
+                            forgetRememberedGateway = flipTried,
+                        )
+                    ) {
+                        LivingLog.log("NET", "handover reload entry restart failed")
+                        failed = true
+                        return@withRebuildLock
+                    }
+                    if (!sessionAlive(gen)) {
+                        stopServingIfOwned(gen, "handover reload finished after session ended")
+                        stopEntryIfOwned(gen, "handover reload finished after session ended")
+                        return@withRebuildLock
+                    }
+                    staleSpares("handover rebuild")
+                    lastSpareFillTested = 0
+                    lastSpareFillAdded = 0
+                    if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
+                        stopServingForTeardown("handover spare refill")
+                        narrate("Checking spare exits", StepKind.POOL)
+                        fillSpares(
+                            gen, deadlineMs = PING_TIMEOUT_MS,
+                            refillWindow = true, excludeRaw = current.raw,
+                        )
+                    }
+                    if (!sessionAlive(gen)) {
+                        stopServingIfOwned(gen, "handover refill finished after session ended")
+                        stopEntryIfOwned(gen, "handover refill finished after session ended")
+                        return@withRebuildLock
+                    }
+                    logLanPosture(context, "handover serve")
+                    served = serveCheckedLocked(
+                        gen, current, null, "Network changed, reconnected", StepTone.GOOD,
+                        guardPin = false, requireProof = false,
                     )
-                }
-                if (!sessionAlive(gen)) {
-                    stopServingIfOwned(gen, "handover refill finished after session ended")
-                    stopEntryIfOwned(gen, "handover refill finished after session ended")
-                    return@withRebuildLock
-                }
-                logLanPosture(context, "handover serve")
-                served = serveCheckedLocked(
-                    gen, current, null, "Network changed, reconnected", StepTone.GOOD,
-                    guardPin = false, requireProof = false,
-                )
-                if (!served) {
-                    LivingLog.log("NET", "handover reload serving restart failed")
-                    failed = true
+                    if (!served) {
+                        LivingLog.log("NET", "handover reload serving restart failed")
+                        failed = true
+                        break
+                    }
+                    if (flipTried || networkDown || !sessionAlive(gen) ||
+                        !entryCondemnedAfterServe()
+                    ) {
+                        break
+                    }
+                    flipTried = true
+                    LivingLog.log(
+                        "NET", "handover entry greeted but carries nothing, flipping carrier",
+                        mapOf(
+                            "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
+                            "refillTested" to lastSpareFillTested.toString(),
+                            "refillAdded" to lastSpareFillAdded.toString(),
+                        ),
+                    )
+                    narrate(
+                        "Entry road dead, trying the other entry road",
+                        StepKind.ENTRY, StepTone.WARN,
+                    )
+                    clearDeadMemory("handover carrier flip")
                 }
             }
         } finally {
@@ -8678,17 +8829,55 @@ object Engine {
             .digest(name.toByteArray(Charsets.UTF_8))
             .take(8).joinToString("") { "%02x".format(it) }
 
+    /**
+     * Caps of the upstream the service actually pinned
+     * (WayOutVpnService evaluateUpstream), published here so
+     * classification reads the road traffic rides, never the
+     * first cellular-or-WiFi network in arbitrary order.
+     * ADSL WiFi plus IR-MCI cellular both present read the
+     * SIM while traffic rode WiFi in the 2026-12-16 logs,
+     * poisoning learned SNI, fingerprint and carrier memory
+     * under the wrong network key.
+     */
+    @Volatile
+    var upstreamCaps: NetworkCapabilities? = null
+
     private fun noteNetworkKey(context: Context) {
         var mci = false
         AetherSupervisor.networkKey = runCatching {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val caps = cm.allNetworks
-                .mapNotNull { cm.getNetworkCapabilities(it) }
-                .firstOrNull {
-                    !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        (it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
-                } ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val caps = upstreamCaps?.takeIf {
+                !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            } ?: cm.activeNetwork
+                ?.takeIf { cm.getNetworkCapabilities(it)?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN) != true }
+                ?.let { cm.getNetworkCapabilities(it) }
+                ?: cm.allNetworks
+                    .mapNotNull { cm.getNetworkCapabilities(it) }
+                    .filter {
+                        !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    }
+                    .maxWithOrNull(
+                        compareBy<NetworkCapabilities> {
+                            when {
+                                it.hasCapability(
+                                    NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) -> 0
+                                it.hasCapability(
+                                    NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> 3
+                                else -> 2
+                            }
+                        }.thenBy {
+                            // Android default-route preference:
+                            // WiFi and Ethernet over cellular.
+                            when {
+                                it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 3
+                                it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+                                it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                                else -> 0
+                            }
+                        },
+                    )
             when {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> {
                     val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as android.telephony.TelephonyManager
@@ -8713,6 +8902,7 @@ object Engine {
                     // raw key are orphaned once, by design.
                     if (operator.isNotEmpty()) "cell:" + hashedNetworkName(operator) else "cell"
                 }
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> {
                     val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
                     @Suppress("DEPRECATION")

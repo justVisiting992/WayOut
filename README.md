@@ -13,7 +13,7 @@ A WARP entry over MASQUE, your proxy config chained behind it as the
 exit. The exit is never dialed directly. Everything passes through
 the entry first.
 
-[![Version](https://img.shields.io/badge/version-v0.9.13--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.13-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.14--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.14-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -44,7 +44,7 @@ unless you want to.
 
 <div align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.13-beta"><img alt="Download WayOut v0.9.13-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.13--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.14-beta"><img alt="Download WayOut v0.9.14-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.14--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -71,7 +71,7 @@ WARP identity.
 
 | | Feature | What it does |
 |:---:|---|---|
-| 🚪 | **Two entry roads** | MASQUE HTTP/2 leads, HTTP/3 with the STUN opener is the fallback. A road that greets then blackholes flips to the other carrier by itself, list download included. |
+| 🚪 | **Two entry roads** | MASQUE HTTP/2 and HTTP/3 with the STUN opener are tested equally, neither first by right. A road that greets then blackholes flips to the other carrier by itself: list download, config checking, network handover and exit switching included. |
 | 👆 | **One tap connect** | Checked first, then served. Four spare exits stay ready, so a stall or the Next exit button switches at once. The power key answers in the press itself: disconnect reads off at once while teardown runs behind it, and repeated pushes always land on the last one. |
 | 🌍 | **Exit choice** | Automatic, any country found in the list, your saved exits, or your own subscriptions and single configs. Star to save, pin to keep. |
 | 📚 | **Subscriptions** | Add a subscription link or a single config by paste or QR scan. They join Automatic, or rotate inside themselves when selected. |

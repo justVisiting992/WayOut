@@ -2095,6 +2095,12 @@ class WayOutVpnService : VpnService() {
                 else -> Unit // Sticky upstream: equal or worse never displaces it.
             }
         }
+        // Publish the pinned upstream for Engine network
+        // classification: learned memory keys off the road
+        // traffic actually rides.
+        synchronized(networkLock) {
+            Engine.upstreamCaps = upstreamNetwork?.let { networkCandidates[it] }
+        }
         if (schedulePromotion) runCatching { scheduleUpstreamPromotion(gen) }
         if (!isCurrent(gen)) return
         // Each engine call guarded: a throw here must not kill

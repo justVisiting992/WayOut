@@ -487,7 +487,7 @@ object LivingLog {
     // host and server names, auth and UUID values. The key
     // stays readable, the value goes.
     private val identityFieldReg = Regex(
-        """(?i)"(networkkey|network|ssid|carrier|operator|host|hostname|server|endpoint|address|auth|authorization|uuid|privatekey|private_key)"(\s*:\s*)"[^"]*""",
+        """(?i)"(networkkey|network|ssid|operator|host|hostname|server|endpoint|address|auth|authorization|uuid|privatekey|private_key)"(\s*:\s*)"[^"]*""",
     )
     private val uuidReg = Regex(
         """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""",
@@ -530,7 +530,16 @@ object LivingLog {
             result.contains("api", true) || result.contains("access", true)
         ) {
             result = secretAssignReg.replace(result) { match ->
-                match.groupValues[1] + match.groupValues[2] + "[redacted]"
+                // Preserve the value quoting: "pass":"quick"
+                // once became "pass":[redacted] with no
+                // closing quote, invalid JSON on every line
+                // carrying such a field (2026-12-16 logs).
+                val value = match.groupValues[3]
+                match.groupValues[1] + match.groupValues[2] + when {
+                    value.startsWith("\"") -> "\"[redacted]\""
+                    value.startsWith("'") -> "'[redacted]'"
+                    else -> "[redacted]"
+                }
             }
         }
         if (result.contains("bearer", true)) {

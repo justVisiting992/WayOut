@@ -577,6 +577,7 @@ object L10n {
         "Finding saved exit" to "در حال پیدا کردن خروجی ذخیره‌شده",
         "List unavailable, using cached configs" to "فهرست در دسترس نیست؛ از کانفیگ‌های ذخیره‌شده استفاده می‌شود",
         "List fetch failed, trying the other entry road" to "گرفتن فهرست نشد؛ راه دیگر ورودی را امتحان می‌کنم",
+        "Entry road dead, trying the other entry road" to "راه ورودی جواب نمی‌دهد؛ راه دیگر را امتحان می‌کنم",
         "Local network proxy open without authentication" to "پروکسی شبکهٔ محلی بدون رمز باز است",
         "Network back" to "شبکه برگشت",
         "Network back, reconnecting entry" to "شبکه برگشت؛ ورودی دوباره وصل می‌شود",

@@ -636,7 +636,7 @@ object AetherSupervisor {
         LivingLog.log(
             "ENTRY", "aether start requested",
             mapOf(
-                "seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn,
+                "startSeq" to seq.toString(), "reason" to reason, "callerFn" to callerFn,
                 "running" to isRunning().toString(),
                 "spawnGen" to spawnGen.get().toString(),
                 "cancelUpTo" to cancelUpTo.get().toString(),
@@ -653,7 +653,7 @@ object AetherSupervisor {
         } catch (e: InterruptedException) {
             LivingLog.log(
                 "ENTRY", "aether start interrupted while queued",
-                mapOf("seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
+                mapOf("startSeq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
             )
             // A stop deferred behind this start must not be
             // lost with it: if this start never owned the
@@ -668,7 +668,7 @@ object AetherSupervisor {
             if (cancelRequestedFor(seq)) {
                 LivingLog.log(
                     "ENTRY", "aether start cancelled before it began",
-                    mapOf("seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
+                    mapOf("startSeq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
                 )
                 runDeferredStopLocked(seq, reason)
                 return false
@@ -690,7 +690,7 @@ object AetherSupervisor {
             ) {
                 LivingLog.log(
                     "ENTRY", "aether died during start, after greeting",
-                    mapOf("seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
+                    mapOf("startSeq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
                 )
                 runDeferredStopLocked(seq, reason)
                 return false
@@ -733,7 +733,7 @@ object AetherSupervisor {
         if (startSeq.get() != seq || currentStartSeq > target || !isRunning()) return
         LivingLog.log(
             "ENTRY", "deferred aether stop running, newer start never owned the entry",
-            mapOf("seq" to seq.toString(), "targetSeq" to target.toString(), "reason" to reason),
+            mapOf("startSeq" to seq.toString(), "targetSeq" to target.toString(), "reason" to reason),
         )
         intentionalStop = true
         stopProcess("deferred stale stop: $reason")
@@ -765,7 +765,7 @@ object AetherSupervisor {
         if (!stopProcess("aether restart before spawn: $reason")) {
             LivingLog.log(
                 "ENTRY", "aether start aborted, previous process did not stop",
-                mapOf("seq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
+                mapOf("startSeq" to seq.toString(), "reason" to reason, "callerFn" to callerFn),
             )
             return false
         }
@@ -805,20 +805,23 @@ object AetherSupervisor {
         val startNetworkKey = networkKey
         val startMciNetwork = mciNetwork
         val learned = startNetworkKey?.let { learnedFor(workDir, it) }
-        // Carrier order, from evidence only. A condemned road
-        // (forgetRememberedGateway: selection answered nothing,
-        // watcher entry death, poor-road rescan) flips to the
-        // other carrier first, because the 2026-12-15 h2 road
-        // greeted and validated, then blackholed: retrying it
-        // first relearns the same death. Otherwise the last
-        // RX-proven carrier on this network leads, h2 when
-        // nothing is proven yet.
+        // Carrier order, from evidence only, h2 holding NO
+        // priority over h3 (user ruling 2026-12-16: both
+        // roads tested equally, first impression included).
+        // A condemned road flips to the other carrier first.
+        // A last RX-proven carrier leads, that is evidence.
+        // With no evidence either way the first slot goes by
+        // network-key parity, stable per network, no
+        // systematic h2 bias across networks, and the plan
+        // below interleaves carriers attempt by attempt with
+        // identical budgets and evidence windows.
         val condemnedCarrier = if (forgetRememberedGateway) carrierBeforeStop else null
         val leadCarrier = when {
             condemnedCarrier != null ->
                 if (condemnedCarrier == Carrier.H2) Carrier.H3_STUN else Carrier.H2
-            learned?.lastCarrier == Carrier.H3_STUN -> Carrier.H3_STUN
-            else -> Carrier.H2
+            learned?.lastCarrier != null -> learned.lastCarrier
+            (startNetworkKey?.hashCode() ?: 0) % 2 == 0 -> Carrier.H2
+            else -> Carrier.H3_STUN
         }
         val otherCarrier =
             if (leadCarrier == Carrier.H2) Carrier.H3_STUN else Carrier.H2
@@ -865,28 +868,23 @@ object AetherSupervisor {
             LivingLog.log(
                 "ENTRY", "remembered gateway forgotten, other carrier leads",
                 mapOf(
-                    "seq" to seq.toString(), "reason" to reason,
+                    "startSeq" to seq.toString(), "reason" to reason,
                     "condemnedCarrier" to (condemnedCarrier?.type ?: "none"),
                     "leadCarrier" to leadCarrier.type,
                 ),
             )
         }
-        // The plan, fastest honest road first. Lead: three
-        // combinations of the lead carrier (top fingerprint
-        // over the top two names, second fingerprint over the
-        // top name), then the same three of the other carrier.
-        // A refused hello usually declares itself inside a
-        // second; a silent one is cut at the 12 s no-candidate
-        // window, so the other carrier is reached in seconds
-        // on a refusing road and inside about 36 s of pure
-        // silence, never after the whole 40-combination h2
-        // rotation. Then every remaining quick combination,
-        // fingerprint outer, carriers interleaved per
-        // fingerprint. Then the deep pass: leading two
-        // fingerprints and names per carrier, 45 s
-        // no-candidate window, full 120 s budget, for the
-        // slow network the quick pass misjudged. The 600 s
-        // total bound still caps the whole start.
+        // The plan, both carriers tested equally: lead
+        // combinations alternate carrier attempt by attempt
+        // (top fingerprint over top two names, second
+        // fingerprint over top name, each carrier in turn),
+        // remaining quick combinations interleave carriers
+        // per name, deep pass alternates too. Identical
+        // budgets and evidence windows per carrier; a silent
+        // attempt is cut at the 12 s no-candidate window, so
+        // the other road is reached in seconds, never after
+        // a whole carrier rotation. The 600 s total bound
+        // still caps the whole start.
         val plans = ArrayList<AttemptPlan>()
         val planned = HashSet<Triple<Carrier, AetherFingerprint, String>>()
         fun addPlan(carrier: Carrier, fingerprint: AetherFingerprint, sni: String, pass: Int, budgetMs: Long) {
@@ -899,33 +897,47 @@ object AetherSupervisor {
                 ),
             )
         }
-        fun leadPlans(carrier: Carrier) {
+        fun leadCombos(carrier: Carrier): List<Pair<AetherFingerprint, String>> {
             val fingerprints = fingerprintsFor(carrier)
             val snis = snisFor(carrier)
-            addPlan(carrier, fingerprints[0], snis[0], 0, LEAD_ATTEMPT_BUDGET_MS)
-            addPlan(carrier, fingerprints[0], snis[1], 0, LEAD_ATTEMPT_BUDGET_MS)
-            addPlan(carrier, fingerprints[1], snis[0], 0, LEAD_ATTEMPT_BUDGET_MS)
+            return listOf(
+                fingerprints[0] to snis[0],
+                fingerprints[0] to snis[1],
+                fingerprints[1] to snis[0],
+            )
         }
-        leadPlans(leadCarrier)
-        leadPlans(otherCarrier)
+        val leadA = leadCombos(leadCarrier)
+        val leadB = leadCombos(otherCarrier)
+        for (i in leadA.indices) {
+            addPlan(leadCarrier, leadA[i].first, leadA[i].second, 0, LEAD_ATTEMPT_BUDGET_MS)
+            addPlan(otherCarrier, leadB[i].first, leadB[i].second, 0, LEAD_ATTEMPT_BUDGET_MS)
+        }
         for (fingerprint in fingerprintsFor(leadCarrier)) {
-            for (carrier in listOf(leadCarrier, otherCarrier)) {
-                for (sni in snisFor(carrier)) {
-                    addPlan(carrier, fingerprint, sni, 0, LEAD_ATTEMPT_BUDGET_MS)
+            val snisA = snisFor(leadCarrier)
+            val snisB = snisFor(otherCarrier)
+            for (i in snisA.indices) {
+                addPlan(leadCarrier, fingerprint, snisA[i], 0, LEAD_ATTEMPT_BUDGET_MS)
+                if (i < snisB.size) {
+                    addPlan(otherCarrier, fingerprint, snisB[i], 0, LEAD_ATTEMPT_BUDGET_MS)
                 }
             }
         }
-        for (carrier in listOf(leadCarrier, otherCarrier)) {
-            for (fingerprint in fingerprintsFor(carrier).take(2)) {
-                for (sni in snisFor(carrier).take(2)) {
-                    addPlan(carrier, fingerprint, sni, 1, ATTEMPT_BUDGET_MS)
-                }
+        val deepA = fingerprintsFor(leadCarrier).take(2).flatMap { fp ->
+            snisFor(leadCarrier).take(2).map { fp to it }
+        }
+        val deepB = fingerprintsFor(otherCarrier).take(2).flatMap { fp ->
+            snisFor(otherCarrier).take(2).map { fp to it }
+        }
+        for (i in deepA.indices) {
+            addPlan(leadCarrier, deepA[i].first, deepA[i].second, 1, ATTEMPT_BUDGET_MS)
+            if (i < deepB.size) {
+                addPlan(otherCarrier, deepB[i].first, deepB[i].second, 1, ATTEMPT_BUDGET_MS)
             }
         }
         LivingLog.log(
             "ENTRY", "aether carrier plan",
             mapOf(
-                "seq" to seq.toString(), "reason" to reason,
+                "startSeq" to seq.toString(), "reason" to reason,
                 "leadCarrier" to leadCarrier.type,
                 "mciNetwork" to startMciNetwork.toString(),
                 "plans" to plans.size.toString(),
@@ -958,7 +970,7 @@ object AetherSupervisor {
                     LivingLog.log(
                         "ENTRY", "aether rotation bound reached, giving up this start",
                         mapOf(
-                            "seq" to seq.toString(), "attempts" to attempt.toString(),
+                            "startSeq" to seq.toString(), "attempts" to attempt.toString(),
                             "totalMs" to elapsedMs.toString(),
                             "budgetMs" to TOTAL_BUDGET_MS.toString(),
                             "reason" to reason, "callerFn" to callerFn,
@@ -970,7 +982,7 @@ object AetherSupervisor {
                     LivingLog.log(
                         "ENTRY", "aether start cancelled",
                         mapOf(
-                            "seq" to seq.toString(), "reason" to reason,
+                            "startSeq" to seq.toString(), "reason" to reason,
                             "callerFn" to callerFn, "attempt" to attempt.toString(),
                         ),
                     )
@@ -989,7 +1001,7 @@ object AetherSupervisor {
                     } else {
                         LivingLog.log(
                             "ENTRY", "proven peer phase budget spent, scanning endpoint-less",
-                            mapOf("seq" to seq.toString(), "attempt" to attempt.toString()),
+                            mapOf("startSeq" to seq.toString(), "attempt" to attempt.toString()),
                         )
                         peerQueue.clear()
                     }
@@ -1000,7 +1012,7 @@ object AetherSupervisor {
                     mapOf(
                         "sni" to sni,
                         "carrier" to carrier.type,
-                        "pass" to pass.toString(),
+                        "attemptPass" to pass.toString(),
                         "budgetMs" to plan.budgetMs.toString(),
                         "mciNetwork" to startMciNetwork.toString(),
                         "fingerprint" to fingerprint.type,
@@ -1008,7 +1020,7 @@ object AetherSupervisor {
                         "peer" to if (peer != null) "remembered" else "scan",
                         "peerAttempt" to peerAttempt.toString(),
                         "peersLeft" to peerQueue.size.toString(),
-                        "seq" to seq.toString(), "attempt" to attempt.toString(),
+                        "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                         "reason" to reason, "callerFn" to callerFn,
                         "spawnGen" to spawnGen.get().toString(),
                     ),
@@ -1026,7 +1038,7 @@ object AetherSupervisor {
                     LivingLog.log(
                         "ENTRY", "aether spawn failed, not rotating",
                         mapOf(
-                            "seq" to seq.toString(), "attempt" to attempt.toString(),
+                            "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                             "reason" to reason, "callerFn" to callerFn,
                         ),
                     )
@@ -1057,7 +1069,7 @@ object AetherSupervisor {
                         LivingLog.log(
                             "ENTRY", "aether died right after greeting, rotating",
                             mapOf(
-                                "seq" to seq.toString(), "attempt" to attempt.toString(),
+                                "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                                 "spawnGen" to spawnState.gen.toString(),
                                 "reason" to reason, "callerFn" to callerFn,
                             ),
@@ -1110,7 +1122,7 @@ object AetherSupervisor {
                             "fingerprint" to fingerprint.type,
                             "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                             "totalMs" to (SystemClock.elapsedRealtime() - startStartedAt).toString(),
-                            "seq" to seq.toString(), "attempt" to attempt.toString(),
+                            "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                             "spawnGen" to spawnState.gen.toString(),
                             "reason" to reason, "callerFn" to callerFn,
                             "dataPlaneDrops" to spawnState.dataPlaneDrops.toString(),
@@ -1127,19 +1139,19 @@ object AetherSupervisor {
                         "fingerprint" to fingerprint.type,
                         "attemptMs" to (SystemClock.elapsedRealtime() - attemptStartedAt).toString(),
                         "outcome" to end.name.lowercase(),
-                        "seq" to seq.toString(), "attempt" to attempt.toString(),
+                        "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                         "spawnGen" to spawnState.gen.toString(),
                         "reason" to reason, "callerFn" to callerFn,
                         "dataPlaneDrops" to spawnState.dataPlaneDrops.toString(),
                         "candidates" to spawnState.candidateCount.toString(),
-                        "pass" to pass.toString(),
+                        "attemptPass" to pass.toString(),
                     ),
                 )
                 if (!stopProcess("aether attempt ended ${end.name.lowercase()}, rotating: $reason")) {
                     LivingLog.log(
                         "ENTRY", "aether rotation aborted, attempt process did not stop",
                         mapOf(
-                            "seq" to seq.toString(), "attempt" to attempt.toString(),
+                            "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                             "reason" to reason, "callerFn" to callerFn,
                         ),
                     )
@@ -1149,7 +1161,7 @@ object AetherSupervisor {
                     LivingLog.log(
                         "ENTRY", "aether start cancelled",
                         mapOf(
-                            "seq" to seq.toString(), "reason" to reason,
+                            "startSeq" to seq.toString(), "reason" to reason,
                             "callerFn" to callerFn, "attempt" to attempt.toString(),
                         ),
                     )
@@ -1169,7 +1181,7 @@ object AetherSupervisor {
                         mapOf(
                             "peerAttempt" to peerAttempt.toString(),
                             "peersLeft" to peerQueue.size.toString(),
-                            "seq" to seq.toString(),
+                            "startSeq" to seq.toString(),
                             "attempt" to attempt.toString(), "reason" to reason,
                         ),
                     )
@@ -1181,7 +1193,7 @@ object AetherSupervisor {
                     LivingLog.log(
                         "ENTRY", "pinned gateway did not greet, rescanning endpoint-less",
                         mapOf(
-                            "peer" to "remembered", "seq" to seq.toString(),
+                            "peer" to "remembered", "startSeq" to seq.toString(),
                             "attempt" to attempt.toString(), "reason" to reason,
                         ),
                     )
@@ -1197,7 +1209,7 @@ object AetherSupervisor {
                     LivingLog.log(
                         "ENTRY", "connect-ip 400, rescanning endpoint-less same name",
                         mapOf(
-                            "sni" to sni, "seq" to seq.toString(),
+                            "sni" to sni, "startSeq" to seq.toString(),
                             "attempt" to attempt.toString(), "reason" to reason,
                         ),
                     )
@@ -1210,7 +1222,7 @@ object AetherSupervisor {
         LivingLog.log(
             "ENTRY", "aether failed on every carrier, sni and fingerprint",
             mapOf(
-                "seq" to seq.toString(), "attempts" to attempt.toString(),
+                "startSeq" to seq.toString(), "attempts" to attempt.toString(),
                 "reason" to reason, "callerFn" to callerFn,
                 "totalMs" to (SystemClock.elapsedRealtime() - startStartedAt).toString(),
             ),
@@ -1543,7 +1555,7 @@ object AetherSupervisor {
                     "fingerprint" to fingerprint.name,
                     "peer" to if (peer != null) "remembered" else "scan",
                     "args" to if (carrier == Carrier.H2) "bind,masque,scan-balanced,ip-both,masque-sni,h2,fingerprint,quick-reconnect" else "bind,masque,scan-balanced,ip-both,masque-sni,fingerprint,opener-stun,quick-reconnect",
-                    "seq" to seq.toString(), "attempt" to attempt.toString(),
+                    "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                     "reason" to reason, "callerFn" to callerFn,
                 ),
             )
@@ -1555,7 +1567,7 @@ object AetherSupervisor {
                 "ENTRY", "aether spawned",
                 mapOf(
                     "alive" to proc.isAlive.toString(),
-                    "seq" to seq.toString(), "attempt" to attempt.toString(),
+                    "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                     "spawnGen" to state.gen.toString(),
                     "reason" to reason, "callerFn" to callerFn,
                 ),
@@ -1699,7 +1711,7 @@ object AetherSupervisor {
                         "ENTRY", "aether process died on its own",
                         mapOf(
                             "spawnGen" to state.gen.toString(),
-                            "seq" to currentStartSeq.toString(),
+                            "startSeq" to currentStartSeq.toString(),
                             "dataPlaneDrops" to state.dataPlaneDrops.toString(),
                         ),
                     )
@@ -1728,7 +1740,7 @@ object AetherSupervisor {
                 "ENTRY", "aether spawn failed",
                 mapOf(
                     "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
-                    "seq" to seq.toString(), "attempt" to attempt.toString(),
+                    "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                     "reason" to reason, "callerFn" to callerFn,
                 ),
             )
@@ -1979,7 +1991,7 @@ object AetherSupervisor {
             mapOf(
                 "reason" to reason, "callerFn" to callerFn,
                 "running" to isRunning().toString(),
-                "seq" to startSeq.get().toString(),
+                "startSeq" to startSeq.get().toString(),
                 "spawnGen" to spawnGen.get().toString(),
                 "startInProgress" to startInProgress.toString(),
             ),
@@ -2004,7 +2016,7 @@ object AetherSupervisor {
                         mapOf(
                             "reason" to reason, "callerFn" to callerFn,
                             "targetSeq" to target.toString(),
-                            "seq" to newest.toString(),
+                            "startSeq" to newest.toString(),
                         ),
                     )
                     return
@@ -2024,7 +2036,7 @@ object AetherSupervisor {
                         mapOf(
                             "reason" to reason, "callerFn" to callerFn,
                             "targetSeq" to target.toString(),
-                            "seq" to newest.toString(),
+                            "startSeq" to newest.toString(),
                         ),
                     )
                     return
@@ -2038,7 +2050,7 @@ object AetherSupervisor {
                     mapOf(
                         "reason" to reason, "callerFn" to callerFn,
                         "targetSeq" to target.toString(),
-                        "seq" to newest.toString(),
+                        "startSeq" to newest.toString(),
                     ),
                 )
             }
