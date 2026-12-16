@@ -58,6 +58,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import app.wayout.engine.AetherSupervisor
 import app.wayout.engine.Cleanness
 import app.wayout.engine.CoreManager
@@ -224,6 +225,9 @@ class MainActivity : Activity() {
     private var historyRendered: List<NarrationStep> = emptyList()
     private val historyTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private lateinit var countryValueView: TextView
+    private lateinit var mainKeySection: FrameLayout
+    private lateinit var mainSlack: View
+    private var mainTwoColumn: Boolean = false
     private val handler = Handler(Looper.getMainLooper())
     // Live overlays, so onDestroy can take every dialog window down
     // with the activity instead of leaking it across recreation, and
@@ -323,17 +327,27 @@ class MainActivity : Activity() {
         } else scaled
     }
 
-    // Responsive main layout (user ruling, 2026-12-11, hardened
-    // 2026-12-12 after the country rectangle ran off the bottom):
-    // every main-screen distance is a fraction of the WINDOW the
-    // app actually gets (configuration screen size), never of the
-    // full display and never an absolute length. The old fractions
-    // read displayMetrics, which includes the system bars the
-    // content never sees, so the connected stack summed past the
-    // real height and the country card fell off the screen.
-    // Actual window bounds (Android responsive guidance: lay out
-    // against the window the app gets, split screen and landscape
-    // included, never the physical display).
+    // Responsive main layout, rebuilt 2026-12-16 from the official
+    // Android adaptive guidance after another phone showed a large
+    // unused top and the country card clipped at the bottom:
+    // https://developer.android.com/develop/ui/views/layout/responsive-adaptive-design-with-views
+    // https://developer.android.com/develop/adaptive-apps/guides/use-window-size-classes
+    // https://developer.android.com/develop/ui/views/layout/insets
+    //
+    // The old stack budgeted 99 percent of the FULL window bounds,
+    // which include the system bars, then added bar insets again.
+    // On a phone whose decor already inset the content, the stack
+    // was taller than the root it lived in. The founded shape now:
+    // edge to edge on every API level, insets applied once as root
+    // padding, sections sized by wrap_content, match_parent and
+    // LinearLayout weights inside the safe area, and logical
+    // minimum heights that never shrink to fit. Extra height is
+    // distributed by weight; missing height scrolls. Compact width
+    // is one column. Medium width and up (the official 600dp
+    // breakpoint, landscape phones and tablets) is two columns:
+    // power on the left, status, traffic and country in a
+    // scrollable right column. Window bounds only choose the size
+    // class; they never size a section directly.
     private fun windowHeightPx(): Int =
         if (Build.VERSION.SDK_INT >= 30) windowManager.currentWindowMetrics.bounds.height()
         else resources.displayMetrics.heightPixels
@@ -346,36 +360,52 @@ class MainActivity : Activity() {
 
     private fun pctW(fraction: Float): Int = (windowWidthPx() * fraction).toInt()
 
-    // One height scale for the whole main stack (overhaul
-    // 2026-12-12, user order): every component is a fraction of
-    // the window height, laid out sequentially from the top,
-    // each relative to the previous, all fitting one page with
-    // no scrolling and no pinned bottom card. Type shrinks with
-    // the window height and compensates the system font scale,
-    // so a large font cannot push the stack past the bottom.
-    // Connected budget, percent of window height: top 6, header
-    // 7.5, gap 1.6, hero 21, gap 1.6, status row 5.5, gap 1.6,
-    // status card 14, gap 1.6, traffic 23, gap 1.6, country 8,
-    // bottom 6 = 99. Disconnected hides status row and traffic,
-    // so the country card simply follows the status card up.
+    /** A true density-independent length for the main layout. */
+    private fun layoutDp(value: Int): Int =
+        (value * resources.displayMetrics.density).roundToInt()
+
+    private val windowWidthDp: Float
+        get() = windowWidthPx() / resources.displayMetrics.density
+
+    private val windowHeightDp: Float
+        get() = windowHeightPx() / resources.displayMetrics.density
+
+    /** Official medium-width breakpoint: landscape phones and tablets. */
+    private val mainLayoutTwoColumn: Boolean
+        get() = windowWidthDp >= 600f
+
+    /** Official compact-height breakpoint: most landscape phones. */
+    private val mainLayoutCompactHeight: Boolean
+        get() = windowHeightDp < 480f
+
+    // Type follows the window size class, never a fraction of the
+    // full height, and never cancels the user's font scale: text
+    // sizes are sp, large fonts grow the wrap_content rows, and
+    // the scroll road absorbs what no longer fits.
     private val mainScale: Float
-        get() {
-            val hDp = windowHeightPx() / resources.displayMetrics.density
-            val font = resources.configuration.fontScale.coerceAtLeast(0.85f)
-            return ((hDp / 820f) / font).coerceIn(0.34f, 1.05f)
+        get() = when {
+            mainLayoutTwoColumn -> 1f
+            windowWidthDp < 360f || windowHeightDp < 640f -> 0.92f
+            windowHeightDp >= 900f -> 1.05f
+            else -> 1f
         }
 
-    /** Main-screen text size, scaled by the window height. */
+    /** Main-screen text size for the current window size class. */
     private fun ts(base: Float): Float = base * mainScale
 
-    /** Main-screen touch box: a height fraction, capped, never fixed. */
-    // No 48dp floor on the main stack: the floor is what forced
-    // the old scrolling middle and the pinned country card. The
-    // box is 5.5 percent of the window height, so targets shrink
-    // proportionally on short windows and the page still fits.
-    private fun mainBox(): Int = pctH(0.055f).coerceIn(dp(28), dp(56))
+    /** The 48dp minimum touch target, never shrunk to fit. */
+    private fun mainBox(): Int = layoutDp(DesignTokens.Component.MinTouchDp)
 
-    /** The hero key's laid-out size in px, fraction-derived in onCreate. */
+    /** One vertical rhythm, by height class: 8, 12 or 16dp. */
+    private fun mainGap(): Int = layoutDp(
+        when {
+            mainLayoutCompactHeight -> 8
+            windowHeightDp >= 900f -> 16
+            else -> 12
+        },
+    )
+
+    /** The hero key's laid-out size in px, set from its measured section. */
     private var keySizePx: Int = 0
 
     @Suppress("DEPRECATION")
@@ -418,41 +448,56 @@ class MainActivity : Activity() {
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
 
+        // Edge to edge on every supported API level, so the root
+        // always receives the full window and the insets below are
+        // the one and only system-bar allowance. Without this, older
+        // phones inset the decor first and the old percentage stack
+        // counted the bars twice.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        mainTwoColumn = mainLayoutTwoColumn
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Fractions of the window: the wordmark top sits 6
-            // percent of the height down, and the bottom inset is
-            // the same fraction, so the country rectangle's
-            // distance from the bottom equals the wordmark's from
-            // the top. Everything between is sequential, each
-            // component relative to the previous, no spacer and
-            // no scrolling. Side padding from the width.
-            // Tablet cap: past the panel width the side padding
-            // grows so the stack centers at a readable width
-            // instead of stretching across the whole display.
-            val sidePad = maxOf(
-                pctW(0.055f),
-                (windowWidthPx() - dp(DesignTokens.Component.MaxPanelWidthDp)) / 2,
-            )
-            setPadding(sidePad, pctH(0.06f), sidePad, pctH(0.06f))
-            // Target 35 draws edge to edge: system bars and the
-            // cutout add to the fraction padding instead of
-            // covering the wordmark or the country card, in
-            // landscape and split screen as in portrait.
-            setOnApplyWindowInsetsListener { view, insets ->
-                val bars = barInsets(insets)
-                // The 6 percent already contains the system bars
-                // on a normal phone; only a bar taller than the
-                // fraction pushes past it, by a small clearance.
-                view.setPadding(
-                    sidePad + bars[0], maxOf(pctH(0.06f), bars[1] + pctH(0.008f)),
-                    sidePad + bars[2], maxOf(pctH(0.06f), bars[3] + pctH(0.008f)),
-                )
-                insets
-            }
-            background = ambientBackground()
             // The ambient glow overflows its section on purpose.
             clipChildren = false
+            clipToPadding = false
+        }
+        // Compact width: the whole stack scrolls only when its
+        // logical heights exceed the safe area. Two columns: the
+        // root never scrolls, the power stays put on the left and
+        // only the right column scrolls.
+        val mainOuter: View = if (mainTwoColumn) {
+            root
+        } else {
+            ScrollView(this).apply {
+                isFillViewport = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                clipChildren = false
+                clipToPadding = false
+                addView(
+                    root,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+        }
+        mainOuter.background = ambientBackground()
+        // Side margins by width class, with a readable content cap:
+        // 600dp in one column, 1040dp across two. Insets add once,
+        // on top of a small fixed clearance, never a percentage of
+        // the window.
+        val sideMargin = layoutDp(if (mainTwoColumn) 24 else 16)
+        val maxContent = layoutDp(if (mainTwoColumn) 1040 else DesignTokens.Component.MaxPanelWidthDp)
+        val sidePad = maxOf(sideMargin, (windowWidthPx() - maxContent) / 2)
+        mainOuter.setPadding(sidePad, layoutDp(12), sidePad, layoutDp(16))
+        mainOuter.setOnApplyWindowInsetsListener { view, insets ->
+            val bars = barInsets(insets)
+            view.setPadding(
+                sidePad + bars[0], bars[1] + layoutDp(12),
+                sidePad + bars[2], bars[3] + layoutDp(16),
+            )
+            insets
         }
 
         // Header: the wordmark (M3 headlineLarge, light, no tracking)
@@ -481,9 +526,10 @@ class MainActivity : Activity() {
             gravity = Gravity.START
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             letterSpacing = if (L10n.isFa) 0f else 0.18f
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, pctH(0.002f), 0, 0)
+            setPadding(0, layoutDp(2), 0, 0)
         })
         headerRow.addView(
             titleColumn,
@@ -508,7 +554,7 @@ class MainActivity : Activity() {
         headerRow.addView(
             shareProxyButton,
             LinearLayout.LayoutParams(mainBox(), mainBox())
-                .apply { marginEnd = pctW(0.02f) },
+                .apply { marginEnd = layoutDp(8) },
         )
         // About button, another rounded square at the left side of
         // the settings button (user order 2026-12-12), same sizing
@@ -529,7 +575,7 @@ class MainActivity : Activity() {
         headerRow.addView(
             aboutButton,
             LinearLayout.LayoutParams(mainBox(), mainBox())
-                .apply { marginEnd = pctW(0.02f) },
+                .apply { marginEnd = layoutDp(8) },
         )
         val settingsButton = ImageView(this).apply {
             setImageResource(R.drawable.ic_settings)
@@ -549,23 +595,32 @@ class MainActivity : Activity() {
             settingsButton,
             LinearLayout.LayoutParams(mainBox(), mainBox()),
         )
-        root.addView(headerRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.075f)))
+        headerRow.minimumHeight = layoutDp(56)
+        root.addView(
+            headerRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
 
         // The hero key section: two stacked glow washes (cross-faded on
         // state changes) behind a column holding the circular key and
         // its label. The glow views are laid out at the key's size and
         // scaled up, so the wash can spill past the section without
         // inflating its height.
-        val keySection = FrameLayout(this).apply { clipChildren = false }
-        // One vertical rhythm for the main stack, as a fraction of
-        // the screen height, capped so tall phones stay calm and
-        // floored so short phones keep breathing room.
-        val mainGap = pctH(0.016f)
-        // The key is a fraction of the width and of the height,
-        // whichever is smaller, capped at its design size: it
-        // shrinks on short screens instead of pushing the country
-        // card off the bottom.
-        val keySize = minOf(pctW(0.46f), pctH(0.21f), dp(200))
+        val keySection = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            minimumHeight = layoutDp(184)
+        }
+        mainKeySection = keySection
+        val mainGap = mainGap()
+        // The key takes the measured section it is given, capped at
+        // its design size in one column and a step larger across
+        // two. It is resized from the section's real bounds below,
+        // never from a fraction of the full window.
+        val keySize = layoutDp(184)
         keySizePx = keySize
         glowBack = View(this)
         glowFront = View(this)
@@ -574,7 +629,7 @@ class MainActivity : Activity() {
                 (DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
             glow.scaleY = glow.scaleX
             // Center the wash on the disc, above the section's middle.
-            glow.translationY = -pctH(0.03f).toFloat()
+            glow.translationY = -layoutDp(12).toFloat()
             keySection.addView(
                 glow,
                 FrameLayout.LayoutParams(keySize, keySize).apply { gravity = Gravity.CENTER },
@@ -614,10 +669,16 @@ class MainActivity : Activity() {
         heroKey = HeroKeyView(this).apply {
             contentDescription = L10n.t("Connect")
             // Windscribe copy: hapticClickable plays ContextClick, then
-            // runs the click. Named adaptation, user order 2026-12-12:
-            // one platform step stronger, VIRTUAL_KEY for CONTEXT_CLICK.
+            // runs the click. Named adaptations, user orders
+            // 2026-12-12 and 2026-12-16: the power key plays one
+            // platform step stronger than a plain click, CONFIRM on
+            // API 30+, LONG_PRESS below, because VIRTUAL_KEY read as
+            // only a faint tick on device.
             setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                performHapticFeedback(
+                    if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
+                    else HapticFeedbackConstants.LONG_PRESS,
+                )
                 toggle()
             }
         }
@@ -625,6 +686,30 @@ class MainActivity : Activity() {
             heroKey,
             LinearLayout.LayoutParams(keySize, keySize).apply { gravity = Gravity.CENTER_HORIZONTAL },
         )
+        // Resize the key, glow and rings from the section's measured
+        // bounds. The section is weighted inside the safe area, so
+        // this is the space the key truly has in every window class,
+        // split screen and fold included.
+        keySection.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val sectionWidth = right - left
+            val sectionHeight = bottom - top
+            if (sectionWidth > 0 && sectionHeight > 0) {
+                val cap = layoutDp(if (mainTwoColumn) 240 else 208)
+                val size = minOf(sectionWidth, sectionHeight, cap)
+                    .coerceAtLeast(layoutDp(96))
+                if (size != keySizePx) {
+                    keySizePx = size
+                    for (view in listOf(glowBack, glowFront, pulseRing, burstRing, heroKey)) {
+                        val params = view.layoutParams
+                        params.width = size
+                        params.height = size
+                        view.layoutParams = params
+                    }
+                    glowBack.translationY = -size * 0.06f
+                    glowFront.translationY = -size * 0.06f
+                }
+            }
+        }
         // The status row under the key: the narration pill takes the
         // row's width, and the Next exit button rides at its right side
         // (the same rotation the notification's Next exit action runs).
@@ -653,7 +738,7 @@ class MainActivity : Activity() {
             // comfortable padding, one calm object. It is also the tap
             // target for the session steps sheet, and the ripple plus
             // press scale make that visible.
-            setPadding(pctW(0.05f), pctH(0.006f), pctW(0.05f), pctH(0.006f))
+            setPadding(layoutDp(16), layoutDp(6), layoutDp(16), layoutDp(6))
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Full, palette.outlineVariant),
@@ -665,7 +750,7 @@ class MainActivity : Activity() {
         addPressScale(statusView)
         statusRow.addView(
             statusView,
-            LinearLayout.LayoutParams(0, mainBox(), 1f),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
         )
         // Next exit: an M3 tonal button, secondaryContainer fill,
         // onSecondaryContainer text, full-round shape, sized to the
@@ -679,7 +764,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSecondaryContainer)
             minHeight = mainBox()
             minWidth = 0
-            setPadding(pctW(0.045f), 0, pctW(0.045f), 0)
+            setPadding(layoutDp(16), 0, layoutDp(16), 0)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
@@ -709,7 +794,7 @@ class MainActivity : Activity() {
             }
             if (nextIcon != null) {
                 setCompoundDrawablesRelativeWithIntrinsicBounds(nextIcon, null, null, null)
-                compoundDrawablePadding = pctW(0.01f)
+                compoundDrawablePadding = layoutDp(6)
             }
         }
         addPressScale(nextExitButton)
@@ -717,8 +802,8 @@ class MainActivity : Activity() {
             nextExitButton,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                mainBox(),
-            ).apply { marginStart = pctW(0.025f) },
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            ).apply { marginStart = layoutDp(12) },
         )
         // statusRow joins the root stack below, sequential after
         // the hero, not inside the key column.
@@ -733,7 +818,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.25f)
-            setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), 0)
+            setPadding(layoutDp(12), layoutDp(6), layoutDp(12), layoutDp(6))
             visibility = View.GONE
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full, palette.outlineVariant)
             gravity = Gravity.CENTER
@@ -755,28 +840,8 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-            ),
+            ).apply { gravity = Gravity.CENTER },
         )
-        // Sequential stack, top to bottom, each component
-        // relative to the previous (user order 2026-12-12): hero,
-        // status row, status card, traffic, country. No scroll
-        // area, no pinned bottom, no overlap. Heights are the
-        // fractions in the budget at mainScale.
-        root.addView(
-            keySection,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                pctH(0.21f),
-            ).apply { setMargins(0, mainGap, 0, 0) },
-        )
-        root.addView(
-            statusRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                pctH(0.055f),
-            ).apply { setMargins(0, mainGap, 0, 0) },
-        )
-
         // The status rectangle (item 1): one filled M3 card, three
         // lines. Line 1: flag + country. Line 2: exit IP + latency (or
         // the connect percentage while connecting). Line 3: the
@@ -784,7 +849,9 @@ class MainActivity : Activity() {
         // the level word. The whole rectangle opens the cleanness
         // sheet, as the old cleanness card did.
         statusCard = filledCard().apply {
-            setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = layoutDp(120)
+            setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
         }
         statusCard.contentDescription = L10n.t("Connection status. Tap for full IP information.")
         line1View = TextView(this).apply {
@@ -844,16 +911,16 @@ class MainActivity : Activity() {
             line1View,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
-        line1Row.addView(starView, LinearLayout.LayoutParams(pctH(0.045f), pctH(0.045f)))
-        line1Row.addView(pinView, LinearLayout.LayoutParams(pctH(0.045f), pctH(0.045f)))
-        statusCard.addView(line1Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.045f)))
+        line1Row.addView(starView, LinearLayout.LayoutParams(mainBox(), mainBox()))
+        line1Row.addView(pinView, LinearLayout.LayoutParams(mainBox(), mainBox()))
+        statusCard.addView(line1Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         // Line 2 rides in a row with the live dot: the dot sits beside
         // the latency and pulses once per heartbeat update while
         // connected, so the line reads as alive, not static text.
         val line2Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, pctH(0.006f), 0, 0)
+            setPadding(0, layoutDp(4), 0, 0)
         }
         liveDot = View(this).apply {
             background = GradientDrawable().apply {
@@ -864,7 +931,7 @@ class MainActivity : Activity() {
         }
         line2Row.addView(
             liveDot,
-            LinearLayout.LayoutParams(pctW(0.02f), pctW(0.02f)).apply { marginEnd = pctW(0.015f) },
+            LinearLayout.LayoutParams(layoutDp(8), layoutDp(8)).apply { marginEnd = layoutDp(8) },
         )
         line2View = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Detail)
@@ -875,13 +942,14 @@ class MainActivity : Activity() {
             runCatching { fontFeatureSettings = "tnum" }
         }
         line2Row.addView(line2View)
-        statusCard.addView(line2Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.032f)))
+        line2Row.minimumHeight = layoutDp(24)
+        statusCard.addView(line2Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(0, pctH(0.008f), 0, 0)
+            setPadding(0, layoutDp(6), 0, 0)
         }
         percentView = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Detail)
@@ -895,7 +963,7 @@ class MainActivity : Activity() {
             textSize = ts(DesignTokens.Type.Detail)
             maxLines = 1
             setTextColor(palette.onSurfaceVariant)
-            setPaddingRelative(pctW(0.02f), 0, 0, 0)
+            setPaddingRelative(layoutDp(8), 0, 0, 0)
         }
         line3Row.addView(levelView)
         // The gauge's gradient runs red to green: the filled part is
@@ -907,20 +975,15 @@ class MainActivity : Activity() {
             // clipped by the bar's own row.
             LinearLayout.LayoutParams(
                 0,
-                pctH(0.02f).coerceAtLeast(dp(10)),
+                layoutDp(16),
                 1f,
             ).apply {
-                marginStart = pctW(0.03f)
+                marginStart = layoutDp(12)
             },
         )
-        statusCard.addView(line3Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.032f)))
+        line3Row.minimumHeight = layoutDp(28)
+        statusCard.addView(line3Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         statusCard.setOnClickListener { showCleannessSheet() }
-        root.addView(
-            statusCard,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.14f)).apply {
-                setMargins(0, mainGap, 0, 0)
-            },
-        )
 
         // Traffic widget (user redesign, 2026-12-13): only two
         // rectangles, SPEED and TOTAL, each with its word rotated
@@ -940,7 +1003,8 @@ class MainActivity : Activity() {
                 cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
                 setStroke(dp(1), palette.outlineVariant)
             }
-            setPadding(pctW(0.035f), pctH(0.011f), pctW(0.035f), pctH(0.011f))
+            minimumHeight = layoutDp(208)
+            setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
             visibility = View.GONE
             isClickable = true
             contentDescription = L10n.t("Traffic. Tap for speed test.")
@@ -961,7 +1025,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = rounded(tintOf(wordColor), DesignTokens.Radius.Chip + 4, glowOf(wordColor, if (darkMode) 90 else 55))
-                setPaddingRelative(pctW(0.012f), pctH(0.007f), pctW(0.028f), pctH(0.007f))
+                setPaddingRelative(layoutDp(6), layoutDp(8), layoutDp(12), layoutDp(8))
             }
             val wordHolder = FrameLayout(this)
             wordHolder.addView(TextView(this).apply {
@@ -978,8 +1042,8 @@ class MainActivity : Activity() {
                 // (user order 2026-12-13).
                 rotation = if (L10n.isFa) 90f else 270f
                 contentDescription = L10n.t(word)
-            }, FrameLayout.LayoutParams(pctH(0.082f), pctW(0.055f), Gravity.CENTER))
-            rect.addView(wordHolder, LinearLayout.LayoutParams(pctW(0.065f), LinearLayout.LayoutParams.MATCH_PARENT))
+            }, FrameLayout.LayoutParams(layoutDp(72), layoutDp(24), Gravity.CENTER))
+            rect.addView(wordHolder, LinearLayout.LayoutParams(layoutDp(28), LinearLayout.LayoutParams.MATCH_PARENT))
             val lines = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1021,7 +1085,7 @@ class MainActivity : Activity() {
                     // rectangles, so SPEED and TOTAL align
                     // respectively with breathing room from
                     // each rectangle's border (user, 2026-12-13).
-                    setPaddingRelative(pctW(0.03f), 0, 0, 0)
+                    setPaddingRelative(layoutDp(12), 0, 0, 0)
                     runCatching { fontFeatureSettings = "tnum" }
                 }
                 row.addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1042,32 +1106,38 @@ class MainActivity : Activity() {
         trafficRects.addView(
             speedRect,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-                .apply { marginEnd = pctW(0.02f) },
+                .apply { marginEnd = layoutDp(8) },
         )
         val (totalRect, totalValues) = trafficRectangle("TOTAL", trafficUpColor)
         trafficTotalDownView = totalValues.first
         trafficTotalUpView = totalValues.second
         trafficRects.addView(totalRect, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        trafficCard.addView(trafficRects, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.082f)))
+        trafficRects.minimumHeight = layoutDp(72)
+        trafficCard.addView(
+            trafficRects,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         trafficGraph = TrafficGraphView(trafficDownColor, trafficUpColor, palette.tertiary, palette.outlineVariant).apply {
             contentDescription = L10n.t("Traffic graph, last 60 seconds")
         }
-        // Freed header and peak height goes to the plot.
+        // The plot is the flexible part: it takes every pixel the
+        // weighted card gains on a tall window, and its logical
+        // minimum is what makes a short window scroll instead of
+        // squeezing the counters.
+        trafficGraph.minimumHeight = layoutDp(96)
         trafficCard.addView(
             trafficGraph,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.118f))
-                .apply { topMargin = pctH(0.008f) },
-        )
-        root.addView(
-            trafficCard,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.23f)).apply {
-                setMargins(0, mainGap, 0, 0)
-            },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                .apply { topMargin = layoutDp(8) },
         )
 
         // Country card at the very bottom: an M3 outlined card.
         val countryCard = outlinedCard().apply {
-            setPadding(pctW(0.045f), pctH(0.011f), pctW(0.045f), pctH(0.011f))
+            minimumHeight = layoutDp(64)
+            setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
         }
         countryCard.orientation = LinearLayout.HORIZONTAL
         countryCard.gravity = Gravity.CENTER_VERTICAL
@@ -1087,7 +1157,7 @@ class MainActivity : Activity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(palette.onSurface)
-            setPadding(0, pctH(0.002f), 0, 0)
+            setPadding(0, layoutDp(2), 0, 0)
         }
         countryTexts.addView(countryValueView)
         countryCard.addView(countryTexts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1102,15 +1172,147 @@ class MainActivity : Activity() {
         })
         countryCard.setOnClickListener { showCountryDialog() }
         addPressScale(countryCard)
-        root.addView(
-            countryCard,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pctH(0.08f)).apply {
-                setMargins(0, mainGap, 0, 0)
-            },
-        )
 
-        localeTextDirection(root)
-        setContentView(root)
+        // Assembly by window size class. Weights distribute only
+        // the height left after logical minimums, gaps and insets;
+        // nothing is sized from the full window and nothing shrinks
+        // below its logical height. The slack view stands in for
+        // the traffic card while disconnected, so the country card
+        // keeps the bottom and the stack stays centered instead of
+        // one card ballooning.
+        mainSlack = View(this).apply { visibility = View.GONE }
+        statusRow.minimumHeight = mainBox()
+        if (mainTwoColumn) {
+            // Power left, everything else in the scrollable right
+            // column (user choice, 2026-12-16).
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            val rightColumn = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            rightColumn.addView(
+                statusRow,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            rightColumn.addView(
+                statusCard,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.15f)
+                    .apply { setMargins(0, mainGap, 0, 0) },
+            )
+            rightColumn.addView(
+                trafficCard,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.55f)
+                    .apply { setMargins(0, mainGap, 0, 0) },
+            )
+            rightColumn.addView(
+                mainSlack,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+            )
+            rightColumn.addView(
+                countryCard,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
+            val rightScroll = ScrollView(this).apply {
+                isFillViewport = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                clipChildren = false
+                clipToPadding = false
+                addView(
+                    rightColumn,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+            // Physical left and right in both languages: in RTL the
+            // horizontal row lays out from the right, so the scroll
+            // column is added first to land on the right and the
+            // power key second to land on the left.
+            if (L10n.isFa) {
+                body.addView(
+                    rightScroll,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f)
+                        .apply { marginEnd = layoutDp(16) },
+                )
+                body.addView(
+                    keySection,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f),
+                )
+            } else {
+                body.addView(
+                    keySection,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f),
+                )
+                body.addView(
+                    rightScroll,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f)
+                        .apply { marginStart = layoutDp(16) },
+                )
+            }
+            root.addView(
+                body,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                    .apply { setMargins(0, mainGap, 0, 0) },
+            )
+        } else {
+            val body = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            body.addView(
+                keySection,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2.1f),
+            )
+            body.addView(
+                statusRow,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
+            body.addView(
+                statusCard,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.4f)
+                    .apply { setMargins(0, mainGap, 0, 0) },
+            )
+            body.addView(
+                trafficCard,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2.3f)
+                    .apply { setMargins(0, mainGap, 0, 0) },
+            )
+            body.addView(
+                mainSlack,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+            )
+            body.addView(
+                countryCard,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
+            root.addView(
+                body,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                    .apply { setMargins(0, mainGap, 0, 0) },
+            )
+        }
+
+        localeTextDirection(mainOuter)
+        setContentView(mainOuter)
         refresh()
         // First run only: the notice explains why the first tries
         // can be slow or fail, before the user ever taps connect.
@@ -1891,20 +2093,18 @@ class MainActivity : Activity() {
     private fun refresh() {
         val phase = Engine.phase
         // Windscribe copy: handleConnectionHapticFeedback drops the
-        // first state and plays LongPress when the state lands on
-        // Connected or Disconnected. Named adaptation: WayOut phases
-        // CONNECTED and OFF are those two states. Named adaptation,
-        // user order 2026-12-12: one platform step stronger than
-        // Windscribe LongPress, CONFIRM on API 30+, LONG_PRESS below.
+        // first state and AppConnectButton plays LongPress when the
+        // state lands on Connected or Disconnected. Named adaptation:
+        // WayOut phases CONNECTED and OFF are those two states. The
+        // landing plays Windscribe's exact LONG_PRESS; the earlier
+        // CONFIRM adaptation read as only a faint tick on device
+        // (user report, 2026-12-16).
         val previousHapticPhase = lastHapticPhase
         if (previousHapticPhase != null && phase != previousHapticPhase &&
             (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.OFF) &&
             ::heroKey.isInitialized
         ) {
-            heroKey.performHapticFeedback(
-                if (android.os.Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
-                else HapticFeedbackConstants.LONG_PRESS
-            )
+            heroKey.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
         lastHapticPhase = phase
         val connected = phase == Engine.Phase.CONNECTED
@@ -1950,6 +2150,37 @@ class MainActivity : Activity() {
             } else if (trafficLastSeq != -1L) {
                 trafficLastSeq = -1L
                 trafficGraph.clear()
+            }
+        }
+        // While traffic is gone the slack view, not a ballooning
+        // card, absorbs the spare height and the country card keeps
+        // the bottom. Connected, the weighted sections share it.
+        if (::mainSlack.isInitialized && ::mainKeySection.isInitialized) {
+            setVisibilityIfChanged(mainSlack, if (connected) View.GONE else View.VISIBLE)
+            val keyParams = mainKeySection.layoutParams as LinearLayout.LayoutParams
+            val statusParams = statusCard.layoutParams as LinearLayout.LayoutParams
+            if (mainTwoColumn) {
+                // The power column always fills its side; only the
+                // right column's card weight changes.
+                val wantedStatusWeight = if (connected) 1.15f else 0f
+                if (statusParams.weight != wantedStatusWeight) {
+                    statusParams.weight = wantedStatusWeight
+                    statusParams.height = if (connected) 0 else LinearLayout.LayoutParams.WRAP_CONTENT
+                    statusCard.layoutParams = statusParams
+                }
+            } else {
+                val wantedKeyWeight = if (connected) 2.1f else 0f
+                val wantedStatusWeight = if (connected) 1.4f else 0f
+                if (keyParams.weight != wantedKeyWeight) {
+                    keyParams.weight = wantedKeyWeight
+                    keyParams.height = if (connected) 0 else LinearLayout.LayoutParams.WRAP_CONTENT
+                    mainKeySection.layoutParams = keyParams
+                }
+                if (statusParams.weight != wantedStatusWeight) {
+                    statusParams.weight = wantedStatusWeight
+                    statusParams.height = if (connected) 0 else LinearLayout.LayoutParams.WRAP_CONTENT
+                    statusCard.layoutParams = statusParams
+                }
             }
         }
         // The notification note lives only while connecting or
