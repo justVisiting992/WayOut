@@ -1787,7 +1787,17 @@ object AetherSupervisor {
                 ) {
                     return AttemptEnd.NO_CANDIDATE
                 }
-                if (state.candidateCount == 0 && !state.tlsEstablished &&
+                // The no-evidence clock governs only an
+                // attempt whose scan has not started (cached
+                // gateway verification, identity retry). Once
+                // the scan line prints, the silent-scan clock
+                // above owns the attempt from that line, so
+                // seconds spent verifying a dead cached
+                // gateway never eat the scan's evidence
+                // window (2026-12-16 log: 5 s verify, then
+                // the scan line, then the full 12 s window).
+                if (state.scanStartedAtMs == 0L &&
+                    state.candidateCount == 0 && !state.tlsEstablished &&
                     nowMs - attemptStartedAt >= noEvidenceMs
                 ) {
                     return AttemptEnd.NO_CANDIDATE

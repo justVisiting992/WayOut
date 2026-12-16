@@ -4719,11 +4719,15 @@ object Engine {
         excludeRaws: Set<String> = emptySet(),
         budget: ScanBudget = ScanBudget(),
         exactRaw: String? = null,
-        // Teardown switches run at the spare-fill width, 8,
-        // with the evidence gate below; connect keeps the
-        // PattNG batch width. See pickWithTeardown.
+        // Teardown switches run at the spare-fill width, 8.
+        // Every checked batch, connect included, runs the
+        // evidence gate below: replacements beyond the first
+        // window submit only after the entry proves it
+        // carries candidate traffic. The 2026-12-16 connect
+        // log fed 48 candidates at width 15 into a tunnel
+        // whose edge stopped answering about 15 s in.
         widthCap: Int = REAL_PING_CONCURRENCY - 1,
-        evidenceGate: Boolean = false,
+        evidenceGate: Boolean = true,
     ): Picked? {
         // Never probe beside a live serving session, for every
         // pool: PattNG AetherDelayTester leaves profiles
@@ -4752,6 +4756,18 @@ object Engine {
         // the one 36 s network-up budget. Offline waiting is
         // the only time outside it.
         var effectiveWidthCap = widthCap
+        // One entry-death resume per pick: the dead segment's
+        // tested count and time are both refunded, so the
+        // resumed narrower batch behind the recovered carrier
+        // actually runs. A second death in the same pick is
+        // not refunded again; it reports zero-answer so the
+        // caller rescans the gateway and flips carrier
+        // instead of failing beside a validated tunnel with
+        // nothing tested behind it (2026-12-16 log: count
+        // refunded, 34.47 s of the 36 s budget kept, entry
+        // recovered on h3, zero candidates tested, FAILED).
+        var entryDeathResumeGranted = false
+        var entryDeathResumePending = false
         var segmentStartMs = nowMs()
         fun budgetElapsedMs(): Long = budget.upTimeMs + (nowMs() - segmentStartMs)
         fun budgetRemainingMs(): Long = BATCH_DEADLINE_MS - budgetElapsedMs()
@@ -4773,6 +4789,7 @@ object Engine {
             segmentStartMs = nowMs()
             val context = appContext ?: return null
             if (budgetRemainingMs() <= 0L) {
+                if (entryDeathResumePending) lastPickZeroAnswer = true
                 commitBudgetSegment()
                 LivingLog.log("CHAIN", "checked selection scan budget spent before batch")
                 return null
@@ -4783,11 +4800,13 @@ object Engine {
                     narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
                     continue
                 }
+                if (entryDeathResumePending) lastPickZeroAnswer = true
                 LivingLog.log("CHAIN", "checked selection cannot run, entry down")
                 commitBudgetSegment()
                 return null
             }
             if (budgetRemainingMs() <= 0L) {
+                if (entryDeathResumePending) lastPickZeroAnswer = true
                 commitBudgetSegment()
                 LivingLog.log("CHAIN", "checked selection scan budget spent in entry wait")
                 return null
@@ -4801,6 +4820,7 @@ object Engine {
             }
             val required = requiredCountry()
             if (budget.spent()) {
+                if (entryDeathResumePending) lastPickZeroAnswer = true
                 LivingLog.log(
                     "CHAIN", "checked selection scan budget spent for this switch",
                     mapOf("tested" to budget.tested.toString(), "upTimeMs" to budget.upTimeMs.toString()),
@@ -4838,11 +4858,16 @@ object Engine {
             // socketConnectTime 1000) is a seconds-class road;
             // 15 concurrent handshakes through it pile up and
             // every one times out (2026-12-13 log, 2400 ms).
-            // Batch width drops to the spare-fill shape,
-            // need times two, named adaptation from copied
-            // values. Excess permits return to the gate.
+            // A missing exitloc (entryRttMs -1) is a poor road
+            // too, not a fast one: the probe that prints it
+            // never landed, and the 2026-12-16 connect batch
+            // ran width 15 on exactly that missing evidence
+            // until the edge stopped answering. Batch width
+            // drops to the spare-fill shape, need times two,
+            // named adaptation from copied values. Excess
+            // permits return to the gate.
             val entryRttMs = AetherSupervisor.entryRttMs()
-            val widthLimit = if (entryRttMs > ENTRY_POOR_ROAD_MS) {
+            val widthLimit = if (entryRttMs < 0L || entryRttMs > ENTRY_POOR_ROAD_MS) {
                 minOf(effectiveWidthCap, SPARE_TARGET * 2)
             } else {
                 effectiveWidthCap
@@ -4859,6 +4884,7 @@ object Engine {
                     ),
                 )
             }
+            entryDeathResumePending = false
             val batch = UUID.randomUUID().toString()
             checkBatches.add(batch)
             logBatchStart(
@@ -4884,7 +4910,8 @@ object Engine {
             var countryRejected = 0
             var networkLost = false
             var entryLost = false
-            // Evidence gate (teardown switches): replacements
+            var entryDeathCancelAwaitMs: Long? = null
+            // Evidence gate (every checked batch): replacements
             // beyond the first window submit only once a
             // candidate proves the entry carries traffic, by
             // answering or by answering in the wrong country.
@@ -5076,19 +5103,45 @@ object Engine {
                     }
                     if (submitNext()) inFlight++
                 }
+                if (!entryLost && !networkLost && entryDiedSinceBatch()) {
+                    entryLost = true
+                }
                 if (entryLost) {
                     // Entry tunnel died under the batch and
                     // has not validated again: candidates
                     // measured into it are not failures.
-                    // Refund their budget, brand nobody, and
+                    // Refund their count and the dead
+                    // segment's time, brand nobody, and
                     // pause: the loop top waits for the entry
                     // to listen again (internal reconnect or
-                    // restart) and resumes at width 8 inside
-                    // the same time budget.
+                    // restart) and resumes at width 8 with
+                    // the refunded budget. Refunding the
+                    // count alone left 34.47 s spent of 36 s
+                    // in the 2026-12-16 log, so the resumed
+                    // batch never ran behind the recovered
+                    // h3 tunnel. One resume per pick; a
+                    // second death reports zero-answer for
+                    // the caller's gateway rescan instead.
                     failedRaws.clear()
                     budget.tested = (budget.tested - submitted).coerceAtLeast(0)
-                    lastPickZeroAnswer = false
                     effectiveWidthCap = minOf(effectiveWidthCap, SPARE_TARGET * 2)
+                    val resume = !entryDeathResumeGranted &&
+                        budget.upTimeMs < BATCH_DEADLINE_MS
+                    val refundedMs = if (resume) {
+                        entryDeathResumeGranted = true
+                        entryDeathResumePending = true
+                        val deadSegmentMs = nowMs() - segmentStartMs
+                        // The cancel await in finally keeps
+                        // only the time the dead segment had
+                        // left, so it cannot eat the refund.
+                        entryDeathCancelAwaitMs =
+                            budgetRemainingMs().coerceIn(0L, PING_TIMEOUT_MS)
+                        segmentStartMs = nowMs()
+                        deadSegmentMs
+                    } else {
+                        0L
+                    }
+                    lastPickZeroAnswer = !resume && submitted > 0
                     LivingLog.log(
                         "CHAIN",
                         "entry tunnel died during checked selection, batch paused, candidates refunded",
@@ -5096,9 +5149,13 @@ object Engine {
                             "tested" to tested.toString(),
                             "submitted" to submitted.toString(),
                             "budgetTested" to budget.tested.toString(),
+                            "budgetUpTimeMs" to budget.upTimeMs.toString(),
+                            "refundedMs" to refundedMs.toString(),
+                            "resumeGranted" to resume.toString(),
                             "elapsedMs" to (nowMs() - startedAt).toString(),
                         ),
                     )
+                    if (!resume) return null
                 } else if (!networkLost) {
                     lastPickZeroAnswer = tested > 0
                     LivingLog.log(
@@ -5136,7 +5193,8 @@ object Engine {
                 // the serving session that follows.
                 cancelAndAwaitBatch(
                     batch, pool, "checked selection batch ended",
-                    awaitMs = budgetRemainingMs().coerceIn(0L, PING_TIMEOUT_MS),
+                    awaitMs = entryDeathCancelAwaitMs
+                        ?: budgetRemainingMs().coerceIn(0L, PING_TIMEOUT_MS),
                 )
                 logBatchEnd(
                     "checked-selection", batch,
