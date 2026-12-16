@@ -13,7 +13,7 @@ A WARP entry over MASQUE, your proxy config chained behind it as the
 exit. The exit is never dialed directly. Everything passes through
 the entry first.
 
-[![Version](https://img.shields.io/badge/version-v0.9.10--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.10-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.11--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.11-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -44,7 +44,7 @@ unless you want to.
 
 <div align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.10-beta"><img alt="Download WayOut v0.9.10-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.10--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.11-beta"><img alt="Download WayOut v0.9.11-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.11--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -80,7 +80,7 @@ WARP identity.
 | 📶 | **Share on your network** | Other phones on the same Wi-Fi or hotspot join through a QR code. Port and username/password are yours to set. |
 | 🧭 | **Routing and split tunneling** | Iranian and local sites can go direct, ads are blocked, you choose which apps use the tunnel. Bypass LAN lives inside routing. |
 | 💧 | **IP cleanness** | Every exit is scored. The full check list is one tap away: safety score, risk, country, city, organization and ASN. |
-| 🚀 | **Speed test** | Delay, jitter, download and upload through the chain. Light by default, about 18 MB in total, or pick 20, 50, 100 or 500 MB download with half that upload, exact caps, cost stated before Start. |
+| 🚀 | **Speed test** | Delay, jitter, download and upload through the chain. Light by default, about 18 MB in total, or pick 20, 50, 100 or 500 MB download with half that upload, exact caps, cost stated before Start. The animated gauge draws download and upload as two glowing curves in their legend colors and finishes on DONE with both results on the scale. |
 | 📈 | **Live traffic** | Speed and total counters with a graph, right on the main screen. |
 | 🪜 | **Session steps and log** | Every stage of the connection in plain words, and a full log to share when something goes wrong. |
 | 🦁 | **English and پارسی** | Full Persian translation with Vazirmatn, proper RTL layout, lion and sun flag in the language picker. |

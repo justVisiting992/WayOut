@@ -8112,10 +8112,25 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Bettbox _SpeedGauge: 240 degree arc, piecewise marks 0, 5, 10,
-     * 50, 100, 250, 500, 750, 1G+, phase and live value centered.
-     * Sizes are fractions of the view itself, so the gauge scales
-     * with the sheet on any screen.
+     * Bettbox _SpeedGauge grown up (user order, 2026-12-16):
+     * 240 degree arc, piecewise marks 0, 5, 10, 50, 100, 250,
+     * 500, 750, 1G+. Download rides the outer curve in its
+     * legend color; upload rides a second curve inside it, on
+     * top of the download curve, in its own legend color, so
+     * the finished gauge shows both results at once instead of
+     * a fixed download summary. The center then says only
+     * DONE, with Mbps under it; the exact numbers stand in the
+     * tiles and on the two curves against the scale.
+     *
+     * While a phase runs the gauge is alive: a tick ring lights
+     * with real phase progress under a rotating shimmer, the
+     * live curve glows with a bright head and a spark trail,
+     * and the delay phase sweeps a scanner instead of filling
+     * the Mbps scale with milliseconds. Finishing fires one
+     * short particle burst. Every effect stops when the test
+     * stops, and animators-off renders the same final curves
+     * still. Sizes are fractions of the view itself, so the
+     * gauge scales with the sheet on any screen.
      */
     private inner class SpeedGaugeView(
         private val delayColor: Int,
@@ -8123,15 +8138,24 @@ class MainActivity : Activity() {
         private val uploadColor: Int,
     ) : View(this@MainActivity) {
         private var state = SpeedTest.State()
-        // Bettbox tweens the gauge fraction over 450 ms; the
-        // arc and center number ride the tween together, so
-        // phase changes and the Done download summary arrive
-        // as motion, never a jump.
-        private var displayedBps = 0.0
+        // Bettbox tweens the gauge fraction over 450 ms; both
+        // curves and the center number ride the tween together,
+        // so phase changes and the DONE summary arrive as
+        // motion, never a jump.
+        private var shownLiveBps = 0.0
+        private var shownDownloadBps = 0.0
+        private var shownUploadBps = 0.0
         private var gaugeAnimator: ValueAnimator? = null
+        // Running effects clock, 0..1 looping while a phase
+        // runs; the DONE burst is a separate one-shot 0..1.
+        private var effectPhase = 0f
+        private var effectAnimator: ValueAnimator? = null
+        private var burstPhase = 1f
+        private var burstAnimator: ValueAnimator? = null
         private val marks = doubleArrayOf(0.0, 5.0, 10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1000.0)
         private val markLabels = arrayOf("0", "5", "10", "50", "100", "250", "500", "750", "1G+")
         private val arcRect = android.graphics.RectF()
+        private val innerRect = android.graphics.RectF()
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
@@ -8141,6 +8165,17 @@ class MainActivity : Activity() {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             color = downloadColor
+        }
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
         }
         private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.onSurfaceVariant
@@ -8163,34 +8198,89 @@ class MainActivity : Activity() {
             typeface = rajdhaniSemiBold
         }
 
-        private fun targetBps(): Double = when (state.phase) {
-            SpeedTest.Phase.DOWNLOAD, SpeedTest.Phase.UPLOAD -> state.speedBps
-            // Done shows the download summary, Bettbox's shape,
-            // labelled Download in the center.
-            SpeedTest.Phase.DONE -> maxOf(state.downloadBps, 0.0)
-            else -> 0.0
+        private fun runningPhase(): Boolean = when (state.phase) {
+            SpeedTest.Phase.CONNECTING -> SpeedTest.running
+            SpeedTest.Phase.LATENCY, SpeedTest.Phase.DOWNLOAD,
+            SpeedTest.Phase.UPLOAD -> true
+            else -> false
         }
 
         fun setState(newState: SpeedTest.State) {
+            val wasDone = state.phase == SpeedTest.Phase.DONE
             state = newState
-            val target = targetBps()
+            val targetLive = when (state.phase) {
+                SpeedTest.Phase.DOWNLOAD, SpeedTest.Phase.UPLOAD ->
+                    state.speedBps
+                else -> 0.0
+            }
+            val targetDownload = when (state.phase) {
+                SpeedTest.Phase.DOWNLOAD -> state.speedBps
+                else -> maxOf(state.downloadBps, 0.0)
+            }
+            val targetUpload = when (state.phase) {
+                SpeedTest.Phase.UPLOAD -> state.speedBps
+                else -> maxOf(state.uploadBps, 0.0)
+            }
             gaugeAnimator?.cancel()
             gaugeAnimator = null
-            if (!ValueAnimator.areAnimatorsEnabled() || displayedBps == target) {
-                displayedBps = target
-                invalidate()
-                return
-            }
-            gaugeAnimator = ValueAnimator.ofFloat(
-                displayedBps.toFloat(), target.toFloat(),
-            ).apply {
-                duration = 450L
-                interpolator = DecelerateInterpolator()
-                addUpdateListener {
-                    displayedBps = (it.animatedValue as Float).toDouble()
-                    invalidate()
+            val animatorsOn = ValueAnimator.areAnimatorsEnabled()
+            if (!animatorsOn || (shownLiveBps == targetLive &&
+                    shownDownloadBps == targetDownload &&
+                    shownUploadBps == targetUpload)
+            ) {
+                shownLiveBps = targetLive
+                shownDownloadBps = targetDownload
+                shownUploadBps = targetUpload
+            } else {
+                val fromLive = shownLiveBps
+                val fromDownload = shownDownloadBps
+                val fromUpload = shownUploadBps
+                gaugeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 450L
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener {
+                        val t = it.animatedFraction.toDouble()
+                        shownLiveBps = fromLive + (targetLive - fromLive) * t
+                        shownDownloadBps =
+                            fromDownload + (targetDownload - fromDownload) * t
+                        shownUploadBps =
+                            fromUpload + (targetUpload - fromUpload) * t
+                        invalidate()
+                    }
+                    start()
                 }
-                start()
+            }
+            // Effects live only while a phase runs. The DONE
+            // burst fires once on arrival, never on re-render.
+            if (animatorsOn && runningPhase()) {
+                if (effectAnimator == null) {
+                    effectAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = 1600L
+                        repeatCount = ValueAnimator.INFINITE
+                        interpolator = android.view.animation.LinearInterpolator()
+                        addUpdateListener {
+                            effectPhase = it.animatedValue as Float
+                            invalidate()
+                        }
+                        start()
+                    }
+                }
+            } else {
+                effectAnimator?.cancel()
+                effectAnimator = null
+            }
+            if (animatorsOn && state.phase == SpeedTest.Phase.DONE && !wasDone) {
+                burstAnimator?.cancel()
+                burstPhase = 0f
+                burstAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 900L
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener {
+                        burstPhase = it.animatedValue as Float
+                        invalidate()
+                    }
+                    start()
+                }
             }
             invalidate()
         }
@@ -8198,6 +8288,10 @@ class MainActivity : Activity() {
         override fun onDetachedFromWindow() {
             gaugeAnimator?.cancel()
             gaugeAnimator = null
+            effectAnimator?.cancel()
+            effectAnimator = null
+            burstAnimator?.cancel()
+            burstAnimator = null
             super.onDetachedFromWindow()
         }
 
@@ -8213,6 +8307,66 @@ class MainActivity : Activity() {
             return 1f
         }
 
+        private fun withAlpha(color: Int, alpha: Int): Int =
+            (color and 0x00FFFFFF) or (alpha.coerceIn(0, 255) shl 24)
+
+        // One curve: soft glow under, solid legend color over,
+        // bright head with a white core and, while its phase
+        // runs, a spark trail falling behind the head.
+        private fun drawCurve(
+            canvas: Canvas,
+            rect: android.graphics.RectF,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            stroke: Float,
+            bps: Double,
+            color: Int,
+            live: Boolean,
+            size: Float,
+        ) {
+            val sweep = 240f * fraction(bps)
+            if (sweep <= 0f) return
+            glowPaint.color = withAlpha(color, if (live) 90 else 55)
+            glowPaint.strokeWidth = stroke * 1.9f
+            canvas.drawArc(rect, 150f, sweep, false, glowPaint)
+            valuePaint.color = color
+            valuePaint.strokeWidth = stroke
+            canvas.drawArc(rect, 150f, sweep, false, valuePaint)
+            val headAngle = Math.toRadians((150f + sweep).toDouble())
+            val hx = cx + (radius * kotlin.math.cos(headAngle)).toFloat()
+            val hy = cy + (radius * kotlin.math.sin(headAngle)).toFloat()
+            if (live) {
+                // Spark trail: deterministic sparks shed behind
+                // the head, drifting outward as they fade.
+                for (i in 0 until 14) {
+                    val seed = (i * 0.618034f + effectPhase) % 1f
+                    val back = seed * 0.16f
+                    val ang = Math.toRadians(
+                        (150f + sweep * (1f - back)).toDouble(),
+                    )
+                    val rr = radius + (seed - 0.5f) * stroke * 1.6f
+                    dotPaint.color = withAlpha(
+                        color, ((1f - seed) * 190f).toInt(),
+                    )
+                    canvas.drawCircle(
+                        cx + (rr * kotlin.math.cos(ang)).toFloat(),
+                        cy + (rr * kotlin.math.sin(ang)).toFloat(),
+                        size * 0.008f * (1f - seed * 0.6f),
+                        dotPaint,
+                    )
+                }
+                val pulse = 1f + 0.25f *
+                    kotlin.math.sin(effectPhase * 6.2831855f)
+                dotPaint.color = withAlpha(color, 110)
+                canvas.drawCircle(hx, hy, stroke * 0.95f * pulse, dotPaint)
+            }
+            dotPaint.color = color
+            canvas.drawCircle(hx, hy, stroke * 0.52f, dotPaint)
+            dotPaint.color = Color.WHITE
+            canvas.drawCircle(hx, hy, stroke * 0.24f, dotPaint)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val size = minOf(width, height).toFloat()
@@ -8220,25 +8374,126 @@ class MainActivity : Activity() {
             val cy = height * 0.54f
             val radius = size * 0.38f
             val stroke = size * 0.075f
-            trackPaint.strokeWidth = stroke
-            valuePaint.strokeWidth = stroke
-            val rect = arcRect.apply { set(cx - radius, cy - radius, cx + radius, cy + radius) }
-            canvas.drawArc(rect, 150f, 240f, false, trackPaint)
-            val liveBps = displayedBps
-            valuePaint.color = when (state.phase) {
-                SpeedTest.Phase.LATENCY, SpeedTest.Phase.CONNECTING -> delayColor
+            val phaseColor = when (state.phase) {
+                SpeedTest.Phase.LATENCY, SpeedTest.Phase.CONNECTING ->
+                    delayColor
                 SpeedTest.Phase.UPLOAD -> uploadColor
                 else -> downloadColor
             }
-            // The gauge scale is Mbps. Delay and jitter are
-            // milliseconds and never fill it: the delay phase
-            // shows its median in the center with an empty
-            // arc, Bettbox's latency shape.
-            val sweep = 240f * fraction(liveBps)
-            if (sweep > 0f) canvas.drawArc(rect, 150f, sweep, false, valuePaint)
+            val running = runningPhase() && effectAnimator != null
+
+            // Tick ring outside the curves: ticks light with
+            // real phase progress, a shimmer wave runs over
+            // them while the phase runs.
+            val tickRadius = radius + stroke * 1.05f
+            tickPaint.strokeWidth = size * 0.008f
+            val ticks = 48
+            for (i in 0 until ticks) {
+                val at = i.toFloat() / (ticks - 1)
+                val angle = Math.toRadians((150.0 + 240.0 * at))
+                val lit = running && at <= state.progress
+                val wave = if (running) {
+                    0.5f + 0.5f * kotlin.math.sin(
+                        (at - effectPhase) * 12.566371f,
+                    )
+                } else {
+                    0f
+                }
+                tickPaint.color = when {
+                    lit -> withAlpha(phaseColor, (120 + 120 * wave).toInt())
+                    running -> withAlpha(phaseColor, (26 + 44 * wave).toInt())
+                    state.phase == SpeedTest.Phase.DONE ->
+                        withAlpha(downloadColor, 70)
+                    else -> withAlpha(palette.onSurfaceVariant, 34)
+                }
+                val inner = tickRadius - size * 0.016f
+                val outer = tickRadius + size * 0.016f
+                canvas.drawLine(
+                    cx + (inner * kotlin.math.cos(angle)).toFloat(),
+                    cy + (inner * kotlin.math.sin(angle)).toFloat(),
+                    cx + (outer * kotlin.math.cos(angle)).toFloat(),
+                    cy + (outer * kotlin.math.sin(angle)).toFloat(),
+                    tickPaint,
+                )
+            }
+
+            // Tracks: download outer, upload inner on top of it.
+            val rect = arcRect.apply {
+                set(cx - radius, cy - radius, cx + radius, cy + radius)
+            }
+            val innerRadius = radius - stroke * 1.45f
+            val innerStroke = stroke * 0.58f
+            val iRect = innerRect.apply {
+                set(
+                    cx - innerRadius, cy - innerRadius,
+                    cx + innerRadius, cy + innerRadius,
+                )
+            }
+            trackPaint.strokeWidth = stroke
+            trackPaint.color = palette.surfaceContainerHigh
+            canvas.drawArc(rect, 150f, 240f, false, trackPaint)
+            trackPaint.strokeWidth = innerStroke
+            trackPaint.color = withAlpha(uploadColor, 42)
+            canvas.drawArc(iRect, 150f, 240f, false, trackPaint)
+
+            // Delay scanner: a sweeping needle with a fading
+            // tail inside the empty scale, never a filled arc,
+            // because milliseconds are not Mbps.
+            if (running && (state.phase == SpeedTest.Phase.LATENCY ||
+                    state.phase == SpeedTest.Phase.CONNECTING)
+            ) {
+                val sweepAt = 0.5f + 0.5f *
+                    kotlin.math.sin(effectPhase * 6.2831855f)
+                for (i in 0 until 18) {
+                    val back = i / 18f * 0.14f
+                    val at = (sweepAt - back).coerceIn(0f, 1f)
+                    val angle = Math.toRadians((150.0 + 240.0 * at))
+                    dotPaint.color = withAlpha(
+                        delayColor, ((1f - i / 18f) * 200f).toInt(),
+                    )
+                    canvas.drawCircle(
+                        cx + (radius * kotlin.math.cos(angle)).toFloat(),
+                        cy + (radius * kotlin.math.sin(angle)).toFloat(),
+                        size * 0.011f * (1f - i / 36f),
+                        dotPaint,
+                    )
+                }
+            }
+
+            drawCurve(
+                canvas, rect, cx, cy, radius, stroke,
+                shownDownloadBps, downloadColor,
+                live = running && state.phase == SpeedTest.Phase.DOWNLOAD,
+                size = size,
+            )
+            drawCurve(
+                canvas, iRect, cx, cy, innerRadius, innerStroke,
+                shownUploadBps, uploadColor,
+                live = running && state.phase == SpeedTest.Phase.UPLOAD,
+                size = size,
+            )
+
+            // DONE burst: one ring of sparks in both legend
+            // colors expanding off the curves and fading.
+            if (burstPhase < 1f) {
+                for (i in 0 until 36) {
+                    val angle = Math.toRadians((150.0 + 240.0 * i / 35.0))
+                    val rr = radius + stroke * (0.6f + burstPhase * 2.2f)
+                    dotPaint.color = withAlpha(
+                        if (i % 2 == 0) downloadColor else uploadColor,
+                        ((1f - burstPhase) * 220f).toInt(),
+                    )
+                    canvas.drawCircle(
+                        cx + (rr * kotlin.math.cos(angle)).toFloat(),
+                        cy + (rr * kotlin.math.sin(angle)).toFloat(),
+                        size * 0.010f * (1f - burstPhase * 0.5f),
+                        dotPaint,
+                    )
+                }
+            }
 
             markPaint.textSize = size * 0.052f
-            val markRadius = radius - stroke * 1.15f
+            val markRadius = innerRadius - innerStroke * 1.5f
             for (i in marks.indices) {
                 val angle = Math.toRadians((150.0 + 240.0 * i / (marks.size - 1)))
                 val x = cx + (markRadius * kotlin.math.cos(angle)).toFloat()
@@ -8246,16 +8501,32 @@ class MainActivity : Activity() {
                 canvas.drawText(markLabels[i], x, y, markPaint)
             }
 
+            if (state.phase == SpeedTest.Phase.DONE) {
+                // Finished: the middle says only DONE, Mbps
+                // stands under it, both curves carry the two
+                // results against the scale.
+                numberPaint.textSize = size * 0.115f
+                numberPaint.color = palette.onSurface
+                canvas.drawText("DONE", cx, cy + size * 0.055f, numberPaint)
+                unitPaint.textSize = size * 0.055f
+                canvas.drawText("Mbps", cx, cy + size * 0.14f, unitPaint)
+                return
+            }
+
             val phaseLabel = when (state.phase) {
-                SpeedTest.Phase.CONNECTING -> if (SpeedTest.running) "Connecting" else "Ready"
+                SpeedTest.Phase.CONNECTING ->
+                    if (SpeedTest.running) "Connecting" else "Ready"
                 SpeedTest.Phase.LATENCY -> "Delay"
                 SpeedTest.Phase.DOWNLOAD -> "Download"
                 SpeedTest.Phase.UPLOAD -> "Upload"
-                SpeedTest.Phase.DONE -> "Download"
+                SpeedTest.Phase.DONE -> "DONE"
                 SpeedTest.Phase.FAILED -> "Failed"
             }
             phasePaint.textSize = size * 0.058f
+            phasePaint.color = if (running) phaseColor
+                else palette.onSurfaceVariant
             canvas.drawText(phaseLabel, cx, cy - size * 0.045f, phasePaint)
+            val liveBps = shownLiveBps
             val mbps = liveBps / 1e6
             val delayPhase = state.phase == SpeedTest.Phase.LATENCY
             val number = when {
@@ -8267,6 +8538,7 @@ class MainActivity : Activity() {
                 else -> String.format(Locale.US, "%.1f", mbps)
             }
             numberPaint.textSize = size * 0.13f
+            numberPaint.color = palette.onSurface
             canvas.drawText(number, cx, cy + size * 0.085f, numberPaint)
             unitPaint.textSize = size * 0.055f
             canvas.drawText(
