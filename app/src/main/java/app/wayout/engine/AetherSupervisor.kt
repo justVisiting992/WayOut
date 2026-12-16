@@ -324,10 +324,24 @@ object AetherSupervisor {
         // engine reads this before burning a selection batch
         // on a seconds-class road.
         @Volatile var entryRttMs: Long = -1L
+        // Entry tunnel death and recovery evidence, counted
+        // separately so a death and its internal reconnect
+        // inside one batch poll interval still read in order.
+        // The engine pauses candidate submission on a death
+        // with no validation after it, instead of branding
+        // candidates measured into a dead entry.
+        @Volatile var tunnelDeathCount: Int = 0
+        @Volatile var tunnelValidatedCount: Int = 0
     }
 
     /** Running entry's exitloc road figure, or -1 before Aether prints it. */
     fun entryRttMs(): Long = currentSpawn?.entryRttMs ?: -1L
+
+    /** (tunnel deaths, tunnel validations) printed by the running spawn. */
+    fun tunnelDeathEvidence(): Pair<Int, Int> {
+        val spawn = currentSpawn ?: return 0 to 0
+        return spawn.tunnelDeathCount to spawn.tunnelValidatedCount
+    }
 
     @Volatile
     private var currentSpawn: SpawnState? = null
@@ -1591,6 +1605,22 @@ object AetherSupervisor {
                             }
                             if (line.contains("connect-ip status: 200")) {
                                 state.connectIp400Count = 0
+                            }
+                            // The core's own tunnel-death lines
+                            // (2026-12-16 log: PING unanswered,
+                            // then MASQUE tunnel ended on h2
+                            // keepalive timeout, process alive
+                            // and reconnecting internally). No
+                            // process death fires for this, so
+                            // the batch reads it here.
+                            if (line.contains("no PING response from edge") ||
+                                line.contains("MASQUE tunnel ended") ||
+                                line.contains("h2 keepalive timeout")
+                            ) {
+                                state.tunnelDeathCount++
+                            }
+                            if (line.contains("tunnel validated")) {
+                                state.tunnelValidatedCount++
                             }
                             exitlocReg.find(line)?.let {
                                 state.entryRttMs = it.groupValues[1].toLong()

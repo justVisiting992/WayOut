@@ -541,6 +541,7 @@ object L10n {
         "Connect failed" to "اتصال نشد",
         "Connecting entry" to "در حال وصل کردن ورودی",
         "Core failed" to "هسته از کار افتاد",
+        "Exit already in this pool, staying" to "خروجی فعلی در همین فهرست است؛ همین‌جا می‌مانیم",
         "Entry died in sleep, reconnecting" to "ورودی در خواب قطع شد؛ دوباره وصل می‌شود",
         "Entry died, reconnecting" to "ورودی قطع شد؛ دوباره وصل می‌شود",
         "Entry down" to "ورودی قطع است",

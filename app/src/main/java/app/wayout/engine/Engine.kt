@@ -778,6 +778,35 @@ object Engine {
     private var incidentVerdicts = 0
     private var incidentBudget: ScanBudget? = null
 
+    /**
+     * Budget of the switch running right now, user or stall.
+     * A stall verdict queued behind a user switch captures
+     * this same object, so the queued verdict can never run
+     * a second full batch on a fresh budget after the user
+     * switch already spent one (2026-12-16 log: two 36 s
+     * zero-answer batches, three budgets, one incident).
+     */
+    @Volatile
+    private var activeSwitchBudget: ScanBudget? = null
+
+    /** Queue a stall verdict on the running switch's budget, coalesced. */
+    private fun queueStallSwitch(gen: Int, epoch: Int) {
+        val budget = activeSwitchBudget ?: incidentBudget
+            ?: ScanBudget().also { incidentBudget = it }
+        if (activeSwitchBudget != null) {
+            LivingLog.log(
+                "NET", "stall verdict coalesced into running switch budget",
+                mapOf(
+                    "budgetTested" to budget.tested.toString(),
+                    "budgetUpTimeMs" to budget.upTimeMs.toString(),
+                ),
+            )
+        }
+        queuePendingSwitch(
+            PendingSwitch("stall", false, gen, epoch, stall = true, budget = budget),
+        )
+    }
+
     private fun resetIncident() {
         incidentVerdicts = 0
         incidentBudget = null
@@ -1688,6 +1717,27 @@ object Engine {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_COUNTRY, code).apply()
         LivingLog.log("APP", "pool selection", mapOf("pool" to (code ?: "automatic")))
         if (changed) retainSparesForPool()
+        if (changed && tunUp && servingPhase() && !switching.get()) {
+            val active = activeCandidate
+            if (active != null && poolMember(active)) {
+                // Live pool change, serving exit already a
+                // member of the new pool: keep serving it.
+                // Spares retained above; spares still short
+                // refill at the next connect, rebuild or
+                // teardown switch, never beside live serving.
+                LivingLog.log(
+                    "POOL", "pool change satisfied, serving exit belongs to new pool, staying",
+                    mapOf(
+                        "name" to active.name,
+                        "pool" to (code ?: "automatic"),
+                        "spares" to spareCount().toString(),
+                        "sparesOwed" to (SPARE_TARGET - spareCount()).coerceAtLeast(0).toString(),
+                    ),
+                )
+                narrate("Exit already in this pool, staying", StepKind.POOL)
+                return
+            }
+        }
         if (changed && phase != Phase.OFF && phase != Phase.FAILED) {
             // Pool change in any live phase goes through the
             // one intent road: switchFromPool runs it now when
@@ -4669,6 +4719,11 @@ object Engine {
         excludeRaws: Set<String> = emptySet(),
         budget: ScanBudget = ScanBudget(),
         exactRaw: String? = null,
+        // Teardown switches run at the spare-fill width, 8,
+        // with the evidence gate below; connect keeps the
+        // PattNG batch width. See pickWithTeardown.
+        widthCap: Int = REAL_PING_CONCURRENCY - 1,
+        evidenceGate: Boolean = false,
     ): Picked? {
         // Never probe beside a live serving session, for every
         // pool: PattNG AetherDelayTester leaves profiles
@@ -4696,6 +4751,7 @@ object Engine {
         // country proof, witness and cancel await all spend
         // the one 36 s network-up budget. Offline waiting is
         // the only time outside it.
+        var effectiveWidthCap = widthCap
         var segmentStartMs = nowMs()
         fun budgetElapsedMs(): Long = budget.upTimeMs + (nowMs() - segmentStartMs)
         fun budgetRemainingMs(): Long = BATCH_DEADLINE_MS - budgetElapsedMs()
@@ -4786,14 +4842,20 @@ object Engine {
             // need times two, named adaptation from copied
             // values. Excess permits return to the gate.
             val entryRttMs = AetherSupervisor.entryRttMs()
-            if (entryRttMs > ENTRY_POOR_ROAD_MS && permits > SPARE_TARGET * 2) {
-                releaseProbePermits(permits - SPARE_TARGET * 2, "poor entry road batch cap")
-                permits = SPARE_TARGET * 2
+            val widthLimit = if (entryRttMs > ENTRY_POOR_ROAD_MS) {
+                minOf(effectiveWidthCap, SPARE_TARGET * 2)
+            } else {
+                effectiveWidthCap
+            }
+            if (permits > widthLimit) {
+                releaseProbePermits(permits - widthLimit, "checked batch width cap")
+                permits = widthLimit
                 LivingLog.log(
-                    "CHAIN", "poor entry road, checked batch width capped",
+                    "CHAIN", "checked batch width capped",
                     mapOf(
                         "entryRttMs" to entryRttMs.toString(),
                         "permits" to permits.toString(),
+                        "evidenceGate" to evidenceGate.toString(),
                     ),
                 )
             }
@@ -4821,6 +4883,29 @@ object Engine {
             var tested = 0
             var countryRejected = 0
             var networkLost = false
+            var entryLost = false
+            // Evidence gate (teardown switches): replacements
+            // beyond the first window submit only once a
+            // candidate proves the entry carries traffic, by
+            // answering or by answering in the wrong country.
+            // A first window of pure failures stops the batch
+            // instead of feeding more handshakes into a road
+            // that just refused a whole window (2026-12-16
+            // log: 15-wide, replacements for 36 s, zero
+            // answers, edge PING dead mid-batch). Same
+            // evidence principle as smart SNI rotation; the
+            // window is the batch width itself, no new number.
+            val initialWindow = minOf(permits, ordered.size)
+            var entryProvenInBatch = false
+            var evidenceGateStopped = false
+            // Entry tunnel death evidence at batch start: a
+            // death after this with no validation after it
+            // pauses submission and refunds the batch.
+            val (deathBase, validatedBase) = AetherSupervisor.tunnelDeathEvidence()
+            fun entryDiedSinceBatch(): Boolean {
+                val (deaths, validations) = AetherSupervisor.tunnelDeathEvidence()
+                return deaths > deathBase && validations == validatedBase
+            }
             // Failures are held, not remembered on sight: they
             // enter dead memory only once the entry is proven
             // alive, by a success in this batch or by the entry
@@ -4855,6 +4940,10 @@ object Engine {
             // not only what happened to finish.
             fun submitNext(): Boolean {
                 if (submitted >= ordered.size) return false
+                if (evidenceGate && !entryProvenInBatch && submitted >= initialWindow) {
+                    return false
+                }
+                if (entryDiedSinceBatch()) return false
                 if (budget.tested >= MAX_TESTED_CANDIDATES) return false
                 if (budgetRemainingMs() <= CONNECTIVITY_CHECK_INTERVAL_MS) return false
                 if (!sessionAlive(gen) || networkDown || handoverDuringConnect.get()) return false
@@ -4912,6 +5001,7 @@ object Engine {
                     if (!sessionAlive(gen)) return null
                     if (Thread.currentThread().isInterrupted) return null
                     if (networkDown || handoverDuringConnect.get()) { networkLost = true; break }
+                    if (entryDiedSinceBatch()) { entryLost = true; break }
                     if (budgetRemainingMs() <= CONNECTIVITY_CHECK_INTERVAL_MS) {
                         lastPickZeroAnswer = tested > 0
                         LivingLog.log(
@@ -4945,12 +5035,26 @@ object Engine {
                                 ),
                             ),
                         )
+                        tested++
+                        if (evidenceGate && !entryProvenInBatch &&
+                            tested >= initialWindow
+                        ) {
+                            evidenceGateStopped = true
+                        }
                         if (submitNext()) inFlight++
                         continue
                     }
                     tested++
                     if (delay == -1L) failedRaws.add(candidate.raw)
-                    if (delay == -2L) countryRejected++
+                    if (delay == -2L) {
+                        countryRejected++
+                        entryProvenInBatch = true
+                    }
+                    if (evidenceGate && !entryProvenInBatch &&
+                        tested >= initialWindow
+                    ) {
+                        evidenceGateStopped = true
+                    }
                     if (delay >= 0) {
                         flushDead(entryProven = true)
                         LivingLog.log(
@@ -4972,16 +5076,44 @@ object Engine {
                     }
                     if (submitNext()) inFlight++
                 }
-                if (!networkLost) {
+                if (entryLost) {
+                    // Entry tunnel died under the batch and
+                    // has not validated again: candidates
+                    // measured into it are not failures.
+                    // Refund their budget, brand nobody, and
+                    // pause: the loop top waits for the entry
+                    // to listen again (internal reconnect or
+                    // restart) and resumes at width 8 inside
+                    // the same time budget.
+                    failedRaws.clear()
+                    budget.tested = (budget.tested - submitted).coerceAtLeast(0)
+                    lastPickZeroAnswer = false
+                    effectiveWidthCap = minOf(effectiveWidthCap, SPARE_TARGET * 2)
+                    LivingLog.log(
+                        "CHAIN",
+                        "entry tunnel died during checked selection, batch paused, candidates refunded",
+                        mapOf(
+                            "tested" to tested.toString(),
+                            "submitted" to submitted.toString(),
+                            "budgetTested" to budget.tested.toString(),
+                            "elapsedMs" to (nowMs() - startedAt).toString(),
+                        ),
+                    )
+                } else if (!networkLost) {
                     lastPickZeroAnswer = tested > 0
                     LivingLog.log(
                         "CHAIN",
-                        "no config answered the real delay test",
+                        if (evidenceGateStopped) {
+                            "evidence gate: first window zero answers, batch stopped"
+                        } else {
+                            "no config answered the real delay test"
+                        },
                         mapOf(
                             "tested" to tested.toString(),
                             "submitted" to submitted.toString(),
                             "countryRejected" to countryRejected.toString(),
                             "requiredCountry" to (required ?: "none"),
+                            "evidenceGate" to evidenceGate.toString(),
                             "elapsedMs" to (nowMs() - startedAt).toString(),
                         ),
                     )
@@ -5015,6 +5147,8 @@ object Engine {
                         "failed" to failedRaws.size.toString(),
                         "permits" to permits.toString(),
                         "networkLost" to networkLost.toString(),
+                        "entryLost" to entryLost.toString(),
+                        "evidenceGateStopped" to evidenceGateStopped.toString(),
                         "elapsedMs" to (nowMs() - startedAt).toString(),
                         "budgetTested" to budget.tested.toString(),
                         "budgetUpTimeMs" to budgetElapsedMs().toString(),
@@ -6085,7 +6219,7 @@ object Engine {
             // 16-wide batch. The stall intent queues behind
             // it and drains only if suspicion still stands.
             LivingLog.log("NET", "switch already under way, watcher verdict queued behind it")
-            queuePendingSwitch(PendingSwitch("stall", false, gen, epoch, stall = true))
+            queueStallSwitch(gen, epoch)
             return
         }
         // Incident bound: verdicts already spent in this
@@ -6182,7 +6316,7 @@ object Engine {
             }
             if (switching.get()) {
                 LivingLog.log("NET", "user switch started during verdict probes, verdict queued")
-                queuePendingSwitch(PendingSwitch("stall", false, gen, epoch, stall = true))
+                queueStallSwitch(gen, epoch)
                 return
             }
             if (!entryAlive && lastVerdictWasEntry != true) {
@@ -6228,7 +6362,7 @@ object Engine {
         )
         if (!switching.compareAndSet(false, true)) {
             LivingLog.log("NET", "switch already under way, watcher verdict queued behind it")
-            queuePendingSwitch(PendingSwitch("stall", false, gen, epoch, stall = true))
+            queueStallSwitch(gen, epoch)
             return
         }
         try {
@@ -6619,11 +6753,25 @@ object Engine {
         guardPin: Boolean,
         findingText: String,
     ): Pair<Picked?, Boolean> {
+        if (budget.spent()) {
+            // Shared budget already spent by the switch this
+            // one coalesced into: never tear a working exit
+            // down for a batch that cannot run.
+            LivingLog.log(
+                "POOL", "teardown batch skipped, shared scan budget spent",
+                mapOf(
+                    "budgetTested" to budget.tested.toString(),
+                    "budgetUpTimeMs" to budget.upTimeMs.toString(),
+                ),
+            )
+            return null to false
+        }
         if (!servingRunning()) {
             return pickChecked(
                 gen, exclude = current,
                 differentDataCenterFrom = if (differentDataCenter) current else null,
                 excludeRaws = excludeRaws, budget = budget, exactRaw = exactRaw,
+                widthCap = SPARE_TARGET * 2, evidenceGate = true,
             ) to false
         }
         if (!owns(gen, epoch) || networkDown) return null to false
@@ -6646,10 +6794,15 @@ object Engine {
             narrate(findingText, StepKind.POOL, StepTone.WARN)
         }
         stopServingForTeardown("no ready spare, checked batch after teardown")
+        // Teardown switch batch: spare-fill width 8 and the
+        // evidence gate, never the 15-wide pileup that
+        // killed the edge road in the 2026-12-16 log. Width
+        // 8 filled four spares in 6.36 s in that same log.
         val picked = pickChecked(
             gen, exclude = current,
             differentDataCenterFrom = if (differentDataCenter) current else null,
             excludeRaws = excludeRaws, budget = budget, exactRaw = exactRaw,
+            widthCap = SPARE_TARGET * 2, evidenceGate = true,
         )
         if (picked != null && sessionAlive(gen) && !networkDown &&
             !isPinned() && spareCount() < SPARE_TARGET
@@ -6708,6 +6861,20 @@ object Engine {
         // shared across verdict cycles by the caller: 48
         // tested, 36 s total, never refreshed per cycle.
         budget: ScanBudget = ScanBudget(),
+    ): Boolean {
+        activeSwitchBudget = budget
+        try {
+            return switchCheckedInner(gen, epoch, verdictToken, budget)
+        } finally {
+            if (activeSwitchBudget === budget) activeSwitchBudget = null
+        }
+    }
+
+    private fun switchCheckedInner(
+        gen: Int,
+        epoch: Int,
+        verdictToken: Int,
+        budget: ScanBudget,
     ): Boolean {
         cancelSpareProbes(await = true, reason = "stall switch")
         var tornDownPrevious: ProxyCandidate? = null
@@ -7154,6 +7321,9 @@ object Engine {
         // still run it once under the new epoch.
         val requeued: Boolean = false,
         val exactRaw: String? = null,
+        // Stall intent carries the budget it coalesced into;
+        // the drain spends that same budget, never a fresh one.
+        val budget: ScanBudget? = null,
     )
 
     private val pendingSwitch = java.util.concurrent.atomic.AtomicReference<PendingSwitch?>(null)
@@ -7286,21 +7456,38 @@ object Engine {
                 return
             }
             lastExecutedIntentSeq = pending.seq
+            val budget = pending.budget ?: incidentBudget ?: ScanBudget()
+            incidentBudget = budget
+            if (budget.spent()) {
+                LivingLog.log(
+                    "APP", "queued stall switch coalesced, shared budget already spent",
+                    mapOf(
+                        "budgetTested" to budget.tested.toString(),
+                        "budgetUpTimeMs" to budget.upTimeMs.toString(),
+                        "spares" to spareCount().toString(),
+                    ),
+                )
+            }
             try {
-                switchChecked(gen, pending.epoch, budget = incidentBudget ?: ScanBudget())
+                switchChecked(gen, pending.epoch, budget = budget)
             } finally {
                 if (gen == sessionGen.get()) switching.set(false)
                 drainPendingSwitch(gen)
             }
             return
         }
-        if (pending.duringConnect && pending.reason == "pool change") {
+        if (pending.reason == "pool change") {
             val active = activeCandidate
             if (active != null && poolMember(active)) {
                 LivingLog.log(
-                    "APP", "pool change during connect already satisfied, no second switch",
-                    mapOf("name" to active.name, "pool" to (selectedCountryCode ?: "automatic")),
+                    "APP", "queued pool change satisfied, serving exit belongs to new pool, staying",
+                    mapOf(
+                        "name" to active.name,
+                        "pool" to (selectedCountryCode ?: "automatic"),
+                        "spares" to spareCount().toString(),
+                    ),
                 )
+                narrate("Exit already in this pool, staying", StepKind.POOL)
                 if (isPinned()) {
                     LivingLog.log("POOL", "pin preserved through pool change during connect")
                 }
@@ -7374,6 +7561,12 @@ object Engine {
             }
             if (mySeq > lastExecutedIntentSeq) lastExecutedIntentSeq = mySeq
         }
+        // One scan budget for the whole switch, published
+        // before the thread starts so a stall verdict queued
+        // behind this switch coalesces into this same budget
+        // instead of running a second full batch after it.
+        val budget = ScanBudget()
+        activeSwitchBudget = budget
         thread(name = "wayout-switch", isDaemon = true) {
             var tornDownPrevious: ProxyCandidate? = null
             try {
@@ -7387,13 +7580,26 @@ object Engine {
                     if (exitIp.isNotEmpty()) consumeExactPickOnProof(context, exactRaw)
                     return@thread
                 }
-                if (duringConnect && reason == "pool change") {
+                if (reason == "pool change") {
                     val active0 = activeCandidate
                     if (active0 != null && poolMember(active0)) {
-                        LivingLog.log("APP", "pool change already satisfied, no second switch")
+                        // The serving exit already belongs to
+                        // the new pool: keep serving it, spares
+                        // owed refill at the next rebuild, never
+                        // tear a working exit down to re-find
+                        // one (2026-12-16 log).
+                        LivingLog.log(
+                            "APP", "pool change satisfied, serving exit belongs to new pool, staying",
+                            mapOf(
+                                "name" to active0.name,
+                                "pool" to (selectedCountryCode ?: "automatic"),
+                                "spares" to spareCount().toString(),
+                            ),
+                        )
+                        narrate("Exit already in this pool, staying", StepKind.POOL)
                         return@thread
                     }
-                    if (preservePin && isPinned()) {
+                    if (duringConnect && preservePin && isPinned()) {
                         LivingLog.log("APP", "pool change held by pin, pin preserved")
                         narrate("Exit pinned, staying", StepKind.POOL, StepTone.WARN)
                         return@thread
@@ -7421,9 +7627,8 @@ object Engine {
                 val current = activeCandidate
                 val tried = HashSet<String>()
                 current?.let { tried.add(it.raw) }
-                // One scan budget for the whole switch, across
-                // proof-failed attempts: 48 tested, 36 s total.
-                val budget = ScanBudget()
+                // The budget above spans proof-failed
+                // attempts too: 48 tested, 36 s total.
                 var attempts = 0
                 while (attempts < SPARE_TARGET + 1 && owns(gen, epoch) && !networkDown &&
                     !Thread.currentThread().isInterrupted
@@ -7576,6 +7781,7 @@ object Engine {
                 }
             } finally {
                 if (gen == sessionGen.get()) switching.set(false)
+                if (activeSwitchBudget === budget) activeSwitchBudget = null
                 drainPendingSwitch(gen)
             }
         }
