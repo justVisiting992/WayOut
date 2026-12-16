@@ -13,7 +13,7 @@
 خروجی. خروجی هیچ‌وقت مستقیم گرفته نمی‌شود و همهٔ داده‌ها اول از
 ورودی رد می‌شوند.
 
-[![Version](https://img.shields.io/badge/version-v0.9.8--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.8-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.9--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -52,7 +52,7 @@
 
 <div dir="rtl" align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.8-beta"><img alt="Download WayOut v0.9.8-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.8--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta"><img alt="Download WayOut v0.9.9-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.9--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -110,6 +110,11 @@
 <th align="center"></th>
 <th align="right">امکان</th>
 <th align="right">چه کار می‌کند</th>
+</tr>
+<tr>
+<td align="center">🚪</td>
+<td align="right"><b>دو راه ورودی</b></td>
+<td align="right">MASQUE روی HTTP/2 اول است و HTTP/3 با STUN opener جایگزین آن است. راهی که اول جواب بدهد و بعد سیاه شود، خودش به حامل دیگر می‌رود، دانلود لیست هم حساب است.</td>
 </tr>
 <tr>
 <td align="center">👆</td>
@@ -197,10 +202,16 @@ flowchart RL
 <div dir="rtl">
 
 ۱. **ورودی.** Aether یک تونل WARP روی MASQUE باز می‌کند. در شبکهٔ تازه
-HTTP/2 اول است و HTTP/3 با STUN opener جایگزین آن است؛ راهی که ترافیک
-واقعی رد کرده باشد دفعهٔ بعد اول می‌آید. SNI و اثر انگشت و دروازه‌های
-ثابت‌شدهٔ IPv4 و IPv6 برای هر شبکه وفق داده می‌شوند. هویت ذخیره‌شدهٔ
-WARP می‌ماند، برای همین اتصال دوباره سریع است.
+HTTP/2 اول است. جایگزین آن راه تازهٔ HTTP/3 با STUN opener است: پیش از
+دست‌دهی QUIC، دو درخواست STUN به سبک ICE جریان UDP را باز می‌کنند تا
+فایروالی که جریان UDP ناشناخته را بعد از چند بسته می‌بندد، کل جریان را
+رد کند. اگر راهی اول سالم جواب بدهد و بعد سیاه شود، چه هنگام دانلود
+لیست کانفیگ‌ها چه هنگام بررسی کانفیگ‌ها، WayOut خودش به حامل دیگر
+می‌رود و دوباره امتحان می‌کند، با تعداد دور محدود. راهی که ترافیک
+دریافتی واقعی رد کرده باشد دفعهٔ بعد اول می‌آید و لیستی که کامل از
+داخل ورودی دانلود شود همین اثبات حساب می‌شود. SNI و اثر انگشت و
+دروازه‌های ثابت‌شدهٔ IPv4 و IPv6 برای هر شبکه وفق داده می‌شوند.
+هویت ذخیره‌شدهٔ WARP می‌ماند، برای همین اتصال دوباره سریع است.
 
 ۲. **خروجی.** کانفیگ‌های لیست داخلی، اشتراک‌های شما یا خروجی‌های
 ذخیره‌شده از داخل ورودی بررسی می‌شوند. اولین کانفیگی که جواب بدهد و

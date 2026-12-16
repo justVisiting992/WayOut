@@ -121,7 +121,9 @@ object AetherSupervisor {
      * Asha Scanner's winner gate, exact constant: a greeting
      * alone never learns. The pending winner commits only
      * after 4096 received bytes through the serving chain,
-     * RX only, TX proves nothing. The 2026-12-15 logs are
+     * or through the entry itself when the list body is the
+     * traffic (see noteEntryReceivedBytes), RX only, TX
+     * proves nothing. The 2026-12-15 logs are
      * why: grok.com plus Firefox greeted, validated, then
      * the data plane blackholed about 14 s later, and the
      * greeting-time save relearned the dying combination
@@ -365,62 +367,99 @@ object AetherSupervisor {
      * Serving downlink total from the service stats poll.
      * Commits the pending winner once 4096 bytes arrived
      * since its greeting, judged against the same spawn and
-     * network; anything else discards it. Entry, list and
-     * candidate bytes never reach this counter.
+     * network; anything else discards it.
      */
     fun noteReceivedBytes(totalDownBytes: Long) {
         synchronized(pendingLock) {
             val pending = pendingWinner ?: return
-            if (networkKey != pending.key ||
-                currentSpawn?.gen != pending.spawnGen ||
-                process?.isAlive != true
-            ) {
-                pendingWinner = null
-                LivingLog.log(
-                    "ENTRY", "pending winner discarded, spawn or network moved",
-                    mapOf("sni" to pending.sni, "fingerprint" to pending.fingerprint.type),
-                )
-                return
-            }
+            if (!pendingStillCurrent(pending)) return
             if (totalDownBytes < pending.baselineRx) {
                 // Counter reset under the same spawn: rebase,
                 // never let the reset itself fake the gate.
                 pending.baselineRx = totalDownBytes
                 return
             }
-            val delta = totalDownBytes - pending.baselineRx
-            if (delta < RX_GATE_BYTES) return
-            pendingWinner = null
-            // Gateway attribution: Aether may have reconnected
-            // internally to another gateway since greeting.
-            // Bytes cannot be credited to either peer then, so
-            // fingerprint and SNI commit and the peer list
-            // stands preserved.
-            val currentGateway = currentSpawn?.gatewayEndpoint
-            val gatewayMoved = pending.gateway != null &&
-                currentGateway != null && currentGateway != pending.gateway
-            if (gatewayMoved) {
-                LivingLog.log(
-                    "ENTRY", "gateway moved since greeting, peer not credited",
-                    mapOf("sni" to pending.sni),
-                )
-            }
-            saveLearned(
-                pending.workDir, pending.key, pending.fingerprint,
-                pending.sni, if (gatewayMoved) null else pending.gateway,
-                pending.carrier,
-            )
-            LivingLog.log(
-                "ENTRY", "pending winner committed after received bytes",
-                mapOf(
-                    "sni" to pending.sni,
-                    "carrier" to pending.carrier.type,
-                    "fingerprint" to pending.fingerprint.type,
-                    "rxDelta" to delta.toString(),
-                    "rxGate" to RX_GATE_BYTES.toString(),
-                ),
+            commitPendingWinnerLocked(
+                pending, totalDownBytes - pending.baselineRx, "serving downlink",
             )
         }
+    }
+
+    /**
+     * Received bytes that arrived through the entry SOCKS
+     * itself, the list body above all. A whole list through
+     * this spawn is received-bytes proof the road carries
+     * traffic, the same 4096 gate, so the winner commits
+     * before selection even starts. Without it a first run
+     * whose list died on h2 learned nothing, discarded the
+     * pending winner, and led h2 into the same death next
+     * try (device log 2026-12-16). Named adaptation of
+     * Asha's gate: the bytes are entry bytes, not serving
+     * downlink, because on a first run there is no serving
+     * yet and the list is the traffic.
+     */
+    fun noteEntryReceivedBytes(receivedBytes: Long, source: String) {
+        synchronized(pendingLock) {
+            val pending = pendingWinner ?: return
+            if (!pendingStillCurrent(pending)) return
+            commitPendingWinnerLocked(pending, receivedBytes, source)
+        }
+    }
+
+    /** Caller holds pendingLock. False discards the pending winner. */
+    private fun pendingStillCurrent(pending: PendingWinner): Boolean {
+        if (networkKey == pending.key &&
+            currentSpawn?.gen == pending.spawnGen &&
+            process?.isAlive == true
+        ) {
+            return true
+        }
+        pendingWinner = null
+        LivingLog.log(
+            "ENTRY", "pending winner discarded, spawn or network moved",
+            mapOf("sni" to pending.sni, "fingerprint" to pending.fingerprint.type),
+        )
+        return false
+    }
+
+    /** Caller holds pendingLock and has judged the spawn current. */
+    private fun commitPendingWinnerLocked(
+        pending: PendingWinner,
+        delta: Long,
+        source: String,
+    ) {
+        if (delta < RX_GATE_BYTES) return
+        pendingWinner = null
+        // Gateway attribution: Aether may have reconnected
+        // internally to another gateway since greeting.
+        // Bytes cannot be credited to either peer then, so
+        // fingerprint and SNI commit and the peer list
+        // stands preserved.
+        val currentGateway = currentSpawn?.gatewayEndpoint
+        val gatewayMoved = pending.gateway != null &&
+            currentGateway != null && currentGateway != pending.gateway
+        if (gatewayMoved) {
+            LivingLog.log(
+                "ENTRY", "gateway moved since greeting, peer not credited",
+                mapOf("sni" to pending.sni),
+            )
+        }
+        saveLearned(
+            pending.workDir, pending.key, pending.fingerprint,
+            pending.sni, if (gatewayMoved) null else pending.gateway,
+            pending.carrier,
+        )
+        LivingLog.log(
+            "ENTRY", "pending winner committed after received bytes",
+            mapOf(
+                "sni" to pending.sni,
+                "carrier" to pending.carrier.type,
+                "fingerprint" to pending.fingerprint.type,
+                "rxDelta" to delta.toString(),
+                "rxGate" to RX_GATE_BYTES.toString(),
+                "rxSource" to source,
+            ),
+        )
     }
 
     private fun discardPendingWinner(reason: String) {

@@ -1441,6 +1441,19 @@ object Engine {
     private var staleListRefreshPending = false
 
     /**
+     * The last tunnel list fetch died on the entry road: the
+     * SOCKS dial or the body stream failed through a tunnel
+     * that had greeted and validated. An HTTP answer, even
+     * an unusable one, is not this: the tunnel carried it.
+     * Prepare reads it with the tunnel-death evidence to
+     * condemn the carrier and flip, h2 to h3 STUN, instead
+     * of failing No list beside a greeted tunnel (device
+     * log 2026-12-16, first run, no cache).
+     */
+    @Volatile
+    private var lastListFetchEntryCondemned = false
+
+    /**
      * Routing as this session really runs it, snapshotted at
      * connect: the preference on and the geo data present. A
      * geo failure narrates routing off for the session, and
@@ -2486,8 +2499,15 @@ object Engine {
     }
 
     /** Entry start for prepare, with post-start stale cleanup. */
-    private fun startEntryForPrepare(gen: Int, context: Context): Boolean {
-        val started = startEntryOwned(gen, context, "connect prepare entry")
+    private fun startEntryForPrepare(
+        gen: Int,
+        context: Context,
+        forgetRememberedGateway: Boolean = false,
+    ): Boolean {
+        val started = startEntryOwned(
+            gen, context, "connect prepare entry",
+            forgetRememberedGateway = forgetRememberedGateway,
+        )
         if (!sessionAlive(gen)) {
             finishPrepareCleanup(gen)
             return false
@@ -2550,11 +2570,22 @@ object Engine {
         // loaded list, a real failure with network up, or
         // the session ending.
         var body: String? = null
+        // List rounds on a condemned entry road, bounded by
+        // the same incident verdict count as selection: a
+        // fetch that dies on the entry flips carrier and
+        // retries the fetch, never a terminal No list beside
+        // a tunnel that greeted fine. The flip rides the
+        // founded forgetRememberedGateway road, so the other
+        // carrier leads with its own proven peers.
+        var listRounds = 0
+        var listFlipPending = false
         while (body == null) {
             if (!waitForNetwork(gen)) return false
             setPhase(Phase.ENTRY, "Connecting entry")
             noteNetworkKey(context)
-            if (!startEntryForPrepare(gen, context)) {
+            val flipEntry = listFlipPending
+            listFlipPending = false
+            if (!startEntryForPrepare(gen, context, flipEntry)) {
                 if (!sessionAlive(gen)) return false
                 if (networkDown) {
                     narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
@@ -2578,6 +2609,7 @@ object Engine {
             noteConnectFloor(30)
             if (!sessionAlive(gen)) return false
             setPhase(Phase.LIST, "Fetching list")
+            val (listDeathBase, _) = AetherSupervisor.tunnelDeathEvidence()
             body = loadList(context)
             if (body == null) {
                 if (!sessionAlive(gen)) return false
@@ -2599,6 +2631,53 @@ object Engine {
                     narrate("List unavailable, using cached configs", StepKind.LIST, StepTone.WARN)
                     body = ""
                     break
+                }
+                // Entry-death evidence during the fetch, or a
+                // SOCKS dial or body failure through the
+                // validated tunnel, condemns this carrier
+                // road exactly as a zero-answer selection
+                // round does: flip carrier, h2 to h3 STUN
+                // here, and fetch again, bounded by the
+                // incident rounds. First run is the case:
+                // no cache, h2 greets, the edge blackholes
+                // mid-download, and the old code failed No
+                // list with the h3 road never tried.
+                val (listDeaths, _) = AetherSupervisor.tunnelDeathEvidence()
+                val entryCondemned = lastListFetchEntryCondemned ||
+                    listDeaths > listDeathBase
+                if (entryCondemned && listRounds < INCIDENT_MAX_VERDICTS - 1) {
+                    listRounds++
+                    LivingLog.log(
+                        "LIST", "list fetch died on entry road, flipping carrier and retrying",
+                        mapOf(
+                            "round" to listRounds.toString(),
+                            "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
+                            "deathsDuringFetch" to (listDeaths - listDeathBase).toString(),
+                        ),
+                    )
+                    narrate(
+                        "List fetch failed, trying the other entry road",
+                        StepKind.LIST, StepTone.WARN,
+                    )
+                    listFlipPending = true
+                    continue
+                }
+                if (entryCondemned) {
+                    // Rounds spent on dying roads: the outside
+                    // witness splits a dead network from a
+                    // condemned carrier, same gate as
+                    // selection. Dead outside waits and the
+                    // fetch retries fresh; a live outside road
+                    // keeps the honest failure below.
+                    when (witnessAndWait(gen, "list fetch entry death rounds spent")) {
+                        ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> {
+                            listRounds = 0
+                            listFlipPending = true
+                            continue
+                        }
+                        ShitWait.SESSION_ENDED -> return false
+                        ShitWait.ONLINE_FAULT_OURS -> Unit
+                    }
                 }
                 setPhase(Phase.FAILED, "No list")
                 stopEntryIfOwned(gen, "connect failed, no list")
@@ -8872,6 +8951,7 @@ object Engine {
         } else if (cache.exists()) {
             LivingLog.log("LIST", "on-device cache unusable, fetching")
         }
+        lastListFetchEntryCondemned = false
         val body = fetchListBody()
         if (body != null) {
             storeCache(context, body)
@@ -8892,10 +8972,24 @@ object Engine {
             )
             if (response.status == 200 && parseListCached(response.body).isNotEmpty()) {
                 LivingLog.log("LIST", "list fetched through tunnel", mapOf("bytes" to response.body.length.toString()))
+                // The whole body arrived through this entry
+                // spawn: received-bytes proof at the same
+                // 4096 gate, so this carrier, SNI and
+                // fingerprint commit as the network winner
+                // before selection starts.
+                AetherSupervisor.noteEntryReceivedBytes(
+                    response.body.length.toLong(), "list fetch",
+                )
                 return response.body
             }
+            // An HTTP answer rode the tunnel whole, even an
+            // unusable one: the road carried, not condemned.
+            lastListFetchEntryCondemned = false
             LivingLog.log("LIST", "tunnel fetch unusable", mapOf("status" to response.status.toString()))
         } catch (e: Exception) {
+            // Dial or body failure through a greeted tunnel:
+            // the entry road died under the fetch.
+            lastListFetchEntryCondemned = true
             LivingLog.log("LIST", "tunnel fetch failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
         }
         return null

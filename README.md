@@ -13,7 +13,7 @@ A WARP entry over MASQUE, your proxy config chained behind it as the
 exit. The exit is never dialed directly. Everything passes through
 the entry first.
 
-[![Version](https://img.shields.io/badge/version-v0.9.8--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.8-beta)
+[![Version](https://img.shields.io/badge/version-v0.9.9--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
 ![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
@@ -44,7 +44,7 @@ unless you want to.
 
 <div align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.8-beta"><img alt="Download WayOut v0.9.8-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.8--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.9-beta"><img alt="Download WayOut v0.9.9-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.9--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
@@ -71,6 +71,7 @@ WARP identity.
 
 | | Feature | What it does |
 |:---:|---|---|
+| 🚪 | **Two entry roads** | MASQUE HTTP/2 leads, HTTP/3 with the STUN opener is the fallback. A road that greets then blackholes flips to the other carrier by itself, list download included. |
 | 👆 | **One tap connect** | Checked first, then served. Four spare exits stay ready, so a stall or the Next exit button switches at once. |
 | 🌍 | **Exit choice** | Automatic, any country found in the list, your saved exits, or your own subscriptions and single configs. Star to save, pin to keep. |
 | 📚 | **Subscriptions** | Add a subscription link or a single config by paste or QR scan. They join Automatic, or rotate inside themselves when selected. |
@@ -96,10 +97,18 @@ flowchart LR
 ```
 
 1. **Entry.** Aether opens a WARP tunnel over MASQUE. HTTP/2 leads
-   on a fresh network, HTTP/3 with the STUN opener is the fallback,
-   and the carrier that carried real traffic leads next time. SNI,
-   fingerprint and proven IPv4 or IPv6 gateways adapt per network.
-   The saved WARP identity is kept, so reconnects are fast.
+   on a fresh network. The fallback is the newer HTTP/3 road with
+   the STUN opener: before the QUIC handshake, two ICE-style STUN
+   binding requests open the UDP flow, so a firewall that drops an
+   unrecognised UDP flow after a dozen packets lets the whole flow
+   through. If a road greets fine and then blackholes, while the
+   config list downloads or while configs are checked, WayOut
+   flips to the other carrier by itself and retries, a bounded
+   number of rounds. The carrier that carried real received
+   traffic leads next time, and a list that downloads whole
+   through the entry counts as that proof. SNI, fingerprint and
+   proven IPv4 or IPv6 gateways adapt per network. The saved WARP
+   identity is kept, so reconnects are fast.
 2. **Exit.** Configs from the built-in list, your subscriptions, or
    your saved exits are checked through the entry. The first that
    answers, and proves the chosen country when one is set, becomes
