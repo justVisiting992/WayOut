@@ -159,6 +159,74 @@ object SpeedTest {
     var running: Boolean = false
         private set
 
+    /**
+     * The run belongs to this object, never to the sheet that
+     * started it. Closing or rotating away from the sheet only
+     * detaches its listener; reopening attaches again and reads
+     * this snapshot, so a running test, its provider and size,
+     * and its finished result survive the sheet exactly as the
+     * engine session survives the activity.
+     */
+    data class Snapshot(
+        val provider: Provider,
+        val size: Size,
+        val state: State,
+        val running: Boolean,
+    )
+
+    private var currentProvider = Provider.APPLE
+    private var currentSize = Size.LIGHT
+    private var currentState = State()
+    private var listener: ((Snapshot) -> Unit)? = null
+
+    private fun snapshotLocked(): Snapshot =
+        Snapshot(currentProvider, currentSize, currentState, running)
+
+    fun snapshot(): Snapshot = synchronized(stateLock) { snapshotLocked() }
+
+    /** Attaches the one visible sheet and returns what it must render now. */
+    fun attach(newListener: (Snapshot) -> Unit): Snapshot = synchronized(stateLock) {
+        listener = newListener
+        snapshotLocked()
+    }
+
+    fun detach(oldListener: (Snapshot) -> Unit) {
+        synchronized(stateLock) {
+            if (listener === oldListener) listener = null
+        }
+    }
+
+    private fun publishLocked(): Pair<((Snapshot) -> Unit)?, Snapshot> =
+        listener to snapshotLocked()
+
+    private fun notifyPublished(published: Pair<((Snapshot) -> Unit)?, Snapshot>) {
+        published.first?.let { runCatching { it(published.second) } }
+    }
+
+    /** Provider or size choice while idle clears the old result, then stands. */
+    fun select(provider: Provider, size: Size): Snapshot {
+        val published = synchronized(stateLock) {
+            if (!running && (provider != currentProvider || size != currentSize)) {
+                currentProvider = provider
+                currentSize = size
+                currentState = State()
+            }
+            publishLocked()
+        }
+        notifyPublished(published)
+        return published.second
+    }
+
+    /** Clears a finished or dead result while keeping the chosen roads. */
+    fun reset(): Snapshot {
+        val published = synchronized(stateLock) {
+            if (!running) currentState = State()
+            publishLocked()
+        }
+        notifyPublished(published)
+        return published.second
+    }
+
     // Cancellation is generation-scoped: starting a new test
     // cancels the old generation only, and a finishing old test
     // can never clear the new test's running flag, close its
@@ -172,30 +240,42 @@ object SpeedTest {
 
     private fun isCancelled(gen: Int): Boolean = gen != generation
 
-    /** Starts one test through the serving SOCKS. [onState] fires on a worker thread. */
-    fun start(provider: Provider, size: Size, onState: (State) -> Unit) {
-        synchronized(stateLock) {
-            cancelLocked()
+    /** Starts one test through the serving SOCKS. State publishes to the attached sheet. */
+    fun start(provider: Provider, size: Size): Snapshot {
+        val published = synchronized(stateLock) {
+            cancelLocked(clearState = false)
+            currentProvider = provider
+            currentSize = size
+            currentState = State()
             val gen = ++generation
             running = true
             worker = thread(name = "wayout-speedtest", isDaemon = true) {
-                Tester(provider, size, onState, gen).run()
+                Tester(provider, size, gen).run()
             }
+            publishLocked()
         }
+        notifyPublished(published)
+        return published.second
     }
 
     /** Bettbox HandleCancelSpeedTest: cancel and close every road at once. */
     fun cancel() {
-        synchronized(stateLock) { cancelLocked() }
+        val published = synchronized(stateLock) {
+            cancelLocked(clearState = true)
+            publishLocked()
+        }
+        notifyPublished(published)
     }
 
     private fun cancelIfCurrent(gen: Int) {
-        synchronized(stateLock) {
-            if (gen == generation) cancelLocked()
+        val published = synchronized(stateLock) {
+            if (gen == generation) cancelLocked(clearState = true)
+            publishLocked()
         }
+        notifyPublished(published)
     }
 
-    private fun cancelLocked() {
+    private fun cancelLocked(clearState: Boolean) {
         val old = generation
         generation++
         for ((socket, gen) in openSockets) {
@@ -207,6 +287,7 @@ object SpeedTest {
         worker?.interrupt()
         worker = null
         running = false
+        if (clearState) currentState = State()
     }
 
     private class Blocked : IOException("speed test blocked")
@@ -229,13 +310,17 @@ object SpeedTest {
     private class Tester(
         private val provider: Provider,
         private val size: Size,
-        private val onState: (State) -> Unit,
         private val gen: Int,
     ) {
         private fun isCancelled(): Boolean = SpeedTest.isCancelled(gen)
 
         private fun push(state: State) {
-            if (!isCancelled()) runCatching { onState(state) }
+            val published = synchronized(stateLock) {
+                if (gen != generation) return
+                currentState = state
+                publishLocked()
+            }
+            notifyPublished(published)
         }
         @Volatile
         private var state = State()

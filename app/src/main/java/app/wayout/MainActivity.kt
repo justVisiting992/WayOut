@@ -3,6 +3,7 @@ package app.wayout
 import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.Keyframe
 import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
@@ -203,7 +204,11 @@ class MainActivity : Activity() {
     // The connecting percent as displayed: it tweens to each phase
     // floor, then creeps toward the phase ceiling so the gauge never
     // sits still through a long entry hunt.
-    private var connectShown: Float = 0f
+    private var connectShown: Float = preservedConnectShown
+        set(value) {
+            field = value
+            preservedConnectShown = value
+        }
     private var connectAnimator: ValueAnimator? = null
     private var connectTarget: Float = -1f
     private lateinit var nextExitButton: Button
@@ -547,9 +552,14 @@ class MainActivity : Activity() {
         mainOuter.setOnApplyWindowInsetsListener { view, insets ->
             val bars = barInsets(insets)
             lastBarInsetsPx = bars
+            // Equal side padding, larger inset both sides:
+            // asymmetric padding shifts the capped content
+            // column toward the smaller inset in landscape,
+            // the same stuck-right root the menus had.
+            val sideInset = maxOf(bars[0], bars[2])
             view.setPadding(
-                sidePad + bars[0], bars[1] + layoutDp(12),
-                sidePad + bars[2], bars[3] + layoutDp(16),
+                sidePad + sideInset, bars[1] + layoutDp(12),
+                sidePad + sideInset, bars[3] + layoutDp(16),
             )
             insets
         }
@@ -1469,7 +1479,8 @@ class MainActivity : Activity() {
     /**
      * Drives the two key rings from the phase. CONNECTED (which means
      * proven) is the only state they run in: entering it fires the
-     * one-shot burst once, then the breathing pulse owns the state.
+     * one-shot burst once, then the heartbeat pulse owns the state,
+     * on the same 1.6 s double-beat cycle as the key itself.
      * Both animate view properties only (scale and alpha, composited),
      * so the cost is the compositor's, not the app's.
      */
@@ -1502,13 +1513,23 @@ class MainActivity : Activity() {
         if (pulseAnimator?.isRunning == true) return
         pulseRing.scaleX = 1f
         pulseRing.scaleY = 1f
+        fun beatHolder(property: android.util.Property<View, Float>, rest: Float, first: Float, second: Float) =
+            PropertyValuesHolder.ofKeyframe(
+                property,
+                Keyframe.ofFloat(0f, rest),
+                Keyframe.ofFloat(0.12f, first),
+                Keyframe.ofFloat(0.24f, rest + (first - rest) * 0.25f),
+                Keyframe.ofFloat(0.34f, second),
+                Keyframe.ofFloat(0.55f, rest),
+                Keyframe.ofFloat(1f, rest),
+            )
         pulseAnimator = ObjectAnimator.ofPropertyValuesHolder(
             pulseRing,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.10f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.10f),
-            PropertyValuesHolder.ofFloat(View.ALPHA, 0.85f, 0f),
+            beatHolder(View.SCALE_X, 1f, 1.055f, 1.032f),
+            beatHolder(View.SCALE_Y, 1f, 1.055f, 1.032f),
+            beatHolder(View.ALPHA, 0.30f, 0.90f, 0.62f),
         ).apply {
-            duration = 2400
+            duration = 1600
             interpolator = DecelerateInterpolator()
             repeatCount = ObjectAnimator.INFINITE
             repeatMode = ObjectAnimator.RESTART
@@ -1522,7 +1543,11 @@ class MainActivity : Activity() {
         if (::pulseRing.isInitialized) pulseRing.visibility = View.GONE
     }
 
-    /** The one-shot burst on entering CONNECTED: one ring out to 1.35, fading, about 600 ms, once per connect. */
+    /**
+     * The one-shot burst on entering CONNECTED: the orbit lands
+     * as a double-beat shockwave, out to 1.42 in about 900 ms,
+     * once per connect, then the heartbeat pulse owns the state.
+     */
     private fun fireBurst() {
         if (!ValueAnimator.areAnimatorsEnabled()) return
         burstAnimator?.cancel()
@@ -1530,13 +1555,21 @@ class MainActivity : Activity() {
         burstRing.scaleX = 1f
         burstRing.scaleY = 1f
         burstRing.alpha = 0.8f
+        fun burstHolder(property: android.util.Property<View, Float>, values: FloatArray) =
+            PropertyValuesHolder.ofKeyframe(
+                property,
+                Keyframe.ofFloat(0f, values[0]),
+                Keyframe.ofFloat(0.18f, values[1]),
+                Keyframe.ofFloat(0.34f, values[2]),
+                Keyframe.ofFloat(1f, values[3]),
+            )
         burstAnimator = ObjectAnimator.ofPropertyValuesHolder(
             burstRing,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.35f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.35f),
-            PropertyValuesHolder.ofFloat(View.ALPHA, 0.8f, 0f),
+            burstHolder(View.SCALE_X, floatArrayOf(1f, 1.18f, 1.23f, 1.42f)),
+            burstHolder(View.SCALE_Y, floatArrayOf(1f, 1.18f, 1.23f, 1.42f)),
+            burstHolder(View.ALPHA, floatArrayOf(0.9f, 0.62f, 0.78f, 0f)),
         ).apply {
-            duration = 600
+            duration = 900
             interpolator = DecelerateInterpolator()
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -2292,7 +2325,7 @@ class MainActivity : Activity() {
                 if (heroKey.contentDescription != L10n.t("Disconnect")) heroKey.contentDescription = L10n.t("Disconnect")
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
+                    palette.primary, palette.outlineVariant, HeroKeyView.RingMode.CONNECTED, animate = true,
                 )
                 setGlow(palette.primary, animate = true)
             }
@@ -2301,12 +2334,14 @@ class MainActivity : Activity() {
                 // a connect press reads Disconnect while connecting.
                 heroKey.setLabel("Disconnect")
                 if (heroKey.contentDescription != L10n.t("Connecting. Tap to disconnect.")) heroKey.contentDescription = L10n.t("Connecting. Tap to disconnect.")
-                // No progress ring around the key while connecting:
-                // the dedicated gauge carries the percent now. The
-                // ring stays steady, the glow breathes.
+                // No narrow ring around the key while connecting
+                // (user order, 2026-12-16): the dedicated gauge
+                // carries the percent, and the key itself carries
+                // the motion, orbiting arc segments in the theme
+                // secondary over a breathing disc and glyph.
                 heroKey.setVisual(
                     palette.primary, palette.primaryPressed, palette.onPrimary,
-                    palette.secondary, palette.outlineVariant, HeroKeyView.RingMode.STEADY, animate = true,
+                    palette.secondary, palette.outlineVariant, HeroKeyView.RingMode.CONNECTING, animate = true,
                 )
                 setGlow(palette.secondary, animate = true)
             }
@@ -2847,11 +2882,15 @@ class MainActivity : Activity() {
                     sheetHeightPx,
                 ).apply {
                     gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    // Edge to edge: no side margins. The bottom
-                    // margin stays, so the sheet still floats above
-                    // the navigation area.
-                    leftMargin = 0
-                    rightMargin = 0
+                    // Centered in the whole window, clear of a
+                    // side cutout: both side margins take the
+                    // larger inset. Asymmetric margins center the
+                    // sheet inside the remaining area instead,
+                    // which stuck every menu to the right in
+                    // landscape with the cutout on the left.
+                    val sideMargin = maxOf(lastBarInsetsPx[0], lastBarInsetsPx[2])
+                    leftMargin = sideMargin
+                    rightMargin = sideMargin
                     bottomMargin = bottomMarginPx
                 },
             )
@@ -3127,8 +3166,14 @@ class MainActivity : Activity() {
             )
             sheet.translationY = if (liftPx >= 0f) 0f else -liftPx
             val params = sheet.layoutParams as FrameLayout.LayoutParams
-            val leftMargin = (barInsetsPx[0] * (1f - dock)).roundToInt()
-            val rightMargin = (barInsetsPx[2] * (1f - dock)).roundToInt()
+            // Equal side margins, the larger inset on both
+            // sides: asymmetric margins shift a centered sheet
+            // toward the smaller inset (stuck right with a
+            // left cutout). Docking still morphs both to zero
+            // and the insets move inside as padding below.
+            val sideMarginPx = maxOf(barInsetsPx[0], barInsetsPx[2])
+            val leftMargin = (sideMarginPx * (1f - dock)).roundToInt()
+            val rightMargin = leftMargin
             val availableWidth = (windowWidthPx() - leftMargin - rightMargin)
                 .coerceAtLeast(1)
             val restWidthCap = dp(DesignTokens.Component.MaxSheetWidthDp)
@@ -3880,8 +3925,13 @@ class MainActivity : Activity() {
                     } else {
                         lastBarInsetsPx[1] + dp(8)
                     }
-                    leftMargin = lastBarInsetsPx[0] + dp(8)
-                    rightMargin = lastBarInsetsPx[2] + dp(8)
+                    // Equal side margins, larger inset both
+                    // sides, or Gravity.CENTER centers inside
+                    // the remaining area and the panel sticks
+                    // toward the smaller inset in landscape.
+                    val sideMargin = maxOf(lastBarInsetsPx[0], lastBarInsetsPx[2]) + dp(8)
+                    leftMargin = sideMargin
+                    rightMargin = sideMargin
                     if (stretchToTop) {
                         height = (windowHeightPx() - 2 * bottomMargin)
                             .coerceAtLeast(dp(96))
@@ -3906,8 +3956,9 @@ class MainActivity : Activity() {
                 } else {
                     params.topMargin = bars[1] + dp(8)
                 }
-                params.leftMargin = bars[0] + dp(8)
-                params.rightMargin = bars[2] + dp(8)
+                val sideMargin = maxOf(bars[0], bars[2]) + dp(8)
+                params.leftMargin = sideMargin
+                params.rightMargin = sideMargin
                 panel.layoutParams = params
                 insets
             }
@@ -7636,13 +7687,13 @@ class MainActivity : Activity() {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(sheetTitle("Speed Test"))
 
-        var provider = SpeedTest.Provider.APPLE
-        var size = SpeedTest.Size.LIGHT
-        var lastState = SpeedTest.State()
-        // This sheet cancels only a run it started. SpeedTest is a
-        // global; closing a sheet must not kill a run another
-        // surface owns.
-        var ownsRun = false
+        val initialSnapshot = SpeedTest.snapshot()
+        var provider = initialSnapshot.provider
+        var size = initialSnapshot.size
+        var lastState = initialSnapshot.state
+        // The run belongs to SpeedTest, not this sheet. Closing
+        // or rotating detaches the listener only; reopening
+        // reattaches and renders the same run or result.
         // Legend, gauge and tiles share these three exact
         // colors per phase, the theme harmony itself: download
         // primary, upload secondary, delay tertiary. Distinct
@@ -7750,6 +7801,7 @@ class MainActivity : Activity() {
                         provider = chipProvider
                         styleChips()
                         // No stale results from the previous provider.
+                        SpeedTest.select(provider, size)
                         resetResults()
                         serverView.text = chipProvider.label
                     }
@@ -7830,6 +7882,7 @@ class MainActivity : Activity() {
                     if (!SpeedTest.running && size != chipSize) {
                         size = chipSize
                         styleSizeChips()
+                        SpeedTest.select(provider, size)
                         resetResults()
                     }
                 }
@@ -7979,6 +8032,7 @@ class MainActivity : Activity() {
             startButton.text = L10n.t("▶  Start Test")
             startButton.contentDescription = L10n.t("Start speed test")
         }
+        var firstRender = true
         fun render(state: SpeedTest.State) {
             lastState = state
             // The exit can switch under an open sheet; the card
@@ -8024,11 +8078,6 @@ class MainActivity : Activity() {
                         "upload ${formatSpeed(state.uploadBps)}."
                 SpeedTest.Phase.FAILED -> "Failed."
             })
-            if (state.phase == SpeedTest.Phase.DONE ||
-                state.phase == SpeedTest.Phase.FAILED
-            ) {
-                ownsRun = false
-            }
             startButton.text = L10n.t(when {
                 SpeedTest.running -> "■  Stop"
                 state.phase == SpeedTest.Phase.DONE || state.phase == SpeedTest.Phase.FAILED -> "▶  Test Again"
@@ -8045,10 +8094,8 @@ class MainActivity : Activity() {
 
         startButton.setOnClickListener {
             if (SpeedTest.running) {
-                if (!ownsRun) return@setOnClickListener
                 SpeedTest.cancel()
-                ownsRun = false
-                render(SpeedTest.State())
+                render(SpeedTest.snapshot().state)
                 noteView.text = L10n.t("Speed test servers are provided by public third parties. " +
                     "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
             } else if (Engine.phase != Engine.Phase.CONNECTED) {
@@ -8060,17 +8107,7 @@ class MainActivity : Activity() {
                 jitterTile.text = "-"
                 noteView.text = L10n.t("Speed test servers are provided by public third parties. " +
                     "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
-                ownsRun = true
-                SpeedTest.start(provider, size) { state ->
-                    runOnUiThread {
-                        if (alive() && !session.isDismissed &&
-                            content.isAttachedToWindow
-                        ) {
-                            render(state)
-                        }
-                    }
-                }
-                render(SpeedTest.State())
+                render(SpeedTest.start(provider, size).state)
             }
         }
 
@@ -8078,21 +8115,29 @@ class MainActivity : Activity() {
         // cancelled generation is suppressed), so the sheet
         // syncs from refresh: a dead run returns the button and
         // gauge to Ready instead of standing on Stop forever.
+        val speedListener: (SpeedTest.Snapshot) -> Unit = { snapshot ->
+            runOnUiThread {
+                if (alive() && !session.isDismissed && content.isAttachedToWindow) {
+                    if (provider != snapshot.provider || size != snapshot.size) {
+                        provider = snapshot.provider
+                        size = snapshot.size
+                        styleChips()
+                        styleSizeChips()
+                    }
+                    render(snapshot.state)
+                }
+            }
+        }
         speedSheetSync = {
             when {
                 session.isDismissed -> speedSheetSync = null
-                ownsRun && Engine.phase != Engine.Phase.CONNECTED -> {
-                    if (SpeedTest.running) SpeedTest.cancel()
-                    ownsRun = false
-                    render(SpeedTest.State())
-                    noteView.text =
-                        "Connect first. The test runs through the chained exit."
-                }
-                ownsRun && !SpeedTest.running &&
-                    lastState.phase != SpeedTest.Phase.DONE &&
-                    lastState.phase != SpeedTest.Phase.FAILED -> {
-                    ownsRun = false
-                    render(SpeedTest.State())
+                Engine.phase != Engine.Phase.CONNECTED &&
+                    (SpeedTest.running || lastState != SpeedTest.State()) -> {
+                    if (SpeedTest.running) SpeedTest.cancel() else SpeedTest.reset()
+                    render(SpeedTest.snapshot().state)
+                    noteView.text = L10n.t(
+                        "Connect first. The test runs through the chained exit.",
+                    )
                 }
                 exitView.text?.toString() != exitIdentity() ||
                     configView.text?.toString() != configIdentity() -> {
@@ -8103,8 +8148,26 @@ class MainActivity : Activity() {
         }
         session.addOnDismissStarted {
             speedSheetSync = null
-            if (ownsRun) SpeedTest.cancel()
-            ownsRun = false
+            SpeedTest.detach(speedListener)
+        }
+        // Attach after every view exists, then paint the preserved
+        // snapshot at once: a reopened sheet never flashes Ready
+        // over a running or finished test.
+        val attached = SpeedTest.attach(speedListener)
+        provider = attached.provider
+        size = attached.size
+        styleChips()
+        styleSizeChips()
+        if (Engine.phase != Engine.Phase.CONNECTED &&
+            (attached.running || attached.state != SpeedTest.State())
+        ) {
+            if (attached.running) SpeedTest.cancel() else SpeedTest.reset()
+            render(SpeedTest.snapshot().state)
+            noteView.text = L10n.t(
+                "Connect first. The test runs through the chained exit.",
+            )
+        } else {
+            render(attached.state)
         }
         session.addOnDismissed { speedSheetOpen = false }
         finishSheet(session, content)
@@ -8205,7 +8268,7 @@ class MainActivity : Activity() {
             else -> false
         }
 
-        fun setState(newState: SpeedTest.State) {
+        fun setState(newState: SpeedTest.State, animateDone: Boolean = true) {
             val wasDone = state.phase == SpeedTest.Phase.DONE
             state = newState
             val targetLive = when (state.phase) {
@@ -8269,7 +8332,7 @@ class MainActivity : Activity() {
                 effectAnimator?.cancel()
                 effectAnimator = null
             }
-            if (animatorsOn && state.phase == SpeedTest.Phase.DONE && !wasDone) {
+            if (animateDone && animatorsOn && state.phase == SpeedTest.Phase.DONE && !wasDone) {
                 burstAnimator?.cancel()
                 burstPhase = 0f
                 burstAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -9570,4 +9633,13 @@ class MainActivity : Activity() {
             }
         }, "wayout-share-log").start()
     }
+    companion object {
+        // The displayed connecting percent survives activity
+        // recreation (rotation, theme and language switches)
+        // with the engine session it describes. Engine's phase
+        // floor is the truth; this is only the creep above it,
+        // and it resets when the gauge leaves connecting.
+        private var preservedConnectShown: Float = 0f
+    }
+
 }

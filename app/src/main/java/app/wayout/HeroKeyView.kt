@@ -24,22 +24,26 @@ import kotlin.math.roundToInt
  * glyph on a single canvas, so the whole key costs one view and no
  * layered drawables.
  *
- * Ring language: Off is a quiet hairline in the border token; Connected
- * is a steady luminous stroke in the accent with a low-alpha halo
- * behind it; Failed tints the ring with the danger token; Connecting
- * breathes (a slow scale/alpha pulse in the halo) while the ring's arc
- * renders the connect percentage as a determinate sweep from the top
- * (setProgress, final interface batch item 3). One animator drives the
- * pulse, and it runs only in the Connecting state.
+ * Ring language: Off is a quiet hairline in the border token; Failed
+ * tints the ring with the danger token. Connecting has no narrow
+ * ring at the disc edge (user order, 2026-12-16, after the blue
+ * secondary ring read as a meaningless circle in every theme):
+ * broken arc segments orbit outside the disc in the theme secondary
+ * while the disc, glyph and label breathe, the shape the user
+ * pointed at in a reference video that evening. Connected keeps
+ * its luminous accent ring and adds a double-beat heartbeat, the
+ * disc and halo swelling twice per cycle, so landing from the
+ * orbit into the heartbeat reads as the tunnel coming alive.
+ * One animator drives both motions, only in those two states.
  *
  * Motion discipline: every animation honors the system animator scale.
- * With animators disabled, colors snap, the sweep stands still as a
- * static arc, and [setMotionEnabled] stops the pulse outright (the
- * activity calls it from onStop, so nothing animates while paused).
+ * With animators disabled, colors snap, the arcs stand still, and
+ * [setMotionEnabled] stops the motion outright (the activity calls
+ * it from onStop, so nothing animates while paused).
  */
 class HeroKeyView(context: Context) : View(context) {
 
-    enum class RingMode { HAIRLINE, STEADY, SWEEP }
+    enum class RingMode { HAIRLINE, STEADY, CONNECTING, CONNECTED }
 
     private val density: Float = resources.displayMetrics.density
     // Window width, not full display width: in split screen the key
@@ -64,20 +68,12 @@ class HeroKeyView(context: Context) : View(context) {
     private var colorsReady: Boolean = false
 
     private var colorAnimator: ValueAnimator? = null
-    private var sweepAnimator: ValueAnimator? = null
+    private var motionAnimator: ValueAnimator? = null
+    // Orbit angle in degrees while connecting; heartbeat phase
+    // 0..1 while connected. One field, one animator, never both.
+    private var orbitDegrees: Float = 0f
     private var pulse: Float = 0f
     private var motionEnabled: Boolean = true
-
-    /** The connect percentage as a 0..1 fraction, drawn by the SWEEP arc. */
-    private var progress: Float = 0f
-
-    /** Feeds the determinate arc while connecting (Engine.connectPercent). */
-    fun setProgress(percent: Int) {
-        val value = percent.coerceIn(0, 100) / 100f
-        if (value == progress) return
-        progress = value
-        if (mode == RingMode.SWEEP) invalidate()
-    }
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -210,13 +206,13 @@ class HeroKeyView(context: Context) : View(context) {
         if (motionEnabled == enabled && enabled) return
         motionEnabled = enabled
         if (!enabled) {
-            stopSweep()
+            stopMotion()
             colorAnimator?.cancel()
             colorAnimator = null
             snapToTargets()
             invalidate()
-        } else if (mode == RingMode.SWEEP) {
-            startSweep()
+        } else if (mode == RingMode.CONNECTING || mode == RingMode.CONNECTED) {
+            startMotion()
         }
     }
 
@@ -227,34 +223,62 @@ class HeroKeyView(context: Context) : View(context) {
     }
 
     private fun applyMode(newMode: RingMode) {
+        val changed = newMode != mode
         mode = newMode
-        if (newMode == RingMode.SWEEP) startSweep() else stopSweep()
+        if (newMode == RingMode.CONNECTING || newMode == RingMode.CONNECTED) {
+            if (changed) {
+                // A fresh landing starts its heartbeat from rest;
+                // a fresh connect starts its orbit at the top.
+                pulse = 0f
+                orbitDegrees = 0f
+                stopMotion()
+            }
+            startMotion()
+        } else {
+            stopMotion()
+        }
     }
 
-    private fun startSweep() {
-        if (sweepAnimator != null) return
+    private fun startMotion() {
+        if (motionAnimator != null) return
         if (!motionEnabled || !ValueAnimator.areAnimatorsEnabled()) {
             pulse = 0f
             return
         }
-        sweepAnimator = ValueAnimator.ofFloat(0f, (2 * Math.PI).toFloat()).apply {
-            duration = 1600
+        // Connecting: one orbit every 2.4 s with the breath on
+        // the same cycle. Connected: one heartbeat every 1.6 s,
+        // two beats then rest, the lub-dub shape.
+        val connecting = mode == RingMode.CONNECTING
+        motionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (connecting) 2400 else 1600
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener { animator ->
-                val theta = (animator.animatedValue as Float).toDouble()
-                // The pulse only: the arc itself is the determinate
-                // connect percentage now, not a rotating sweep.
-                pulse = ((1.0 - cos(theta)) / 2.0).toFloat()
+                val f = animator.animatedValue as Float
+                if (connecting) {
+                    orbitDegrees = f * 360f
+                    pulse = ((1.0 - cos(f * 2.0 * Math.PI)) / 2.0).toFloat()
+                } else {
+                    pulse = heartbeat(f)
+                }
                 invalidate()
             }
             start()
         }
     }
 
-    private fun stopSweep() {
-        sweepAnimator?.cancel()
-        sweepAnimator = null
+    /** Double-beat envelope: strong beat, softer beat, rest. */
+    private fun heartbeat(f: Float): Float {
+        fun beat(center: Float, width: Float, height: Float): Float {
+            val d = (f - center) / width
+            return height * kotlin.math.exp(-d * d).toFloat()
+        }
+        return maxOf(beat(0.12f, 0.07f, 1f), beat(0.34f, 0.09f, 0.55f))
+    }
+
+    private fun stopMotion() {
+        motionAnimator?.cancel()
+        motionAnimator = null
         pulse = 0f
     }
 
@@ -281,13 +305,13 @@ class HeroKeyView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         colorAnimator?.cancel()
         colorAnimator = null
-        stopSweep()
+        stopMotion()
         super.onDetachedFromWindow()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (mode == RingMode.SWEEP) startSweep()
+        if (mode == RingMode.CONNECTING || mode == RingMode.CONNECTED) startMotion()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -310,7 +334,8 @@ class HeroKeyView(context: Context) : View(context) {
         if (mode != RingMode.HAIRLINE) {
             val haloAlpha = when (mode) {
                 RingMode.STEADY -> 30
-                RingMode.SWEEP -> (14f + 22f * pulse).roundToInt()
+                RingMode.CONNECTING -> (16f + 30f * pulse).roundToInt()
+                RingMode.CONNECTED -> (26f + 42f * pulse).roundToInt()
                 RingMode.HAIRLINE -> 0
             }
             haloPaint.color = Color.argb(
@@ -321,7 +346,15 @@ class HeroKeyView(context: Context) : View(context) {
         }
 
         canvas.save()
-        if (isPressed) canvas.scale(0.97f, 0.97f, cx, cy)
+        // The button itself moves: connecting breathes slowly,
+        // connected beats twice per cycle, press still dips.
+        val breath = when (mode) {
+            RingMode.CONNECTING -> 1f + 0.020f * pulse
+            RingMode.CONNECTED -> 1f + 0.028f * pulse
+            else -> 1f
+        }
+        val discScale = breath * if (isPressed) 0.97f else 1f
+        if (discScale != 1f) canvas.scale(discScale, discScale, cx, cy)
 
         // The disc: fill with a whisper of vertical gradient, top lighter.
         // Mid color-transition the fill changes every frame; rebuilding
@@ -354,27 +387,33 @@ class HeroKeyView(context: Context) : View(context) {
                 ringPaint.alpha = 255
                 canvas.drawCircle(cx, cy, discR - 0.75f * unit, ringPaint)
             }
-            RingMode.STEADY -> {
+            RingMode.STEADY, RingMode.CONNECTED -> {
                 ringPaint.strokeWidth = DesignTokens.Component.KeyRingStrokeDp * unit
                 ringPaint.color = ringColor
                 ringPaint.alpha = 255
                 canvas.drawCircle(cx, cy, discR - DesignTokens.Component.KeyRingStrokeDp / 2f * unit, ringPaint)
             }
-            RingMode.SWEEP -> {
-                ringPaint.strokeWidth = 1.5f * unit
-                ringPaint.color = hairlineColor
+            RingMode.CONNECTING -> {
+                // No ring at the disc edge. Three broken arc
+                // segments orbit in the halo band instead, in
+                // the theme secondary, lengths and alphas
+                // staggered so the rotation reads at a glance.
+                // RTL mirrors the orbit direction with the
+                // layout, like every directional sign here.
+                val r = discR + DesignTokens.Component.KeyHaloDp * 0.55f * unit
+                val oval = arcOval.apply { set(cx - r, cy - r, cx + r, cy + r) }
+                val dir = if (layoutDirection == LAYOUT_DIRECTION_RTL) -1f else 1f
+                ringPaint.color = ringColor
+                ringPaint.strokeWidth = 3.2f * unit
+                // Unrolled, no allocation in the draw pass: this
+                // view redraws per animation frame on every phone.
                 ringPaint.alpha = 255
-                canvas.drawCircle(cx, cy, discR - 0.75f * unit, ringPaint)
-                if (progress > 0f) {
-                    val r = discR - DesignTokens.Component.KeyRingStrokeDp / 2f * unit
-                    val oval = arcOval.apply { set(cx - r, cy - r, cx + r, cy + r) }
-                    ringPaint.strokeWidth = DesignTokens.Component.KeyRingStrokeDp * unit
-                    ringPaint.color = ringColor
-                    ringPaint.alpha = if (sweepAnimator != null) (190f + 65f * pulse).roundToInt() else 255
-                    val sweepSign = if (layoutDirection == LAYOUT_DIRECTION_RTL) -1f else 1f
-                    canvas.drawArc(oval, -90f, sweepSign * progress * 360f, false, ringPaint)
-                    ringPaint.alpha = 255
-                }
+                canvas.drawArc(oval, -90f + dir * orbitDegrees, dir * 105f, false, ringPaint)
+                ringPaint.alpha = 170
+                canvas.drawArc(oval, -90f + dir * (orbitDegrees + 150f), dir * 62f, false, ringPaint)
+                ringPaint.alpha = 110
+                canvas.drawArc(oval, -90f + dir * (orbitDegrees + 248f), dir * 38f, false, ringPaint)
+                ringPaint.alpha = 255
             }
         }
 
@@ -383,6 +422,11 @@ class HeroKeyView(context: Context) : View(context) {
         // the state word under it read as one centered group.
         val stroke = 3.5f * unit
         glyphPaint.color = glyphColor
+        glyphPaint.alpha = when (mode) {
+            RingMode.CONNECTING -> (205f + 50f * pulse).roundToInt()
+            RingMode.CONNECTED -> (220f + 35f * pulse).roundToInt()
+            else -> 255
+        }
         glyphPaint.strokeWidth = stroke
         val gr = 29f * unit
         val r = gr - stroke / 2f
@@ -392,6 +436,7 @@ class HeroKeyView(context: Context) : View(context) {
         canvas.drawLine(cx, glyphCy - r - stroke * 0.4f, cx, glyphCy + r * 0.15f, glyphPaint)
         if (labelText.isNotEmpty()) {
             labelPaint.color = glyphColor
+            labelPaint.alpha = glyphPaint.alpha
             labelPaint.textSize = labelBasePx * unit / density
             canvas.drawText(labelText, cx, glyphCy + gr + 22f * unit, labelPaint)
         }
