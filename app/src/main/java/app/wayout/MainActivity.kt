@@ -271,6 +271,58 @@ class MainActivity : Activity() {
             )
         }
 
+    /**
+     * Keyboard bottom inset. Menus ignored it, so the keyboard
+     * covered the bottom of every menu with a text field
+     * (settings credentials and search, add subscription) on
+     * every device, worst in landscape where the keyboard takes
+     * half the short window. API 30 road; API 29 keeps the
+     * platform pan.
+     */
+    private fun imeBottom(insets: WindowInsets): Int =
+        if (Build.VERSION.SDK_INT >= 30) {
+            insets.getInsets(WindowInsets.Type.ime()).bottom
+        } else {
+            0
+        }
+
+    /** Last system bar + cutout insets the main window saw, for menu windows opening over it. */
+    private var lastBarInsetsPx = intArrayOf(0, 0, 0, 0)
+
+    /**
+     * Landscape menus stretch to the top (user order 2026-12-16):
+     * the same little space above the menu as below it, instead of
+     * the wasted real estate a centered panel or a 55 percent
+     * sheet leaves over a short landscape window. Portrait keeps
+     * the founded opening shapes.
+     */
+    private val menuStretchLandscape: Boolean
+        get() = windowWidthPx() > windowHeightPx()
+
+    /**
+     * The landscape left band, root cause: no window declared a
+     * display cutout mode, so the platform default letterboxed
+     * every window clear of the camera cutout in landscape and
+     * the band beside it stayed undimmed window background.
+     * Official road (developer.android.com display cutout guide):
+     * shortEdges in the theme for the activity, always for the
+     * full-window menu dialogs (floating windows must not use
+     * shortEdges), shortEdges again on API 29 where always does
+     * not exist yet. Content stays clear of the cutout through
+     * the barInsets padding and margins every surface already
+     * applies; only the background and scrim now fill the band.
+     */
+    private fun applyCutoutMode(window: android.view.Window) {
+        val attrs = window.attributes
+        attrs.layoutInDisplayCutoutMode =
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        window.attributes = attrs
+    }
+
     /** Assign text only on change: refresh runs on a cadence and unchanged text must not relayout. */
     private fun setTextIfChanged(view: TextView, text: String) {
         val shown = L10n.t(text)
@@ -454,6 +506,7 @@ class MainActivity : Activity() {
         // phones inset the decor first and the old percentage stack
         // counted the bars twice.
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        applyCutoutMode(window)
         mainTwoColumn = mainLayoutTwoColumn
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -493,6 +546,7 @@ class MainActivity : Activity() {
         mainOuter.setPadding(sidePad, layoutDp(12), sidePad, layoutDp(16))
         mainOuter.setOnApplyWindowInsetsListener { view, insets ->
             val bars = barInsets(insets)
+            lastBarInsetsPx = bars
             view.setPadding(
                 sidePad + bars[0], bars[1] + layoutDp(12),
                 sidePad + bars[2], bars[3] + layoutDp(16),
@@ -2629,8 +2683,21 @@ class MainActivity : Activity() {
         // Fractions of the window, never the full display: display
         // metrics include system bars and the other half of a split
         // screen, so a 78% sheet overflowed the window it was in.
+        // Landscape: the sheet opens stretched to the top, the
+        // same space above it as the floating bottom margin plus
+        // navigation inset below it (user order 2026-12-16). The
+        // bottom inset is the main window's last seen value, the
+        // same insets this dialog window receives, so the top
+        // space is exact from the first frame. Dragging up still
+        // docks fullscreen, reclaiming both margins.
+        private val stretchToTop: Boolean = menuStretchLandscape
         private val sheetHeightPx: Int =
-            (windowHeightPx() * heightFraction).toInt()
+            if (stretchToTop) {
+                (windowHeightPx() -
+                    2 * (dp(16) + lastBarInsetsPx[3])).coerceAtLeast(dp(96))
+            } else {
+                (windowHeightPx() * heightFraction).toInt()
+            }
         private val maxHeightPx: Int =
             (windowHeightPx() * growToFraction).toInt()
                 .coerceAtLeast(sheetHeightPx)
@@ -2638,9 +2705,11 @@ class MainActivity : Activity() {
         private var currentHeightPx: Int = sheetHeightPx
         /** The card's bottom margin: the exit travel clears height plus margin. */
         private val bottomMarginPx: Int = dp(16)
-        private var insetBottomPx: Int = 0
+        private var insetBottomPx: Int = lastBarInsetsPx[3]
+        /** Keyboard height while it stands over this sheet. */
+        private var imeBottomPx: Int = 0
         /** System bar + cutout insets, left/top/right/bottom, for the fullscreen dock. */
-        private var barInsetsPx = intArrayOf(0, 0, 0, 0)
+        private var barInsetsPx = lastBarInsetsPx.copyOf()
         /**
          * True when this sheet may grow to the whole window
          * (user order, 2026-12-13: every bottom menu drags up
@@ -2714,7 +2783,8 @@ class MainActivity : Activity() {
             }
         /** Exit travel measured from the opening height, the lift a dismissal settles to. */
         private val dismissTravelPx: Int
-            get() = sheetHeightPx + bottomMarginPx + insetBottomPx
+            get() = sheetHeightPx + bottomMarginPx +
+                maxOf(insetBottomPx, imeBottomPx)
 
         init {
             val root = FrameLayout(this@MainActivity)
@@ -2792,6 +2862,7 @@ class MainActivity : Activity() {
                 val bars = barInsets(insets)
                 barInsetsPx = bars
                 insetBottomPx = bars[3]
+                imeBottomPx = imeBottom(insets)
                 // Reapply at the live lift: a docked fullscreen
                 // sheet keeps its zero margins and takes the
                 // insets as inner padding instead.
@@ -2831,6 +2902,16 @@ class MainActivity : Activity() {
                 dragZone,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
+                    // The title sits just under the handle and
+                    // the content runs all the way up (user
+                    // order 2026-12-16). The old 72dp grab zone
+                    // left an empty band behind the handle with
+                    // the title and content pushed down, worst
+                    // docked fullscreen where the status inset
+                    // padding stacks on top of it. The handle
+                    // strip stays full width and the nested
+                    // scroll still drags the sheet from the
+                    // content top.
                     dp(DesignTokens.Component.DragZoneDp),
                 ),
             )
@@ -2850,6 +2931,14 @@ class MainActivity : Activity() {
                 }
             }
             dialog.window?.apply {
+                applyCutoutMode(this)
+                // Resize, never pan: the insets road above moves
+                // the menu over the keyboard with its title
+                // standing, instead of the platform shoving the
+                // whole window up and hiding the top.
+                setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+                )
                 setLayout(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
@@ -3012,18 +3101,34 @@ class MainActivity : Activity() {
             } else {
                 0f
             }
-            val restBottomMarginPx = bottomMarginPx + insetBottomPx
-            val heightPx = if (liftPx >= 0f) {
+            // The keyboard is a bottom inset like the navigation
+            // bar: the sheet floats above whichever stands
+            // taller, and its height shrinks to the room left
+            // so the handle and title never leave the top of
+            // the window when the keyboard rises in landscape.
+            val bottomInsetPx = maxOf(insetBottomPx, imeBottomPx)
+            val restBottomMarginPx = bottomMarginPx + bottomInsetPx
+            val bottomMargin = (restBottomMarginPx * (1f - dock)).roundToInt()
+            val rawHeightPx = if (liftPx >= 0f) {
                 sheetHeightPx + liftPx.roundToInt() +
                     (restBottomMarginPx * dock).roundToInt()
             } else {
                 sheetHeightPx
             }
+            val topFloorPx = when {
+                dock > 0f -> 0
+                stretchToTop -> bottomMarginPx + insetBottomPx
+                else -> barInsetsPx[1]
+            }
+            val heightPx = minOf(
+                rawHeightPx,
+                (windowHeightPx() - topFloorPx - bottomMargin)
+                    .coerceAtLeast(dp(96)),
+            )
             sheet.translationY = if (liftPx >= 0f) 0f else -liftPx
             val params = sheet.layoutParams as FrameLayout.LayoutParams
             val leftMargin = (barInsetsPx[0] * (1f - dock)).roundToInt()
             val rightMargin = (barInsetsPx[2] * (1f - dock)).roundToInt()
-            val bottomMargin = (restBottomMarginPx * (1f - dock)).roundToInt()
             val availableWidth = (windowWidthPx() - leftMargin - rightMargin)
                 .coerceAtLeast(1)
             val restWidthCap = dp(DesignTokens.Component.MaxSheetWidthDp)
@@ -3058,7 +3163,8 @@ class MainActivity : Activity() {
             val padLeft = base[0] + (barInsetsPx[0] * dock).roundToInt()
             val padTop = base[1] + (barInsetsPx[1] * dock).roundToInt()
             val padRight = base[2] + (barInsetsPx[2] * dock).roundToInt()
-            val padBottom = base[3] + (barInsetsPx[3] * dock).roundToInt()
+            val padBottom = base[3] +
+                (maxOf(barInsetsPx[3], imeBottomPx) * dock).roundToInt()
             if (padLeft != sheet.paddingLeft || padTop != sheet.paddingTop ||
                 padRight != sheet.paddingRight || padBottom != sheet.paddingBottom
             ) {
@@ -3631,7 +3737,12 @@ class MainActivity : Activity() {
      * panel means discard (see showSettingsPanel).
      */
     @Suppress("DEPRECATION")
-    private inner class CenterPanelSession {
+    private inner class CenterPanelSession(
+        // Menus stretch to the top in landscape; the small
+        // first-run and always-on dialogues keep their wrap shape.
+        stretchMenu: Boolean = true,
+    ) {
+        private val stretchToTop: Boolean = stretchMenu && menuStretchLandscape
         private val dialog: Dialog
         private val scrim: View
         val panel: LinearLayout
@@ -3669,6 +3780,9 @@ class MainActivity : Activity() {
         /** True once dismissal has begun; late callbacks check it before touching the panel's views. */
         val isDismissed: Boolean get() = dismissing
 
+        /** True when this menu stretches to the top in landscape. */
+        val stretchedToTop: Boolean get() = stretchToTop
+
         init {
             val root = FrameLayout(this@MainActivity)
             scrim = View(this@MainActivity).apply {
@@ -3700,6 +3814,16 @@ class MainActivity : Activity() {
                     // inside takes the squeeze, the header stays.
                     val lp = layoutParams as? FrameLayout.LayoutParams
                     val margins = (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)
+                    if (stretchToTop &&
+                        MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY
+                    ) {
+                        // Stretched landscape menu: the exact height
+                        // the inset road set, top space equal to
+                        // the bottom space. The scroll inside
+                        // takes the room, never a 94 percent cap.
+                        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                        return
+                    }
                     val cap = (pctH(0.94f) - margins).coerceAtLeast(dp(96))
                     val capped = MeasureSpec.makeMeasureSpec(
                         cap, MeasureSpec.AT_MOST,
@@ -3747,13 +3871,41 @@ class MainActivity : Activity() {
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                 ).apply {
                     gravity = Gravity.CENTER
+                    // The main window's last insets stand from the
+                    // first frame; the listener below reaffirms
+                    // them with this window's own dispatch.
+                    bottomMargin = lastBarInsetsPx[3] + dp(8)
+                    topMargin = if (stretchToTop) {
+                        bottomMargin
+                    } else {
+                        lastBarInsetsPx[1] + dp(8)
+                    }
+                    leftMargin = lastBarInsetsPx[0] + dp(8)
+                    rightMargin = lastBarInsetsPx[2] + dp(8)
+                    if (stretchToTop) {
+                        height = (windowHeightPx() - 2 * bottomMargin)
+                            .coerceAtLeast(dp(96))
+                    }
                 },
             )
             root.setOnApplyWindowInsetsListener { _, insets ->
                 val bars = barInsets(insets)
                 val params = panel.layoutParams as FrameLayout.LayoutParams
-                params.topMargin = bars[1] + dp(8)
-                params.bottomMargin = bars[3] + dp(8)
+                // The keyboard stands in for the navigation bar
+                // at the bottom; the top keeps the little
+                // navigation space, so a stretched panel shrinks
+                // between them instead of sliding under either.
+                params.bottomMargin = maxOf(bars[3], imeBottom(insets)) + dp(8)
+                if (stretchToTop) {
+                    // Same space from the top as from the bottom,
+                    // and the panel fills everything between.
+                    params.topMargin = bars[3] + dp(8)
+                    params.height =
+                        (windowHeightPx() - params.topMargin -
+                            params.bottomMargin).coerceAtLeast(dp(96))
+                } else {
+                    params.topMargin = bars[1] + dp(8)
+                }
                 params.leftMargin = bars[0] + dp(8)
                 params.rightMargin = bars[2] + dp(8)
                 panel.layoutParams = params
@@ -3764,7 +3916,13 @@ class MainActivity : Activity() {
             // The top spacing a sheet's drag zone would have given.
             panel.addView(
                 View(this@MainActivity),
-                LinearLayout.LayoutParams(1, dp(DesignTokens.Space.S3)),
+                LinearLayout.LayoutParams(
+                    1,
+                    // Stretched landscape menu: the title rides
+                    // all the way up under the panel top.
+                    if (stretchToTop) dp(DesignTokens.Space.S1)
+                    else dp(DesignTokens.Space.S3),
+                ),
             )
             dialog = Dialog(this@MainActivity)
             localeTextDirection(root)
@@ -3786,6 +3944,14 @@ class MainActivity : Activity() {
                 }
             }
             dialog.window?.apply {
+                applyCutoutMode(this)
+                // Resize, never pan: the insets road above moves
+                // the menu over the keyboard with its title
+                // standing, instead of the platform shoving the
+                // whole window up and hiding the top.
+                setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
+                )
                 setLayout(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
@@ -4411,7 +4577,7 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
         if (prefs.getBoolean("first_run_notice_shown", false)) return
         firstRunNoticeOpen = true
-        val session = CenterPanelSession()
+        val session = CenterPanelSession(stretchMenu = false)
         session.addOnDismissed { firstRunNoticeOpen = false }
         val panel = session.panel
         panel.addView(sheetTitle("First connection"))
@@ -4673,6 +4839,14 @@ class MainActivity : Activity() {
         // based like the rest of the layout.
         val scroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                if (session.stretchedToTop &&
+                    MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY
+                ) {
+                    // Stretched landscape menu: the scroll fills
+                    // the panel under the fixed header.
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                    return
+                }
                 // The header (title, X, tick) and panel chrome
                 // keep their room in landscape and split screen:
                 // the scroll takes what is left of a 94 percent
@@ -4680,6 +4854,16 @@ class MainActivity : Activity() {
                 val cap = minOf(
                     pctH(DesignTokens.Component.SheetMaxFraction),
                     (pctH(0.94f) - dp(120)).coerceAtLeast(dp(96)),
+                    // The room the panel actually left, keyboard
+                    // included: a cap past it clipped the scroll
+                    // viewport under the panel edge.
+                    if (MeasureSpec.getMode(heightMeasureSpec) ==
+                        MeasureSpec.UNSPECIFIED
+                    ) {
+                        Int.MAX_VALUE
+                    } else {
+                        MeasureSpec.getSize(heightMeasureSpec)
+                    },
                 )
                 val capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
@@ -4696,7 +4880,16 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        panel.addView(scroll)
+        if (session.stretchedToTop) {
+            panel.addView(
+                scroll,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+                ),
+            )
+        } else {
+            panel.addView(scroll)
+        }
         var currentContent: View = content
         var swapping = false
         var swapGen = 0
@@ -7444,6 +7637,7 @@ class MainActivity : Activity() {
         content.addView(sheetTitle("Speed Test"))
 
         var provider = SpeedTest.Provider.APPLE
+        var size = SpeedTest.Size.LIGHT
         var lastState = SpeedTest.State()
         // This sheet cancels only a run it started. SpeedTest is a
         // global; closing a sheet must not kill a run another
@@ -7569,6 +7763,87 @@ class MainActivity : Activity() {
         }
         styleChips()
         content.addView(chipRow, topMarginParams())
+
+        // Size chips: Light is the founded Iran default and
+        // the only size that runs without an explicit choice.
+        // Bigger sizes state their exact data cost in the
+        // warning under the chips before Start can run them
+        // (user order, 2026-12-16).
+        val sizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val sizeChips = ArrayList<Pair<SpeedTest.Size, TextView>>()
+        val sizeWarning = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.3f)
+        }
+        fun sizeWarningText(): String {
+            val downMb = size.downloadCapBytes / (1024 * 1024)
+            val upMb = size.uploadCapBytes / (1024 * 1024)
+            return if (size.explicit) {
+                "This size uses up to $downMb MB download and $upMb MB " +
+                    "upload, ${downMb + upMb} MB in total. It runs only " +
+                    "when you tap Start."
+            } else {
+                "Light test uses up to $downMb MB download and $upMb MB " +
+                    "upload, ${downMb + upMb} MB in total."
+            }
+        }
+        fun styleSizeChips() {
+            for ((chipSize, chip) in sizeChips) {
+                val selected = chipSize == size
+                chip.setTextColor(if (selected) palette.onPrimary else palette.onSurfaceVariant)
+                chip.background = rounded(
+                    if (selected) palette.primary else palette.surfaceContainerHigh,
+                    DesignTokens.Radius.Full,
+                )
+                val chipName = if (chipSize == SpeedTest.Size.LIGHT) {
+                    "Light test"
+                } else {
+                    chipSize.label
+                }
+                chip.contentDescription = L10n.t(chipName +
+                    if (selected) ", selected test size" else ", test size")
+            }
+            sizeWarning.text = L10n.t(sizeWarningText())
+            sizeWarning.setTextColor(
+                if (size.explicit) palette.error else palette.onSurfaceVariant,
+            )
+        }
+        for (chipSize in SpeedTest.Size.entries) {
+            val chip = TextView(this).apply {
+                text = if (chipSize == SpeedTest.Size.LIGHT) {
+                    L10n.t("Light test")
+                } else {
+                    chipSize.label
+                }
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniBold
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setPadding(pctW(0.01f), pctH(0.008f), pctW(0.01f), pctH(0.008f))
+                minHeight = dp(DesignTokens.Component.MinTouchDp)
+                isClickable = true
+                setOnClickListener {
+                    if (!SpeedTest.running && size != chipSize) {
+                        size = chipSize
+                        styleSizeChips()
+                        resetResults()
+                    }
+                }
+            }
+            sizeChips.add(chipSize to chip)
+            sizeRow.addView(chip, LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            ).apply { setMargins(pctW(0.008f), 0, pctW(0.008f), 0) })
+        }
+        styleSizeChips()
+        content.addView(sizeRow, topMarginParams())
+        content.addView(sizeWarning, topMarginParams())
 
         // Gauge card: gauge, phase legend, Start Test.
         val gaugeCard = cleanCard()
@@ -7786,7 +8061,7 @@ class MainActivity : Activity() {
                 noteView.text = L10n.t("Speed test servers are provided by public third parties. " +
                     "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
                 ownsRun = true
-                SpeedTest.start(provider) { state ->
+                SpeedTest.start(provider, size) { state ->
                     runOnUiThread {
                         if (alive() && !session.isDismissed &&
                             content.isAttachedToWindow
@@ -8215,11 +8490,26 @@ class MainActivity : Activity() {
         session.panel.addView(headerRow)
         val scroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                if (session.stretchedToTop &&
+                    MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY
+                ) {
+                    // Stretched landscape menu: the scroll fills
+                    // the panel under the fixed header.
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                    return
+                }
                 // Header and chrome keep their room: the panel
                 // fits a landscape or split window whole.
                 val cap = minOf(
                     pctH(0.70f),
                     (pctH(0.94f) - dp(120)).coerceAtLeast(dp(96)),
+                    if (MeasureSpec.getMode(heightMeasureSpec) ==
+                        MeasureSpec.UNSPECIFIED
+                    ) {
+                        Int.MAX_VALUE
+                    } else {
+                        MeasureSpec.getSize(heightMeasureSpec)
+                    },
                 )
                 val capped = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, capped)
@@ -8236,7 +8526,16 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        session.panel.addView(scroll)
+        if (session.stretchedToTop) {
+            session.panel.addView(
+                scroll,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+                ),
+            )
+        } else {
+            session.panel.addView(scroll)
+        }
         session.show()
     }
 
@@ -8820,7 +9119,7 @@ class MainActivity : Activity() {
      */
     private fun showAlwaysOnDialog() {
         if (!alive()) return
-        val session = CenterPanelSession()
+        val session = CenterPanelSession(stretchMenu = false)
         val panel = session.panel
         panel.addView(sheetTitle("Always-on VPN"))
         panel.addView(TextView(this).apply {

@@ -133,6 +133,15 @@ object L10n {
         Regex("""Remove (.+)""") to { m -> "حذف «${m.groupValues[1]}»" },
         Regex("""(.+), selected test provider""") to { m -> "${m.groupValues[1]}، سرور تست انتخاب‌شده" },
         Regex("""(.+), test provider""") to { m -> "${m.groupValues[1]}، سرور تست" },
+        Regex("""(.+), selected test size""") to { m -> "${t(m.groupValues[1])}، اندازهٔ تست انتخاب‌شده" },
+        Regex("""(.+), test size""") to { m -> "${t(m.groupValues[1])}، اندازهٔ تست" },
+        Regex(
+            """This size uses up to (\d+) MB download and (\d+) MB upload, (\d+) MB in total\. It runs only when you tap Start\.""",
+        ) to { m ->
+            "این اندازه حداکثر ${m.groupValues[1]} MB دانلود و " +
+                "${m.groupValues[2]} MB آپلود مصرف می‌کند، در مجموع " +
+                "${m.groupValues[3]} MB. فقط با زدن شروع اجرا می‌شود."
+        },
         Regex("""(.+), expanded""") to { m -> "${t(m.groupValues[1])}، باز شده" },
         Regex("""(.+), collapsed""") to { m -> "${t(m.groupValues[1])}، بسته شده" },
         Regex("""(.+), selected""") to { m -> "${t(m.groupValues[1])}، انتخاب‌شده" },
@@ -448,6 +457,9 @@ object L10n {
 
         // Speed test
         "Speed Test" to "تست سرعت",
+        "Light test" to "تست سبک",
+        "Light test uses up to 12 MB download and 6 MB upload, 18 MB in total." to
+            "تست سبک حداکثر 12 MB دانلود و 6 MB آپلود مصرف می‌کند، در مجموع 18 MB.",
         "Start speed test" to "شروع تست سرعت",
         "Stop speed test" to "توقف تست سرعت",
         "Run speed test again" to "دوباره تست سرعت بگیر",

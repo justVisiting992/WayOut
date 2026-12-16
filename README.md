@@ -80,7 +80,7 @@ WARP identity.
 | 📶 | **Share on your network** | Other phones on the same Wi-Fi or hotspot join through a QR code. Port and username/password are yours to set. |
 | 🧭 | **Routing and split tunneling** | Iranian and local sites can go direct, ads are blocked, you choose which apps use the tunnel. Bypass LAN lives inside routing. |
 | 💧 | **IP cleanness** | Every exit is scored. The full check list is one tap away: safety score, risk, country, city, organization and ASN. |
-| 🚀 | **Speed test** | Delay, jitter, download and upload through the chain, with small data caps so a test does not eat your traffic. |
+| 🚀 | **Speed test** | Delay, jitter, download and upload through the chain. Light by default, about 18 MB in total, or pick 20, 50, 100 or 500 MB download with half that upload, exact caps, cost stated before Start. |
 | 📈 | **Live traffic** | Speed and total counters with a graph, right on the main screen. |
 | 🪜 | **Session steps and log** | Every stage of the connection in plain words, and a full log to share when something goes wrong. |
 | 🦁 | **English and پارسی** | Full Persian translation with Vazirmatn, proper RTL layout, lion and sun flag in the language picker. |

@@ -594,7 +594,7 @@ object DesignTokens {
         // Sheets: the M3 drag handle and its (generous) grab zone.
         const val HandleWidthDp = 64 // twice as wide, user order 2026-12-12
         const val HandleHeightDp = 4
-        const val DragZoneDp = 72 // taller touch area around the handle, user order 2026-12-12
+        const val DragZoneDp = 24 // title just under the handle, no empty band (user order 2026-12-16)
         // Bottom sheets open at the default fraction, unchanged,
         // and drag up to completely fullscreen (user order
         // 2026-12-13): the grown height is the whole window,

@@ -47,16 +47,33 @@ import kotlin.math.abs
  *
  * Iran data-frugal adaptation (user order, 2026-12-12): metered
  * Iranian data cannot carry Bettbox/LibreSpeed full-size tests
- * (the old shape wrote 200 MB upload rounds). Hard caps count
- * every byte actually moved, grace bytes included: download at
- * most 12 MiB, upload at most 6 MiB, one whole test under about
- * 18 MiB plus small latency/config bodies. Streams drop to
- * 4 download / 2 upload, upload blobs to 64 KiB, transfer
- * requests to 4 MB, download grace 0.8 s, phases to 8 s max,
- * and a phase stops early once it holds enough measured
- * samples (2 s measured with 4 MiB download / 1.5 MiB upload
- * counted, or 4 s measured with 1 MiB counted). Constants
- * otherwise stay Bettbox/LibreSpeed as copied above.
+ * (the old shape wrote 200 MB upload rounds). The default Light
+ * test keeps hard caps on every byte actually moved, grace
+ * bytes included: download at most 12 MiB, upload at most
+ * 6 MiB, one whole test under about 18 MiB plus small
+ * latency/config bodies. Streams drop to 4 download / 2 upload,
+ * upload blobs to 64 KiB, transfer requests to 4 MB, download
+ * grace 0.8 s, phases to 8 s max, and a phase stops early once
+ * it holds enough measured samples (2 s measured with 4 MiB
+ * download / 1.5 MiB upload counted, or 4 s measured with
+ * 1 MiB counted). Constants otherwise stay Bettbox/LibreSpeed
+ * as copied above.
+ *
+ * Explicit size tests (user order, 2026-12-16): the user may
+ * choose 20, 50, 100 or 500 MB download with half that upload,
+ * after a plain data warning in the sheet. Those phases run
+ * until the exact cap lands, the user stops them, or a
+ * ten-minute phase ceiling ends them; no enough-samples early
+ * stop, or the chosen size would be a lie on a slow road.
+ * Provider roads verified 2026-12-16: Apple large is a fixed
+ * 4 GiB body and slurp takes arbitrary POST bodies, Cloudflare
+ * __down?bytes=N returns exactly N and __up?bytes=N accepts
+ * exactly N (official measurement endpoint docs), Ookla takes
+ * download?size=N and arbitrary upload POST bodies (Bettbox
+ * road). No provider is asked for one giant request: transfer
+ * requests stay chunked and the exact total cap is reserved
+ * byte by byte on the client before bytes move, so parallel
+ * streams cannot overshoot it.
  *
  * Named adaptations: Bettbox dials through its mihomo core; WayOut
  * dials every connection through the serving chain's internal SOCKS
@@ -71,6 +88,24 @@ import kotlin.math.abs
 object SpeedTest {
     enum class Provider(val label: String) {
         APPLE("Apple"), CLOUDFLARE("Cloudflare"), SPEEDTEST("Speedtest"),
+    }
+
+    /**
+     * One explicit test size. Caps are exact bytes moved in
+     * each phase, grace included; upload is half the download
+     * size the user chose. Light is the founded Iran default.
+     */
+    enum class Size(
+        val label: String,
+        val downloadCapBytes: Long,
+        val uploadCapBytes: Long,
+        val explicit: Boolean,
+    ) {
+        LIGHT("Light", 12L * 1024 * 1024, 6L * 1024 * 1024, false),
+        MB20("20 MB", 20L * 1024 * 1024, 10L * 1024 * 1024, true),
+        MB50("50 MB", 50L * 1024 * 1024, 25L * 1024 * 1024, true),
+        MB100("100 MB", 100L * 1024 * 1024, 50L * 1024 * 1024, true),
+        MB500("500 MB", 500L * 1024 * 1024, 250L * 1024 * 1024, true),
     }
 
     enum class Phase { CONNECTING, LATENCY, DOWNLOAD, UPLOAD, DONE, FAILED }
@@ -99,8 +134,6 @@ object SpeedTest {
     private const val DOWNLOAD_GRACE_MS = 800L
     private const val UPLOAD_GRACE_MS = 0L
     private const val UPLOAD_BLOB_BYTES = 64L * 1024
-    private const val DOWNLOAD_CAP_BYTES = 12L * 1024 * 1024
-    private const val UPLOAD_CAP_BYTES = 6L * 1024 * 1024
     private const val DOWNLOAD_ENOUGH_BYTES = 4L * 1024 * 1024
     private const val UPLOAD_ENOUGH_BYTES = 1_572_864L
     private const val ENOUGH_MEASURED_MS = 2_000L
@@ -114,6 +147,9 @@ object SpeedTest {
     private const val RAMP_UP = 0.3
     private const val TRANSFER_BYTES = 4_000_000L
     private const val DURATION_MS = 8_000L
+    // Explicit size phases run to the cap; this ceiling only
+    // ends a road too slow to ever land the chosen size.
+    private const val SIZE_DURATION_MS = 600_000L
     private const val APPLE_CONFIG_URL = "https://mensura.cdn-apple.com/api/v1/gm/config"
     private const val CLOUDFLARE_HOST = "https://speed.cloudflare.com"
     private const val SPEEDTEST_SERVERS_URL =
@@ -137,13 +173,13 @@ object SpeedTest {
     private fun isCancelled(gen: Int): Boolean = gen != generation
 
     /** Starts one test through the serving SOCKS. [onState] fires on a worker thread. */
-    fun start(provider: Provider, onState: (State) -> Unit) {
+    fun start(provider: Provider, size: Size, onState: (State) -> Unit) {
         synchronized(stateLock) {
             cancelLocked()
             val gen = ++generation
             running = true
             worker = thread(name = "wayout-speedtest", isDaemon = true) {
-                Tester(provider, onState, gen).run()
+                Tester(provider, size, onState, gen).run()
             }
         }
     }
@@ -175,6 +211,9 @@ object SpeedTest {
 
     private class Blocked : IOException("speed test blocked")
 
+    /** Thrown when the exact data cap is reached: phase done, not failed. */
+    private class BudgetReached : IOException("data cap reached")
+
     private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
 
     private data class Target(
@@ -189,6 +228,7 @@ object SpeedTest {
 
     private class Tester(
         private val provider: Provider,
+        private val size: Size,
         private val onState: (State) -> Unit,
         private val gen: Int,
     ) {
@@ -508,23 +548,37 @@ object SpeedTest {
          * are never measured bytes; they may sit in local
          * buffers the wire has not carried yet.
          */
-        /** Thrown when the Iran hard cap is reached: phase done, not failed. */
-        private class BudgetReached : IOException("data cap reached")
-
         private class PhaseCounter(
             private val graceDoneAtNanos: Long,
-            private val capBytes: Long,
+            val capBytes: Long,
         ) {
             private val value = AtomicLong(0)
-            // Every byte actually moved, grace included: the
-            // hard cap is on real data, not measured data.
+            // Every byte reserved to move, grace included: the
+            // exact cap is reserved before bytes move, so four
+            // parallel streams racing the last chunk cannot
+            // overshoot it the way count-after-move did.
             private val actual = AtomicLong(0)
 
-            /** Actual moved bytes, cap enforced. Upload writes. */
-            fun addActual(delta: Long) {
-                if (delta > 0 && actual.addAndGet(delta) > capBytes) {
-                    throw BudgetReached()
+            /**
+             * Reserves up to [max] bytes against the exact cap
+             * and returns how many may move. Zero means the cap
+             * is fully reserved: phase done, not failed.
+             */
+            fun claim(max: Long): Long {
+                while (true) {
+                    val current = actual.get()
+                    val remaining = capBytes - current
+                    if (remaining <= 0) return 0L
+                    val taken = minOf(max, remaining)
+                    if (actual.compareAndSet(current, current + taken)) {
+                        return taken
+                    }
                 }
+            }
+
+            /** Returns reserved bytes that never moved (short read, EOF). */
+            fun release(delta: Long) {
+                if (delta > 0) actual.addAndGet(-delta)
             }
 
             /** Measured bytes, grace gated. Upload acknowledgements. */
@@ -532,12 +586,6 @@ object SpeedTest {
                 if (delta <= 0 || System.nanoTime() < graceDoneAtNanos) return 0L
                 value.addAndGet(delta)
                 return delta
-            }
-
-            /** Download read: actual and measured are the same bytes. */
-            fun addAndGet(delta: Long): Long {
-                addActual(delta)
-                return addMeasured(delta)
             }
 
             fun get(): Long = value.get()
@@ -562,10 +610,11 @@ object SpeedTest {
             val graceDoneAtNanos = System.nanoTime() + graceMs * 1_000_000L
             val counter = PhaseCounter(
                 graceDoneAtNanos,
-                if (upload) UPLOAD_CAP_BYTES else DOWNLOAD_CAP_BYTES,
+                if (upload) size.uploadCapBytes else size.downloadCapBytes,
             )
             val failures = AtomicInteger(0)
-            val deadline = System.nanoTime() + DURATION_MS * 1_000_000L
+            val durationMs = if (size.explicit) SIZE_DURATION_MS else DURATION_MS
+            val deadline = System.nanoTime() + durationMs * 1_000_000L
             // Every connection of this phase is registered so the
             // phase end closes them all at once: a trickling
             // server cannot hold a stream thread past the phase.
@@ -677,8 +726,17 @@ object SpeedTest {
                                 counter.get() * 8.0 / (atMs / 1000.0)
                             else -> windowSpeed(samples, 1000L)
                         },
-                        progress = ((now - phaseStart) / 1_000_000L).toFloat()
-                            .div(DURATION_MS).coerceIn(0f, 1f),
+                        // Explicit sizes progress by bytes landed
+                        // against the exact cap, never by a clock
+                        // that would call a slow 500 MB test done
+                        // at a fraction of the chosen size.
+                        progress = if (size.explicit) {
+                            (counter.actualBytes().toFloat() / counter.capBytes)
+                                .coerceIn(0f, 1f)
+                        } else {
+                            ((now - phaseStart) / 1_000_000L).toFloat()
+                                .div(DURATION_MS).coerceIn(0f, 1f)
+                        },
                     )
                     if (Engine.phase != Engine.Phase.CONNECTED) cancelIfCurrent(gen)
                     // Iran adaptive stop: hard cap, or enough
@@ -686,8 +744,11 @@ object SpeedTest {
                     val enoughBytes =
                         if (upload) UPLOAD_ENOUGH_BYTES else DOWNLOAD_ENOUGH_BYTES
                     if (counter.capReached() ||
-                        (atMs >= ENOUGH_MEASURED_MS && counter.get() >= enoughBytes) ||
-                        (atMs >= ENOUGH_LATE_MS && counter.get() >= ENOUGH_LATE_BYTES)
+                        (!size.explicit &&
+                            ((atMs >= ENOUGH_MEASURED_MS &&
+                                counter.get() >= enoughBytes) ||
+                                (atMs >= ENOUGH_LATE_MS &&
+                                    counter.get() >= ENOUGH_LATE_BYTES)))
                     ) {
                         break
                     }
@@ -748,8 +809,12 @@ object SpeedTest {
                     continue
                 }
                 if (head.status != 200) throw Blocked()
-                conn.streamBody(head) { n ->
-                    counter.addAndGet(n)
+                conn.streamBodyClaimed(
+                    head,
+                    claim = { max -> counter.claim(max) },
+                    release = { n -> counter.release(n) },
+                ) { n ->
+                    counter.addMeasured(n)
                     totalBytes.addAndGet(n)
                 }
                 return
@@ -757,16 +822,30 @@ object SpeedTest {
         }
 
         private fun uploadWorker(conn: Conn, url: String, counter: PhaseCounter) {
-            // Small blobs, counted on acknowledgement only.
-            // Written bytes enforce the data cap as actual
-            // bytes; measured bytes land when the server
-            // answers 2xx, so live speed is received speed.
-            // A rejected or died request counts nothing
-            // measured and needs no un-counting.
+            // Blobs counted on acknowledgement only. The exact
+            // cap is reserved before the request head is
+            // written, and the final blob shrinks to the bytes
+            // left, so the phase lands on the cap instead of
+            // overshooting it by a blob. Explicit sizes take
+            // larger blobs, still far under any single-request
+            // limit a provider enforces; Light keeps 64 KiB.
+            val desiredBlob = if (size.explicit) {
+                minOf(1024L * 1024, maxOf(UPLOAD_BLOB_BYTES, size.uploadCapBytes / 20))
+            } else {
+                UPLOAD_BLOB_BYTES
+            }
+            val blob = counter.claim(desiredBlob)
+            if (blob <= 0) throw BudgetReached()
+            // Cloudflare official road: __up?bytes=N accepts
+            // exactly N and stops reading after it.
+            val postUrl = if (provider == Provider.CLOUDFLARE) {
+                "$url?bytes=$blob"
+            } else {
+                url
+            }
             var written = 0L
-            val head = conn.request("POST", url, UPLOAD_BLOB_BYTES) { n ->
+            val head = conn.request("POST", postUrl, blob) { n ->
                 written += n
-                counter.addActual(n)
                 totalBytes.addAndGet(n)
             }
             val accepted = head.status in 200..299
@@ -1146,7 +1225,10 @@ object SpeedTest {
                 return n
             }
             if (length >= buffer.size) return input.read(out, offset, length)
-            bufLen = input.read(buffer)
+            // Never pull more from the socket than asked: a
+            // claimed download read must not move unclaimed
+            // bytes past the exact cap into this buffer.
+            bufLen = input.read(buffer, 0, minOf(buffer.size, length))
             bufPos = 0
             if (bufLen < 0) return -1
             val n = minOf(length, bufLen)
@@ -1229,6 +1311,75 @@ object SpeedTest {
 
         fun streamBody(head: Head, onBytes: (Long) -> Unit) {
             streamBodyFramed(head, Long.MAX_VALUE) { _, n -> onBytes(n.toLong()) }
+        }
+
+        /**
+         * Download body under the exact cap: every read is
+         * claimed against the cap before it moves, reads never
+         * exceed the claim, and a short read returns the
+         * unmoved remainder. Claim zero is BudgetReached, the
+         * phase landing exactly on its cap.
+         */
+        fun streamBodyClaimed(
+            head: Head,
+            claim: (Long) -> Long,
+            release: (Long) -> Unit,
+            onBytes: (Long) -> Unit,
+        ) {
+            if (head.status == 204 || head.status == 205 || head.status == 304) return
+            val encoding = head.headers["transfer-encoding"]?.lowercase().orEmpty()
+            val scratch = ByteArray(64 * 1024)
+            fun readClaimed(max: Long): Int {
+                val claimed = claim(max)
+                if (claimed <= 0) throw BudgetReached()
+                val n = readInto(scratch, 0, claimed.toInt())
+                if (n < 0) {
+                    release(claimed)
+                    return -1
+                }
+                if (n < claimed) release(claimed - n)
+                if (n > 0) onBytes(n.toLong())
+                return n
+            }
+            if (encoding.contains("chunked")) {
+                while (true) {
+                    val sizeLine = readLine() ?: throw IOException("chunk cut short")
+                    val size = sizeLine.trim().substringBefore(';').toIntOrNull(16)
+                        ?: throw IOException("bad chunk size")
+                    if (size < 0) throw IOException("bad chunk size")
+                    if (size == 0) {
+                        var trailers = 0
+                        while (true) {
+                            if (++trailers > 200) throw IOException("too many trailers")
+                            val trailer = readLine() ?: return
+                            if (trailer.isEmpty()) return
+                        }
+                    }
+                    var remaining = size.toLong()
+                    while (remaining > 0) {
+                        val n = readClaimed(minOf(scratch.size.toLong(), remaining))
+                        if (n < 0) throw IOException("body cut short")
+                        remaining -= n
+                    }
+                    val end = readLine()
+                    if (end == null || end.isNotEmpty()) throw IOException("bad chunk end")
+                }
+            }
+            val length = head.headers["content-length"]?.toLongOrNull()
+            if (length != null) {
+                if (length < 0) throw IOException("bad content length")
+                var remaining = length
+                while (remaining > 0) {
+                    val n = readClaimed(minOf(scratch.size.toLong(), remaining))
+                    if (n < 0) throw IOException("body cut short")
+                    remaining -= n
+                }
+                return
+            }
+            while (true) {
+                val n = readClaimed(scratch.size.toLong())
+                if (n < 0) return
+            }
         }
 
         private fun streamBodyFramed(head: Head, cap: Long, sink: (ByteArray, Int) -> Unit) {

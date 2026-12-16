@@ -84,24 +84,12 @@ class QrScanActivity : Activity(), LifecycleOwner {
         super.onCreate(savedInstanceState)
         registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        // Edge to edge on target 35: keep the label clear of the
-        // system bars and cutout in landscape and split screen.
-        root.setOnApplyWindowInsetsListener { view, insets ->
-            if (Build.VERSION.SDK_INT >= 30) {
-                val bars = insets.getInsets(
-                    WindowInsets.Type.systemBars() or
-                        WindowInsets.Type.displayCutout(),
-                )
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            } else {
-                @Suppress("DEPRECATION")
-                view.setPadding(
-                    insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
-                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
-                )
-            }
-            insets
-        }
+        // Edge to edge: the preview and overlay fill the whole
+        // window, cutout and navigation areas included. Padding
+        // the root by the insets left a black band beside the
+        // preview in landscape, the same letterbox root as the
+        // menus. Only the label below takes inset padding.
+        lateinit var label: TextView
         previewView = PreviewView(this)
         root.addView(
             previewView,
@@ -126,15 +114,14 @@ class QrScanActivity : Activity(), LifecycleOwner {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
-        root.addView(
-            TextView(this).apply {
-                text = L10n.t("Scan QR code")
-                textSize = DesignTokens.Type.Body
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                contentDescription = L10n.t("Scan QR code. Point the camera at the code.")
-            },
-            FrameLayout.LayoutParams(
+        label = TextView(this).apply {
+            text = L10n.t("Scan QR code")
+            textSize = DesignTokens.Type.Body
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            contentDescription = L10n.t("Scan QR code. Point the camera at the code.")
+        }
+        val labelParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
@@ -158,8 +145,24 @@ class QrScanActivity : Activity(), LifecycleOwner {
                     )
                 }
                 topMargin = (smaller * 0.31f).toInt() + dp(24)
-            },
-        )
+            }
+        root.addView(label, labelParams)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout(),
+                )
+                label.setPadding(bars.left, 0, bars.right, bars.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                label.setPadding(
+                    insets.systemWindowInsetLeft, 0,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+                )
+            }
+            insets
+        }
         root.textDirection = android.view.View.TEXT_DIRECTION_LOCALE
         setContentView(root)
         // PattNG startScan(): checkAndRequestPermission(CAMERA) { start }.

@@ -11,5 +11,14 @@
         <item name="android:windowBackground">@color/wayout_window_bg</item>
         <item name="android:statusBarColor">@color/wayout_window_bg</item>
         <item name="android:navigationBarColor">@color/wayout_window_bg</item>
+        <!-- Landscape left band fix: without a cutout mode the
+             platform default letterboxes the window clear of the
+             camera cutout in landscape, leaving an undimmed band
+             beside it. shortEdges lets the window fill the short
+             edges in both orientations; content stays clear of
+             the cutout through the insets padding the layouts
+             already apply. Menu dialog windows set the same road
+             programmatically in MainActivity. -->
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
     </style>
 </resources>
