@@ -172,15 +172,22 @@ object SpeedTest {
         val size: Size,
         val state: State,
         val running: Boolean,
+        // The exit this run or result belongs to. A connected
+        // exit switch must never leave the old exit's numbers
+        // standing under the new exit's name.
+        val exitName: String = "",
+        val exitIp: String = "",
     )
 
     private var currentProvider = Provider.APPLE
     private var currentSize = Size.LIGHT
     private var currentState = State()
+    private var currentExitName = ""
+    private var currentExitIp = ""
     private var listener: ((Snapshot) -> Unit)? = null
 
     private fun snapshotLocked(): Snapshot =
-        Snapshot(currentProvider, currentSize, currentState, running)
+        Snapshot(currentProvider, currentSize, currentState, running, currentExitName, currentExitIp)
 
     fun snapshot(): Snapshot = synchronized(stateLock) { snapshotLocked() }
 
@@ -210,6 +217,8 @@ object SpeedTest {
                 currentProvider = provider
                 currentSize = size
                 currentState = State()
+                currentExitName = ""
+                currentExitIp = ""
             }
             publishLocked()
         }
@@ -220,7 +229,11 @@ object SpeedTest {
     /** Clears a finished or dead result while keeping the chosen roads. */
     fun reset(): Snapshot {
         val published = synchronized(stateLock) {
-            if (!running) currentState = State()
+            if (!running) {
+                currentState = State()
+                currentExitName = ""
+                currentExitIp = ""
+            }
             publishLocked()
         }
         notifyPublished(published)
@@ -241,12 +254,19 @@ object SpeedTest {
     private fun isCancelled(gen: Int): Boolean = gen != generation
 
     /** Starts one test through the serving SOCKS. State publishes to the attached sheet. */
-    fun start(provider: Provider, size: Size): Snapshot {
+    fun start(
+        provider: Provider,
+        size: Size,
+        exitName: String = "",
+        exitIp: String = "",
+    ): Snapshot {
         val published = synchronized(stateLock) {
             cancelLocked(clearState = false)
             currentProvider = provider
             currentSize = size
             currentState = State()
+            currentExitName = exitName
+            currentExitIp = exitIp
             val gen = ++generation
             running = true
             worker = thread(name = "wayout-speedtest", isDaemon = true) {
@@ -287,7 +307,11 @@ object SpeedTest {
         worker?.interrupt()
         worker = null
         running = false
-        if (clearState) currentState = State()
+        if (clearState) {
+            currentState = State()
+            currentExitName = ""
+            currentExitIp = ""
+        }
     }
 
     private class Blocked : IOException("speed test blocked")

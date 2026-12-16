@@ -175,9 +175,6 @@ class MainActivity : Activity() {
     // the engine job runs behind it. The optimistic phase paints
     // until the real phase catches up or the window lapses, then the
     // real phase rules again. It never drives the engine.
-    private var optimisticPhase: Engine.Phase? = null
-    private var optimisticAtMs: Long = 0L
-    private var optimisticFrom: Engine.Phase? = null
     private var activityStarted: Boolean = false
     private var sharePoll: Runnable? = null
     private var speedSheetSync: (() -> Unit)? = null
@@ -256,6 +253,47 @@ class MainActivity : Activity() {
     private var speedSheetOpen = false
     private var cleannessSheetOpen = false
     private var addSubscriptionOpen = false
+    // Overlay preservation (user order 2026-12-16): every open
+    // menu registers a capture lambda; on a configuration
+    // recreation the captures run before the dialog windows go
+    // down, and the new activity reopens the same stack with
+    // the same staged values, scroll and expansion. A real
+    // dismissal unregisters and clears, so closing a menu
+    // still discards exactly what it always discarded.
+    private val overlayCaptures = LinkedHashMap<OverlayKind, () -> Unit>()
+    private var preservingOverlays = false
+
+    private fun registerOverlay(kind: OverlayKind, capture: () -> Unit = {}) {
+        if (kind !in preservedOverlayStack) preservedOverlayStack.add(kind)
+        overlayCaptures[kind] = capture
+    }
+
+    private fun unregisterOverlay(kind: OverlayKind) {
+        overlayCaptures.remove(kind)
+        if (!preservingOverlays) {
+            preservedOverlayStack.remove(kind)
+            clearPreservedOverlay(kind)
+        }
+    }
+
+    private fun restorePreservedOverlays() {
+        if (!alive()) return
+        for (kind in preservedOverlayStack.toList()) {
+            when (kind) {
+                OverlayKind.SHARE -> showShareProxyPanel()
+                OverlayKind.ABOUT -> showAboutPanel()
+                OverlayKind.FIRST_RUN -> maybeShowFirstRunNotice(forceRestore = true)
+                OverlayKind.UPDATE -> preservedUpdateInfo?.let { showUpdateDialog(it) }
+                OverlayKind.SETTINGS -> showSettingsPanel()
+                OverlayKind.COUNTRY -> showCountryDialog()
+                OverlayKind.ADD_SUBSCRIPTION -> showAddSubscriptionDialog { refresh() }
+                OverlayKind.HISTORY -> showHistorySheet()
+                OverlayKind.SPEED -> showSpeedTestSheet()
+                OverlayKind.CLEANNESS -> showCleannessSheet()
+                OverlayKind.ALWAYS_ON -> showAlwaysOnDialog()
+            }
+        }
+    }
 
     /** False once this instance is leaving: late callbacks check it before touching views or dialogs. */
     private fun alive(): Boolean = !isFinishing && !isDestroyed
@@ -348,8 +386,6 @@ class MainActivity : Activity() {
 
     // The latency shown on line 2; it tweens to each new heartbeat
     // measurement instead of snapping.
-    private var pingShown: Long = -1
-    private var pingTarget: Long = -1
     private var pingAnimator: ValueAnimator? = null
 
     private val ticker = object : Runnable {
@@ -1385,7 +1421,10 @@ class MainActivity : Activity() {
         // language switches from ever showing it twice. It opens
         // before the update check can stack anything over it: the
         // check's own overlay guard keeps it quiet meanwhile.
-        handler.post { maybeShowFirstRunNotice() }
+        handler.post {
+            restorePreservedOverlays()
+            maybeShowFirstRunNotice()
+        }
         maybeAutoUpdateCheck()
     }
 
@@ -1420,6 +1459,21 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (isChangingConfigurations) {
+            preservingOverlays = true
+            for (capture in overlayCaptures.values.toList()) {
+                runCatching { capture() }
+            }
+        } else {
+            preservedOverlayStack.clear()
+            preservedSettings = null
+            preservedCountry = null
+            preservedAddSubscription = null
+            preservedHistoryScrollY = null
+            preservedCleanness = null
+            preservedUpdateInfo = null
+            preservedScrollY.clear()
+        }
         // Every dialog window goes down with the activity. A sheet
         // left showing across recreation leaks its window and its
         // dismiss later throws BadToken on the dead token.
@@ -2279,6 +2333,23 @@ class MainActivity : Activity() {
             )
         }
         updateOpenHistorySheet()
+        aboutUpdateSubtitle?.let { subtitle ->
+            if (subtitle.isAttachedToWindow) {
+                val text = if (updateChecking) {
+                    "Checking..."
+                } else {
+                    updateStatus ?: "Check GitHub for a newer version"
+                }
+                if (subtitle.text?.toString() != L10n.t(text)) {
+                    subtitle.text = L10n.t(text)
+                }
+            }
+        }
+        if (!updateDialogOpen &&
+            OverlayKind.UPDATE in preservedOverlayStack
+        ) {
+            preservedUpdateInfo?.let { showUpdateDialog(it) }
+        }
         speedSheetSync?.invoke()
         cleannessSheetSync?.invoke()
         updateRings()
@@ -4162,6 +4233,7 @@ class MainActivity : Activity() {
     private fun showShareProxyPanel() {
         if (sharePanelOpen) return
         sharePanelOpen = true
+        registerOverlay(OverlayKind.SHARE)
         val session = CenterPanelSession()
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var lastSnapshot: String? = null
@@ -4330,9 +4402,12 @@ class MainActivity : Activity() {
             handler.removeCallbacks(poll)
             if (sharePoll === poll) sharePoll = null
         }
-        session.addOnDismissed { sharePanelOpen = false }
+        session.addOnDismissed {
+            sharePanelOpen = false
+            unregisterOverlay(OverlayKind.SHARE)
+        }
         render()
-        finishCenterPanel(session, "Share proxy", content)
+        finishCenterPanel(session, "Share proxy", content, OverlayKind.SHARE)
         if (!session.isDismissed && activityStarted) {
             handler.postDelayed(poll, 700)
         }
@@ -4340,8 +4415,7 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------- about panel
 
-    private var updateChecking = false
-    private var updateStatus: String? = null
+    private var aboutUpdateSubtitle: TextView? = null
 
     private fun openExternal(url: String) {
         runCatching {
@@ -4420,8 +4494,12 @@ class MainActivity : Activity() {
     private fun showAboutPanel() {
         if (aboutPanelOpen) return
         aboutPanelOpen = true
+        registerOverlay(OverlayKind.ABOUT)
         val session = CenterPanelSession()
-        session.addOnDismissed { aboutPanelOpen = false }
+        session.addOnDismissed {
+            aboutPanelOpen = false
+            unregisterOverlay(OverlayKind.ABOUT)
+        }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(TextView(this).apply {
             text = "WayOut " + BuildConfig.VERSION_NAME
@@ -4507,6 +4585,11 @@ class MainActivity : Activity() {
         // Keep a live handle on the subtitle the row built.
         val checkTexts = checkRow.getChildAt(1) as LinearLayout
         val builtSubtitle = checkTexts.getChildAt(1) as TextView
+        aboutUpdateSubtitle = builtSubtitle
+        if (updateChecking) builtSubtitle.text = L10n.t("Checking...")
+        session.addOnDismissStarted {
+            if (aboutUpdateSubtitle === builtSubtitle) aboutUpdateSubtitle = null
+        }
         checkRow.setOnClickListener { checkForUpdates(builtSubtitle) }
         links.addView(checkRow)
 
@@ -4536,7 +4619,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
             setPadding(dp(4), dp(14), dp(4), dp(8))
         })
-        finishCenterPanel(session, "About", content)
+        finishCenterPanel(session, "About", content, OverlayKind.ABOUT)
     }
 
     /** HWA checkManually adapted: always runs, always reports back in the row. */
@@ -4548,25 +4631,36 @@ class MainActivity : Activity() {
             val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
             handler.post {
                 updateChecking = false
-                // Recreated while checking: this instance's views
-                // and dialog token are dead. Nothing touches them.
-                if (!alive()) return@post
+                // Recreated while checking: status and the update
+                // sheet land in the preserved store, and the new
+                // activity's refresh opens the sheet over About.
                 when (result) {
                     is UpdateCheckResult.Available -> {
-                        UpdatePrefs.setNetworkOff(this, false)
+                        UpdatePrefs.setNetworkOff(applicationContext, false)
                         updateStatus = "Version ${result.info.version} is available"
+                        preservedUpdateInfo = result.info
+                        if (OverlayKind.UPDATE !in preservedOverlayStack) {
+                            preservedOverlayStack.add(OverlayKind.UPDATE)
+                        }
+                        if (!alive()) return@post
                         if (subtitle.isAttachedToWindow) subtitle.text = L10n.t(updateStatus ?: "")
                         showUpdateDialog(result.info)
                     }
                     UpdateCheckResult.UpToDate -> {
-                        UpdatePrefs.setNetworkOff(this, false)
+                        UpdatePrefs.setNetworkOff(applicationContext, false)
                         updateStatus = "You have the latest version"
-                        if (subtitle.isAttachedToWindow) subtitle.text = L10n.t(updateStatus ?: "")
+                        if (alive() && subtitle.isAttachedToWindow) {
+                            subtitle.text = L10n.t(updateStatus ?: "")
+                        }
                     }
                     is UpdateCheckResult.Failed -> {
-                        if (result.noNetwork) UpdatePrefs.setNetworkOff(this, true)
+                        if (result.noNetwork) {
+                            UpdatePrefs.setNetworkOff(applicationContext, true)
+                        }
                         updateStatus = result.message
-                        if (subtitle.isAttachedToWindow) subtitle.text = L10n.t(result.message)
+                        if (alive() && subtitle.isAttachedToWindow) {
+                            subtitle.text = L10n.t(result.message)
+                        }
                     }
                 }
             }
@@ -4583,23 +4677,27 @@ class MainActivity : Activity() {
             val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
             handler.post {
                 updateChecking = false
-                if (!alive()) return@post
                 when (result) {
                     is UpdateCheckResult.Available -> {
-                        UpdatePrefs.setNetworkOff(this, false)
+                        UpdatePrefs.setNetworkOff(applicationContext, false)
                         // Quiet means quiet: no sheet stacked over a
                         // panel the user already has open. The next
                         // launch asks again.
-                        if (openOverlayCount == 0 &&
-                            UpdatePrefs.dismissedVersion(this) != result.info.version
+                        if (preservedOverlayStack.isEmpty() &&
+                            UpdatePrefs.dismissedVersion(applicationContext) !=
+                            result.info.version
                         ) {
-                            showUpdateDialog(result.info)
+                            preservedUpdateInfo = result.info
+                            preservedOverlayStack.add(OverlayKind.UPDATE)
+                            if (alive()) showUpdateDialog(result.info)
                         }
                     }
                     UpdateCheckResult.UpToDate ->
-                        UpdatePrefs.setNetworkOff(this, false)
+                        UpdatePrefs.setNetworkOff(applicationContext, false)
                     is UpdateCheckResult.Failed -> {
-                        if (result.noNetwork) UpdatePrefs.setNetworkOff(this, true)
+                        if (result.noNetwork) {
+                            UpdatePrefs.setNetworkOff(applicationContext, true)
+                        }
                     }
                 }
             }
@@ -4623,13 +4721,19 @@ class MainActivity : Activity() {
      * rajdhaniBold carrying Vazirmatn in Persian. Scrim and back
      * dismiss through the panel's own road, same as settings.
      */
-    private fun maybeShowFirstRunNotice() {
+    private fun maybeShowFirstRunNotice(forceRestore: Boolean = false) {
         if (!alive() || firstRunNoticeOpen) return
         val prefs = getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("first_run_notice_shown", false)) return
+        if (!forceRestore &&
+            prefs.getBoolean("first_run_notice_shown", false)
+        ) return
         firstRunNoticeOpen = true
+        registerOverlay(OverlayKind.FIRST_RUN)
         val session = CenterPanelSession(stretchMenu = false)
-        session.addOnDismissed { firstRunNoticeOpen = false }
+        session.addOnDismissed {
+            firstRunNoticeOpen = false
+            unregisterOverlay(OverlayKind.FIRST_RUN)
+        }
         val panel = session.panel
         panel.addView(sheetTitle("First connection"))
         panel.addView(TextView(this).apply {
@@ -4674,12 +4778,15 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("first_run_notice_shown", true).apply()
         } else {
             firstRunNoticeOpen = false
+            unregisterOverlay(OverlayKind.FIRST_RUN)
         }
     }
 
     private fun showUpdateDialog(info: UpdateInfo) {
         if (!alive() || updateDialogOpen) return
         updateDialogOpen = true
+        preservedUpdateInfo = info
+        registerOverlay(OverlayKind.UPDATE)
         val session = SheetSession(
             DesignTokens.Component.SheetDefaultFraction,
             DesignTokens.Component.SheetFullscreenFraction,
@@ -4763,8 +4870,11 @@ class MainActivity : Activity() {
             ).apply { marginStart = dp(DesignTokens.Space.S2) },
         )
         content.addView(buttons, topMarginParams())
-        session.addOnDismissed { updateDialogOpen = false }
-        finishSheet(session, content)
+        session.addOnDismissed {
+            updateDialogOpen = false
+            unregisterOverlay(OverlayKind.UPDATE)
+        }
+        finishSheet(session, content, OverlayKind.UPDATE)
     }
 
     // ------------------------------------------------------- settings panel
@@ -4873,8 +4983,13 @@ class MainActivity : Activity() {
     private fun showSettingsPanel() {
         if (settingsPanelOpen) return
         settingsPanelOpen = true
+        registerOverlay(OverlayKind.SETTINGS)
         val session = CenterPanelSession()
-        session.addOnDismissed { settingsPanelOpen = false; batteryEntry = null }
+        session.addOnDismissed {
+            settingsPanelOpen = false
+            batteryEntry = null
+            unregisterOverlay(OverlayKind.SETTINGS)
+        }
         val panel = session.panel
         // The swappable content box: the chrome (highlight, top spacer)
         // is the panel's own; everything below it is one of two views.
@@ -5008,24 +5123,41 @@ class MainActivity : Activity() {
         // The staged settings: copies of the saved values, taken as
         // the panel opens. Every control below mutates these and only
         // these; the header's tick is the single write back.
-        var stagedLanguage = L10n.language
-        var stagedRoutingEnabled = Engine.routingEnabled(this@MainActivity)
-        var stagedBypassLan = Engine.bypassLan(this@MainActivity)
-        var stagedVpnMode = Engine.isVpnMode(this@MainActivity)
-        var stagedKillSwitch = Engine.killSwitch(this@MainActivity)
-        var stagedLanSharing = Engine.lanSharing(this@MainActivity)
-        var stagedLanAuth = Engine.lanAuthEnabled(this@MainActivity)
-        var stagedLanUsername = Engine.lanUsername(this@MainActivity)
-        var stagedLanPassword = Engine.lanPassword(this@MainActivity)
-        var stagedLanPort = Engine.lanPort(this@MainActivity).toString()
-        var stagedTheme = DesignTokens.themeModeById(Engine.appThemeId(this@MainActivity))
-        var stagedPureBlack = Engine.pureBlack(this@MainActivity)
-        var stagedAccent = DesignTokens.accentById(Engine.appAccentId(this@MainActivity))
+        val restoredSettings = preservedSettings
+        var stagedLanguage = restoredSettings?.language ?: L10n.language
+        var stagedRoutingEnabled = restoredSettings?.routingEnabled
+            ?: Engine.routingEnabled(this@MainActivity)
+        var stagedBypassLan = restoredSettings?.bypassLan
+            ?: Engine.bypassLan(this@MainActivity)
+        var stagedVpnMode = restoredSettings?.vpnMode
+            ?: Engine.isVpnMode(this@MainActivity)
+        var stagedKillSwitch = restoredSettings?.killSwitch
+            ?: Engine.killSwitch(this@MainActivity)
+        var stagedLanSharing = restoredSettings?.lanSharing
+            ?: Engine.lanSharing(this@MainActivity)
+        var stagedLanAuth = restoredSettings?.lanAuth
+            ?: Engine.lanAuthEnabled(this@MainActivity)
+        var stagedLanUsername = restoredSettings?.lanUsername
+            ?: Engine.lanUsername(this@MainActivity)
+        var stagedLanPassword = restoredSettings?.lanPassword
+            ?: Engine.lanPassword(this@MainActivity)
+        var stagedLanPort = restoredSettings?.lanPort
+            ?: Engine.lanPort(this@MainActivity).toString()
+        var stagedTheme = restoredSettings?.theme
+            ?: DesignTokens.themeModeById(Engine.appThemeId(this@MainActivity))
+        var stagedPureBlack = restoredSettings?.pureBlack
+            ?: Engine.pureBlack(this@MainActivity)
+        var stagedAccent = restoredSettings?.accent
+            ?: DesignTokens.accentById(Engine.appAccentId(this@MainActivity))
         var refreshAccentSwatchesHook: () -> Unit = {}
-        var stagedGeoSource = Engine.geoSource(this@MainActivity)
-        var stagedPerAppEnabled = Engine.perAppEnabled(this@MainActivity)
-        var stagedPerAppBypass = Engine.perAppBypass(this@MainActivity)
-        val stagedPerAppSet = Engine.perAppSet(this@MainActivity).toMutableSet()
+        var stagedGeoSource = restoredSettings?.geoSource
+            ?: Engine.geoSource(this@MainActivity)
+        var stagedPerAppEnabled = restoredSettings?.perAppEnabled
+            ?: Engine.perAppEnabled(this@MainActivity)
+        var stagedPerAppBypass = restoredSettings?.perAppBypass
+            ?: Engine.perAppBypass(this@MainActivity)
+        val stagedPerAppSet = restoredSettings?.perAppSet?.toMutableSet()
+            ?: Engine.perAppSet(this@MainActivity).toMutableSet()
         // The installed app list, loaded once per panel on a background
         // thread and cached here for the panel's lifetime.
         var cachedApps: List<AppEntry>? = null
@@ -5033,7 +5165,7 @@ class MainActivity : Activity() {
         var appListViewCache: LinearLayout? = null
         // The picker query survives leaving and re-entering the app
         // list inside one settings visit.
-        var appSearchQuery = ""
+        var appSearchQuery = restoredSettings?.appSearchQuery ?: ""
         // The Apps row's state line, created now and placed by the
         // split tunneling section below; the app list keeps it current.
         val appsStateView = TextView(this).apply {
@@ -5405,6 +5537,8 @@ class MainActivity : Activity() {
             // connection, and the status line says so while a
             // session is running instead of implying live apply.
             if (networkSettingsChanged) Engine.narrateSettingsSaved()
+            preservedSettings = null
+            unregisterOverlay(OverlayKind.SETTINGS)
             if (themeChanged || languageChanged) {
                 // Recreate only after the panel window is gone:
                 // recreating under the exit animation orphaned the
@@ -5432,6 +5566,8 @@ class MainActivity : Activity() {
         // keeps the panel short; tapping the open one closes it.
         val sectionBodies = ArrayList<LinearLayout>()
         val sectionChevrons = ArrayList<ImageView>()
+        val sectionTitles = ArrayList<String>()
+        val sectionHeaders = ArrayList<LinearLayout>()
         // Expand and collapse animate the body's real height on the
         // M3 emphasized curve, content fading with it. A fade pop
         // with a layout jump is what made sections feel raw.
@@ -5601,6 +5737,8 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(DesignTokens.Space.S1) })
             sectionBodies.add(body)
             sectionChevrons.add(chevron)
+            sectionTitles.add(title)
+            sectionHeaders.add(header)
             return body
         }
         // Battery reliability above everything (user order
@@ -6210,7 +6348,7 @@ class MainActivity : Activity() {
         // with a Rajdhani label, but an action,
         // not a staged option. Tapping dismisses the panel and
         // shares at once.
-        var armedShareSnapshot: String? = null
+        var armedShareSnapshot: String? = restoredSettings?.armedShareSnapshot
         val shareCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -6541,6 +6679,57 @@ class MainActivity : Activity() {
         )
         appsRow.addView(appsStateView)
         splitBody.addView(appsRow, withTopMargin(appsRow, DesignTokens.Space.S1))
+        // Recreation restore: the open section, the app picker
+        // subpage and the scroll land exactly where they were.
+        restoredSettings?.openSection?.let { openTitle ->
+            val index = sectionTitles.indexOf(openTitle)
+            if (index >= 0) {
+                val body = sectionBodies[index]
+                sectionOpen[body] = true
+                body.visibility = View.VISIBLE
+                body.alpha = 1f
+                sectionChevrons[index].rotation = 180f
+                sectionHeaders[index].contentDescription =
+                    L10n.t(openTitle) + L10n.t(", expanded")
+            }
+        }
+        if (restoredSettings?.appsSubpage == true) {
+            swapContent(buildAppListView())
+        }
+        val restoredScrollY = restoredSettings?.scrollY ?: 0
+        if (restoredScrollY > 0) {
+            // After the subpage swap fade, which scrolls to top.
+            scroll.postDelayed({ scroll.scrollTo(0, restoredScrollY) }, 600)
+        }
+        registerOverlay(OverlayKind.SETTINGS) {
+            preservedSettings = PreservedSettings(
+                language = stagedLanguage,
+                routingEnabled = stagedRoutingEnabled,
+                bypassLan = stagedBypassLan,
+                vpnMode = stagedVpnMode,
+                killSwitch = stagedKillSwitch,
+                lanSharing = stagedLanSharing,
+                lanAuth = stagedLanAuth,
+                lanUsername = stagedLanUsername,
+                lanPassword = stagedLanPassword,
+                lanPort = stagedLanPort,
+                theme = stagedTheme,
+                pureBlack = stagedPureBlack,
+                accent = stagedAccent,
+                geoSource = stagedGeoSource,
+                perAppEnabled = stagedPerAppEnabled,
+                perAppBypass = stagedPerAppBypass,
+                perAppSet = stagedPerAppSet.toSet(),
+                appSearchQuery = appSearchQuery,
+                appsSubpage = currentContent !== content,
+                scrollY = scroll.scrollY,
+                openSection = sectionTitles.firstOrNull { title ->
+                    val index = sectionTitles.indexOf(title)
+                    sectionOpen[sectionBodies[index]] == true
+                },
+                armedShareSnapshot = armedShareSnapshot,
+            )
+        }
         session.show()
     }
 
@@ -6569,6 +6758,10 @@ class MainActivity : Activity() {
     private fun showCountryDialog() {
         if (countrySheetOpen) return
         countrySheetOpen = true
+        if (preservedCountry == null) {
+            preservedCountry = PreservedCountry(0, false, false, null, null)
+        }
+        registerOverlay(OverlayKind.COUNTRY)
         // The country sheet opens at the shared default height; the
         // list scrolls inside. Dragging the handle up grows it to
         // fullscreen, dragging down shrinks and
@@ -6636,8 +6829,18 @@ class MainActivity : Activity() {
             }
         }
         sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        session.addOnDismissed { countrySheetOpen = false }
+        registerOverlay(OverlayKind.COUNTRY) {
+            preservedCountry = (preservedCountry
+                ?: PreservedCountry(0, false, false, null, null))
+                .copy(scrollY = scroll.scrollY)
+        }
+        session.addOnDismissed {
+            countrySheetOpen = false
+            unregisterOverlay(OverlayKind.COUNTRY)
+        }
         session.show()
+        val restoredY = preservedCountry?.scrollY ?: 0
+        if (restoredY > 0) scroll.post { scroll.scrollTo(0, restoredY) }
     }
 
     /**
@@ -6647,7 +6850,8 @@ class MainActivity : Activity() {
      * the starred configs; the chevron opens and closes the list.
      */
     private fun savedExitsEntry(session: SheetSession): View {
-        var lastRemovedSaved: SavedExits.Saved? = null
+        var lastRemovedSaved: SavedExits.Saved? =
+            preservedCountry?.lastRemovedSaved
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6671,6 +6875,9 @@ class MainActivity : Activity() {
                             SavedExits.toggleStar(this@MainActivity, removed)
                         }
                         lastRemovedSaved = null
+                        preservedCountry = preservedCountry?.copy(
+                            lastRemovedSaved = null,
+                        )
                         Engine.onFavoritesChanged()
                         renderBody()
                         refresh()
@@ -6738,6 +6945,9 @@ class MainActivity : Activity() {
                     contentDescription = L10n.t("Remove from saved exits")
                     setOnClickListener {
                         lastRemovedSaved = entry
+                        preservedCountry = preservedCountry?.copy(
+                            lastRemovedSaved = entry,
+                        )
                         val wasPool =
                             Engine.selectedCountryCode == Engine.SAVED_CODE
                         SavedExits.remove(this@MainActivity, entry.raw)
@@ -6806,6 +7016,7 @@ class MainActivity : Activity() {
             val opening = body.visibility != View.VISIBLE
             if (opening) renderBody()
             body.visibility = if (opening) View.VISIBLE else View.GONE
+            preservedCountry = preservedCountry?.copy(savedExpanded = opening)
             chevron.contentDescription = L10n.t(
                 if (opening) "Hide saved exits" else "Show saved exits"
             )
@@ -6819,6 +7030,12 @@ class MainActivity : Activity() {
         header.addView(chevron, LinearLayout.LayoutParams(dp(DesignTokens.Component.MinTouchDp), dp(DesignTokens.Component.MinTouchDp)))
         container.addView(header)
         container.addView(body)
+        if (preservedCountry?.savedExpanded == true) {
+            renderBody()
+            body.visibility = View.VISIBLE
+            chevron.rotation = 180f
+            chevron.contentDescription = L10n.t("Hide saved exits")
+        }
         return container
     }
 
@@ -6827,6 +7044,7 @@ class MainActivity : Activity() {
     // The add dialog's blank, waiting on the scanner's result
     // (PattNG's SCAN_RESULT contract). Cleared when filled.
     private var pendingScanTarget: EditText? = null
+    private var addSubscriptionBlank: EditText? = null
     private val reqQrScan = 43
 
     // Display name of the selected SUB:/ONE: pool, cached by code:
@@ -6871,7 +7089,7 @@ class MainActivity : Activity() {
      * the end).
      */
     private fun subscriptionsEntry(session: SheetSession): View {
-        var armedRemoveId: String? = null
+        var armedRemoveId: String? = preservedCountry?.armedRemoveId
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6986,10 +7204,16 @@ class MainActivity : Activity() {
                     setOnClickListener {
                         if (armedRemoveId != entry.id) {
                             armedRemoveId = entry.id
+                            preservedCountry = preservedCountry?.copy(
+                                armedRemoveId = entry.id,
+                            )
                             renderBody()
                             return@setOnClickListener
                         }
                         armedRemoveId = null
+                        preservedCountry = preservedCountry?.copy(
+                            armedRemoveId = null,
+                        )
                         val wasSelected = Engine.selectedCountryCode == entryCode
                         Subscriptions.remove(this@MainActivity, entry.id)
                         // Founded safe fallback, kept and named:
@@ -7020,6 +7244,9 @@ class MainActivity : Activity() {
             val opening = body.visibility != View.VISIBLE
             if (opening) renderBody()
             body.visibility = if (opening) View.VISIBLE else View.GONE
+            preservedCountry = preservedCountry?.copy(
+                subscriptionsExpanded = opening,
+            )
             chevron.contentDescription = L10n.t(
                 if (opening) "Hide subscriptions" else "Show subscriptions"
             )
@@ -7106,6 +7333,12 @@ class MainActivity : Activity() {
             }
         container.addView(header)
         container.addView(body)
+        if (preservedCountry?.subscriptionsExpanded == true) {
+            renderBody()
+            body.visibility = View.VISIBLE
+            chevron.rotation = 180f
+            chevron.contentDescription = L10n.t("Hide subscriptions")
+        }
         return container
     }
 
@@ -7121,6 +7354,7 @@ class MainActivity : Activity() {
     private fun showAddSubscriptionDialog(onAdded: () -> Unit) {
         if (addSubscriptionOpen) return
         addSubscriptionOpen = true
+        registerOverlay(OverlayKind.ADD_SUBSCRIPTION)
         val session = SheetSession(0.5f, DesignTokens.Component.SheetFullscreenFraction)
         var cancelled = false
         session.addOnDismissStarted {
@@ -7131,7 +7365,11 @@ class MainActivity : Activity() {
             cancelled = true
             if (pendingScanTarget != null) pendingScanTarget = null
         }
-        session.addOnDismissed { addSubscriptionOpen = false }
+        session.addOnDismissed {
+            addSubscriptionOpen = false
+            addSubscriptionBlank = null
+            unregisterOverlay(OverlayKind.ADD_SUBSCRIPTION)
+        }
         val sheet = session.sheet
         sheet.addView(TextView(this).apply {
             text = L10n.t("Add subscription")
@@ -7164,6 +7402,20 @@ class MainActivity : Activity() {
                 pctH(0.14f),
             ),
         )
+        addSubscriptionBlank = blank
+        preservedAddSubscription?.let { restored ->
+            blank.setText(restored.text)
+            val start = restored.selectionStart.coerceIn(0, restored.text.length)
+            val end = restored.selectionEnd.coerceIn(0, restored.text.length)
+            blank.setSelection(start, end)
+        }
+        registerOverlay(OverlayKind.ADD_SUBSCRIPTION) {
+            preservedAddSubscription = PreservedAddSubscription(
+                text = blank.text.toString(),
+                selectionStart = blank.selectionStart,
+                selectionEnd = blank.selectionEnd,
+            )
+        }
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(DesignTokens.Space.S2), 0, 0)
@@ -7241,6 +7493,8 @@ class MainActivity : Activity() {
                             return@runOnUiThread
                         }
                         subLabelCode = null
+                        preservedAddSubscription = null
+                        unregisterOverlay(OverlayKind.ADD_SUBSCRIPTION)
                         toast(message)
                         session.dismiss()
                         onAdded()
@@ -7418,6 +7672,9 @@ class MainActivity : Activity() {
     private fun showHistorySheet() {
         if (historySheetOpen) return
         historySheetOpen = true
+        registerOverlay(OverlayKind.HISTORY) {
+            preservedHistoryScrollY = historyScroll?.scrollY
+        }
         // Opens at the default fraction; the handle drags
         // up to grow it to fullscreen, down to shrink
         // back and then close.
@@ -7450,11 +7707,19 @@ class MainActivity : Activity() {
                 historyRendered = emptyList()
             }
         }
-        session.addOnDismissed { historySheetOpen = false }
-        historyScroll = finishSheet(session, content)
+        session.addOnDismissed {
+            historySheetOpen = false
+            unregisterOverlay(OverlayKind.HISTORY)
+        }
+        historyScroll = finishSheet(session, content, OverlayKind.HISTORY)
         if (session.isDismissed) return
         updateOpenHistorySheet()
-        historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
+        val restoredY = preservedHistoryScrollY
+        if (restoredY != null) {
+            historyScroll?.post { historyScroll?.scrollTo(0, restoredY) }
+        } else {
+            historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     /**
@@ -7679,6 +7944,7 @@ class MainActivity : Activity() {
     private fun showSpeedTestSheet() {
         if (speedSheetOpen) return
         speedSheetOpen = true
+        registerOverlay(OverlayKind.SPEED)
         val session = SheetSession(
             DesignTokens.Component.SheetDefaultFraction,
             DesignTokens.Component.SheetFullscreenFraction,
@@ -7761,6 +8027,15 @@ class MainActivity : Activity() {
         }
         fun configIdentity(): String =
             Engine.activeName.ifEmpty { "Current exit" }
+        fun speedExitMismatch(snapshot: SpeedTest.Snapshot): Boolean {
+            val nameDiffers = snapshot.exitName.isNotEmpty() &&
+                Engine.activeName.isNotEmpty() &&
+                snapshot.exitName != Engine.activeName
+            val ipDiffers = snapshot.exitIp.isNotEmpty() &&
+                Engine.exitIp.isNotEmpty() &&
+                snapshot.exitIp != Engine.exitIp
+            return nameDiffers || ipDiffers
+        }
         val exitView = infoRow("Exit Node", exitIdentity())
         val configView = infoRow("Config", configIdentity(), fullRoom = true)
         infoRow("Route", "Chained via Aether")
@@ -8107,7 +8382,7 @@ class MainActivity : Activity() {
                 jitterTile.text = "-"
                 noteView.text = L10n.t("Speed test servers are provided by public third parties. " +
                     "Special thanks to Apple, Cloudflare and Speedtest by Ookla.")
-                render(SpeedTest.start(provider, size).state)
+                render(SpeedTest.start(provider, size, Engine.activeName, Engine.exitIp).state)
             }
         }
 
@@ -8118,6 +8393,13 @@ class MainActivity : Activity() {
         val speedListener: (SpeedTest.Snapshot) -> Unit = { snapshot ->
             runOnUiThread {
                 if (alive() && !session.isDismissed && content.isAttachedToWindow) {
+                    if (speedExitMismatch(snapshot) &&
+                        (snapshot.running || snapshot.state != SpeedTest.State())
+                    ) {
+                        if (snapshot.running) SpeedTest.cancel() else SpeedTest.reset()
+                        render(SpeedTest.snapshot().state)
+                        return@runOnUiThread
+                    }
                     if (provider != snapshot.provider || size != snapshot.size) {
                         provider = snapshot.provider
                         size = snapshot.size
@@ -8139,6 +8421,11 @@ class MainActivity : Activity() {
                         "Connect first. The test runs through the chained exit.",
                     )
                 }
+                speedExitMismatch(SpeedTest.snapshot()) &&
+                    (SpeedTest.running || lastState != SpeedTest.State()) -> {
+                    if (SpeedTest.running) SpeedTest.cancel() else SpeedTest.reset()
+                    render(SpeedTest.snapshot().state)
+                }
                 exitView.text?.toString() != exitIdentity() ||
                     configView.text?.toString() != configIdentity() -> {
                     exitView.text = exitIdentity()
@@ -8158,19 +8445,25 @@ class MainActivity : Activity() {
         size = attached.size
         styleChips()
         styleSizeChips()
-        if (Engine.phase != Engine.Phase.CONNECTED &&
+        if ((Engine.phase != Engine.Phase.CONNECTED ||
+                speedExitMismatch(attached)) &&
             (attached.running || attached.state != SpeedTest.State())
         ) {
             if (attached.running) SpeedTest.cancel() else SpeedTest.reset()
             render(SpeedTest.snapshot().state)
-            noteView.text = L10n.t(
-                "Connect first. The test runs through the chained exit.",
-            )
+            if (Engine.phase != Engine.Phase.CONNECTED) {
+                noteView.text = L10n.t(
+                    "Connect first. The test runs through the chained exit.",
+                )
+            }
         } else {
             render(attached.state)
         }
-        session.addOnDismissed { speedSheetOpen = false }
-        finishSheet(session, content)
+        session.addOnDismissed {
+            speedSheetOpen = false
+            unregisterOverlay(OverlayKind.SPEED)
+        }
+        finishSheet(session, content, OverlayKind.SPEED)
         staggerIn(content)
     }
 
@@ -8618,6 +8911,7 @@ class MainActivity : Activity() {
     private fun showCleannessSheet() {
         if (cleannessSheetOpen) return
         cleannessSheetOpen = true
+        registerOverlay(OverlayKind.CLEANNESS)
         // Opens at the shared default height; the handle drags up
         // to fullscreen, down to shrink and then
         // close. The sheet itself is already edge to edge
@@ -8636,7 +8930,17 @@ class MainActivity : Activity() {
         // instead of standing on the old exit's IP and score.
         // Same session, same scroll: no dismiss-and-reopen.
         var shownKey: String? = null
-        var checking = false
+        var checking = preservedCleanness?.checking == true &&
+            preservedCleanness?.polledIp == Engine.exitIp &&
+            Engine.phase == Engine.Phase.CONNECTED
+        var restoredCheckPending = checking
+        registerOverlay(OverlayKind.CLEANNESS) {
+            preservedCleanness = PreservedCleanness(
+                scrollY = (content.parent as? ScrollView)?.scrollY ?: 0,
+                checking = checking,
+                polledIp = Engine.exitIp,
+            )
+        }
         fun stateKey(): String {
             val risk = Engine.exitRisk
             return listOf(
@@ -8705,7 +9009,11 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
                 background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.onPrimary, DesignTokens.Radius.Full))
                 setOnClickListener {
-                    Engine.checkCleannessNow()
+                    if (restoredCheckPending) {
+                        restoredCheckPending = false
+                    } else {
+                        Engine.checkCleannessNow()
+                    }
                     checking = true
                     // Stay and show the work: the button disables
                     // and the score renders in place when it
@@ -8762,6 +9070,9 @@ class MainActivity : Activity() {
                 },
             )
             content.addView(card, topMarginParams())
+            if (restoredCheckPending) {
+                checkNow.post { if (restoredCheckPending) checkNow.performClick() }
+            }
             return
         }
 
@@ -8790,9 +9101,12 @@ class MainActivity : Activity() {
             }
         }
         session.addOnDismissStarted { cleannessSheetSync = null }
-        session.addOnDismissed { cleannessSheetOpen = false }
+        session.addOnDismissed {
+            cleannessSheetOpen = false
+            unregisterOverlay(OverlayKind.CLEANNESS)
+        }
         renderContent()
-        finishSheet(session, content)
+        finishSheet(session, content, OverlayKind.CLEANNESS)
         staggerIn(content)
     }
 
@@ -8806,6 +9120,7 @@ class MainActivity : Activity() {
         session: CenterPanelSession,
         title: String,
         content: LinearLayout,
+        kind: OverlayKind? = null,
     ) {
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -8861,6 +9176,13 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
+        if (kind != null) {
+            scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+                preservedScrollY[kind] = y
+            }
+            val y = preservedScrollY[kind] ?: 0
+            if (y > 0) scroll.post { scroll.scrollTo(0, y) }
+        }
         if (session.stretchedToTop) {
             session.panel.addView(
                 scroll,
@@ -8874,10 +9196,23 @@ class MainActivity : Activity() {
         session.show()
     }
 
-    private fun finishSheet(session: SheetSession, content: LinearLayout): ScrollView {
+    private fun finishSheet(
+        session: SheetSession,
+        content: LinearLayout,
+        kind: OverlayKind? = null,
+    ): ScrollView {
         val scroll = SheetScrollView(session).apply { addView(content) }
         session.sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (kind != null) {
+            scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+                preservedScrollY[kind] = y
+            }
+        }
         session.show()
+        if (kind != null) {
+            val y = preservedScrollY[kind] ?: 0
+            if (y > 0) scroll.post { scroll.scrollTo(0, y) }
+        }
         return scroll
     }
 
@@ -9452,9 +9787,17 @@ class MainActivity : Activity() {
      * power key explains and offers VPN settings instead of
      * painting a disconnect that never lands.
      */
+    private var alwaysOnDialogOpen = false
+
     private fun showAlwaysOnDialog() {
-        if (!alive()) return
+        if (!alive() || alwaysOnDialogOpen) return
+        alwaysOnDialogOpen = true
+        registerOverlay(OverlayKind.ALWAYS_ON)
         val session = CenterPanelSession(stretchMenu = false)
+        session.addOnDismissed {
+            alwaysOnDialogOpen = false
+            unregisterOverlay(OverlayKind.ALWAYS_ON)
+        }
         val panel = session.panel
         panel.addView(sheetTitle("Always-on VPN"))
         panel.addView(TextView(this).apply {
@@ -9586,14 +9929,18 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == reqQrScan) {
             // PattNG's SCAN_RESULT lands in the add dialog's blank.
-            val target = pendingScanTarget
+            val target = pendingScanTarget ?: addSubscriptionBlank
             pendingScanTarget = null
             val text = data?.getStringExtra("SCAN_RESULT")
-            if (resultCode == RESULT_OK && target != null &&
-                target.isAttachedToWindow && !text.isNullOrEmpty()
-            ) {
-                target.setText(text.trim())
-                target.setSelection(target.text.length)
+            if (resultCode == RESULT_OK && !text.isNullOrEmpty()) {
+                val scanned = text.trim()
+                preservedAddSubscription = PreservedAddSubscription(
+                    scanned, scanned.length, scanned.length,
+                )
+                if (target != null && target.isAttachedToWindow) {
+                    target.setText(scanned)
+                    target.setSelection(target.text.length)
+                }
             }
             return
         }
@@ -9640,6 +9987,92 @@ class MainActivity : Activity() {
         // floor is the truth; this is only the creep above it,
         // and it resets when the gauge leaves connecting.
         private var preservedConnectShown: Float = 0f
+        // Main-screen transient decor survives recreation too:
+        // the optimistic press paint and the ping tween resume
+        // where they stood instead of snapping back.
+        private var optimisticPhase: Engine.Phase? = null
+        private var optimisticAtMs: Long = 0L
+        private var optimisticFrom: Engine.Phase? = null
+        private var pingShown: Long = -1
+        private var pingTarget: Long = -1
+
+        // Process-global overlay preservation, the same road as
+        // the connecting percent above and the speed run in
+        // SpeedTest: it lives with the engine session, survives
+        // activity recreation, and dies with the process.
+        private enum class OverlayKind {
+            SHARE, ABOUT, FIRST_RUN, UPDATE, SETTINGS, COUNTRY,
+            ADD_SUBSCRIPTION, HISTORY, SPEED, CLEANNESS, ALWAYS_ON,
+        }
+
+        private data class PreservedSettings(
+            val language: String,
+            val routingEnabled: Boolean,
+            val bypassLan: Boolean,
+            val vpnMode: Boolean,
+            val killSwitch: Boolean,
+            val lanSharing: Boolean,
+            val lanAuth: Boolean,
+            val lanUsername: String,
+            val lanPassword: String,
+            val lanPort: String,
+            val theme: DesignTokens.ThemeMode,
+            val pureBlack: Boolean,
+            val accent: DesignTokens.Accent,
+            val geoSource: String,
+            val perAppEnabled: Boolean,
+            val perAppBypass: Boolean,
+            val perAppSet: Set<String>,
+            val appSearchQuery: String,
+            val appsSubpage: Boolean,
+            val scrollY: Int,
+            val openSection: String?,
+            val armedShareSnapshot: String?,
+        )
+
+        private data class PreservedCountry(
+            val scrollY: Int,
+            val savedExpanded: Boolean,
+            val subscriptionsExpanded: Boolean,
+            val lastRemovedSaved: SavedExits.Saved?,
+            val armedRemoveId: String?,
+        )
+
+        private data class PreservedAddSubscription(
+            val text: String,
+            val selectionStart: Int,
+            val selectionEnd: Int,
+        )
+
+        private data class PreservedCleanness(
+            val scrollY: Int,
+            val checking: Boolean,
+            val polledIp: String,
+        )
+
+        private val preservedOverlayStack = ArrayList<OverlayKind>()
+        private var preservedSettings: PreservedSettings? = null
+        private var preservedCountry: PreservedCountry? = null
+        private var preservedAddSubscription: PreservedAddSubscription? = null
+        private var preservedHistoryScrollY: Int? = null
+        private var preservedCleanness: PreservedCleanness? = null
+        private var preservedUpdateInfo: UpdateInfo? = null
+        private var updateChecking = false
+        private var updateStatus: String? = null
+        private val preservedScrollY = HashMap<OverlayKind, Int>()
+
+        private fun clearPreservedOverlay(kind: OverlayKind) {
+            when (kind) {
+                OverlayKind.SETTINGS -> preservedSettings = null
+                OverlayKind.COUNTRY -> preservedCountry = null
+                OverlayKind.ADD_SUBSCRIPTION -> preservedAddSubscription = null
+                OverlayKind.HISTORY -> preservedHistoryScrollY = null
+                OverlayKind.CLEANNESS -> preservedCleanness = null
+                OverlayKind.UPDATE -> preservedUpdateInfo = null
+                else -> Unit
+            }
+            preservedScrollY.remove(kind)
+        }
     }
 
 }
