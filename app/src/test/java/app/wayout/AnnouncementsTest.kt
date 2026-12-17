@@ -145,6 +145,48 @@ class AnnouncementsTest {
     }
 
     @Test
+    fun bodyLinksFindHttpsInBothLanguages() {
+        val en = "Join us.\nThank you ♥️\nhttps://t.me/WayOut_Proxy"
+        val enLinks = Announcements.bodyLinks(en)
+        assertEquals(1, enLinks.size)
+        assertEquals("https://t.me/WayOut_Proxy", enLinks[0].url)
+        assertEquals(
+            enLinks[0].url,
+            en.substring(enLinks[0].start, enLinks[0].end),
+        )
+        val fa = "ممنون ♥️\nhttps://t.me/WayOut_Proxy"
+        val faLinks = Announcements.bodyLinks(fa)
+        assertEquals(1, faLinks.size)
+        assertEquals("https://t.me/WayOut_Proxy", faLinks[0].url)
+        assertEquals(
+            faLinks[0].url,
+            fa.substring(faLinks[0].start, faLinks[0].end),
+        )
+    }
+
+    @Test
+    fun bodyLinksRejectUnsafeSchemesAndUserInfo() {
+        val body = "http://example.com javascript:alert(1) " +
+            "file:///etc/passwd https://user@example.com/x " +
+            "https://localhost/x ftp://example.com"
+        assertTrue(Announcements.bodyLinks(body).isEmpty())
+    }
+
+    @Test
+    fun bodyLinksTrimSentencePunctuation() {
+        val body = "See (https://example.com/page), then " +
+            "https://example.com/other."
+        val links = Announcements.bodyLinks(body)
+        assertEquals(
+            listOf(
+                "https://example.com/page",
+                "https://example.com/other",
+            ),
+            links.map { it.url },
+        )
+    }
+
+    @Test
     fun versionTargetingIsInclusive() {
         val olderThanFix = listOf(entry("a", maxVersion = "0.9.16-beta"))
         assertEquals(

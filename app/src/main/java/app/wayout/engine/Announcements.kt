@@ -63,6 +63,13 @@ data class Announcement(
         else linkLabelEn.ifEmpty { linkLabelFa })
 }
 
+/** One https link found in an announcement body, by character range. */
+data class AnnouncementBodyLink(
+    val start: Int,
+    val end: Int,
+    val url: String,
+)
+
 object Announcements {
     private const val HOST = "raw.githubusercontent.com"
     private const val PATH = "/justVisiting992/WayOut/main/announcements.json"
@@ -74,6 +81,11 @@ object Announcements {
     private const val CHECK_INTERVAL_MS = 60 * 60 * 1000L
     private const val RETRY_INTERVAL_MS = 15 * 60 * 1000L
     private val ID_SHAPE = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    private val BODY_LINK = Regex(
+        "https://[^\\s<>\"'`]+", RegexOption.IGNORE_CASE,
+    )
+    private const val MAX_BODY_LINKS = 10
+    private const val MAX_LINK_LENGTH = 512
 
     private val checkLock = Any()
 
@@ -198,6 +210,48 @@ object Announcements {
             minVersion = clean(entry.optString("min_version"), 32),
             maxVersion = clean(entry.optString("max_version"), 32),
         )
+    }
+
+    /**
+     * Pure link detection for the dialogue body, unit-tested.
+     * Only https URLs become clickable, never http, javascript,
+     * file or any other scheme, and never a URL carrying user
+     * info. Sentence punctuation stuck to the end of a link in
+     * prose is trimmed back out of the clickable range. The
+     * body itself stays plain text: no HTML is ever parsed.
+     */
+    fun bodyLinks(body: String): List<AnnouncementBodyLink> {
+        val links = ArrayList<AnnouncementBodyLink>()
+        for (match in BODY_LINK.findAll(body)) {
+            if (links.size >= MAX_BODY_LINKS) break
+            var end = match.range.last + 1
+            while (end > match.range.first &&
+                body[end - 1] in ".,;:!?؟،…"
+            ) {
+                end--
+            }
+            // A closing bracket that the link never opened is
+            // prose punctuation, not part of the address.
+            while (end > match.range.first &&
+                body[end - 1] in ")]}" &&
+                body.substring(match.range.first, end)
+                    .count { it == '(' || it == '[' || it == '{' } <
+                body.substring(match.range.first, end)
+                    .count { it == ')' || it == ']' || it == '}' }
+            ) {
+                end--
+            }
+            val url = body.substring(match.range.first, end)
+            if (url.length <= MAX_LINK_LENGTH && isHttps(url) &&
+                runCatching { URL(url).host.contains('.') }
+                    .getOrDefault(false)
+            ) {
+                links.add(
+                    AnnouncementBodyLink(match.range.first, end, url),
+                )
+            }
+        }
+        return links
     }
 
     /** Plain text only: format controls stripped, capped. */

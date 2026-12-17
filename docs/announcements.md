@@ -43,7 +43,7 @@ announced. Never put anything private in it.
 | Field | Needed | Meaning |
 |---|---|---|
 | `id` | yes | Unique name for this announcement, letters, digits, dot, dash and underscore. A phone that dismissed this id never sees it again, so a new message needs a new id. |
-| `body_en` / `body_fa` | one of them | The message. Plain text only. If one language is missing, the other shows in both. |
+| `body_en` / `body_fa` | one of them | The message. Plain text only. An `https` address written in the body is shown as a clickable link in the dialogue. If one language is missing, the other shows in both. |
 | `title_en` / `title_fa` | no | Dialogue title. Without one, the app shows its own Announcement title. |
 | `link_url` | no | An `https` link. It opens only when the user taps the link button. |
 | `link_label_en` / `link_label_fa` | no | Link button text. Without one, the app shows its own Open link text. |

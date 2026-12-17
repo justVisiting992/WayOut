@@ -35,7 +35,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
 import android.text.TextWatcher
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -4888,6 +4893,41 @@ class MainActivity : Activity() {
      * through the translation table: it is already localized
      * in the file. The link opens only when tapped.
      */
+    /**
+     * The announcement body with its https links clickable
+     * (user order 2026-12-18: the channel link must be
+     * clickable in the announcement too, not only on the
+     * button). Detection and validation live in
+     * Announcements.bodyLinks: https only, no user info, plain
+     * text otherwise, no HTML ever parsed. Tapping a body link
+     * opens it and leaves the dialogue standing, the standard
+     * text-link road; the Join button remains the dismissing
+     * call to action. A link on its own line renders left to
+     * right inside a Persian body by the platform bidi road.
+     */
+    private fun announcementBodyText(body: String): CharSequence {
+        val links = Announcements.bodyLinks(body)
+        if (links.isEmpty()) return body
+        val spanned = SpannableString(body)
+        for (link in links) {
+            spanned.setSpan(
+                object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        openExternal(link.url)
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        ds.color = palette.primary
+                        ds.isUnderlineText = true
+                    }
+                },
+                link.start, link.end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        return spanned
+    }
+
     private fun showAnnouncementDialog(entry: Announcement) {
         if (!alive() || announcementOpen) return
         announcementOpen = true
@@ -4919,9 +4959,12 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
         })
         panel.addView(TextView(this).apply {
-            text = entry.body(L10n.isFa)
+            text = announcementBodyText(entry.body(L10n.isFa))
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
+            setLinkTextColor(palette.primary)
+            highlightColor = Color.TRANSPARENT
+            movementMethod = LinkMovementMethod.getInstance()
             setLineSpacing(0f, 1.25f)
             setPadding(0, dp(8), 0, 0)
         })
