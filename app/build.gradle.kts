@@ -181,5 +181,7 @@ dependencies {
     implementation("androidx.camera:camera-view:1.5.3")
     implementation("com.google.zxing:core:3.5.4")
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for unit tests: the android.jar stub throws.
+    testImplementation("org.json:json:20240303")
 }
 

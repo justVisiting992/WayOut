@@ -93,6 +93,7 @@ release.
 | 🦁 | **English and پارسی** | Full Persian translation with Vazirmatn, proper RTL layout, lion and sun flag in the language picker. |
 | 🎨 | **Themes** | Dark, light, AMOLED true black, system, seven color accents and Material You. |
 | 📐 | **Responsive layout** | One column on phones. On landscape and tablets the power key sits left, with status, traffic and country in a scrollable right column. Logical heights never shrink to fit; short windows scroll instead of clipping. Rotating keeps open menus, unsaved settings, pasted links, scroll and expansion where they were. |
+| 📣 | **Announcements** | The maintainer can push a one-time message to installed apps from a public file in this repository. It appears once, in your language, after connecting. No new release needed to announce. |
 | 🔄 | **Updates and tile** | Checks GitHub releases, prereleases included, and offers the new APK. A Quick Settings tile connects without opening the app, and long-press opens the main window. |
 
 ## <a id="how-it-works"></a>🔗 How it works

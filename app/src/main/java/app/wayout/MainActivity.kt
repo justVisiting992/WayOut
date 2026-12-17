@@ -61,6 +61,9 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import app.wayout.engine.AetherSupervisor
+import app.wayout.engine.Announcement
+import app.wayout.engine.AnnouncementPrefs
+import app.wayout.engine.Announcements
 import app.wayout.engine.Cleanness
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
@@ -245,6 +248,7 @@ class MainActivity : Activity() {
     private var openOverlayCount = 0
     private var updateDialogOpen = false
     private var firstRunNoticeOpen = false
+    private var announcementOpen = false
     private var settingsPanelOpen = false
     // The battery entry at the top of settings, while the panel
     // stands: onResume rechecks the exemption (ZedSecure's
@@ -289,6 +293,8 @@ class MainActivity : Activity() {
                 OverlayKind.ABOUT -> showAboutPanel()
                 OverlayKind.FIRST_RUN -> maybeShowFirstRunNotice(forceRestore = true)
                 OverlayKind.UPDATE -> preservedUpdateInfo?.let { showUpdateDialog(it) }
+                OverlayKind.ANNOUNCEMENT ->
+                    preservedAnnouncement?.let { showAnnouncementDialog(it) }
                 OverlayKind.SETTINGS -> showSettingsPanel()
                 OverlayKind.COUNTRY -> showCountryDialog()
                 OverlayKind.ADD_SUBSCRIPTION -> showAddSubscriptionDialog { refresh() }
@@ -1438,6 +1444,13 @@ class MainActivity : Activity() {
             maybeShowFirstRunNotice()
         }
         maybeAutoUpdateCheck()
+        // Already connected when the screen opens (returning to
+        // a live session): the entering edge below will not
+        // fire again, so ask here. The throttle inside keeps
+        // this from ever hammering GitHub.
+        if (Engine.phase == Engine.Phase.CONNECTED) {
+            handler.post { maybeCheckAnnouncements() }
+        }
     }
 
     override fun onResume() {
@@ -1484,6 +1497,7 @@ class MainActivity : Activity() {
             preservedHistoryScrollY = null
             preservedCleanness = null
             preservedUpdateInfo = null
+            preservedAnnouncement = null
             preservedScrollY.clear()
         }
         // Every dialog window goes down with the activity. A sheet
@@ -1563,7 +1577,13 @@ class MainActivity : Activity() {
             stopPulse()
             return
         }
-        if (entering) fireBurst()
+        if (entering) {
+            fireBurst()
+            // Connected and proven: the announcement check rides
+            // the tunnel now, behind live traffic, never in the
+            // connect path itself.
+            handler.post { maybeCheckAnnouncements() }
+        }
         startPulse()
     }
 
@@ -4812,6 +4832,165 @@ class MainActivity : Activity() {
                 }
             }
         }, "wayout-update-auto").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Announcements (user order 2026-12-17): after connecting,
+     * ask the repo file through the tunnel, throttled inside
+     * Announcements, and show the next unseen one in a dialogue
+     * like the welcome dialogue. Quiet means quiet, the update
+     * check's rule: nothing stacks over a panel the user has
+     * open. A waiting announcement retries while this screen
+     * lives, so opening settings at the wrong second delays it
+     * instead of losing it for the throttle hour.
+     */
+    private fun maybeCheckAnnouncements() {
+        if (!alive() || announcementOpen || announcementChecking) return
+        announcementChecking = true
+        Thread({
+            val next = Announcements.check(this, BuildConfig.VERSION_NAME)
+            handler.post {
+                announcementChecking = false
+                if (next != null) offerAnnouncement(next, attemptsLeft = 24)
+            }
+        }, "wayout-announcements").apply { isDaemon = true }.start()
+    }
+
+    private fun offerAnnouncement(entry: Announcement, attemptsLeft: Int) {
+        if (!alive() || announcementOpen) return
+        if (preservedOverlayStack.isNotEmpty()) {
+            if (attemptsLeft > 0) {
+                handler.postDelayed(
+                    { offerAnnouncement(entry, attemptsLeft - 1) }, 5_000,
+                )
+            }
+            return
+        }
+        showAnnouncementDialog(entry)
+    }
+
+    /**
+     * The announcement dialogue: the welcome dialogue's own
+     * shape, CenterPanelSession with the wrap shape in both
+     * orientations, standard 450 ms motion, animators-off
+     * instant, scrim and back dismiss through the panel road.
+     * Every dismissal counts as seen and is remembered, except
+     * the recreation teardown, which restores the same dialogue
+     * through the preserved overlay stack. Text is the
+     * maintainer's plain words in the app language, never
+     * through the translation table: it is already localized
+     * in the file. The link opens only when tapped.
+     */
+    private fun showAnnouncementDialog(entry: Announcement) {
+        if (!alive() || announcementOpen) return
+        announcementOpen = true
+        preservedAnnouncement = entry
+        registerOverlay(OverlayKind.ANNOUNCEMENT)
+        val session = CenterPanelSession(stretchMenu = false)
+        session.addOnDismissed {
+            announcementOpen = false
+            if (!preservingOverlays) {
+                AnnouncementPrefs.markDismissed(applicationContext, entry.id)
+                unregisterOverlay(OverlayKind.ANNOUNCEMENT)
+                preservedAnnouncement = null
+                // The queue drains one at a time from memory,
+                // after the closing motion has room to finish.
+                handler.postDelayed({
+                    val next = Announcements.nextFromCache(
+                        this, BuildConfig.VERSION_NAME,
+                    )
+                    if (next != null) offerAnnouncement(next, attemptsLeft = 24)
+                }, DesignTokens.Motion.StandardMs)
+            }
+        }
+        val panel = session.panel
+        val title = entry.title(L10n.isFa).ifEmpty { L10n.t("Announcement") }
+        panel.addView(TextView(this).apply {
+            text = title
+            textSize = DesignTokens.Type.SheetTitle
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+        })
+        panel.addView(TextView(this).apply {
+            text = entry.body(L10n.isFa)
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(8), 0, 0)
+        })
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val gotItButton = Button(this).apply {
+            text = L10n.t("Got it")
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            isAllCaps = false
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
+            if (entry.linkUrl.isEmpty()) {
+                setTextColor(palette.onPrimary)
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+                states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+                background = RippleDrawable(
+                    ColorStateList.valueOf(rippleOf(palette.onPrimary)),
+                    states,
+                    rounded(palette.onPrimary, DesignTokens.Radius.Full),
+                )
+            } else {
+                setTextColor(palette.onSecondaryContainer)
+                background = RippleDrawable(
+                    ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
+                    rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
+                    rounded(Color.WHITE, DesignTokens.Radius.Full),
+                )
+            }
+            setOnClickListener { session.dismiss() }
+        }
+        addPressScale(gotItButton)
+        buttons.addView(gotItButton)
+        if (entry.linkUrl.isNotEmpty()) {
+            val linkButton = Button(this).apply {
+                text = entry.linkLabel(L10n.isFa)
+                    .ifEmpty { L10n.t("Open link") }
+                textSize = DesignTokens.Type.Body
+                typeface = rajdhaniBold
+                isAllCaps = false
+                setTextColor(palette.onPrimary)
+                minHeight = dp(DesignTokens.Component.MinTouchDp)
+                minWidth = 0
+                setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+                states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+                background = RippleDrawable(
+                    ColorStateList.valueOf(rippleOf(palette.onPrimary)),
+                    states,
+                    rounded(palette.onPrimary, DesignTokens.Radius.Full),
+                )
+                setOnClickListener {
+                    openExternal(entry.linkUrl)
+                    session.dismiss()
+                }
+            }
+            addPressScale(linkButton)
+            buttons.addView(
+                linkButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(DesignTokens.Space.S2) },
+            )
+        }
+        panel.addView(buttons, topMarginParams())
+        if (!session.show()) {
+            announcementOpen = false
+            unregisterOverlay(OverlayKind.ANNOUNCEMENT)
+            preservedAnnouncement = null
+        }
     }
 
     /**
@@ -10187,8 +10366,9 @@ class MainActivity : Activity() {
         // SpeedTest: it lives with the engine session, survives
         // activity recreation, and dies with the process.
         private enum class OverlayKind {
-            SHARE, ABOUT, FIRST_RUN, UPDATE, SETTINGS, COUNTRY,
-            ADD_SUBSCRIPTION, HISTORY, SPEED, CLEANNESS, ALWAYS_ON,
+            SHARE, ABOUT, FIRST_RUN, UPDATE, ANNOUNCEMENT, SETTINGS,
+            COUNTRY, ADD_SUBSCRIPTION, HISTORY, SPEED, CLEANNESS,
+            ALWAYS_ON,
         }
 
         private data class PreservedSettings(
@@ -10243,6 +10423,8 @@ class MainActivity : Activity() {
         private var preservedHistoryScrollY: Int? = null
         private var preservedCleanness: PreservedCleanness? = null
         private var preservedUpdateInfo: UpdateInfo? = null
+        private var preservedAnnouncement: Announcement? = null
+        private var announcementChecking = false
         private var updateChecking = false
         private var updateStatus: String? = null
         private val preservedScrollY = HashMap<OverlayKind, Int>()
@@ -10255,6 +10437,7 @@ class MainActivity : Activity() {
                 OverlayKind.HISTORY -> preservedHistoryScrollY = null
                 OverlayKind.CLEANNESS -> preservedCleanness = null
                 OverlayKind.UPDATE -> preservedUpdateInfo = null
+                OverlayKind.ANNOUNCEMENT -> preservedAnnouncement = null
                 else -> Unit
             }
             preservedScrollY.remove(kind)
