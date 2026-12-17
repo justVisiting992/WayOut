@@ -246,11 +246,13 @@ class HeroKeyView(context: Context) : View(context) {
             return
         }
         // Connecting: one orbit every 2.4 s with the breath on
-        // the same cycle. Connected: one heartbeat every 1.6 s,
-        // two beats then rest, the lub-dub shape.
+        // the same cycle. Connected: one heartbeat every 2.6 s,
+        // two slow beats then a long rest, the lub-dub shape.
+        // The user found the old 1.6 s cycle too hurried
+        // (2026-12-17): longer intervals, gentler beats.
         val connecting = mode == RingMode.CONNECTING
         motionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = if (connecting) 2400 else 1600
+            duration = if (connecting) 2400 else 2600
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
             addUpdateListener { animator ->
@@ -267,13 +269,19 @@ class HeroKeyView(context: Context) : View(context) {
         }
     }
 
-    /** Double-beat envelope: strong beat, softer beat, rest. */
+    /**
+     * Double-beat envelope: strong beat, softer beat, rest.
+     * On the 2.6 s cycle the beats land near 0.29 s and
+     * 0.86 s with wide envelopes, so each swell and fall
+     * takes its time, and the rest after them runs past
+     * a full second before the next pair.
+     */
     private fun heartbeat(f: Float): Float {
         fun beat(center: Float, width: Float, height: Float): Float {
             val d = (f - center) / width
             return height * kotlin.math.exp(-d * d).toFloat()
         }
-        return maxOf(beat(0.12f, 0.07f, 1f), beat(0.34f, 0.09f, 0.55f))
+        return maxOf(beat(0.11f, 0.07f, 1f), beat(0.33f, 0.09f, 0.55f))
     }
 
     private fun stopMotion() {

@@ -1541,7 +1541,7 @@ class MainActivity : Activity() {
      * Drives the two key rings from the phase. CONNECTED (which means
      * proven) is the only state they run in: entering it fires the
      * one-shot burst once, then the heartbeat pulse owns the state,
-     * on the same 1.6 s double-beat cycle as the key itself.
+     * on the same 2.6 s double-beat cycle as the key itself.
      * Both animate view properties only (scale and alpha, composited),
      * so the cost is the compositor's, not the app's.
      */
@@ -1566,34 +1566,36 @@ class MainActivity : Activity() {
         pulseRing.visibility = View.VISIBLE
         if (!ValueAnimator.areAnimatorsEnabled()) {
             // Reduced motion: a static green ring at rest alpha, and
-            // nothing runs.
+            // nothing runs. It keeps the heartbeat's wider diameter,
+            // a little farther outside the button (user order,
+            // 2026-12-17).
             pulseAnimator?.cancel()
             pulseAnimator = null
-            pulseRing.scaleX = 1f
-            pulseRing.scaleY = 1f
+            pulseRing.scaleX = 1.04f
+            pulseRing.scaleY = 1.04f
             pulseRing.alpha = 0.85f
             return
         }
         if (pulseAnimator?.isRunning == true) return
-        pulseRing.scaleX = 1f
-        pulseRing.scaleY = 1f
+        pulseRing.scaleX = 1.04f
+        pulseRing.scaleY = 1.04f
         fun beatHolder(property: android.util.Property<View, Float>, rest: Float, first: Float, second: Float) =
             PropertyValuesHolder.ofKeyframe(
                 property,
                 Keyframe.ofFloat(0f, rest),
-                Keyframe.ofFloat(0.12f, first),
-                Keyframe.ofFloat(0.24f, rest + (first - rest) * 0.25f),
-                Keyframe.ofFloat(0.34f, second),
-                Keyframe.ofFloat(0.55f, rest),
+                Keyframe.ofFloat(0.11f, first),
+                Keyframe.ofFloat(0.23f, rest + (first - rest) * 0.25f),
+                Keyframe.ofFloat(0.33f, second),
+                Keyframe.ofFloat(0.58f, rest),
                 Keyframe.ofFloat(1f, rest),
             )
         pulseAnimator = ObjectAnimator.ofPropertyValuesHolder(
             pulseRing,
-            beatHolder(View.SCALE_X, 1f, 1.055f, 1.032f),
-            beatHolder(View.SCALE_Y, 1f, 1.055f, 1.032f),
+            beatHolder(View.SCALE_X, 1.04f, 1.095f, 1.072f),
+            beatHolder(View.SCALE_Y, 1.04f, 1.095f, 1.072f),
             beatHolder(View.ALPHA, 0.30f, 0.90f, 0.62f),
         ).apply {
-            duration = 1600
+            duration = 2600
             interpolator = DecelerateInterpolator()
             repeatCount = ObjectAnimator.INFINITE
             repeatMode = ObjectAnimator.RESTART
