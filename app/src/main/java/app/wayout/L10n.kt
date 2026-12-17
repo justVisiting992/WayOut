@@ -446,6 +446,9 @@ object L10n {
         "Source code, issues and the project page" to "کد منبع، گزارش اشکال و صفحهٔ پروژه",
         "Releases" to "نسخه‌ها",
         "Download the latest APKs" to "دانلود آخرین APKها",
+        "Telegram channel" to "کانال تلگرام",
+        "Discuss the app, report issues, request features" to
+            "گفتگو دربارهٔ برنامه، گزارش اشکال و درخواست قابلیت تازه",
         "Check for updates" to "بررسی به‌روزرسانی",
         "Check GitHub for a newer version" to "بررسی نسخهٔ تازه‌تر در GitHub",
         "Check now" to "همین حالا بررسی کن",
