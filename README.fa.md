@@ -63,6 +63,13 @@ Android 10 (API 29) و بالاتر، فقط گوشی‌های arm64. نسخه�
 هستند. نسخهٔ جدید روی نسخهٔ قبلی نصب می‌شود و تنظیمات و هویت
 ذخیره‌شدهٔ WARP می‌ماند.
 
+دانلودتان را بررسی کنید: همهٔ APKهای نسخه‌ها با یک گواهی امضا
+می‌شوند، با اثر انگشت SHA-256 برابر
+`b18406d4cdbc2b867b85dbdcbcc92dbd7b06c5254342b87b16f77bc8f4754df6`.
+با دستور `apksigner verify --print-certs WayOut-*.apk` از
+build-tools در Android SDK بررسی‌اش کنید. اثر انگشت متفاوت یعنی
+نسخهٔ WayOut نیست.
+
 > [!CAUTION]
 > داده‌های برنامه را پاک نکنید: هویت ذخیره‌شدهٔ WARP پاک می‌شود و
 > ثبت‌نام تازه ممکن است زیر تیغ شبکه بیفتد.
@@ -295,8 +302,39 @@ WayOut روی کار ثابت‌شدهٔ دیگران ایستاده است، ب
 
 اجزای همراه هنگام ساخت با نسخه‌های ثابت گرفته می‌شوند:
 AndroidLibXrayLite v26.12.15 و Aether v2.5.2 و Zeptun v1.1.3 و
-hev-socks5-tunnel 2.20.0 (hev-r6). متن مجوزهایشان در پوشهٔ
+hev-socks5-tunnel 2.20.0 (hev-r6). اسکنر QR از AndroidX CameraX
+1.5.3 و ZXing core 3.5.4 استفاده می‌کند و فونت‌ها Vazirmatn و
+Rajdhani هستند. متن مجوزهایشان در پوشهٔ
 [`licenses/`](licenses/) است.
+
+## 🔨 ساخت از سورس
+
+JDK 17 و Android SDK (پلتفرم 35 و build-tools 35.0.0) لازم است.
+Gradle wrapper داخل مخزن است و نیازی به نصب Gradle نیست.
+
+<div dir="ltr">
+
+```sh
+git clone https://github.com/justVisiting992/WayOut.git
+cd WayOut
+./scripts/fetch-cores.sh
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+</div>
+
+اسکریپت `scripts/fetch-cores.sh` هسته‌های بومی ثابت‌شده در
+[`scripts/pins.env`](scripts/pins.env) را دانلود می‌کند، هرکدام را
+با sha256 ثابت‌شده‌اش بررسی می‌کند و سر جایشان می‌گذارد:
+`app/libs/libv2ray.aar` برای AndroidLibXrayLite و فایل‌های
+`libaether.so` و `libzeptun.so` و `libzeptun-jni.so` و
+`libhev-socks5-tunnel.so` در
+`app/src/main/jniLibs/arm64-v8a/`. این فایل‌ها در gitignore هستند
+و هیچ‌وقت commit نمی‌شوند. همین اسکریپت در CI هم اجرا می‌شود، پس
+ساخت محلی و ساخت GitHub Actions دقیقاً همان هسته‌ها را همراه
+دارند. APK دیباگ در `app/build/outputs/apk/debug/app-debug.apk`
+ساخته می‌شود. ساخت نسخهٔ رسمی فقط در GitHub Actions امضا می‌شود و
+ساخت محلی بدون keystore عمداً بدون امضا می‌ماند.
 
 ## 📄 مجوز
 

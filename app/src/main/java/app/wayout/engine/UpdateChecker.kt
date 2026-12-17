@@ -178,7 +178,9 @@ object UpdateChecker {
      * spans masked out: x86_64 must not also read as x86, or an
      * x86 phone would be handed the x86_64 APK.
      */
-    private fun namedAbisOf(lowerName: String): List<String> {
+    // Internal, not private, so the unit tests can pin the
+    // masking behavior directly.
+    internal fun namedAbisOf(lowerName: String): List<String> {
         var masked = lowerName
         val found = ArrayList<String>()
         for (abi in KNOWN_ABIS.sortedByDescending { it.length }) {

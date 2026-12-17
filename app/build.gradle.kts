@@ -180,5 +180,6 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.5.3")
     implementation("androidx.camera:camera-view:1.5.3")
     implementation("com.google.zxing:core:3.5.4")
+    testImplementation("junit:junit:4.13.2")
 }
 

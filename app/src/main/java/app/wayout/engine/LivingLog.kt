@@ -142,6 +142,12 @@ object LivingLog {
                     mapOf(
                         "error" to (error.message ?: error.javaClass.simpleName),
                         "type" to error.javaClass.name,
+                        // The stack trace, causes included: type and
+                        // message alone cannot name the crashing
+                        // line. The field cap in log() bounds it,
+                        // top frames first, and scrubText still
+                        // runs over it like every field.
+                        "stack" to error.stackTraceToString(),
                     ),
                 )
             } catch (ignored: Throwable) {

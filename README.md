@@ -53,6 +53,13 @@ Android 10 (API 29) and up, arm64 phones only. Older versions live on the
 Updates install over the old version and keep your settings and saved
 WARP identity.
 
+Verify your download: every release APK is signed with the same
+certificate, SHA-256 fingerprint
+`b18406d4cdbc2b867b85dbdcbcc92dbd7b06c5254342b87b16f77bc8f4754df6`.
+Check it with `apksigner verify --print-certs WayOut-*.apk` from the
+Android SDK build-tools. A different fingerprint is not a WayOut
+release.
+
 > [!CAUTION]
 > Do not clear the app data. That deletes the saved WARP identity,
 > and a fresh registration can be cut by the network.
@@ -97,9 +104,10 @@ flowchart LR
     C --> D["🌐 Internet"]
 ```
 
-1. **Entry.** Aether opens a WARP tunnel over MASQUE. HTTP/2 leads
-   on a fresh network. The fallback is the newer HTTP/3 road with
-   the STUN opener: before the QUIC handshake, two ICE-style STUN
+1. **Entry.** Aether opens a WARP tunnel over MASQUE. HTTP/2 and
+   HTTP/3 are tested equally on a fresh network, neither first by
+   right, and the carriers alternate. The HTTP/3 road carries the
+   STUN opener: before the QUIC handshake, two ICE-style STUN
    binding requests open the UDP flow, so a firewall that drops an
    unrecognised UDP flow after a dozen packets lets the whole flow
    through. If a road greets fine and then blackholes, while the
@@ -166,8 +174,36 @@ credit:
 
 Bundled components are fetched at build time at pinned versions:
 AndroidLibXrayLite v26.12.15, Aether v2.5.2, Zeptun v1.1.3 and
-hev-socks5-tunnel 2.20.0 (hev-r6). Their license texts are in the
+hev-socks5-tunnel 2.20.0 (hev-r6). The QR scanner uses AndroidX
+CameraX 1.5.3 and ZXing core 3.5.4, and the fonts are Vazirmatn
+and Rajdhani. Their license texts are in the
 [`licenses/`](licenses/) folder.
+
+## 🔨 Build from source
+
+You need JDK 17 and the Android SDK (platform 35, build-tools
+35.0.0). The Gradle wrapper is committed, so no Gradle install is
+needed.
+
+```sh
+git clone https://github.com/justVisiting992/WayOut.git
+cd WayOut
+./scripts/fetch-cores.sh
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+`scripts/fetch-cores.sh` downloads the pinned native cores listed
+in [`scripts/pins.env`](scripts/pins.env), checks each one against
+its sha256 pin, and places them where the build expects them:
+`app/libs/libv2ray.aar` for AndroidLibXrayLite, and
+`libaether.so`, `libzeptun.so`, `libzeptun-jni.so` and
+`libhev-socks5-tunnel.so` under
+`app/src/main/jniLibs/arm64-v8a/`. Those files are gitignored and
+never committed. The same script runs in CI, so a local build and
+the GitHub Actions build bundle the exact same cores. The debug
+APK lands at `app/build/outputs/apk/debug/app-debug.apk`. Release
+builds are signed in GitHub Actions only; a local release build
+without the keystore stays unsigned on purpose.
 
 ## 📄 License
 

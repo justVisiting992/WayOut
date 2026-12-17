@@ -1,0 +1,8 @@
+CameraX notice
+
+WayOut uses AndroidX CameraX 1.5.3 (camera-core, camera-camera2,
+camera-lifecycle and camera-view) for the QR scanner. CameraX is
+part of AndroidX and is licensed under the Apache License, Version
+2.0. The full license text, taken from the AndroidX repository
+(github.com/androidx/androidx, LICENSE.txt), is in
+CameraX-LICENSE.txt beside this file.

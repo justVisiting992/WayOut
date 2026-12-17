@@ -1,0 +1,7 @@
+ZXing notice
+
+WayOut uses ZXing core 3.5.4 (com.google.zxing:core) to decode QR
+codes in the scanner. ZXing is licensed under the Apache License,
+Version 2.0. The full license text, taken from the ZXing
+repository (github.com/zxing/zxing, LICENSE), is in
+ZXing-LICENSE.txt beside this file.
