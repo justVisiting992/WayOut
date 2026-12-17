@@ -11,14 +11,28 @@ on:
         required: false
         type: string
 
-# Copied from HWA Converter's workflow: the tag run publishes the
-# release, so the job needs write access to contents.
+# Least permissions: the whole workflow reads by default. Only
+# the publish job below asks for contents write, and it runs
+# only for a release. A debug build never holds a write token.
 permissions:
-  contents: write
+  contents: read
+
+# Two release runs must never race each other into the same
+# release: every release-shaped run (a v* tag, or a manual run
+# with a version typed in) queues in one group and waits its
+# turn. Ordinary builds keep their own group per commit.
+concurrency:
+  group: ${{ (inputs.version != '' || startsWith(github.ref, 'refs/tags/v')) && 'wayout-release' || format('wayout-build-{0}', github.sha) }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.mode.outputs.release }}
+      version: ${{ steps.mode.outputs.version }}
     steps:
       # This repo uses SHA-256 object IDs, which actions/checkout cannot
       # fetch (it initializes a SHA-1 repo). Check out by hand instead.
@@ -31,6 +45,7 @@ jobs:
           git remote add origin https://github.com/${{ github.repository }}.git
           git fetch --depth=1 origin "${{ github.ref }}"
           git checkout FETCH_HEAD
+          chmod +x gradlew scripts/*.sh
 
       # Release road, and why it exists: a release created by hand
       # in the web UI is authored by the user account, even when
@@ -59,6 +74,7 @@ jobs:
           fi
           if [ -z "$VERSION" ]; then
             echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
             echo "Debug build, no release."
             exit 0
           fi
@@ -76,42 +92,47 @@ jobs:
           fi
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Release build: $VERSION, notes from $NOTES"
 
+      # Version guard, before any build spends time: the typed or
+      # tagged version must equal versionName in
+      # app/build.gradle.kts, and both READMEs (version badge,
+      # download link, signing fingerprint) must agree with the
+      # code. The script lives in the repo so the rule can change
+      # without a workflow edit.
+      - name: Check version agreement
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.mode.outputs.release }}" = "true" ]; then
+            bash scripts/check-version.sh "${RELEASE_VERSION}"
+          else
+            bash scripts/check-version.sh
+          fi
+
+      # Actions are pinned by full commit SHA, verified against
+      # the official action repositories on 2026-12-17:
+      # actions/setup-java v4.9.1, actions/upload-artifact
+      # v4.6.2, actions/download-artifact v4.3.0.
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
+      # The pinned native cores, fetched by the same repo script
+      # a human runs from a fresh clone. Versions, URLs and
+      # sha256 pins live in scripts/pins.env, so a core bump
+      # needs no workflow edit.
       - name: Fetch pinned engine artifacts
-        run: |
-          set -euo pipefail
-          mkdir -p app/libs app/src/main/jniLibs/arm64-v8a
-          curl -sL -o app/libs/libv2ray.aar \
-            https://github.com/patterniha/AndroidLibXrayLite/releases/download/v26.12.15/libv2ray.aar
-          echo "9c0fb6f821d50d6ab6acfa75a02054a2a9420393f908763c0d7808dadc201a42  app/libs/libv2ray.aar" | sha256sum -c -
-          curl -sL -o /tmp/aether.tar.gz \
-            https://github.com/patterniha/Aether/releases/download/v2.5.2/aether-android-arm64.tar.gz
-          echo "8c875481c56e8b5e6ede771c15a42794903e56e07bae788ba8f80f581c0ea926  /tmp/aether.tar.gz" | sha256sum -c -
-          tar xzf /tmp/aether.tar.gz -C /tmp
-          cp /tmp/aether app/src/main/jniLibs/arm64-v8a/libaether.so
-          curl -sL -o /tmp/zeptun.zip \
-            https://github.com/Noisemux/zeptun/releases/download/v1.1.3/zeptun-android-jniLibs.zip
-          echo "2222aaaf81a442ef6123f9c80b63ab004884552816849098c898bf1b72b8cdb5  /tmp/zeptun.zip" | sha256sum -c -
-          unzip -o -q /tmp/zeptun.zip -d /tmp/zeptun
-          cp /tmp/zeptun/jniLibs/arm64-v8a/libzeptun.so /tmp/zeptun/jniLibs/arm64-v8a/libzeptun-jni.so \
-            app/src/main/jniLibs/arm64-v8a/
-          curl -sL -o /tmp/hev.zip \
-            https://github.com/CluvexStudio/ZedSecure-Cores/releases/download/hev-r6/hev-android-arm64-v8a.zip
-          echo "d94ff8edb960b74886091032d409df15ce5aaa07d5d87a6f784f139fdb67c75d  /tmp/hev.zip" | sha256sum -c -
-          unzip -o -q /tmp/hev.zip -d /tmp/hev
-          cp /tmp/hev/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
+        run: bash scripts/fetch-cores.sh
+
+      # The committed Gradle wrapper builds the app, in CI and
+      # locally alike. No setup-gradle step: the wrapper version
+      # and its distribution sha256 are pinned in
+      # gradle/wrapper/gradle-wrapper.properties.
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
       # Copied from HWA Converter's workflow: tagged builds are the
       # public releases, so they must be signed with the real
@@ -132,11 +153,19 @@ jobs:
 
       - name: Build debug APK
         if: steps.mode.outputs.release != 'true'
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      # Built-APK guard: badging must carry the code versionName
+      # and versionCode and arm64-v8a native code only. The
+      # script reads the APK itself with aapt2 from the SDK
+      # build-tools on the runner.
+      - name: Verify debug APK
+        if: steps.mode.outputs.release != 'true'
+        run: bash scripts/verify-apk.sh app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK
         if: steps.mode.outputs.release != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wayout-debug
           path: app/build/outputs/apk/debug/app-debug.apk
@@ -152,15 +181,51 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      # Release guard on top of badging: the signing certificate
+      # SHA-256 fingerprint must match the pin in
+      # scripts/pins.env, derived from the published signed APK,
+      # so a wrong keystore fails here instead of publishing.
+      - name: Verify release APK
+        if: steps.mode.outputs.release == 'true'
+        run: bash scripts/verify-apk.sh app/build/outputs/apk/release/app-release.apk --release
 
       - name: Upload release APK
         if: steps.mode.outputs.release == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wayout-release
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+  # Publishing is its own job so the write token exists only
+  # here, only for a release. The build job above never holds
+  # it, and a debug build never starts this job at all.
+  publish:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      # Same hand checkout as the build job: SHA-256 object IDs.
+      # The publish step needs the committed release notes and a
+      # git remote for the tag check.
+      - name: Checkout
+        run: |
+          git init -b main --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Download release APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wayout-release
+          path: dist-in
 
       # The release is created here, with the built-in
       # GITHUB_TOKEN, so its author is github-actions[bot]. That
@@ -173,13 +238,12 @@ jobs:
       # (keep the tag) and re-run this workflow to fix it.
       # A hyphenated tag such as v0.9.15-beta is a prerelease.
       - name: Publish release
-        if: steps.mode.outputs.release == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          cp dist-in/app-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           APK="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           NOTES="docs/releases/${RELEASE_VERSION}.md"
           PRE=""
