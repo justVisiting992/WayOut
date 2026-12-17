@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example v0.9.15-beta. Leave empty for a debug build."
+        required: false
+        type: string
 
 # Copied from HWA Converter's workflow: the tag run publishes the
 # release, so the job needs write access to contents.
@@ -26,6 +31,52 @@ jobs:
           git remote add origin https://github.com/${{ github.repository }}.git
           git fetch --depth=1 origin "${{ github.ref }}"
           git checkout FETCH_HEAD
+
+      # Release road, and why it exists: a release created by hand
+      # in the web UI is authored by the user account, even when
+      # this workflow later uploads the APK into it. A release
+      # created here with the built-in GITHUB_TOKEN is authored by
+      # github-actions[bot], which is the public proof that GitHub
+      # Actions built and published it. So the release is never
+      # created by hand. Either push a v* tag, or run this workflow
+      # manually from the Actions tab and type the version; the
+      # workflow then creates the tag and the release itself.
+      # The release notes are read from docs/releases/<version>.md,
+      # committed with the version bump, so the plain-facts notes
+      # survive without anyone creating the release by hand. A
+      # release run without that file fails here, before any build.
+      - name: Resolve release mode
+        id: mode
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION}"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Debug build, no release."
+            exit 0
+          fi
+          case "$VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::Version must look like v0.9.15-beta, got: $VERSION"
+              exit 1
+              ;;
+          esac
+          NOTES="docs/releases/${VERSION}.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "::error::Release notes file $NOTES is missing or empty. Commit it with the version bump, then run again."
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "Release build: $VERSION, notes from $NOTES"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -69,7 +120,7 @@ jobs:
       # fails here on purpose: a release must never go out
       # debug-signed or unsigned by accident.
       - name: Decode release keystore
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.mode.outputs.release == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -80,11 +131,11 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 -d > app/release.keystore
 
       - name: Build debug APK
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+        if: steps.mode.outputs.release != 'true'
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+        if: steps.mode.outputs.release != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: wayout-debug
@@ -96,7 +147,7 @@ jobs:
       # WayOut-v0.9.0-beta-arm64-v8a.apk. The ABI in the name is what
       # the in-app update checker matches on.
       - name: Build signed release APK
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.mode.outputs.release == 'true'
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -104,40 +155,61 @@ jobs:
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 
       - name: Upload release APK
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.mode.outputs.release == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: wayout-release
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
-      # Copied from HWA Converter's workflow: tagging a version
-      # publishes a GitHub Release with the signed APK as a
-      # downloadable asset. If the release was already created by
-      # hand in the web UI (which is how the tag gets made, and
-      # where the plain-facts release notes go), the create fails
-      # and the APK is uploaded into it instead.
-      # Named adaptation (user ruling, 2026-12-13): a hyphenated
-      # tag such as v0.9.0-beta is a prerelease, created with
-      # --prerelease and enforced after upload so a hand-created
-      # release cannot forget the flag. The in-app checker reads
-      # the releases list, so prereleases still reach users.
+      # The release is created here, with the built-in
+      # GITHUB_TOKEN, so its author is github-actions[bot]. That
+      # is the whole point: public proof the build and publish
+      # happened in GitHub Actions, not on a personal machine.
+      # Never create the release by hand in the web UI first; a
+      # hand-created release keeps the user as author forever,
+      # and this step refuses to upload into one instead of
+      # silently keeping that author. Delete such a release
+      # (keep the tag) and re-run this workflow to fix it.
+      # A hyphenated tag such as v0.9.15-beta is a prerelease.
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.mode.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/WayOut-${GITHUB_REF_NAME}-arm64-v8a.apk"
-          APK="dist/WayOut-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          APK="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          NOTES="docs/releases/${RELEASE_VERSION}.md"
           PRE=""
-          case "${GITHUB_REF_NAME}" in *-*) PRE="--prerelease" ;; esac
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "WayOut ${GITHUB_REF_NAME}" \
-            --generate-notes \
-            $PRE \
-            "$APK" \
-          || gh release upload "${GITHUB_REF_NAME}" "$APK" --clobber
-          if [ -n "$PRE" ]; then
-            gh release edit "${GITHUB_REF_NAME}" --prerelease
+          case "${RELEASE_VERSION}" in *-*) PRE="--prerelease" ;; esac
+          if AUTHOR="$(gh release view "${RELEASE_VERSION}" --json author --jq .author.login 2>/dev/null)"; then
+            if [ "$AUTHOR" != "github-actions[bot]" ]; then
+              echo "::error::Release ${RELEASE_VERSION} already exists and was created by $AUTHOR, not github-actions[bot]. Delete the release only (keep the tag), then re-run this workflow."
+              exit 1
+            fi
+            echo "Bot-created release already exists, refreshing asset and notes."
+            gh release upload "${RELEASE_VERSION}" "$APK" --clobber
+            if [ -n "$PRE" ]; then
+              gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease
+            else
+              gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease=false
+            fi
+          else
+            TARGET=""
+            if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+              if git ls-remote --exit-code origin "refs/tags/${RELEASE_VERSION}" >/dev/null 2>&1; then
+                echo "::error::Tag ${RELEASE_VERSION} already exists but no release does. Push that tag again is not possible; delete the tag, or create the release by re-running the tag workflow run."
+                exit 1
+              fi
+              TARGET="--target ${GITHUB_SHA}"
+            fi
+            gh release create "${RELEASE_VERSION}" \
+              --title "WayOut ${RELEASE_VERSION}" \
+              --notes-file "$NOTES" \
+              $PRE \
+              $TARGET \
+              "$APK"
           fi
+          gh release view "${RELEASE_VERSION}" --json author,tagName,isPrerelease,url
