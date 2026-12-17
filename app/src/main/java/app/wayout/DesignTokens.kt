@@ -612,17 +612,23 @@ object DesignTokens {
 
     /** M3 motion: emphasized easings and the sheet durations. */
     object Motion {
-        // M3 duration ladder (50ms steps): micro feedback short,
-        // small components medium-low, panels medium. Exits run
-        // about half their entrance. No raw ms in view code.
+        // One standard speed for every menu motion (user order
+        // 2026-12-17): submenu expand and collapse, sheet and
+        // panel enter and exit, and the settle to fullscreen or
+        // back all run the M3 long1 duration, 450 ms, on the
+        // emphasized curves below. At 120 Hz the older 250 to
+        // 350 ms ladder read as barely any animation. Micro
+        // press feedback stays short; it is touch response, not
+        // menu motion. No raw ms in view code.
+        const val StandardMs = 450L
         const val PressMs = 100L
         const val PressReleaseMs = 200L
-        const val FadeMs = 150L
-        const val ExpandMs = 300L
-        const val CollapseMs = 250L
-        const val SheetEnterMs = 350L
-        const val SheetExitMs = 300L
-        const val SpringBackMs = 300L
+        const val FadeMs = StandardMs
+        const val ExpandMs = StandardMs
+        const val CollapseMs = StandardMs
+        const val SheetEnterMs = StandardMs
+        const val SheetExitMs = StandardMs
+        const val SpringBackMs = StandardMs
 
         // Cached: PathInterpolator is stateless, and these are asked
         // for on every animation start. One instance each, no churn.

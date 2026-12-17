@@ -237,6 +237,11 @@ class MainActivity : Activity() {
     // and does not stack a sheet over it uninvited.
     private val liveSheets = HashSet<SheetSession>()
     private val livePanels = HashSet<CenterPanelSession>()
+    // Running submenu height animators by body, so a rapid
+    // re-tap cancels the stale one by name instead of letting
+    // its end callback hide a reopened submenu.
+    private val submenuAnimators = java.util.WeakHashMap<View, ValueAnimator>()
+    private val submenuOpen = java.util.WeakHashMap<View, Boolean>()
     private var openOverlayCount = 0
     private var updateDialogOpen = false
     private var firstRunNoticeOpen = false
@@ -2806,6 +2811,11 @@ class MainActivity : Activity() {
         // country and status menus); equal to the opening fraction
         // the sheet does not grow, as before.
         growToFraction: Float = heightFraction,
+        // Modal sheets (the add-subscription popup, user order
+        // 2026-12-17) close only by their own action button,
+        // dragging the handle down, or the phone Back key: a
+        // scrim tap and a handle tap do not dismiss them.
+        private val modal: Boolean = false,
     ) {
         private val dialog: Dialog
         private val scrim: View
@@ -2911,13 +2921,10 @@ class MainActivity : Activity() {
         val maxFlingVelocity: Float =
             viewConfiguration.scaledMaximumFlingVelocity.toFloat()
         // The settle scroller, ViewDragHelper copy: release
-        // settling runs on an OverScroller whose duration comes
-        // from the tracked velocity (computeSettleDuration below),
-        // the same machinery BottomSheetBehavior settles with.
+        // settling runs on an OverScroller, the same machinery
+        // BottomSheetBehavior settles with, at the one standard
+        // menu duration (user order 2026-12-17).
         private val settleScroller = OverScroller(this@MainActivity)
-        // ViewDragHelper settle constants, copied values.
-        private val BASE_SETTLE_DURATION_MS = 256
-        private val MAX_SETTLE_DURATION_MS = 600
         private var settleOnEnd: (() -> Unit)? = null
         /**
          * The sheet's exact lift: how far its top edge sits above
@@ -2959,7 +2966,11 @@ class MainActivity : Activity() {
                 // sits on all of it. A touch listener on ACTION_DOWN,
                 // not a click listener, so nothing in the area is dead.
                 setOnTouchListener { _, event ->
-                    if (event.actionMasked == MotionEvent.ACTION_DOWN) dismiss()
+                    if (!modal &&
+                        event.actionMasked == MotionEvent.ACTION_DOWN
+                    ) {
+                        dismiss()
+                    }
                     true
                 }
             }
@@ -2971,6 +2982,13 @@ class MainActivity : Activity() {
                 ),
             )
             sheet = LinearLayout(this@MainActivity).apply {
+                // The sheet consumes its own touches. Without
+                // this, a tap on non-clickable content such as
+                // the title fell through the sheet to the scrim
+                // behind it and dismissed the menu from inside
+                // (add-subscription popup bug, user report
+                // 2026-12-17).
+                isClickable = true
                 orientation = LinearLayout.VERTICAL
                 val pad = DesignTokens.Component.SheetPaddingDp
                 setPadding(dp(pad), 0, dp(pad), dp(DesignTokens.Space.S2))
@@ -3063,7 +3081,9 @@ class MainActivity : Activity() {
             dragZone.isClickable = true
             dragZone.isFocusable = true
             dragZone.contentDescription = L10n.t("Close sheet")
-            dragZone.setOnClickListener { dismiss() }
+            // A modal sheet's handle closes by dragging down
+            // only, never by tap (user order 2026-12-17).
+            if (!modal) dragZone.setOnClickListener { dismiss() }
             sheet.addView(
                 dragZone,
                 LinearLayout.LayoutParams(
@@ -3357,26 +3377,17 @@ class MainActivity : Activity() {
         }
 
         /**
-         * Settles the lift to [targetLiftPx] continuing at the
-         * finger's [velocityY], ViewDragHelper's settle copied as
-         * a named adaptation: the duration is its
-         * computeAxisDuration (velocity clamped to the system
-         * fling limits, distance influence, 600 ms cap, base
-         * settle when the finger left no significant velocity)
-         * and the motion is its OverScroller, driven frame by
-         * frame with postOnAnimation the way BottomSheetBehavior's
-         * SettleRunnable drives continueSettling. Named
-         * adaptation: the motion range is the full lift range.
-         * The duration reads the parent width exactly as the
-         * source does, even though this sheet moves vertically:
-         * ViewDragHelper.computeAxisDuration takes
-         * mParentView.getWidth() for both axes, and substituting
-         * the window height (the #99 adaptation) more than
-         * doubled every settle duration into the 600 ms cap, so
-         * the sheet visibly slowed against the finger on
-         * release and read as resisting close. The sheet never
-         * stops midway and restarts: one scroller run from the
-         * release position to the target.
+         * Settles the lift to [targetLiftPx] in one OverScroller
+         * run from the release position, driven frame by frame
+         * with postOnAnimation the way BottomSheetBehavior's
+         * SettleRunnable drives continueSettling. The duration
+         * is the shared Motion standard for every settle, expand
+         * to fullscreen, shrink back, spring back and exit
+         * alike (user order 2026-12-17); the tracked velocity
+         * still decides the target in settleRelease, it no
+         * longer shortens the motion into invisibility on a
+         * 120 Hz screen. The sheet never stops midway and
+         * restarts.
          */
         private fun settleToLift(
             targetLiftPx: Float,
@@ -3398,12 +3409,19 @@ class MainActivity : Activity() {
             sheetAnimator?.cancel()
             sheetAnimator = null
             settleOnEnd = onEnd
+            // One standard settle speed for expand to
+            // fullscreen, shrink back, spring back and exit
+            // alike (user order 2026-12-17): the velocity-based
+            // ViewDragHelper duration made the fullscreen
+            // transition barely visible on a 120 Hz screen.
+            // The release position and target are unchanged;
+            // only the duration is the shared Motion standard.
             settleScroller.startScroll(
                 0,
                 liftPx.roundToInt(),
                 0,
                 deltaPx,
-                computeSettleDuration(deltaPx, velocityY),
+                DesignTokens.Motion.SpringBackMs.toInt(),
             )
             sheet.postOnAnimation(object : Runnable {
                 override fun run() {
@@ -3419,46 +3437,6 @@ class MainActivity : Activity() {
                     }
                 }
             })
-        }
-
-        /** ViewDragHelper.computeAxisDuration, copied; see [settleToLift] for adaptations. */
-        private fun computeSettleDuration(deltaPx: Int, velocityY: Float): Int {
-            if (deltaPx == 0) return 0
-            val velocity = clampMag(
-                velocityY.roundToInt(),
-                minFlingVelocity.roundToInt(),
-                maxFlingVelocity.roundToInt(),
-            )
-            // Source-exact: computeAxisDuration reads the parent
-            // width for both axes, never the height.
-            val parentSize = windowWidthPx().coerceAtLeast(1)
-            val halfSize = parentSize / 2
-            val distanceRatio = minOf(1f, kotlin.math.abs(deltaPx).toFloat() / parentSize)
-            val distance = halfSize + halfSize *
-                distanceInfluenceForSnapDuration(distanceRatio)
-            val duration = if (velocity != 0) {
-                4 * (1000f * kotlin.math.abs(distance / velocity)).roundToInt()
-            } else {
-                val motionRange = (dismissTravelPx + maxLiftPx).coerceAtLeast(1f)
-                ((kotlin.math.abs(deltaPx) / motionRange + 1f) *
-                    BASE_SETTLE_DURATION_MS).toInt()
-            }
-            return minOf(duration, MAX_SETTLE_DURATION_MS)
-        }
-
-        /** ViewDragHelper.clampMag, copied. */
-        private fun clampMag(value: Int, absMin: Int, absMax: Int): Int {
-            val absValue = kotlin.math.abs(value)
-            if (absValue < absMin) return 0
-            if (absValue > absMax) return if (value > 0) absMax else -absMax
-            return value
-        }
-
-        /** ViewDragHelper.distanceInfluenceForSnapDuration, copied. */
-        private fun distanceInfluenceForSnapDuration(f: Float): Float {
-            var centered = f - 0.5f
-            centered *= 0.3f * Math.PI.toFloat() / 2.0f
-            return kotlin.math.sin(centered)
         }
 
         /**
@@ -5139,8 +5117,10 @@ class MainActivity : Activity() {
             swapping = true
             old.animate().cancel()
             next.animate().cancel()
+            // One standard menu motion in total: half fading
+            // the old content out, half fading the new in.
             old.animate().alpha(0f)
-                .setDuration(DesignTokens.Motion.FadeMs)
+                .setDuration(DesignTokens.Motion.StandardMs / 2)
                 .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
                 .withEndAction {
                     if (gen != swapGen) return@withEndAction
@@ -5158,7 +5138,7 @@ class MainActivity : Activity() {
                     scroll.addView(next)
                     scroll.scrollTo(0, 0)
                     next.animate().alpha(1f)
-                        .setDuration(DesignTokens.Motion.PressReleaseMs)
+                        .setDuration(DesignTokens.Motion.StandardMs / 2)
                         .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
                         .withEndAction {
                             if (gen != swapGen) return@withEndAction
@@ -5627,86 +5607,12 @@ class MainActivity : Activity() {
         // Expand and collapse animate the body's real height on the
         // M3 emphasized curve, content fading with it. A fade pop
         // with a layout jump is what made sections feel raw.
-        val sectionAnimators = HashMap<LinearLayout, ValueAnimator>()
         val sectionOpen = HashMap<LinearLayout, Boolean>()
         fun animateSectionHeight(body: LinearLayout, open: Boolean) {
             sectionOpen[body] = open
-            // The previous height animator is cancelled by name:
-            // body.animate() never owned it, so a rapid re-tap
-            // let the stale animator's end callback hide or
-            // resize a section the user had just reopened.
-            sectionAnimators.remove(body)?.cancel()
-            body.animate().cancel()
-            if (!ValueAnimator.areAnimatorsEnabled()) {
-                body.visibility = if (open) View.VISIBLE else View.GONE
-                body.layoutParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
-                body.alpha = 1f
-                body.requestLayout()
-                return
-            }
-            if (open) {
-                body.visibility = View.VISIBLE
-                body.measure(
-                    View.MeasureSpec.makeMeasureSpec(content.width, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                )
-                val target = body.measuredHeight
-                val from = if (body.height > 0 && body.layoutParams.height > 0) {
-                    body.height
-                } else {
-                    0
-                }
-                body.layoutParams.height = from
-                val animator = ValueAnimator.ofInt(from, target).apply {
-                    duration = DesignTokens.Motion.ExpandMs
-                    interpolator = DesignTokens.Motion.emphasized()
-                    addUpdateListener { anim ->
-                        body.layoutParams.height = anim.animatedValue as Int
-                        body.alpha = anim.animatedFraction
-                        body.requestLayout()
-                    }
-                    addListener(object : AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: Animator) {
-                            if (sectionAnimators[body] !== this@apply) return
-                            sectionAnimators.remove(body)
-                            if (sectionOpen[body] == true) {
-                                body.layoutParams.height =
-                                    LinearLayout.LayoutParams.WRAP_CONTENT
-                                body.alpha = 1f
-                                body.requestLayout()
-                            }
-                        }
-                    })
-                }
-                sectionAnimators[body] = animator
-                animator.start()
-            } else {
-                val from = body.height
-                val animator = ValueAnimator.ofInt(from, 0).apply {
-                    duration = DesignTokens.Motion.CollapseMs
-                    interpolator = DesignTokens.Motion.emphasized()
-                    addUpdateListener { anim ->
-                        body.layoutParams.height = anim.animatedValue as Int
-                        body.alpha = 1f - anim.animatedFraction
-                        body.requestLayout()
-                    }
-                    addListener(object : AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: Animator) {
-                            if (sectionAnimators[body] !== this@apply) return
-                            sectionAnimators.remove(body)
-                            if (sectionOpen[body] == false) {
-                                body.visibility = View.GONE
-                                body.layoutParams.height =
-                                    LinearLayout.LayoutParams.WRAP_CONTENT
-                                body.alpha = 1f
-                                body.requestLayout()
-                            }
-                        }
-                    })
-                }
-                sectionAnimators[body] = animator
-                animator.start()
-            }
+            // The one shared submenu road, same speed and curve
+            // as the country submenus (user order 2026-12-17).
+            animateSubmenuBody(body, open)
         }
         fun section(title: String, explanation: String): LinearLayout {
             val body = LinearLayout(this).apply {
@@ -6899,6 +6805,103 @@ class MainActivity : Activity() {
         if (restoredY > 0) scroll.post { scroll.scrollTo(0, restoredY) }
     }
 
+
+    /**
+     * The one submenu opening road (user order 2026-12-17):
+     * every submenu body, country Saved exits and
+     * Subscriptions and the settings sections alike, expands
+     * and collapses by animating its real height with the
+     * content fading, at the shared Motion standard speed on
+     * the emphasized curve. The country submenus used to flip
+     * visibility instantly with only the chevron turning,
+     * which read as no animation at all. Animators off means
+     * the instant flip, as everywhere else.
+     */
+    private fun animateSubmenuBody(body: LinearLayout, open: Boolean) {
+        submenuOpen[body] = open
+        submenuAnimators.remove(body)?.cancel()
+        body.animate().cancel()
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            body.visibility = if (open) View.VISIBLE else View.GONE
+            body.layoutParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
+            body.alpha = 1f
+            body.requestLayout()
+            return
+        }
+        if (open) {
+            body.visibility = View.VISIBLE
+            val parentWidth = (body.parent as? View)?.width ?: 0
+            body.measure(
+                if (parentWidth > 0) {
+                    View.MeasureSpec.makeMeasureSpec(
+                        parentWidth, View.MeasureSpec.AT_MOST,
+                    )
+                } else {
+                    View.MeasureSpec.makeMeasureSpec(
+                        0, View.MeasureSpec.UNSPECIFIED,
+                    )
+                },
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            val target = body.measuredHeight
+            val from = if (body.height > 0 && body.layoutParams.height > 0) {
+                body.height
+            } else {
+                0
+            }
+            body.layoutParams.height = from
+            val animator = ValueAnimator.ofInt(from, target).apply {
+                duration = DesignTokens.Motion.ExpandMs
+                interpolator = DesignTokens.Motion.emphasized()
+                addUpdateListener { anim ->
+                    body.layoutParams.height = anim.animatedValue as Int
+                    body.alpha = anim.animatedFraction
+                    body.requestLayout()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (submenuAnimators[body] !== this@apply) return
+                        submenuAnimators.remove(body)
+                        if (submenuOpen[body] == true) {
+                            body.layoutParams.height =
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            body.alpha = 1f
+                            body.requestLayout()
+                        }
+                    }
+                })
+            }
+            submenuAnimators[body] = animator
+            animator.start()
+        } else {
+            val from = body.height
+            val animator = ValueAnimator.ofInt(from, 0).apply {
+                duration = DesignTokens.Motion.CollapseMs
+                interpolator = DesignTokens.Motion.emphasized()
+                addUpdateListener { anim ->
+                    body.layoutParams.height = anim.animatedValue as Int
+                    body.alpha = 1f - anim.animatedFraction
+                    body.requestLayout()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (submenuAnimators[body] !== this@apply) return
+                        submenuAnimators.remove(body)
+                        if (submenuOpen[body] == false) {
+                            body.visibility = View.GONE
+                            body.layoutParams.height =
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            body.alpha = 1f
+                            body.requestLayout()
+                        }
+                    }
+                })
+            }
+            submenuAnimators[body] = animator
+            animator.start()
+        }
+    }
+
     /**
      * Saved exits, above Automatic: an openable entry listing every
      * starred exit with an X to remove it. Tapping the header's
@@ -7069,9 +7072,10 @@ class MainActivity : Activity() {
             })
         }
         chevron.setOnClickListener {
-            val opening = body.visibility != View.VISIBLE
+            val opening = submenuOpen[body] != true &&
+                body.visibility != View.VISIBLE || submenuOpen[body] == false
             if (opening) renderBody()
-            body.visibility = if (opening) View.VISIBLE else View.GONE
+            animateSubmenuBody(body, opening)
             preservedCountry = preservedCountry?.copy(savedExpanded = opening)
             chevron.contentDescription = L10n.t(
                 if (opening) "Hide saved exits" else "Show saved exits"
@@ -7297,9 +7301,10 @@ class MainActivity : Activity() {
             contentDescription = L10n.t("Show subscriptions")
         }
         fun toggle() {
-            val opening = body.visibility != View.VISIBLE
+            val opening = submenuOpen[body] != true &&
+                body.visibility != View.VISIBLE || submenuOpen[body] == false
             if (opening) renderBody()
-            body.visibility = if (opening) View.VISIBLE else View.GONE
+            animateSubmenuBody(body, opening)
             preservedCountry = preservedCountry?.copy(
                 subscriptionsExpanded = opening,
             )
@@ -7321,7 +7326,11 @@ class MainActivity : Activity() {
                     // The sheet behind refreshes with the new entry
                     // in view: list open, chevron turned.
                     renderBody()
-                    if (body.visibility != View.VISIBLE) toggle()
+                    if (submenuOpen[body] != true &&
+                        body.visibility != View.VISIBLE
+                    ) {
+                        toggle()
+                    }
                     refresh()
                 }
             }
@@ -7411,7 +7420,11 @@ class MainActivity : Activity() {
         if (addSubscriptionOpen) return
         addSubscriptionOpen = true
         registerOverlay(OverlayKind.ADD_SUBSCRIPTION)
-        val session = SheetSession(0.5f, DesignTokens.Component.SheetFullscreenFraction)
+        // Not fullscreenable and modal (user order
+        // 2026-12-17): grows no taller than it opens, and
+        // closes only by Add, dragging the handle down, or
+        // Back. Taps inside, title included, never close it.
+        val session = SheetSession(0.5f, 0.5f, modal = true)
         var cancelled = false
         session.addOnDismissStarted {
             // Dismissing is cancelling the UI side: a late fetch
