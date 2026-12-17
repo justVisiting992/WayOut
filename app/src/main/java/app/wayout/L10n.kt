@@ -7,7 +7,13 @@ import java.util.Locale
 /**
  * The app language (user order 2026-12-13): English or Persian,
  * chosen at the very top of the settings menu and persisted in
- * the same preferences store as every other setting. Persian
+ * the same preferences store as every other setting. On the very
+ * first launch, before any manual choice exists, the primary
+ * system locale decides (user order 2026-12-17): a Persian phone
+ * opens in Persian, welcome dialogue included, any other phone
+ * opens in English. That first-launch result is persisted, and a
+ * manual choice in settings overwrites it and wins on every
+ * later launch, in both directions. Persian
  * brings the Vazirmatn font, right-to-left layout and natural
  * Persian phrasing; English-origin jargon (SOCKS, VPN, QR, IP,
  * DNS, MASQUE, WARP, GitHub) stays in English script, the way
@@ -38,10 +44,36 @@ object L10n {
 
     val isFa: Boolean get() = language == PERSIAN
 
+    /**
+     * Pure resolution, unit-tested: a saved manual choice always
+     * wins; with none saved, the primary system language decides,
+     * Persian (fa, including fa-IR and every other fa variant)
+     * opens Persian, anything else opens English.
+     */
+    fun resolveLanguage(saved: String?, systemLanguage: String?): String {
+        if (saved != null) return if (saved == PERSIAN) PERSIAN else ENGLISH
+        val primary = systemLanguage?.lowercase(Locale.ROOT)
+            ?.substringBefore('-')?.substringBefore('_')
+        return if (primary == PERSIAN || primary == "fas") PERSIAN else ENGLISH
+    }
+
     fun load(context: Context): String {
-        language = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_LANGUAGE, ENGLISH) ?: ENGLISH
-        if (language != PERSIAN) language = ENGLISH
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_LANGUAGE, null)
+        if (saved != null) {
+            language = resolveLanguage(saved, null)
+            return language
+        }
+        // First launch, no manual choice yet: the standard
+        // platform road is the primary locale of the system
+        // configuration locale list (Configuration.getLocales,
+        // API 24 and up; the app floor is API 29). The result is
+        // persisted so the first-launch language is stable, and
+        // save() overwrites it the moment the user chooses.
+        val locales = context.resources.configuration.locales
+        val systemLanguage = if (locales.isEmpty) null else locales[0].language
+        language = resolveLanguage(null, systemLanguage)
+        prefs.edit().putString(KEY_LANGUAGE, language).apply()
         return language
     }
 
