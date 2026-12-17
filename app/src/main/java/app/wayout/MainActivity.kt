@@ -2924,7 +2924,14 @@ class MainActivity : Activity() {
         // settling runs on an OverScroller, the same machinery
         // BottomSheetBehavior settles with, at the one standard
         // menu duration (user order 2026-12-17).
-        private val settleScroller = OverScroller(this@MainActivity)
+        // The opening curve, so a close travels like the open
+        // reversed instead of lingering at its start on the
+        // accelerate curve (user report 2026-12-17: closing
+        // read slower than opening at the same duration).
+        private val settleScroller = OverScroller(
+            this@MainActivity,
+            DesignTokens.Motion.emphasizedDecelerate(),
+        )
         private var settleOnEnd: (() -> Unit)? = null
         /**
          * The sheet's exact lift: how far its top edge sits above
@@ -3380,13 +3387,14 @@ class MainActivity : Activity() {
          * Settles the lift to [targetLiftPx] in one OverScroller
          * run from the release position, driven frame by frame
          * with postOnAnimation the way BottomSheetBehavior's
-         * SettleRunnable drives continueSettling. The duration
-         * is the shared Motion standard for every settle, expand
-         * to fullscreen, shrink back, spring back and exit
-         * alike (user order 2026-12-17); the tracked velocity
-         * still decides the target in settleRelease, it no
-         * longer shortens the motion into invisibility on a
-         * 120 Hz screen. The sheet never stops midway and
+         * SettleRunnable drives continueSettling. Automatic
+         * motion runs the shared Motion standard speed, the
+         * opening speed; less remaining travel or a faster
+         * release fling takes proportionally less, so a
+         * dragged sheet continues at the finger's speed
+         * (user order 2026-12-17). While the finger is down
+         * there is no settle at all: the drag road applies
+         * the lift 1:1. The sheet never stops midway and
          * restarts.
          */
         private fun settleToLift(
@@ -3409,19 +3417,43 @@ class MainActivity : Activity() {
             sheetAnimator?.cancel()
             sheetAnimator = null
             settleOnEnd = onEnd
-            // One standard settle speed for expand to
-            // fullscreen, shrink back, spring back and exit
-            // alike (user order 2026-12-17): the velocity-based
-            // ViewDragHelper duration made the fullscreen
-            // transition barely visible on a 120 Hz screen.
-            // The release position and target are unchanged;
-            // only the duration is the shared Motion standard.
+            // Automatic motion runs the standard speed: the
+            // full opening travel takes StandardMs, exactly
+            // the opening. A settle over less remaining
+            // travel takes proportionally less, and a release
+            // fling faster than that standard speed shortens
+            // it further, so the sheet continues at the
+            // finger's speed after release instead of
+            // resisting it for a fixed 450 ms over a short
+            // remainder (user report 2026-12-17). The floor
+            // keeps a short settle visible, never instant.
+            // In landscape the stretched sheet's growth
+            // travel is only the margins, so this same road
+            // settles that short travel quickly instead of
+            // dragging it out at portrait duration.
+            val referenceTravelPx = maxOf(
+                dismissTravelPx.toFloat(),
+                maxLiftPx,
+                1f,
+            )
+            val distancePx = kotlin.math.abs(deltaPx).toFloat()
+            var durationMs = DesignTokens.Motion.StandardMs *
+                distancePx / referenceTravelPx
+            val releaseSpeed = kotlin.math.abs(velocityY)
+            if (releaseSpeed > minFlingVelocity) {
+                val flingMs = distancePx / releaseSpeed * 1000f
+                if (flingMs < durationMs) durationMs = flingMs
+            }
+            val settleMs = durationMs.toLong().coerceIn(
+                DesignTokens.Motion.SettleMinMs,
+                DesignTokens.Motion.StandardMs,
+            )
             settleScroller.startScroll(
                 0,
                 liftPx.roundToInt(),
                 0,
                 deltaPx,
-                DesignTokens.Motion.SpringBackMs.toInt(),
+                settleMs.toInt(),
             )
             sheet.postOnAnimation(object : Runnable {
                 override fun run() {
@@ -3479,6 +3511,29 @@ class MainActivity : Activity() {
                 })
                 start()
             }
+        }
+
+        /**
+         * A finger landing anywhere on the sheet content takes
+         * the sheet over at once: any running enter or settle
+         * animation stops where it stands, so the sheet never
+         * keeps travelling against the touch while the drag
+         * is still proving itself past touch slop.
+         */
+        fun grabForTouch() {
+            if (!dismissing) cancelSettle()
+        }
+
+        /**
+         * A touch that never became a sheet drag ends here:
+         * if the grab froze the sheet away from a rest height,
+         * it settles to the nearer rest at the standard speed.
+         * A tap never dismisses through this road.
+         */
+        fun resumeAfterTouch() {
+            if (dismissing || finished) return
+            val nearerMax = liftPx > maxLiftPx / 2f
+            springBack(0f, if (nearerMax) maxHeightPx else sheetHeightPx)
         }
 
         /** Ends a drag without closing: cancel and extra fingers land here. */
@@ -3728,6 +3783,10 @@ class MainActivity : Activity() {
                     downScrollY = scrollY
                     tracker?.recycle()
                     tracker = VelocityTracker.obtain().also { session.addRawMovement(it, event) }
+                    // The touch owns the sheet from this frame:
+                    // no enter or settle animation travels
+                    // against the finger.
+                    session.grabForTouch()
                     return super.dispatchTouchEvent(event)
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
@@ -3804,9 +3863,12 @@ class MainActivity : Activity() {
                             }
                             super.dispatchTouchEvent(cancel)
                             cancel.recycle()
-                            session.applyNestedDelta(
-                                -(if (dragEstablished) topPullPx else topPullPx - slopPx),
-                            )
+                            // The whole past-the-top distance,
+                            // slop included: content never
+                            // scrolled it, so subtracting slop
+                            // left the sheet lagging the finger
+                            // by that much for the whole drag.
+                            session.applyNestedDelta(-topPullPx)
                             return true
                         }
                         if (totalDrag > slopPx &&
@@ -3856,7 +3918,16 @@ class MainActivity : Activity() {
                     tracker = null
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     topPullPx = 0f
-                    if (!takingOver) return super.dispatchTouchEvent(event)
+                    if (!takingOver) {
+                        val handled = super.dispatchTouchEvent(event)
+                        // The grab may have frozen an enter or
+                        // settle mid-travel; a tap or a content
+                        // scroll hands the sheet back to its
+                        // nearer rest instead of leaving it
+                        // parked between heights.
+                        session.resumeAfterTouch()
+                        return handled
+                    }
                     takingOver = false
                     if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
                         session.cancelDrag()
@@ -4190,10 +4261,15 @@ class MainActivity : Activity() {
                 noteDismissed()
                 return
             }
+            // Closing travels on the opening curve at the
+            // opening duration: the accelerate curve spent
+            // most of its time near the start, so Settings
+            // and About read as closing slower than they
+            // opened (user report 2026-12-17).
             animatePanel(
                 0f,
                 DesignTokens.Motion.SheetExitMs,
-                DesignTokens.Motion.emphasizedAccelerate(),
+                DesignTokens.Motion.emphasizedDecelerate(),
                 onEnd = {
                     runCatching { dialog.dismiss() }
                     noteDismissed()
@@ -5121,7 +5197,7 @@ class MainActivity : Activity() {
             // the old content out, half fading the new in.
             old.animate().alpha(0f)
                 .setDuration(DesignTokens.Motion.StandardMs / 2)
-                .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
+                .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
                 .withEndAction {
                     if (gen != swapGen) return@withEndAction
                     if (session.isDismissed) {

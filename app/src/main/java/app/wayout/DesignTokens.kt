@@ -619,7 +619,12 @@ object DesignTokens {
         // emphasized curves below. At 120 Hz the older 250 to
         // 350 ms ladder read as barely any animation. Micro
         // press feedback stays short; it is touch response, not
-        // menu motion. No raw ms in view code.
+        // menu motion. While a finger drags a menu there is no
+        // timed animation at all: the menu follows the touch
+        // 1:1, and only automatic motion after release, Back,
+        // or a tap runs this standard speed, closing on the
+        // opening curve so close and open feel equal in
+        // portrait and landscape alike. No raw ms in view code.
         const val StandardMs = 450L
         const val PressMs = 100L
         const val PressReleaseMs = 200L
@@ -629,6 +634,12 @@ object DesignTokens {
         const val SheetEnterMs = StandardMs
         const val SheetExitMs = StandardMs
         const val SpringBackMs = StandardMs
+        // Floor for a settle over short remaining travel or
+        // after a fast release fling: visible, never instant,
+        // and never the full standard over a remainder the
+        // finger already travelled. Automatic full-travel
+        // open and close both run StandardMs.
+        const val SettleMinMs = 140L
 
         // Cached: PathInterpolator is stateless, and these are asked
         // for on every animation start. One instance each, no churn.
