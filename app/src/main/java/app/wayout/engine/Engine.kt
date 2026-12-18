@@ -3808,9 +3808,34 @@ object Engine {
         // Dead memory flush: a verified spare this round proves
         // the entry carried traffic; otherwise the entry
         // witnesses must answer first. Our own cancel, a dead
-        // entry and a busy probe gate brand nobody.
+        // entry and a busy probe gate brand nobody. Outage
+        // cluster guard (Bettbox v1.20.5, see
+        // DeadMemoryGuard): a round that tested at least 5
+        // distinct candidates, proved none and failed them
+        // all brands nobody, witness or not, because that
+        // shape is the road collapsing, not 5 dead configs.
+        // A country rejection still proves the chain carried
+        // traffic, so it counts as proved beside added spares.
+        val clusterGuardBlocks = !DeadMemoryGuard.shouldBrandFailures(
+            distinctTested = finished,
+            proved = added + countryRejected,
+            distinctFailed = failedRaws.distinct().size,
+            cancelled = batchCancelled,
+        )
+        if (clusterGuardBlocks && failedRaws.isNotEmpty() && !batchCancelled) {
+            LivingLog.log(
+                "POOL",
+                "outage cluster guard: all-fail spare round, nobody branded dead",
+                mapOf(
+                    "tested" to finished.toString(),
+                    "failed" to failedRaws.distinct().size.toString(),
+                    "added" to added.toString(),
+                    "countryRejected" to countryRejected.toString(),
+                ),
+            )
+        }
         val witnessRemainingMs = deadlineMs - (nowMs() - fillStartedAt)
-        if (failedRaws.isNotEmpty() && !batchCancelled &&
+        if (!clusterGuardBlocks && failedRaws.isNotEmpty() && !batchCancelled &&
             epochAtStart == spareEpoch.get() && genuineFailure(checkRebuild = false) &&
             (added > 0 || (witnessRemainingMs > 0L &&
                 entryAliveWitness(witnessRemainingMs) == true))
@@ -5121,9 +5146,37 @@ object Engine {
             // loss, a busy witness gate or our own cancel
             // brands nobody.
             val failedRaws = ArrayList<String>()
-            fun flushDead(entryProven: Boolean) {
+            fun flushDead(entryProven: Boolean, provedInRound: Int) {
                 if (!entryProven || batch in cancelledBatches) return
                 if (!sessionAlive(gen) || networkDown) return
+                // Outage cluster guard (Bettbox v1.20.5, see
+                // DeadMemoryGuard): a round that tested at
+                // least 5 distinct candidates, proved none
+                // and failed them all brands nobody, witness
+                // or not. A country rejection proves the
+                // chain carried traffic, so it counts as
+                // proved; the success flush below passes a
+                // proved candidate by construction. The
+                // failures stay listed for the batch-end log.
+                val proved = countryRejected + provedInRound
+                if (!DeadMemoryGuard.shouldBrandFailures(
+                        distinctTested = tested,
+                        proved = proved,
+                        distinctFailed = failedRaws.distinct().size,
+                        cancelled = batch in cancelledBatches,
+                    )
+                ) {
+                    LivingLog.log(
+                        "CHAIN",
+                        "outage cluster guard: all-fail checked round, nobody branded dead",
+                        mapOf(
+                            "tested" to tested.toString(),
+                            "failed" to failedRaws.distinct().size.toString(),
+                            "countryRejected" to countryRejected.toString(),
+                        ),
+                    )
+                    return
+                }
                 for (raw in failedRaws) rememberDead(raw)
                 failedRaws.clear()
             }
@@ -5132,6 +5185,27 @@ object Engine {
             // inside the same budget, never as an extra probe.
             fun flushDeadWithWitness() {
                 if (failedRaws.isEmpty()) return
+                // Cluster guard first: an all-fail round
+                // brands nobody, so the witness probe itself
+                // is not spent either.
+                if (!DeadMemoryGuard.shouldBrandFailures(
+                        distinctTested = tested,
+                        proved = countryRejected,
+                        distinctFailed = failedRaws.distinct().size,
+                        cancelled = batch in cancelledBatches,
+                    )
+                ) {
+                    LivingLog.log(
+                        "CHAIN",
+                        "outage cluster guard: all-fail checked round, nobody branded dead",
+                        mapOf(
+                            "tested" to tested.toString(),
+                            "failed" to failedRaws.distinct().size.toString(),
+                            "countryRejected" to countryRejected.toString(),
+                        ),
+                    )
+                    return
+                }
                 if (permits > 0) {
                     releaseProbePermits(1, "checked batch witness flush")
                     permits--
@@ -5140,6 +5214,7 @@ object Engine {
                 flushDead(
                     witnessRemainingMs > 0L &&
                         entryAliveWitness(witnessRemainingMs) == true,
+                    provedInRound = 0,
                 )
             }
             // Launched probes are windowed to the permits held
@@ -5264,7 +5339,7 @@ object Engine {
                         evidenceGateStopped = true
                     }
                     if (delay >= 0) {
-                        flushDead(entryProven = true)
+                        flushDead(entryProven = true, provedInRound = 1)
                         LivingLog.log(
                             "CHAIN",
                             "first answering config checked and selected",
