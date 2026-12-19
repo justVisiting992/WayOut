@@ -334,7 +334,10 @@ cd WayOut
 `app/libs/libv2ray.aar` برای AndroidLibXrayLite و فایل‌های
 `libaether.so` و `libzeptun.so` و `libzeptun-jni.so` و
 `libhev-socks5-tunnel.so` در
-`app/src/main/jniLibs/arm64-v8a/`. این فایل‌ها در gitignore هستند
+`app/src/main/jniLibs/arm64-v8a/`. فهرست فعلی خروجی‌های Collector
+را هم در `app/src/main/assets/mixed_seed.txt` می‌گذارد؛ همان فهرست
+داخلی‌ای که نصب تازه وقتی اولین دانلود فهرستش نشد به آن برمی‌گردد.
+این فایل‌ها در gitignore هستند
 و هیچ‌وقت commit نمی‌شوند. همین اسکریپت در CI هم اجرا می‌شود، پس
 ساخت محلی و ساخت GitHub Actions دقیقاً همان هسته‌ها را همراه
 دارند. APK دیباگ در `app/build/outputs/apk/debug/app-debug.apk`

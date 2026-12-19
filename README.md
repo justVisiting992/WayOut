@@ -199,7 +199,10 @@ its sha256 pin, and places them where the build expects them:
 `app/libs/libv2ray.aar` for AndroidLibXrayLite, and
 `libaether.so`, `libzeptun.so`, `libzeptun-jni.so` and
 `libhev-socks5-tunnel.so` under
-`app/src/main/jniLibs/arm64-v8a/`. Those files are gitignored and
+`app/src/main/jniLibs/arm64-v8a/`. It also downloads the current
+Collector exit list into `app/src/main/assets/mixed_seed.txt`, the
+built-in seed list a fresh install falls back to when its first
+list download fails. Those files are gitignored and
 never committed. The same script runs in CI, so a local build and
 the GitHub Actions build bundle the exact same cores. The debug
 APK lands at `app/build/outputs/apk/debug/app-debug.apk`. Release

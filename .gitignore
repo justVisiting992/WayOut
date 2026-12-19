@@ -4,5 +4,6 @@ build/
 app/build/
 app/libs/libv2ray.aar
 app/src/main/jniLibs/
+app/src/main/assets/mixed_seed.txt
 local.properties
 *.keystore

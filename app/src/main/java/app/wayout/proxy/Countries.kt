@@ -88,9 +88,11 @@ object Countries {
      * then shows only countries at or above
      * [MIN_SELECTABLE_CONFIGS] through [visible], so a country
      * the list rotated out, or one with only a handful of
-     * configs, is omitted. Cache empty or unreadable: the
-     * default 23 alone, no counts, so no country row shows
-     * until a list lands and is counted. Sorted by name. Junk
+     * configs, is omitted. No usable cache: the built-in
+     * seed list is counted instead, so a fresh install
+     * shows counted country rows before its first download.
+     * Neither cache nor seed: the default 23 alone, no
+     * counts, so no country row shows. Sorted by name. Junk
      * flags with no ISO
      * name never become countries. Selection, pool and the
      * country proof gate are code-generic in Engine, so any
@@ -178,21 +180,37 @@ object Countries {
     private fun computeSelectable(context: Context): List<Pair<Country, Int>> {
         val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
         val counts = HashMap<String, Int>()
-        if (cache.isFile && cache.length() in 1..(16L * 1024 * 1024)) {
+        // Counts read the same list a connect would: the
+        // on-device cache when one stands, else the
+        // built-in seed, so a fresh install shows country
+        // rows with counts before its first download ever
+        // lands. A cache that parses to nothing falls
+        // through to the seed, mirroring Engine.loadList.
+        // The stamp stays the cache file stamp: storing a
+        // downloaded cache changes it and recounts, while
+        // seed counts under an absent cache stand until
+        // then.
+        val cacheText = if (cache.isFile && cache.length() in 1..(16L * 1024 * 1024)) {
             // A read failure throws, so the count retries later
             // instead of caching the default list under this
             // stamp forever. An absent or empty cache is not a
-            // failure: the default 23 stand.
-            val text = cache.readText()
-            for (candidate in ProxyLink.parseAll(text)) {
-                val code = ProxyLink.countryCodeOf(candidate.name) ?: continue
-                // EU is a display name for a proven exit, never a
-                // selectable country: no trace ever proves EU, so
-                // the pick could never pass the country gate.
-                if (code == "EU") continue
-                if (CountryNames.nameOf(code) == null && byCode[code] == null) continue
-                counts[code] = (counts[code] ?: 0) + 1
-            }
+            // failure: the seed, or the default 23, stand.
+            cache.readText()
+        } else {
+            null
+        }
+        var candidates = cacheText?.let { ProxyLink.parseAll(it) }.orEmpty()
+        if (candidates.isEmpty()) {
+            candidates = ListSeed.read(context)?.let { ProxyLink.parseAll(it) }.orEmpty()
+        }
+        for (candidate in candidates) {
+            val code = ProxyLink.countryCodeOf(candidate.name) ?: continue
+            // EU is a display name for a proven exit, never a
+            // selectable country: no trace ever proves EU, so
+            // the pick could never pass the country gate.
+            if (code == "EU") continue
+            if (CountryNames.nameOf(code) == null && byCode[code] == null) continue
+            counts[code] = (counts[code] ?: 0) + 1
         }
         if (counts.isEmpty()) return defaultSorted
         val merged = LinkedHashMap<String, Pair<Country, Int>>()

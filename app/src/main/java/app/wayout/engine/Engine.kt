@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import app.wayout.proxy.Countries
+import app.wayout.proxy.ListSeed
 import app.wayout.proxy.ProxyCandidate
 import app.wayout.proxy.ProxyLink
 import dev.zeptun.Zeptun
@@ -9588,7 +9589,15 @@ object Engine {
         }
         val usable = cachedText.isNotEmpty() && parseListCached(cachedText).isNotEmpty()
         val ageMs = if (usable) System.currentTimeMillis() - cache.lastModified() else Long.MAX_VALUE
-        if (usable && ageMs in 0..LIST_CACHE_MAX_AGE_MS) {
+        // The built-in seed is read only when no usable
+        // cache exists, so an existing cache, fresh or
+        // stale, wins exactly as before and never pays the
+        // asset read or parse. Precedence lives in
+        // ListSeed.plan, tested there.
+        val seedText = if (usable) null else ListSeed.read(context)
+        val seedUsable = seedText != null && parseListCached(seedText).isNotEmpty()
+        val plan = ListSeed.plan(usable, ageMs, LIST_CACHE_MAX_AGE_MS, seedUsable)
+        if (plan.useCache && !plan.queueRefreshAfterConnect) {
             LivingLog.log(
                 "LIST", "list from fresh cache",
                 mapOf("bytes" to cachedText.length.toString(), "ageMs" to ageMs.toString()),
@@ -9596,7 +9605,7 @@ object Engine {
             narrate("Reading cached list", StepKind.LIST)
             return cachedText
         }
-        if (usable) {
+        if (plan.useCache) {
             // Stale cache serves connect at once; the refresh
             // runs in background after TUN up. Refreshing in
             // the connect path stalled the entry for 32 s and
@@ -9610,27 +9619,45 @@ object Engine {
             narrate("Reading cached list", StepKind.LIST)
             staleListRefreshPending = true
             return cachedText
-        } else if (cache.exists()) {
+        }
+        if (cache.exists()) {
             LivingLog.log("LIST", "on-device cache unusable, fetching")
         }
         lastListFetchEntryCondemned = false
-        val body = fetchListBody()
+        val body = fetchListBody(plan.fetchTimeoutMs)
         if (body != null) {
             storeCache(context, body)
             return body
+        }
+        if (plan.seedFallback && seedText != null) {
+            // First start on a road where the download dies:
+            // the built-in seed serves this connect, the
+            // background refresh after TUN up retries the
+            // download through the serving chain, and its
+            // first success is stored as the cache and
+            // replaces the seed for good. The seed itself
+            // is never written to the cache file, so it can
+            // never pose as a fresh cache or overwrite one.
+            LivingLog.log(
+                "LIST", "list download failed, using built-in seed list, refresh queued after connect",
+                mapOf("bytes" to seedText.length.toString()),
+            )
+            narrate("List download failed, using built-in list", StepKind.LIST, StepTone.WARN)
+            staleListRefreshPending = true
+            return seedText
         }
         LivingLog.log("LIST", "no list available from any route")
         return null
     }
 
     /** Tunnel-only list fetch, user ruling 2026-12-11: no direct fallback. */
-    private fun fetchListBody(): String? {
+    private fun fetchListBody(timeoutMs: Int = ListSeed.FETCH_TIMEOUT_WITHOUT_SEED_MS): String? {
         try {
             val response = SocksHttp.get(
                 AetherSupervisor.PORT,
                 "raw.githubusercontent.com",
                 "/justVisiting992/xray-Config-Collector/main/mixed_iran.txt",
-                45_000,
+                timeoutMs,
             )
             if (response.status == 200 && parseListCached(response.body).isNotEmpty()) {
                 LivingLog.log("LIST", "list fetched through tunnel", mapOf("bytes" to response.body.length.toString()))

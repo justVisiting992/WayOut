@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Fetch the pinned native cores WayOut bundles, verified by sha256.
-# Used by CI and by humans building from a fresh clone: the pins
-# live in scripts/pins.env, this script only knows the road each
-# artifact takes into the tree.
+# Fetch the pinned native cores WayOut bundles, verified by sha256,
+# plus the built-in seed list. Used by CI and by humans building
+# from a fresh clone: the pins live in scripts/pins.env, this
+# script only knows the road each artifact takes into the tree.
 #
 # Where files land (all gitignored, never committed):
 #   app/libs/libv2ray.aar                              AndroidLibXrayLite
@@ -10,6 +10,7 @@
 #   app/src/main/jniLibs/arm64-v8a/libzeptun.so        Zeptun
 #   app/src/main/jniLibs/arm64-v8a/libzeptun-jni.so    Zeptun JNI
 #   app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so  hev fallback
+#   app/src/main/assets/mixed_seed.txt                 seed exit list
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -54,5 +55,29 @@ fetch "$HEV_URL" "$HEV_SHA256" "$work/hev.zip"
 unzip -o -q "$work/hev.zip" -d "$work/hev"
 cp "$work/hev/libhev-socks5-tunnel.so" app/src/main/jniLibs/arm64-v8a/
 
+# Built-in seed list: the entire Collector mixed_iran.txt as
+# of this build, shipped in the APK so a fresh install still
+# has exit configs when the list download through the entry
+# road fails. Fetched fresh here, never committed, so no
+# stale snapshot rots in the repo and every release build
+# carries the list as of that build. No sha pin: the list
+# republishes every 12 hours by design. The guards instead:
+# the fetch must succeed, the body must hold at least 1000
+# config links, and it must stay under the app's own 16 MiB
+# list cap. Any failure stops the build loudly rather than
+# silently shipping a seedless APK.
+echo "Seed list mixed_iran.txt"
+mkdir -p app/src/main/assets
+curl -fsSL --retry 3 -o "$work/mixed_seed.txt" \
+  "https://raw.githubusercontent.com/justVisiting992/xray-Config-Collector/main/mixed_iran.txt"
+seed_links="$(grep -c '://' "$work/mixed_seed.txt" || true)"
+seed_bytes="$(wc -c < "$work/mixed_seed.txt")"
+if [ "$seed_links" -lt 1000 ] || [ "$seed_bytes" -ge 16777216 ]; then
+  echo "fetch-cores: seed list unusable: $seed_links links, $seed_bytes bytes" >&2
+  exit 1
+fi
+cp "$work/mixed_seed.txt" app/src/main/assets/mixed_seed.txt
+echo "Seed list: $seed_links links, $seed_bytes bytes"
+
 echo "Cores in place:"
-ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/
+ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/
