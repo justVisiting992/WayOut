@@ -1,7 +1,13 @@
-<div dir="rtl" align="center">
+<div dir="rtl">
 
-| [<img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی](README.fa.md) | [English](README.md) |
-| :---: | :---: |
+<div align="center">
+
+<table dir="rtl" align="center">
+<tr>
+<td align="center"><a href="README.fa.md"><img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی</a></td>
+<td align="center"><a href="README.md">English</a></td>
+</tr>
+</table>
 
 <img src="docs/icon.png" width="128" alt="آیکون WayOut">
 
@@ -26,15 +32,13 @@
 
 </div>
 
-<div dir="rtl" align="center">
+<div align="center">
 
 **[⬇️ دانلود](#download) · [📸 عکس‌ها](#screenshots) · [✨ امکانات](#features) · [🔗 چطور کار می‌کند](#how-it-works) · [⚠️ دانستنی‌ها](#good-to-know) · [🙏 ساخته‌شده بر پایهٔ](#built-on)**
 
 </div>
 
 ---
-
-<div dir="rtl">
 
 دکمهٔ اتصال را بزنید. WayOut ورودی را بالا می‌آورد، لیست کانفیگ‌ها را
 از داخل تونل می‌گیرد، کانفیگ‌ها را با ترتیب تصادفی بررسی می‌کند و
@@ -48,35 +52,37 @@
 
 ## <a id="download"></a>⬇️ دانلود
 
-</div>
-
-<div dir="rtl" align="center">
+<div align="center">
 
 <a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.18-beta"><img alt="Download WayOut v0.9.18-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.18--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
-<div dir="rtl">
-
-Android 10 (API 29) و بالاتر، فقط گوشی‌های arm64. نسخه‌های قبلی در
+برای Android 10 (API 29) و بالاتر، فقط گوشی‌های arm64. نسخه‌های قبلی در
 **[صفحهٔ نسخه‌ها](https://github.com/justVisiting992/WayOut/releases)**
 هستند. نسخهٔ جدید روی نسخهٔ قبلی نصب می‌شود و تنظیمات و هویت
 ذخیره‌شدهٔ WARP می‌ماند.
 
 دانلودتان را بررسی کنید: همهٔ APKهای نسخه‌ها با یک گواهی امضا
-می‌شوند، با اثر انگشت SHA-256 برابر
-`b18406d4cdbc2b867b85dbdcbcc92dbd7b06c5254342b87b16f77bc8f4754df6`.
-با دستور `apksigner verify --print-certs WayOut-*.apk` از
-build-tools در Android SDK بررسی‌اش کنید. اثر انگشت متفاوت یعنی
-نسخهٔ WayOut نیست.
+می‌شوند و اثر انگشت SHA-256 گواهی این است:
+
+<div dir="ltr">
+
+```text
+b18406d4cdbc2b867b85dbdcbcc92dbd7b06c5254342b87b16f77bc8f4754df6
+```
+
+</div>
+
+برای بررسی، از دستور `apksigner verify --print-certs WayOut-*.apk`
+در build-tools مربوط به Android SDK استفاده کنید. اثر انگشت متفاوت
+یعنی نسخهٔ WayOut نیست.
 
 > [!CAUTION]
 > داده‌های برنامه را پاک نکنید: هویت ذخیره‌شدهٔ WARP پاک می‌شود و
 > ثبت‌نام تازه ممکن است زیر تیغ شبکه بیفتد.
 
 ## <a id="screenshots"></a>📸 عکس‌ها
-
-</div>
 
 <table dir="rtl" align="center">
 <tr>
@@ -107,8 +113,6 @@ build-tools در Android SDK بررسی‌اش کنید. اثر انگشت مت�
 <td align="center"><img src="docs/screenshots/05-exit-country.png" width="200" alt="کشور خروجی"></td>
 </tr>
 </table>
-
-<div dir="rtl">
 
 ## <a id="features"></a>✨ امکانات
 
@@ -207,16 +211,12 @@ build-tools در Android SDK بررسی‌اش کنید. اثر انگشت مت�
 
 ## <a id="how-it-works"></a>🔗 چطور کار می‌کند
 
-</div>
-
 ```mermaid
 flowchart RL
     A["📱 گوشی شما"] --> B["🚪 ورودی WARP<br/>MASQUE HTTP/2 + HTTP/3 STUN"]
     B --> C["🌍 کانفیگ خروجی<br/>بررسی‌شده، کشور ثابت‌شده"]
     C --> D["🌐 اینترنت"]
 ```
-
-<div dir="rtl">
 
 ۱. **ورودی.** Aether یک تونل WARP روی MASQUE باز می‌کند. در شبکهٔ تازه
 HTTP/2 و HTTP/3 با STUN opener برابر امتحان می‌شوند و هیچ‌کدام اول نیست. در راه HTTP/3 پیش از
@@ -306,16 +306,20 @@ WayOut روی کار ثابت‌شدهٔ دیگران ایستاده است، ب
 </table>
 
 اجزای همراه هنگام ساخت با نسخه‌های ثابت گرفته می‌شوند:
-AndroidLibXrayLite v26.12.15 و Aether v2.5.2 و Zeptun v1.1.3 و
-hev-socks5-tunnel 2.20.0 (hev-r6). اسکنر QR از AndroidX CameraX
-1.5.3 و ZXing core 3.5.4 استفاده می‌کند و فونت‌ها Vazirmatn و
-Rajdhani هستند. متن مجوزهایشان در پوشهٔ
-[`licenses/`](licenses/) است.
+
+- AndroidLibXrayLite نسخهٔ v26.12.15
+- Aether نسخهٔ v2.5.2
+- Zeptun نسخهٔ v1.1.3
+- hev-socks5-tunnel نسخهٔ 2.20.0 (hev-r6)
+- اسکنر QR با AndroidX CameraX نسخهٔ 1.5.3 و ZXing core نسخهٔ 3.5.4
+- فونت‌های Vazirmatn و Rajdhani
+
+متن مجوزهایشان در پوشهٔ [`licenses/`](licenses/) است.
 
 ## 🔨 ساخت از سورس
 
-JDK 17 و Android SDK (پلتفرم 35 و build-tools 35.0.0) لازم است.
-Gradle wrapper داخل مخزن است و نیازی به نصب Gradle نیست.
+به JDK 17 و Android SDK (پلتفرم 35 و build-tools 35.0.0) نیاز
+دارید. Gradle wrapper داخل مخزن است و نیازی به نصب Gradle نیست.
 
 <div dir="ltr">
 
@@ -331,12 +335,14 @@ cd WayOut
 اسکریپت `scripts/fetch-cores.sh` هسته‌های بومی ثابت‌شده در
 [`scripts/pins.env`](scripts/pins.env) را دانلود می‌کند، هرکدام را
 با sha256 ثابت‌شده‌اش بررسی می‌کند و سر جایشان می‌گذارد:
-`app/libs/libv2ray.aar` برای AndroidLibXrayLite و فایل‌های
-`libaether.so` و `libzeptun.so` و `libzeptun-jni.so` و
-`libhev-socks5-tunnel.so` در
-`app/src/main/jniLibs/arm64-v8a/`. فهرست فعلی خروجی‌های Collector
-را هم در `app/src/main/assets/mixed_seed.txt` می‌گذارد؛ همان فهرست
-داخلی‌ای که نصب تازه وقتی اولین دانلود فهرستش نشد به آن برمی‌گردد.
+
+- `app/libs/libv2ray.aar` برای AndroidLibXrayLite
+- `libaether.so` و `libzeptun.so` و `libzeptun-jni.so` و
+  `libhev-socks5-tunnel.so` در `app/src/main/jniLibs/arm64-v8a/`
+- `app/src/main/assets/mixed_seed.txt` برای فهرست فعلی خروجی‌های
+  Collector؛ همان فهرست داخلی‌ای که نصب تازه وقتی اولین دانلود
+  فهرستش نشد به آن برمی‌گردد
+
 این فایل‌ها در gitignore هستند
 و هیچ‌وقت commit نمی‌شوند. همین اسکریپت در CI هم اجرا می‌شود، پس
 ساخت محلی و ساخت GitHub Actions دقیقاً همان هسته‌ها را همراه
@@ -346,13 +352,14 @@ cd WayOut
 
 ## 📄 مجوز
 
-WayOut نرم‌افزار آزاد با مجوز GNU Affero General Public License نسخهٔ
-۳ است. متن کامل در فایل [`LICENSE`](LICENSE) است.
+WayOut نرم‌افزار آزاد است و با مجوز
+<bdi>GNU Affero General Public License</bdi> نسخهٔ ۳ منتشر می‌شود.
+متن کامل در فایل [`LICENSE`](LICENSE) است.
 
-</div>
-
-<div dir="rtl" align="center">
+<div align="center">
 
 **WayOut** · اتصال بی‌وقفه، با یک ضربه · [⬆️ برگشت به بالا](#wayout)
+
+</div>
 
 </div>
