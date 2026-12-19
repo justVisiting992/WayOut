@@ -124,8 +124,10 @@ object L10n {
     }
 
     /** Translate one displayed string; English mode and unknown strings pass through. */
-    fun t(text: String): String {
-        if (!isFa || text.isEmpty()) return text
+    fun t(text: String): String = translate(text, isFa)
+
+    private fun translate(text: String, persian: Boolean): String {
+        if (!persian || text.isEmpty()) return text
         FA[text]?.let { return it }
         for ((pattern, build) in PATTERNS) {
             val match = pattern.matchEntire(text) ?: continue
@@ -133,6 +135,24 @@ object L10n {
         }
         return text
     }
+
+    /**
+     * The update dialogue subtitle, its two sentences
+     * translated separately: each pattern below matches one
+     * whole sentence, so the joined string matched neither
+     * and the Persian dialogue read the subtitle in English.
+     */
+    fun updateSubtitle(newVersion: String, currentVersion: String): String =
+        updateSubtitle(newVersion, currentVersion, isFa)
+
+    /** The subtitle in a named language, so tests can pin both. */
+    internal fun updateSubtitle(
+        newVersion: String,
+        currentVersion: String,
+        persian: Boolean,
+    ): String =
+        translate("WayOut $newVersion is on GitHub. ", persian) +
+            translate("You have $currentVersion.", persian)
 
     private val PATTERNS: MutableList<Pair<Regex, (MatchResult) -> String>> = mutableListOf(
         Regex("""(\d+) selected""") to { m -> "${faNum(m.groupValues[1])} برنامه انتخاب شده" },

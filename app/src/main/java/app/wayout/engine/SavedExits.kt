@@ -24,6 +24,20 @@ import java.io.File
  * recovers from it instead of losing every star. The write cap is
  * the load cap: a persist that would exceed it refuses and the
  * caller rolls back, so accepted stars always read back.
+ *
+ * Loaded stands only after a parse or a recovery actually
+ * committed. When neither main nor backup can be read, the load
+ * has failed: memory stays empty, persist refuses to overwrite
+ * either file, and the load retries only when the files on disk
+ * change, never in a backup-copying loop. Caps bind new stars,
+ * not history: an existing file past a cap (more entries, a
+ * longer name, a larger file) loads whole and persists
+ * back at its grandfathered size, while growth past the caps
+ * still refuses, so an older build's stars are never trimmed
+ * away by a newer build's limits. Link length is the one cap
+ * that cannot grandfather here: ProxyLink.parse refuses a
+ * longer link at every use, so storing one would keep a star
+ * that can never serve.
  */
 object SavedExits {
 
@@ -48,36 +62,101 @@ object SavedExits {
 
     /** A corrupt or partial file still waiting for its backup: persist must not replace it until the copy lands. */
     private var corruptPendingBackup = false
+    private var corruptPendingFile: File? = null
     private var mainKnownGood = false
+
+    /** Neither file could be read: persist refuses until a load succeeds. */
+    private var loadFailed = false
+    private var loadFailedSignature: String? = null
+
+    /** Size of the file this state loaded from, when past the write cap: persist may hold or shrink it, never grow it. */
+    private var grandfatherBytes = 0L
+
+    private fun fileSignature(file: File, backup: File): String =
+        listOf(file, backup).joinToString("|") {
+            if (it.isFile) "${it.length()}:${it.lastModified()}" else "missing"
+        }
 
     private fun ensureLoaded(context: Context) {
         if (loaded) return
-        loaded = true
-        val dir = context.applicationContext.filesDir
-        val file = File(dir, FILE_NAME)
-        val backup = File(dir, "$FILE_NAME.bak")
-        if (!file.isFile && !backup.isFile) return
-        val main = if (file.isFile) parseStoredFile(file) else null
-        if (main != null) {
-            mainKnownGood = main.skipped == 0
-            commit(main)
-            if (main.skipped > 0) {
-                backupCorrupt(file, "partial, ${main.skipped} items skipped or trimmed")
-            }
+        val dir = runCatching { context.applicationContext.filesDir }.getOrNull()
+        if (dir == null) {
+            loadFailed = true
+            LivingLog.log("APP", "saved exits load failed, files directory unreadable")
             return
         }
-        if (file.isFile) {
-            backupCorrupt(
-                file,
-                if (file.length() > MAX_FILE_BYTES) "oversized" else "unparseable",
-            )
-        }
-        val recovered = if (backup.isFile) parseStoredFile(backup) else null
-        if (recovered != null) {
-            commit(recovered)
+        val file = File(dir, FILE_NAME)
+        val backup = File(dir, "$FILE_NAME.bak")
+        // A failed load retries only when the files change:
+        // re-parsing and re-backing-up the same corrupt bytes
+        // on every read would copy them without bound.
+        if (loadFailed && fileSignature(file, backup) == loadFailedSignature) return
+        try {
+            if (!file.isFile && !backup.isFile) {
+                loaded = true
+                loadFailed = false
+                loadFailedSignature = null
+                return
+            }
+            val main = if (file.isFile) parseStoredFile(file) else null
+            if (main != null) {
+                mainKnownGood = main.skipped == 0
+                grandfatherBytes = file.length()
+                commit(main)
+                if (main.skipped > 0) {
+                    backupCorrupt(file, "partial, ${main.skipped} items skipped or trimmed")
+                }
+                loaded = true
+                loadFailed = false
+                loadFailedSignature = null
+                return
+            }
+            if (file.isFile) {
+                backupCorrupt(file, "unparseable")
+            }
+            val recovered = if (backup.isFile) parseStoredFile(backup) else null
+            if (recovered != null) {
+                mainKnownGood = false
+                grandfatherBytes = backup.length()
+                commit(recovered)
+                if (recovered.skipped > 0) {
+                    backupCorrupt(
+                        backup,
+                        "partial backup, ${recovered.skipped} items skipped or trimmed",
+                    )
+                }
+                LivingLog.log(
+                    "APP", "saved exits recovered from backup",
+                    mapOf("entries" to saved.size.toString()),
+                )
+                loaded = true
+                loadFailed = false
+                loadFailedSignature = null
+                return
+            }
+            // Neither file read: the load failed whole. Loaded
+            // never stands, memory stays empty and persist
+            // refuses, so the unreadable files survive for a
+            // later build or a manual rescue instead of being
+            // overwritten by the first new star.
+            loadFailed = true
+            loadFailedSignature = fileSignature(file, backup)
             LivingLog.log(
-                "APP", "saved exits recovered from backup",
-                mapOf("entries" to saved.size.toString()),
+                "APP", "saved exits load failed, stored file kept untouched",
+                mapOf(
+                    "mainBytes" to if (file.isFile) file.length().toString() else "missing",
+                    "backupBytes" to if (backup.isFile) backup.length().toString() else "missing",
+                ),
+            )
+        } catch (e: Throwable) {
+            // A throw after the commit (the log line) must not
+            // un-load a state that already parsed whole.
+            if (loaded) return
+            loadFailed = true
+            loadFailedSignature = runCatching { fileSignature(file, backup) }.getOrNull()
+            LivingLog.log(
+                "APP", "saved exits load failed, stored file kept untouched",
+                mapOf("error" to (e.message ?: e.javaClass.simpleName)),
             )
         }
     }
@@ -100,6 +179,10 @@ object SavedExits {
         return runCatching {
             val root = JSONObject(file.readText())
             var skipped = 0
+            // Grandfathered caps: entry count and name length
+            // bind new stars, never trim stored ones. Link
+            // length stays bound by ProxyLink.parse itself,
+            // which refuses a longer link anywhere it is used.
             fun validRaw(value: String): String? = value.trim()
                 .takeIf { it.isNotEmpty() && it.length <= MAX_RAW_CHARS && ProxyLink.parse(it) != null }
             val pinnedStored = root.optString("pinned")
@@ -117,11 +200,7 @@ object SavedExits {
                     continue
                 }
                 if (raw != rawStored) skipped++
-                if (parsedSaved.size >= MAX_ENTRIES) {
-                    skipped++
-                    continue
-                }
-                val name = cleanName(entry.optString("name"))
+                val name = cleanName(entry.optString("name"), capChars = Int.MAX_VALUE)
                 val exitIp = entry.optString("ip").trim()
                     .takeIf { Cleanness.isValidIpLiteral(it) }.orEmpty()
                 val country = entry.optString("country").trim().uppercase()
@@ -155,6 +234,7 @@ object SavedExits {
         val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
         if (!copied) runCatching { backup.delete() }
         corruptPendingBackup = !copied
+        corruptPendingFile = if (copied) null else file
         LivingLog.log(
             "APP",
             "saved exits file corrupt, backed up",
@@ -169,6 +249,13 @@ object SavedExits {
      * memory and disk diverge silently.
      */
     private fun persist(context: Context): Boolean {
+        if (!loaded || loadFailed) {
+            // A failed load holds no truth to write: refusing
+            // keeps the unreadable stored file whole instead
+            // of overwriting it with empty or partial memory.
+            LivingLog.log("APP", "saved exits persist refused, load did not succeed")
+            return false
+        }
         val root = JSONObject()
         root.put("pinned", pinnedRaw ?: "")
         root.put("exactPick", exactPickRaw ?: "")
@@ -193,17 +280,26 @@ object SavedExits {
                 else -> 3
             }
         }
-        if (textBytes > MAX_FILE_BYTES) {
+        // Grandfathered size: a store loaded past the cap may
+        // persist at or below its loaded size (removals and
+        // same-size edits land), never grow past it.
+        if (textBytes > maxOf(MAX_FILE_BYTES.toLong(), grandfatherBytes)) {
             LivingLog.log("APP", "saved exits persist refused, stored size cap reached")
             return false
         }
         val dir = context.applicationContext.filesDir
         val file = File(dir, FILE_NAME)
-        if (corruptPendingBackup && file.isFile) {
-            backupCorrupt(file, "retry before persist")
-            if (corruptPendingBackup) {
-                LivingLog.log("APP", "saved exits persist refused, corrupt file not yet backed up")
-                return false
+        if (corruptPendingBackup) {
+            val pending = corruptPendingFile?.takeIf { it.isFile }
+            if (pending == null) {
+                corruptPendingBackup = false
+                corruptPendingFile = null
+            } else {
+                backupCorrupt(pending, "retry before persist")
+                if (corruptPendingBackup) {
+                    LivingLog.log("APP", "saved exits persist refused, corrupt file not yet backed up")
+                    return false
+                }
             }
         }
         val temp = File(dir, "$FILE_NAME.tmp")
@@ -230,6 +326,7 @@ object SavedExits {
             LivingLog.log("APP", "saved exits persist failed, previous file kept")
         } else {
             mainKnownGood = true
+            grandfatherBytes = textBytes
         }
         return done
     }
@@ -243,10 +340,10 @@ object SavedExits {
      * never reach the list, where they could reorder the row
      * text around the flag and country.
      */
-    private fun cleanName(name: String): String {
+    private fun cleanName(name: String, capChars: Int = MAX_NAME_CHARS): String {
         val cleaned = name.replace(controlOrFormat, " ")
             .replace(whitespaceRun, " ").trim()
-        return cleaned.take(MAX_NAME_CHARS).let {
+        return cleaned.take(capChars).let {
             if (it.isNotEmpty() && it.last().isHighSurrogate()) it.dropLast(1) else it
         }.trimEnd()
     }
@@ -268,11 +365,16 @@ object SavedExits {
         // Identity is the trimmed raw everywhere: load trims, so
         // a star stored untrimmed would never match again.
         val identity = entry.raw.trim()
-        if (identity.length > MAX_RAW_CHARS || ProxyLink.parse(identity) == null) {
+        // An existing star always toggles off, even a
+        // grandfathered link past today's length cap: the cap
+        // binds new stars, never traps a stored one.
+        val existing = saved.firstOrNull { it.raw == identity }
+        if (existing == null &&
+            (identity.length > MAX_RAW_CHARS || ProxyLink.parse(identity) == null)
+        ) {
             LivingLog.log("APP", "saved exits star refused, config link unreadable")
             return@synchronized false
         }
-        val existing = saved.firstOrNull { it.raw == identity }
         if (existing != null) {
             val index = saved.indexOf(existing)
             val oldPick = exactPickRaw
@@ -359,7 +461,9 @@ object SavedExits {
             ensureLoaded(context)
             val identity = raw?.trim()
             if (pinnedRaw == identity) return
-            if (identity != null && (identity.length > MAX_RAW_CHARS || ProxyLink.parse(identity) == null)) {
+            if (identity != null && saved.none { it.raw == identity } &&
+                (identity.length > MAX_RAW_CHARS || ProxyLink.parse(identity) == null)
+            ) {
                 LivingLog.log("APP", "pin refused, config link unreadable")
                 return
             }

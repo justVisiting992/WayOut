@@ -232,8 +232,14 @@ class GhostEntryGuardTest {
         )
         val again = afterWait.condemn(combo())!!
         assertFalse(again.firstRecord)
-        // Avoidance only grows across the wait.
-        assertTrue(again.incident.avoidance.exact.containsAll(first.incident.avoidance.exact))
+        // Duplicate condemnation is idempotent: flagged,
+        // avoidance and budget stand exactly as they were,
+        // so the wait cannot burn a second condemnation
+        // on the same exact combination.
+        assertTrue(again.alreadyCondemned)
+        assertEquals(afterWait, again.incident)
+        assertEquals(1, again.incident.condemnations)
+        assertEquals(first.lead, again.lead)
     }
 
     @Test
@@ -305,8 +311,10 @@ class GhostEntryGuardTest {
         assertTrue(second.peerDemoted(now + 60_000L))
         assertTrue(second.nameDemoted(now + 60_000L))
         val proven = listOf("162.159.198.2:443", "162.159.199.1:443")
+        // Demoted head peer scans first: no peer pins, the
+        // next proven peer is not promoted into the lead.
         assertEquals(
-            listOf("162.159.199.1:443"), second.leadPeers(proven, now + 60_000L),
+            emptyList<String>(), second.leadPeers(proven, now + 60_000L),
         )
         assertEquals(2, proven.size)
         assertEquals("162.159.198.2:443", second.peer)
@@ -453,5 +461,513 @@ class GhostEntryGuardTest {
         assertFalse(GhostEntryGuard.shouldDemotePeer(1))
         assertTrue(GhostEntryGuard.shouldDemotePeer(2))
         assertTrue(GhostEntryGuard.shouldDemotePeer(3))
+    }
+
+    @Test
+    fun duplicateCondemnIdempotentNeverBurnsBudgetOrJams() {
+        // Both carriers condemned by name, one budget step
+        // left: re-condemning an exact combination already
+        // recorded changes nothing and cannot complete the
+        // jam shape.
+        var incident = GhostEntryGuard.Incident.EMPTY
+        val ghosts = listOf(
+            combo(carrier = "h3-stun", sni = "chatgpt.com", pinned = false),
+            combo(carrier = "h2", sni = "grok.com", pinned = false),
+            combo(carrier = "h3-stun", sni = "www.chess.com", pinned = false),
+            combo(carrier = "h2", sni = "chatgpt.com", pinned = false),
+            combo(
+                carrier = "h3-stun", sni = "grok.com",
+                fingerprint = "chrome", pinned = false,
+            ),
+        )
+        for (ghost in ghosts) incident = incident.condemn(ghost)!!.incident
+        assertEquals(5, incident.condemnations)
+        val duplicate = incident.condemn(ghosts[0])!!
+        assertTrue(duplicate.alreadyCondemned)
+        assertFalse(duplicate.firstRecord)
+        assertEquals(incident, duplicate.incident)
+        assertEquals(GhostEntryGuard.Lead.OTHER_CARRIER, duplicate.lead)
+        assertFalse(
+            GhostEntryGuard.isCloudflareRoadJam(
+                duplicate.incident.avoidance, duplicate.incident.condemnations,
+            ),
+        )
+        // A fresh combination still spends the last step,
+        // and after that a duplicate still answers
+        // idempotently instead of reading as budget spent,
+        // while a new combination is refused.
+        val spent = incident.condemn(
+            combo(
+                carrier = "h2", sni = "www.chess.com",
+                fingerprint = "chrome", pinned = false,
+            ),
+        )!!.incident
+        assertTrue(spent.budgetSpent)
+        val lateDuplicate = spent.condemn(ghosts[1])!!
+        assertTrue(lateDuplicate.alreadyCondemned)
+        assertEquals(spent, lateDuplicate.incident)
+        assertEquals(null, spent.condemn(combo(sni = "chess.com", pinned = false)))
+        // First condemnation is never flagged duplicate.
+        assertFalse(
+            GhostEntryGuard.Incident.EMPTY.condemn(combo())!!.alreadyCondemned,
+        )
+    }
+
+    @Test
+    fun alternatingGhostsDemoteBothRecordsRetained() {
+        // A B A B across two names: the single-record store
+        // forgot each earlier ghost, so neither demoted.
+        // The bounded list keeps both and both demote.
+        val now = 3_000_000_000L
+        val a = combo(sni = "chatgpt.com", peer = "162.159.198.2:443")
+        val b = combo(
+            carrier = "h3-stun", sni = "grok.com",
+            fingerprint = "chrome", peer = "162.159.199.1:443",
+        )
+        var records = emptyList<GhostEntryGuard.MemoryEvidence>()
+        for (ghost in listOf(a, b, a, b)) {
+            records = GhostEntryGuard.MemoryEvidence.recordGhost(records, ghost, now)
+        }
+        assertEquals(2, records.size)
+        val recordA = GhostEntryGuard.memoryRecord(
+            records, a.sni, a.fingerprint, a.peer,
+        )!!
+        val recordB = GhostEntryGuard.memoryRecord(
+            records, b.sni, b.fingerprint, b.peer,
+        )!!
+        assertEquals(2, recordA.incidents)
+        assertEquals(2, recordB.incidents)
+        assertTrue(recordA.peerDemoted(now))
+        assertTrue(recordB.peerDemoted(now))
+        assertTrue(GhostEntryGuard.nameDemoted(records, a.sni, a.fingerprint, now))
+        assertTrue(GhostEntryGuard.nameDemoted(records, b.sni, b.fingerprint, now))
+        assertEquals(
+            setOf("162.159.198.2:443", "162.159.199.1:443"),
+            GhostEntryGuard.demotedPeers(records, now),
+        )
+    }
+
+    @Test
+    fun sameNamePeersAndNullPeerNameOnlyRetained() {
+        // Same name, two peers, then a scan ghost with no
+        // revealed peer: three keyed records stand, the
+        // name teaches from every incident, and only the
+        // twice-ghosted peer demotes.
+        val now = 3_100_000_000L
+        val peerA = combo(sni = "chatgpt.com", peer = "162.159.198.2:443")
+        val peerB = combo(sni = "chatgpt.com", peer = "162.159.199.1:443")
+        val nameOnly = combo(sni = "chatgpt.com", peer = null, pinned = false)
+        var records = emptyList<GhostEntryGuard.MemoryEvidence>()
+        for (ghost in listOf(peerA, peerB, nameOnly, peerA)) {
+            records = GhostEntryGuard.MemoryEvidence.recordGhost(records, ghost, now)
+        }
+        assertEquals(3, records.size)
+        val recordA = GhostEntryGuard.memoryRecord(
+            records, "chatgpt.com", "firefox", "162.159.198.2:443",
+        )!!
+        val recordB = GhostEntryGuard.memoryRecord(
+            records, "chatgpt.com", "firefox", "162.159.199.1:443",
+        )!!
+        val recordNameOnly = GhostEntryGuard.memoryRecord(
+            records, "chatgpt.com", "firefox", null,
+        )!!
+        assertEquals(2, recordA.incidents)
+        assertEquals(1, recordB.incidents)
+        assertEquals(1, recordNameOnly.incidents)
+        assertEquals(4, recordA.nameIncidents)
+        assertTrue(recordA.peerDemoted(now))
+        assertFalse(recordB.peerDemoted(now))
+        assertFalse(recordNameOnly.peerDemoted(now))
+        assertTrue(GhostEntryGuard.nameDemoted(records, "chatgpt.com", "firefox", now))
+        assertTrue(GhostEntryGuard.sniDemoted(records, "chatgpt.com", now))
+        assertFalse(GhostEntryGuard.sniDemoted(records, "grok.com", now))
+    }
+
+    @Test
+    fun decayAppliesBeforeIncrement() {
+        // A demoted record left alone past its decay ghosts
+        // again: it restarts from the decayed count, never
+        // resurrects the old demotion in one incident.
+        val now = 3_200_000_000L
+        val week = GhostEntryGuard.MEMORY_DECAY_MS
+        val ghost = combo(sni = "chatgpt.com")
+        var records = GhostEntryGuard.MemoryEvidence.recordGhost(
+            emptyList(), ghost, now,
+        )
+        records = GhostEntryGuard.MemoryEvidence.recordGhost(records, ghost, now)
+        assertTrue(records.single().peerDemoted(now))
+        // One week: effective 1, recurrence makes 2 again.
+        val afterWeek = GhostEntryGuard.MemoryEvidence.recordGhost(
+            records, ghost, now + week + 1,
+        )
+        assertEquals(2, afterWeek.single().incidents)
+        assertEquals(2, afterWeek.single().nameIncidents)
+        // Two weeks: effective 0, recurrence is a first
+        // incident again and demotes nobody.
+        val afterTwoWeeks = GhostEntryGuard.MemoryEvidence.recordGhost(
+            records, ghost, now + 2 * week + 1,
+        )
+        assertEquals(1, afterTwoWeeks.single().incidents)
+        assertEquals(1, afterTwoWeeks.single().nameIncidents)
+        assertFalse(afterTwoWeeks.single().peerDemoted(now + 2 * week + 1))
+        assertFalse(afterTwoWeeks.single().nameDemoted(now + 2 * week + 1))
+    }
+
+    @Test
+    fun memoryRecordsBoundedStalestEvicted() {
+        val now = 3_300_000_000L
+        var records = emptyList<GhostEntryGuard.MemoryEvidence>()
+        val snis = listOf(
+            "chatgpt.com", "grok.com", "www.chess.com", "www.chatgpt.com",
+            "chat.openai.com", "ws.chatgpt.com", "android.chat.openai.com",
+            "chess.com",
+        )
+        for ((index, sni) in snis.withIndex()) {
+            records = GhostEntryGuard.MemoryEvidence.recordGhost(
+                records,
+                combo(sni = sni, peer = "162.159.198.${index + 2}:443"),
+                now + index,
+            )
+        }
+        assertEquals(GhostEntryGuard.MAX_MEMORY_RECORDS, records.size)
+        records = GhostEntryGuard.MemoryEvidence.recordGhost(
+            records,
+            combo(sni = "chatgpt.com", fingerprint = "chrome", peer = "162.159.199.9:443"),
+            now + 100,
+        )
+        assertEquals(GhostEntryGuard.MAX_MEMORY_RECORDS, records.size)
+        // The stalest record evicted, the freshest kept.
+        assertEquals(
+            null,
+            GhostEntryGuard.memoryRecord(
+                records, "chatgpt.com", "firefox", "162.159.198.2:443",
+            ),
+        )
+        assertTrue(
+            GhostEntryGuard.memoryRecord(
+                records, "chatgpt.com", "chrome", "162.159.199.9:443",
+            ) != null,
+        )
+    }
+
+    @Test
+    fun demotedHeadPeerScansFirstNoPinningNext() {
+        val now = 3_400_000_000L
+        val head = combo(sni = "chatgpt.com", peer = "162.159.198.2:443")
+        var records = GhostEntryGuard.MemoryEvidence.recordGhost(
+            emptyList(), head, now,
+        )
+        records = GhostEntryGuard.MemoryEvidence.recordGhost(records, head, now)
+        val proven = listOf("162.159.198.2:443", "162.159.199.1:443")
+        // Head demoted: scan first, next peer not promoted.
+        assertEquals(
+            emptyList<String>(),
+            GhostEntryGuard.leadPeers(records, proven, now),
+        )
+        // Demoted behind the head: only it leaves the queue.
+        assertEquals(
+            listOf("162.159.199.1:443"),
+            GhostEntryGuard.leadPeers(records, proven.reversed(), now),
+        )
+        // One incident demotes nobody; the lead stands.
+        val once = GhostEntryGuard.MemoryEvidence.recordGhost(
+            emptyList(), head, now,
+        )
+        assertEquals(proven, GhostEntryGuard.leadPeers(once, proven, now))
+    }
+
+    @Test
+    fun rxProofClearsMatchingRecordOnly() {
+        val now = 3_500_000_000L
+        val a = combo(sni = "chatgpt.com", peer = "162.159.198.2:443")
+        val b = combo(sni = "grok.com", peer = "162.159.199.1:443")
+        val nameOnly = combo(sni = "www.chess.com", peer = null, pinned = false)
+        var records = emptyList<GhostEntryGuard.MemoryEvidence>()
+        for (ghost in listOf(a, b, nameOnly)) {
+            records = GhostEntryGuard.MemoryEvidence.recordGhost(records, ghost, now)
+        }
+        // Proof under another name clears nothing of a or b.
+        var standing = GhostEntryGuard.clearedByRx(
+            records, "chess.com", "firefox", "162.159.198.2:443",
+        )
+        assertEquals(3, standing.size)
+        // Proof by a different peer under a's name does not
+        // clear a's peer record.
+        standing = GhostEntryGuard.clearedByRx(
+            records, "chatgpt.com", "firefox", "162.159.199.1:443",
+        )
+        assertEquals(3, standing.size)
+        // Unknown gateway credits no peer record.
+        standing = GhostEntryGuard.clearedByRx(
+            records, "chatgpt.com", "firefox", null,
+        )
+        assertEquals(3, standing.size)
+        // Exact proof clears only a; b and the name-only
+        // record stand.
+        standing = GhostEntryGuard.clearedByRx(
+            records, "chatgpt.com", "firefox", "162.159.198.2:443",
+        )
+        assertEquals(2, standing.size)
+        assertEquals(
+            null,
+            GhostEntryGuard.memoryRecord(
+                standing, "chatgpt.com", "firefox", "162.159.198.2:443",
+            ),
+        )
+        // Any peer proving under the name-only record's
+        // name clears it, and only it.
+        standing = GhostEntryGuard.clearedByRx(
+            standing, "www.chess.com", "firefox", "162.159.200.1:443",
+        )
+        assertEquals(1, standing.size)
+        assertEquals("grok.com", standing.single().sni)
+    }
+
+    @Test
+    fun scanSelectedCondemnedPeerRejectedNameNotCondemned() {
+        // Peer escape condemned the pinned peer only. A scan
+        // under the same name selecting that peer again is
+        // rejected at greeting; a fresh peer accepts, the
+        // other carrier is untouched, and the name itself
+        // was never condemned by the rejection.
+        val (avoidance, _) = GhostEntryGuard.condemn(
+            GhostEntryGuard.Avoidance.EMPTY, combo(),
+        )
+        assertEquals(
+            GhostEntryGuard.GreetingPeerVerdict.REJECT_CONDEMNED_PEER,
+            GhostEntryGuard.greetingPeerVerdict(
+                avoidance, "h3-stun", "162.159.198.2:443",
+            ),
+        )
+        assertEquals(
+            GhostEntryGuard.GreetingPeerVerdict.ACCEPT,
+            GhostEntryGuard.greetingPeerVerdict(
+                avoidance, "h3-stun", "162.159.199.1:443",
+            ),
+        )
+        assertEquals(
+            GhostEntryGuard.GreetingPeerVerdict.ACCEPT,
+            GhostEntryGuard.greetingPeerVerdict(avoidance, "h2", "162.159.198.2:443"),
+        )
+        assertEquals(
+            GhostEntryGuard.GreetingPeerVerdict.ACCEPT,
+            GhostEntryGuard.greetingPeerVerdict(avoidance, "h3-stun", null),
+        )
+        assertTrue(
+            GhostEntryGuard.planAllowed(avoidance, "h3-stun", "www.chess.com", "firefox"),
+        )
+        assertTrue(GhostEntryGuard.MAX_CONDEMNED_PEER_REJECTIONS_PER_START in 1..6)
+    }
+
+    @Test
+    fun coreMoveToCondemnedPeerPreProofRejected() {
+        val (avoidance, _) = GhostEntryGuard.condemn(
+            GhostEntryGuard.Avoidance.EMPTY, combo(),
+        )
+        // Move onto the condemned peer before RX proof.
+        assertTrue(
+            GhostEntryGuard.movedToCondemnedPeer(
+                avoidance, "h3-stun",
+                "162.159.199.1:443", "162.159.198.2:443",
+                rxProved = false,
+            ),
+        )
+        // First reveal after greeting is the same rejection.
+        assertTrue(
+            GhostEntryGuard.movedToCondemnedPeer(
+                avoidance, "h3-stun", null, "162.159.198.2:443",
+                rxProved = false,
+            ),
+        )
+        // No move, a fresh peer, another carrier, or bulk
+        // proof already landed: no rejection.
+        assertFalse(
+            GhostEntryGuard.movedToCondemnedPeer(
+                avoidance, "h3-stun",
+                "162.159.198.2:443", "162.159.198.2:443",
+                rxProved = false,
+            ),
+        )
+        assertFalse(
+            GhostEntryGuard.movedToCondemnedPeer(
+                avoidance, "h3-stun",
+                "162.159.199.1:443", "162.159.200.1:443",
+                rxProved = false,
+            ),
+        )
+        assertFalse(
+            GhostEntryGuard.movedToCondemnedPeer(
+                avoidance, "h2",
+                "162.159.199.1:443", "162.159.198.2:443",
+                rxProved = false,
+            ),
+        )
+        assertFalse(
+            GhostEntryGuard.movedToCondemnedPeer(
+                avoidance, "h3-stun",
+                "162.159.199.1:443", "162.159.198.2:443",
+                rxProved = true,
+            ),
+        )
+    }
+
+    @Test
+    fun flipAllowedOnlyGhostCondemnLanded() {
+        assertTrue(
+            GhostEntryGuard.flipAllowed(GhostEntryGuard.Verdict.GHOST, true),
+        )
+        assertTrue(
+            GhostEntryGuard.flipAllowed(
+                GhostEntryGuard.Verdict.GHOST, false, alreadyCondemned = true,
+            ),
+        )
+        assertFalse(
+            GhostEntryGuard.flipAllowed(GhostEntryGuard.Verdict.GHOST, false),
+        )
+        for (verdict in listOf(
+            GhostEntryGuard.Verdict.ENTRY_ALIVE,
+            GhostEntryGuard.Verdict.WAIT_OUTSIDE,
+            GhostEntryGuard.Verdict.DEFER,
+            GhostEntryGuard.Verdict.NO_VERDICT,
+        )) {
+            assertFalse(GhostEntryGuard.flipAllowed(verdict, true))
+            assertFalse(
+                GhostEntryGuard.flipAllowed(verdict, false, alreadyCondemned = true),
+            )
+        }
+    }
+
+    @Test
+    fun watcherActionTable() {
+        val ghost = GhostEntryGuard.Verdict.GHOST
+        // Busy gate defers; entry alive suspects the exit.
+        assertEquals(
+            GhostEntryGuard.WatcherAction.DEFER,
+            GhostEntryGuard.watcherAction(null, ghost, condemnSucceeded = true),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.SWITCH_EXIT,
+            GhostEntryGuard.watcherAction(true, null),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.SWITCH_EXIT,
+            GhostEntryGuard.watcherAction(
+                false, GhostEntryGuard.Verdict.ENTRY_ALIVE,
+            ),
+        )
+        // Outside dead waits, unknown and no verdict defer,
+        // even after an entry restart.
+        assertEquals(
+            GhostEntryGuard.WatcherAction.WAIT_OUTSIDE,
+            GhostEntryGuard.watcherAction(
+                false, GhostEntryGuard.Verdict.WAIT_OUTSIDE,
+                lastVerdictWasEntry = true,
+            ),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.DEFER,
+            GhostEntryGuard.watcherAction(
+                false, GhostEntryGuard.Verdict.DEFER,
+                lastVerdictWasEntry = true,
+            ),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.DEFER,
+            GhostEntryGuard.watcherAction(
+                false, GhostEntryGuard.Verdict.NO_VERDICT,
+            ),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.DEFER,
+            GhostEntryGuard.watcherAction(false, null),
+        )
+        // Ghost with condemnation landed recovers the
+        // entry, fresh condemnation even after a restart.
+        assertEquals(
+            GhostEntryGuard.WatcherAction.RECOVER_ENTRY,
+            GhostEntryGuard.watcherAction(false, ghost, condemnSucceeded = true),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.RECOVER_ENTRY,
+            GhostEntryGuard.watcherAction(
+                false, ghost, condemnSucceeded = true,
+                lastVerdictWasEntry = true,
+            ),
+        )
+        // Already-standing condemnation recovers once, then
+        // alternates to the exit instead of looping.
+        assertEquals(
+            GhostEntryGuard.WatcherAction.RECOVER_ENTRY,
+            GhostEntryGuard.watcherAction(false, ghost, alreadyCondemned = true),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.SWITCH_EXIT,
+            GhostEntryGuard.watcherAction(
+                false, ghost, alreadyCondemned = true,
+                lastVerdictWasEntry = true,
+            ),
+        )
+        // Refused condemnation never flips blind: defer,
+        // or alternate after an entry restart.
+        assertEquals(
+            GhostEntryGuard.WatcherAction.DEFER,
+            GhostEntryGuard.watcherAction(false, ghost),
+        )
+        assertEquals(
+            GhostEntryGuard.WatcherAction.SWITCH_EXIT,
+            GhostEntryGuard.watcherAction(
+                false, ghost, lastVerdictWasEntry = true,
+            ),
+        )
+    }
+
+    @Test
+    fun incidentAfterProofSmallPreservesBulkClears() {
+        val incident = GhostEntryGuard.Incident.EMPTY.condemn(combo())!!.incident
+        // Trickle, witness bytes and just under the gate
+        // preserve avoidance, recorded set and budget.
+        for (delta in listOf(-1L, 0L, 512L, GhostEntryGuard.RX_PROOF_BYTES - 1)) {
+            assertEquals(incident, incident.afterProof(delta))
+        }
+        // Bulk received bytes at the gate clear it whole.
+        assertEquals(
+            GhostEntryGuard.Incident.EMPTY,
+            incident.afterProof(GhostEntryGuard.RX_PROOF_BYTES),
+        )
+        assertEquals(
+            GhostEntryGuard.Incident.EMPTY,
+            incident.afterProof(GhostEntryGuard.RX_PROOF_BYTES * 4),
+        )
+    }
+
+    @Test
+    fun wholePoolExhaustedStrongShape() {
+        // Small pool fully tested, none proved: strong even
+        // under the cluster minimum, sole pick included.
+        assertTrue(GhostEntryGuard.wholePoolExhaustedShape(3, 0, 3))
+        assertTrue(GhostEntryGuard.wholePoolExhaustedShape(1, 0, 1))
+        assertTrue(GhostEntryGuard.strongZeroShape(3, 0, 3))
+        // Part of a larger pool under the minimum: not
+        // strong. At the cluster minimum it is, exhausted
+        // or not.
+        assertFalse(GhostEntryGuard.wholePoolExhaustedShape(3, 0, 40))
+        assertFalse(GhostEntryGuard.strongZeroShape(3, 0, 40))
+        assertFalse(GhostEntryGuard.strongZeroShape(4, 0, 40))
+        assertTrue(GhostEntryGuard.strongZeroShape(5, 0, 40))
+        // Proved traffic, an empty pool, or nothing tested
+        // is never a ghost shape.
+        assertFalse(GhostEntryGuard.wholePoolExhaustedShape(3, 1, 3))
+        assertFalse(GhostEntryGuard.strongZeroShape(0, 0, 0))
+        assertFalse(GhostEntryGuard.wholePoolExhaustedShape(0, 0, 3))
+        // The shape feeds the same three-leg verdict.
+        assertEquals(
+            GhostEntryGuard.Verdict.GHOST,
+            GhostEntryGuard.classify(
+                strongZeroShape = GhostEntryGuard.strongZeroShape(3, 0, 3),
+                proved = 0,
+                entryWitness = false,
+                outside = GhostEntryGuard.Outside.ONLINE,
+            ),
+        )
     }
 }

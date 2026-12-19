@@ -50,7 +50,9 @@ object ProxyLink {
      * Every distinct link in the body, variants included: lines that share an identity
      * (same endpoint and credential) but differ in parameters such as the Reality short
      * ID or fingerprint are separate candidates, because one variant can connect where
-     * another cannot. Only verbatim repeats of the same link collapse.
+     * another cannot. Only verbatim repeats of the same link collapse. Junk lines and
+     * junk base64 blobs anywhere in the body never stop the scan: the real list behind
+     * them still parses, bounded only by [MAX_CANDIDATES] parseable distinct links.
      */
     // Junk guard (slice 3), resized 2026-12-19: the old 10,000
     // candidate cap truncated the real Collector list, whose
@@ -71,31 +73,31 @@ object ProxyLink {
     const val MAX_CANDIDATES = 32_768
     private const val MAX_LINE_CHARS = 8_192
     private const val MAX_NAME_CHARS = 256
-    // Dedupe memory caps: candidate lines remembered whole, junk
-    // lines never stored at all, base64 blobs remembered by hash
-    // with a small expansion budget. A hostile body of junk
-    // lines cannot grow the seen set line by line. The seen cap
-    // is twice the candidate cap, so it never becomes the
-    // truncation that bites first: a real list can carry as
-    // many distinct junk candidate-shaped lines as real configs
-    // before either cap stops collection. Seen strings are the
-    // same substrings of the 16 MiB body, so this bounds hash
-    // entries, not retained text beyond the body.
-    private const val MAX_SEEN_RAW = 65_536
-    private const val MAX_BLOB_EXPANSIONS = 8
 
     fun parseAll(body: String): List<ProxyCandidate> {
-        val seenRaw = HashSet<String>()
-        val seenBlobs = HashSet<Int>()
+        // Only parseable distinct lines are ever stored, at
+        // most MAX_CANDIDATES of them, so the dedupe set is
+        // bounded by the candidate cap itself. Junk lines and
+        // junk blobs are parsed or decoded, judged, and
+        // forgotten: no junk count, however large, can fill a
+        // budget and hide the real list behind it, and the
+        // scan always runs to the end of the body or to the
+        // candidate cap. The CPU bound is the body itself:
+        // every line is judged once per occurrence, a blob
+        // line decodes to fewer bytes than it carries and its
+        // lines never expand further, so total work stays
+        // linear in a body the caller already capped (16 MiB
+        // on every list and subscription road).
+        val seenParsedRaw = HashSet<String>()
         val parsed = ArrayList<ProxyCandidate>()
-        collectLines(body.lineSequence(), 0, seenRaw, seenBlobs, parsed)
+        collectLines(body.lineSequence(), 0, seenParsedRaw, parsed)
         if (parsed.isEmpty() && body.length <= 32 * 1024 * 1024) {
             // A wrapped base64 body: no single line decodes to a
             // config, the whole body does. decodeBase64 strips the
             // wrapping whitespace.
             val decoded = decodeBase64(body.trim())?.let { decodeUtf8Strict(it) }
             if (decoded != null && decoded.contains("://")) {
-                collectLines(decoded.lineSequence(), 1, seenRaw, seenBlobs, parsed)
+                collectLines(decoded.lineSequence(), 1, seenParsedRaw, parsed)
             }
         }
         val identitiesPerEndpoint =
@@ -108,8 +110,7 @@ object ProxyLink {
     private fun collectLines(
         lines: Sequence<String>,
         depth: Int,
-        seenRaw: HashSet<String>,
-        seenBlobs: HashSet<Int>,
+        seenParsedRaw: HashSet<String>,
         parsed: ArrayList<ProxyCandidate>,
     ) {
         for (line in lines) {
@@ -118,27 +119,31 @@ object ProxyLink {
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
             if (trimmed.length > MAX_LINE_CHARS) continue
             if (trimmed.contains("://")) {
-                // Only candidate-shaped lines enter the dedupe
-                // set, and the set itself is capped: past the
-                // cap the body has said enough.
-                if (seenRaw.size >= MAX_SEEN_RAW) return
-                if (!seenRaw.add(trimmed)) continue
-                val candidate = parse(trimmed)
-                if (candidate != null) parsed.add(candidate)
+                // Parse first, store only success: a verbatim
+                // repeat of a stored line skips the parse, a
+                // junk line is never stored and never stops
+                // the scan, so distinct junk ahead of the real
+                // list cannot hide it at any count.
+                if (trimmed in seenParsedRaw) continue
+                val candidate = parse(trimmed) ?: continue
+                seenParsedRaw.add(trimmed)
+                parsed.add(candidate)
                 continue
             }
             // Mixed bodies exist: plain lines beside one base64
             // blob line. A blob that decodes to config lines is
             // expanded one level; anything else stays junk and
-            // is never stored. Blobs dedupe by hash and expand
-            // only a few times per body, so repeated junk blobs
-            // cannot force repeated decodes.
-            if (depth == 0 && trimmed.length >= 20 &&
-                seenBlobs.size < MAX_BLOB_EXPANSIONS && seenBlobs.add(trimmed.hashCode())
-            ) {
+            // is never stored. There is no expansion count to
+            // exhaust and no blob hash to collide with: junk
+            // blobs ahead of the real one cost one linear
+            // decode each, bounded by their own chars in the
+            // capped body, and the real blob still expands.
+            // A repeated real blob re-expands, but its configs
+            // dedupe against the stored set, so they land once.
+            if (depth == 0 && trimmed.length >= 20) {
                 val decoded = decodeBase64(trimmed)?.let { decodeUtf8Strict(it) }
                 if (decoded != null && decoded.contains("://")) {
-                    collectLines(decoded.lineSequence(), depth + 1, seenRaw, seenBlobs, parsed)
+                    collectLines(decoded.lineSequence(), depth + 1, seenParsedRaw, parsed)
                 }
             }
         }

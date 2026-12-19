@@ -1,5 +1,6 @@
 package app.wayout
 
+import app.wayout.engine.ReleaseNotes
 import app.wayout.engine.UpdateChecker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,7 +46,7 @@ class UpdateCheckerTest {
     }
 
     @Test
-    fun assetChoiceFollowsPhoneAbiOrder() {
+    fun assetChoiceIsExactPrimaryAbiOnly() {
         val both = listOf(
             "WayOut-v0.9.18-beta-armeabi-v7a.apk",
             "WayOut-v0.9.18-beta-arm64-v8a.apk",
@@ -64,31 +65,59 @@ class UpdateCheckerTest {
                 both, listOf("armeabi-v7a", "armeabi"),
             ),
         )
-        // Arm64 phone, arm64 asset missing: armv7 still runs.
+        // Arm64 phone, arm64 asset missing: never downgraded
+        // to the armv7 APK it could also run. Null leaves the
+        // APK fields empty and the caller opens the release
+        // page instead.
         assertEquals(
-            0,
+            null,
             UpdateChecker.chooseAssetIndex(
                 listOf("WayOut-v0.9.18-beta-armeabi-v7a.apk"),
                 listOf("arm64-v8a", "armeabi-v7a", "armeabi"),
             ),
         )
-        // No supported ABI named: universal, then unnamed.
+        // x86 phone: no split is built for it, so no asset is
+        // chosen and the release page is the graceful road.
         assertEquals(
-            1,
+            null,
+            UpdateChecker.chooseAssetIndex(
+                both, listOf("x86_64", "x86", "arm64-v8a", "armeabi-v7a"),
+            ),
+        )
+        // Universal and unnamed APKs are never guessed at,
+        // and a name carrying a second ABI beside the primary
+        // is not the exact split asset.
+        assertEquals(
+            null,
             UpdateChecker.chooseAssetIndex(
                 listOf(
-                    "WayOut-v1.0.0-x86_64.apk",
                     "WayOut-v1.0.0-universal.apk",
+                    "WayOut-v1.0.0.apk",
+                    "WayOut-v1.0.0-arm64-v8a-armeabi-v7a.apk",
                 ),
-                listOf("armeabi-v7a", "armeabi"),
+                listOf("arm64-v8a", "armeabi-v7a", "armeabi"),
             ),
         )
         assertEquals(
             null,
-            UpdateChecker.chooseAssetIndex(
-                listOf("WayOut-v1.0.0-x86_64.apk"),
-                listOf("armeabi-v7a", "armeabi"),
-            ),
+            UpdateChecker.chooseAssetIndex(both, emptyList()),
+        )
+    }
+
+    @Test
+    fun notesCapIsPerLanguageNotWholeBody() {
+        // The English note alone overflows the old whole-body
+        // cap; the Persian note behind it must still survive
+        // whole, because the checker caps per language.
+        val english = "e".repeat(13000)
+        val persian = "پ".repeat(500)
+        val capped = ReleaseNotes.capPerLanguage(
+            "## English\n\n$english\n\n## پارسی\n\n$persian",
+        )
+        assertEquals(persian, ReleaseNotes.select(capped, persian = true))
+        assertEquals(
+            ReleaseNotes.MAX_CHARS_PER_LANGUAGE,
+            ReleaseNotes.select(capped, persian = false).length,
         )
     }
 }

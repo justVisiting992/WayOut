@@ -84,4 +84,231 @@ class ReleaseNotesTest {
         }
         assertTrue(text.contains("wrapped here"))
     }
+
+    @Test
+    fun sectionEndsAtAnyLanguageHeading() {
+        // A repeated heading ends the section before it,
+        // whichever language it names: the second English
+        // section belongs to neither note.
+        val repeated = """
+            ## English
+
+            First English.
+
+            ## پارسی
+
+            متن پارسی.
+
+            ## English
+
+            Second English.
+        """.trimIndent()
+        assertEquals(
+            "First English.",
+            ReleaseNotes.select(repeated, persian = false),
+        )
+        assertEquals(
+            "متن پارسی.",
+            ReleaseNotes.select(repeated, persian = true),
+        )
+        // Persian first, then English, then Persian again.
+        val persianFirst = """
+            ## پارسی
+
+            اول.
+
+            ## English
+
+            English note.
+
+            ## پارسی
+
+            دوم.
+        """.trimIndent()
+        assertEquals("اول.", ReleaseNotes.select(persianFirst, persian = true))
+        assertEquals(
+            "English note.",
+            ReleaseNotes.select(persianFirst, persian = false),
+        )
+    }
+
+    @Test
+    fun blankWantedLanguageFallsBackToTheOther() {
+        val blankEnglish = "## English\n\n   \n\n## پارسی\n\nمتن پارسی."
+        assertEquals(
+            "متن پارسی.",
+            ReleaseNotes.select(blankEnglish, persian = false),
+        )
+        val blankPersian = "## English\n\nEnglish note.\n\n## پارسی\n\n"
+        assertEquals(
+            "English note.",
+            ReleaseNotes.select(blankPersian, persian = true),
+        )
+        // A blank wanted section falls back even when a
+        // repeated wanted section later carries text: the
+        // first section is the note, the repeat is not.
+        val blankThenRepeat =
+            "## English\n\n## پارسی\n\nمتن پارسی.\n\n## English\n\nLate English."
+        assertEquals(
+            "متن پارسی.",
+            ReleaseNotes.select(blankThenRepeat, persian = false),
+        )
+    }
+
+    @Test
+    fun bothLanguagesBlankSelectsBlank() {
+        val blank = "## English\n\n## پارسی\n\n   "
+        assertEquals("", ReleaseNotes.select(blank, persian = false))
+        assertEquals("", ReleaseNotes.select(blank, persian = true))
+        assertEquals("", ReleaseNotes.select("   ", persian = true))
+        // Headings alone parse to no blocks: no notes card.
+        assertTrue(ReleaseNotes.parse(ReleaseNotes.select(blank, true)).isEmpty())
+        assertTrue(ReleaseNotes.parse("---").isEmpty())
+    }
+
+    @Test
+    fun capHoldsEachLanguageAt12000() {
+        // A long English note must not starve the Persian
+        // note that follows it, and the other way round.
+        val body = "## English\n\n" + "a".repeat(20_000) +
+            "\n\n## پارسی\n\n" + "ب".repeat(20_000)
+        val capped = ReleaseNotes.capPerLanguage(body)
+        assertEquals(
+            12_000,
+            ReleaseNotes.select(capped, persian = false).length,
+        )
+        assertEquals(
+            12_000,
+            ReleaseNotes.select(capped, persian = true).length,
+        )
+        assertTrue(capped.contains(ReleaseNotes.ENGLISH_HEADING))
+        assertTrue(capped.contains(ReleaseNotes.PERSIAN_HEADING))
+
+        val persianFirst = "## پارسی\n\n" + "ب".repeat(20_000) +
+            "\n\n## English\n\n" + "a".repeat(20_000)
+        val cappedFirst = ReleaseNotes.capPerLanguage(persianFirst)
+        assertEquals(
+            12_000,
+            ReleaseNotes.select(cappedFirst, persian = true).length,
+        )
+        assertEquals(
+            12_000,
+            ReleaseNotes.select(cappedFirst, persian = false).length,
+        )
+        // Body order of the two notes is kept.
+        assertTrue(
+            cappedFirst.indexOf(ReleaseNotes.PERSIAN_HEADING) <
+                cappedFirst.indexOf(ReleaseNotes.ENGLISH_HEADING),
+        )
+    }
+
+    @Test
+    fun capAppliesPerLanguageNotPerBody() {
+        val body = "## English\n\n" + "a".repeat(10) +
+            "\n\n## پارسی\n\n" + "ب".repeat(10)
+        val capped = ReleaseNotes.capPerLanguage(body, limitPerLanguage = 4)
+        assertEquals("aaaa", ReleaseNotes.select(capped, persian = false))
+        assertEquals("بببب", ReleaseNotes.select(capped, persian = true))
+        // Short notes pass through whole.
+        assertEquals(
+            ReleaseNotes.select(bilingual, persian = false),
+            ReleaseNotes.select(
+                ReleaseNotes.capPerLanguage(bilingual),
+                persian = false,
+            ),
+        )
+        assertEquals(
+            ReleaseNotes.select(bilingual, persian = true),
+            ReleaseNotes.select(
+                ReleaseNotes.capPerLanguage(bilingual),
+                persian = true,
+            ),
+        )
+    }
+
+    @Test
+    fun capWithoutHeadingsCapsTheWholeNote() {
+        val capped = ReleaseNotes.capPerLanguage(
+            "a".repeat(20_000),
+        )
+        assertEquals(12_000, capped.length)
+        assertEquals(capped, ReleaseNotes.select(capped, persian = true))
+    }
+
+    @Test
+    fun capNeverSplitsASurrogatePair() {
+        // The emoji is one character in two UTF-16 units;
+        // a cap landing between them drops the pair whole.
+        val body = "abcd😀efgh"
+        assertEquals(
+            "abcd",
+            ReleaseNotes.capPerLanguage(body, limitPerLanguage = 5),
+        )
+        assertEquals(
+            "abcd😀",
+            ReleaseNotes.capPerLanguage(body, limitPerLanguage = 6),
+        )
+        val bilingualEmoji = "## English\n\nabcd😀efgh" +
+            "\n\n## پارسی\n\nابجد😀هوز"
+        val capped = ReleaseNotes.capPerLanguage(
+            bilingualEmoji, limitPerLanguage = 5,
+        )
+        val english = ReleaseNotes.select(capped, persian = false)
+        val persian = ReleaseNotes.select(capped, persian = true)
+        assertEquals("abcd", english)
+        assertEquals("ابجد", persian)
+        assertTrue(!english.last().isHighSurrogate())
+        assertTrue(!persian.last().isHighSurrogate())
+    }
+
+    @Test
+    fun capKeepsOnlyTheFirstSectionOfEachLanguage() {
+        // Preamble and repeated sections are unreachable in
+        // select, so the cap drops them and a body of
+        // repeated headings stays bounded at two notes.
+        val body = "preamble ".repeat(1_000) +
+            "\n\n## English\n\nFirst.\n\n## English\n\n" +
+            "a".repeat(20_000) +
+            "\n\n## پارسی\n\nمتن."
+        val capped = ReleaseNotes.capPerLanguage(body)
+        assertEquals("First.", ReleaseNotes.select(capped, persian = false))
+        assertEquals("متن.", ReleaseNotes.select(capped, persian = true))
+        assertTrue(!capped.contains("preamble"))
+        assertTrue(capped.length <= 12_000 * 2 + 64)
+    }
+
+    @Test
+    fun capTruncationCannotMintALanguageHeading() {
+        // Cutting "## English and more" at exactly the
+        // heading text must not turn the line into a heading
+        // that ends the section on the next select.
+        val body = "## English\n\nintro\n## English and more text here"
+        val capped = ReleaseNotes.capPerLanguage(body, limitPerLanguage = 16)
+        assertEquals("intro", ReleaseNotes.select(capped, persian = false))
+    }
+}
+
+/**
+ * The update dialogue subtitle: its two sentences are
+ * translated separately, or neither pattern matches the
+ * joined string and Persian reads it in English.
+ */
+class L10nUpdateSubtitleTest {
+
+    @Test
+    fun englishSubtitleReadsWhole() {
+        assertEquals(
+            "WayOut 0.9.18-beta is on GitHub. You have 0.9.17-beta.",
+            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", persian = false),
+        )
+    }
+
+    @Test
+    fun persianSubtitleTranslatesBothSentences() {
+        assertEquals(
+            "WayOut 0.9.18-beta روی GitHub منتشر شده است. " +
+                "نسخهٔ شما 0.9.17-beta است.",
+            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", persian = true),
+        )
+    }
 }

@@ -721,7 +721,7 @@ object Engine {
     }
 
     private fun redactedEndpoint(candidate: ProxyCandidate): String =
-        "host:" + Integer.toHexString(candidate.server.lowercase().hashCode()) +
+        "host:" + LivingLog.pseudonym(candidate.server.lowercase(), "endpoint") +
             ":" + candidate.port
 
     /** Cleanness fetches in flight, deduped by session and IP (slice 3). */
@@ -832,12 +832,241 @@ object Engine {
     }
 
     /**
-     * Reset the incident counters. [preserveGhost] is the
-     * outside-dead wait: the ground did not change and no
-     * proof landed, so avoidance, the recorded set and the
-     * spent condemnation budget all survive the wait.
-     * Erasing them there let recovery retry the remembered
-     * ghost and record it again as a second incident.
+     * Engine-side spawn capture. AetherSupervisor exposes no
+     * spawn snapshot, so the binding is the exact combination
+     * plus network key, session generation, ownership epoch
+     * and this counter, bumped on every entry start and stop
+     * Engine initiates and on entry death. Evidence captured
+     * before a phase (list fetch, batch, refill, serve,
+     * witnesses) defers when any of these moved, instead of
+     * condemning whatever combination stands afterwards. A
+     * core-internal respawn onto the identical combination
+     * under the identical network cannot be told apart here;
+     * the witnesses then judge the road that stands.
+     */
+    private val entrySpawnGen = AtomicInteger(0)
+
+    private data class SpawnCapture(
+        val combination: GhostEntryGuard.Combination,
+        val networkKey: String?,
+        val sessionGen: Int,
+        val ownershipEpoch: Int,
+        val entrySpawnGen: Int,
+    )
+
+    private fun captureSpawn(gen: Int): SpawnCapture? {
+        val combo = AetherSupervisor.currentCombination() ?: return null
+        return SpawnCapture(
+            combination = combo,
+            networkKey = AetherSupervisor.networkKey,
+            sessionGen = gen,
+            ownershipEpoch = ownershipEpoch.get(),
+            entrySpawnGen = entrySpawnGen.get(),
+        )
+    }
+
+    private fun spawnBound(capture: SpawnCapture?, allowEpochMove: Boolean = false): Boolean {
+        if (capture == null) return false
+        if (!sessionAlive(capture.sessionGen) || networkDown || !entryRunning()) return false
+        if (AetherSupervisor.currentCombination() != capture.combination) return false
+        if (AetherSupervisor.networkKey != capture.networkKey) return false
+        if (entrySpawnGen.get() != capture.entrySpawnGen) return false
+        val epoch = ownershipEpoch.get()
+        return epoch == capture.ownershipEpoch ||
+            (allowEpochMove && epoch > capture.ownershipEpoch)
+    }
+
+    /**
+     * One phase's ghost evidence, bound before the phase ran:
+     * the spawn capture plus the shape numbers that phase
+     * itself produced. Immutable, so a later phase can never
+     * mix its tested count into an earlier phase's verdict.
+     */
+    private data class GhostBinding(
+        val kind: String,
+        val capture: SpawnCapture?,
+        val strongZeroShape: Boolean,
+        val proved: Int,
+        val tested: Int = 0,
+        val poolSize: Int = 0,
+        val soleExact: Boolean = false,
+        // Serve proof bumps the ownership epoch itself; the
+        // serve binding captured before the serve may cross
+        // that one move, never a spawn or combination move.
+        val allowEpochMove: Boolean = false,
+    ) {
+        val evidence: GhostEntryGuard.Evidence?
+            get() = capture?.let {
+                GhostEntryGuard.Evidence(
+                    combination = it.combination,
+                    sessionGen = it.sessionGen,
+                    networkKey = it.networkKey,
+                    ownershipEpoch = it.ownershipEpoch,
+                    strongZeroShape = strongZeroShape,
+                    proved = proved,
+                )
+            }
+    }
+
+    private fun captureBinding(
+        gen: Int,
+        kind: String,
+        strongZeroShape: Boolean,
+        proved: Int,
+        tested: Int = 0,
+        poolSize: Int = 0,
+        soleExact: Boolean = false,
+    ): GhostBinding = GhostBinding(
+        kind = kind,
+        capture = captureSpawn(gen),
+        strongZeroShape = strongZeroShape,
+        proved = proved,
+        tested = tested,
+        poolSize = poolSize,
+        soleExact = soleExact,
+    )
+
+    private fun bindingBound(binding: GhostBinding?): Boolean =
+        binding != null && spawnBound(binding.capture, binding.allowEpochMove)
+
+    /**
+     * Immutable evidence of one checked batch or spare refill.
+     * [tested] counts distinct candidates that actually
+     * finished a measure; exceptions and our own cancels are
+     * never tested. [poolSize] is the distinct eligible pool
+     * the batch drew from, so a small pool exhausting whole
+     * is a strong shape beside the cluster leg. [batchRan]
+     * is false when the budget, gate or pool stopped the
+     * batch before it ran: stale evidence from an earlier
+     * batch must never classify a later switch.
+     */
+    private data class BatchEvidence(
+        val kind: String,
+        val capture: SpawnCapture? = null,
+        val tested: Int = 0,
+        val proved: Int = 0,
+        val poolSize: Int = 0,
+        val soleExact: Boolean = false,
+        val batchRan: Boolean = false,
+        val gateBusy: Boolean = false,
+        val condemnedPeer: Boolean = false,
+        val completedAtMs: Long = 0L,
+    ) {
+        val zeroAnswer: Boolean
+            get() = batchRan && tested > 0 && proved == 0
+        val strongZeroShape: Boolean
+            get() = !condemnedPeer && zeroAnswer &&
+                (GhostEntryGuard.strongZeroShape(tested, proved, poolSize) ||
+                    (soleExact && tested == 1))
+        fun binding(): GhostBinding = GhostBinding(
+            kind = kind,
+            capture = capture,
+            strongZeroShape = strongZeroShape,
+            proved = proved,
+            tested = tested,
+            poolSize = poolSize,
+            soleExact = soleExact,
+        )
+        companion object {
+            fun empty(kind: String) = BatchEvidence(kind = kind)
+        }
+    }
+
+    @Volatile
+    private var lastPickEvidence = BatchEvidence.empty("pick")
+    @Volatile
+    private var lastFillEvidence = BatchEvidence.empty("fill")
+    /** Latest completed batch or refill, the watcher's only shape source. */
+    @Volatile
+    private var lastBatchEvidence = BatchEvidence.empty("none")
+
+    private fun publishBatchEvidence(evidence: BatchEvidence) {
+        if (evidence.kind == "fill") lastFillEvidence = evidence else lastPickEvidence = evidence
+        if (evidence.batchRan) lastBatchEvidence = evidence
+    }
+
+    /**
+     * Serve evidence captured before the serve: the spawn and
+     * the refill snapshot standing at that moment, plus the
+     * proof outcome. A refill from an earlier ground can
+     * never condemn behind a later serve.
+     */
+    private data class ServeEvidence(
+        val capture: SpawnCapture?,
+        val fill: BatchEvidence,
+        val proofFailed: Boolean,
+        val condemnedPeer: Boolean = false,
+    )
+
+    @Volatile
+    private var lastServeEvidence: ServeEvidence? = null
+
+    // Received-bytes baseline for ghost proof: set when a
+    // combination is condemned and again when an escape
+    // restart starts, so bytes that crossed before the
+    // condemnation or on the old road never clear the
+    // incident. Only a downlink delta at or past the RX
+    // gate since the baseline, or a network or session
+    // change, clears it. A ping reply or trace proof is
+    // small proof: it resets the stall incident only.
+    @Volatile
+    private var ghostRxBaselineBytes: Long = -1L
+    @Volatile
+    private var condemnedMoveRestarts = 0
+    @Volatile
+    private var lastCondemnedMoveKey: String? = null
+
+    private fun ghostRxDeltaBytes(): Long {
+        val baseline = ghostRxBaselineBytes
+        if (baseline < 0L) return 0L
+        val down = trafficDownTotalBytes
+        return if (down >= baseline) down - baseline else 0L
+    }
+
+    /**
+     * Bulk received proof check, cheap enough for the watcher
+     * tick and every small-proof point. Clears the ghost
+     * incident only on a real RX delta since the baseline
+     * and tells Aether the standing spawn is RX-proved, so a
+     * later gateway move is the watcher's to judge. A counter
+     * reset rebases instead of faking the gate.
+     */
+    private fun checkGhostRxProof() {
+        synchronized(ghostIncidentLock) {
+            if (ghostIncident == GhostEntryGuard.Incident.EMPTY) return
+            val down = trafficDownTotalBytes
+            val baseline = ghostRxBaselineBytes
+            if (baseline < 0L || down < baseline) {
+                ghostRxBaselineBytes = down
+                return
+            }
+            val delta = down - baseline
+            val cleared = ghostIncident.afterProof(delta)
+            if (cleared == ghostIncident) return
+            ghostIncident = cleared
+            ghostLeadCarrier = null
+            ghostRxBaselineBytes = -1L
+            condemnedMoveRestarts = 0
+            lastCondemnedMoveKey = null
+            AetherSupervisor.noteRxProof()
+            LivingLog.log(
+                "ENTRY", "ghost incident cleared by received bytes proof",
+                mapOf(
+                    "rxDeltaBytes" to delta.toString(),
+                    "rxGateBytes" to GhostEntryGuard.RX_PROOF_BYTES.toString(),
+                    "sessionDownBytes" to down.toString(),
+                ),
+            )
+        }
+    }
+
+    /**
+     * Reset the stall incident counters. [preserveGhost] is
+     * the outside-dead wait: avoidance, the recorded set and
+     * the spent condemnation budget survive whole. A full
+     * reset is a network ground or session change only, the
+     * two roads that may clear the ghost incident without
+     * received proof.
      */
     private fun resetIncident(preserveGhost: Boolean = false) {
         incidentVerdicts = 0
@@ -848,80 +1077,77 @@ object Engine {
             } else {
                 GhostEntryGuard.Incident.EMPTY
             }
-            if (!preserveGhost) ghostLeadCarrier = null
+            if (!preserveGhost) {
+                ghostLeadCarrier = null
+                ghostRxBaselineBytes = -1L
+                condemnedMoveRestarts = 0
+                lastCondemnedMoveKey = null
+                lastPickEvidence = BatchEvidence.empty("pick")
+                lastFillEvidence = BatchEvidence.empty("fill")
+                lastBatchEvidence = BatchEvidence.empty("none")
+                lastServeEvidence = null
+                entryRestartForgetGateway.set(false)
+            }
         }
     }
 
-    private enum class CondemnResult {
-        CONDEMNED, NO_COMBINATION, STALE_EVIDENCE, BUDGET_SPENT,
+    /**
+     * Small proof landed, a ping reply or a trace: the stall
+     * incident resets, the ghost incident stands until bulk
+     * received bytes since its baseline clear it.
+     */
+    private fun resetStallIncident() {
+        incidentVerdicts = 0
+        incidentBudget = null
+        checkGhostRxProof()
     }
+
+    private enum class CondemnResult {
+        CONDEMNED, ALREADY_CONDEMNED, NO_COMBINATION, STALE_EVIDENCE, BUDGET_SPENT,
+    }
+
+    /** A carrier flip is allowed only on a ghost whose condemnation stands. */
+    private fun condemnFlipAllowed(
+        verdict: GhostEntryGuard.Verdict,
+        result: CondemnResult?,
+    ): Boolean = GhostEntryGuard.flipAllowed(
+        verdict,
+        condemnSucceeded = result == CondemnResult.CONDEMNED,
+        alreadyCondemned = result == CondemnResult.ALREADY_CONDEMNED,
+    )
 
     private data class GhostClassification(
         val verdict: GhostEntryGuard.Verdict,
         val outside: NetworkWitness.Verdict?,
-        val evidence: GhostEntryGuard.Evidence?,
+        val binding: GhostBinding?,
+        val entryWitness: Boolean? = null,
+        val entryLegs: String = "entry:not-judged",
+        val deferReason: String? = null,
     )
 
-    /** Bind the standing combination, session, network and epoch. */
-    private fun captureGhostEvidence(
-        gen: Int,
-        strongZeroShape: Boolean,
-        proved: Int,
-    ): GhostEntryGuard.Evidence? {
-        val combo = AetherSupervisor.currentCombination() ?: return null
-        return GhostEntryGuard.Evidence(
-            combination = combo,
-            sessionGen = gen,
-            networkKey = AetherSupervisor.networkKey,
-            ownershipEpoch = ownershipEpoch.get(),
-            strongZeroShape = strongZeroShape,
-            proved = proved,
-        )
-    }
-
-    private fun ghostEvidenceBound(
-        gen: Int,
-        evidence: GhostEntryGuard.Evidence?,
-    ): Boolean = evidence != null && evidence.stillBound(
-        currentCombination = AetherSupervisor.currentCombination(),
-        sessionGen = gen,
-        networkKey = AetherSupervisor.networkKey,
-        ownershipEpoch = ownershipEpoch.get(),
-        sessionAlive = sessionAlive(gen),
-        networkDown = networkDown,
-    )
-
-    /**
-     * Condemn the evidence-bound combination as a ghost for
-     * this incident and aim the next entry start at the
-     * escape: same carrier for a first pinned-peer ghost
-     * (next proven peer, then endpoint-less scan), other
-     * carrier once the name itself is condemned. Records the
-     * persistent ghost count once per incident per
-     * combination. Refuses, condemning nobody, when the
-     * evidence no longer stands (combination, session,
-     * network or epoch moved during the witnesses) or the
-     * shared incident budget is spent.
-     */
-    private fun comboFields(): Map<String, String> {
-        val combo = AetherSupervisor.currentCombination()
+    private fun comboFields(combo: GhostEntryGuard.Combination?): Map<String, String> {
         return if (combo == null) {
             mapOf("combo" to "none")
         } else {
             mapOf(
-                "combo" to LivingLog.hash8(
+                "combo" to LivingLog.pseudonym(
                     combo.carrier + "|" + combo.sni + "|" +
                         combo.fingerprint + "|" + (combo.peer ?: "scan"),
+                    "combo",
                 ),
                 "carrier" to combo.carrier,
                 "sni" to combo.sni,
                 "fp" to combo.fingerprint,
                 "peer" to if (combo.pinnedPeer) "pinned" else "scan",
+                "peerId" to LivingLog.pseudonym(combo.peer, "peer"),
             )
         }
     }
 
-    private fun networkFields(): Map<String, String> {
+    private fun comboFields(): Map<String, String> =
+        comboFields(AetherSupervisor.currentCombination())
+
+    private fun networkFields(boundKey: String?): Map<String, String> {
         val caps = upstreamCaps
         val transport = when {
             caps == null -> "unknown"
@@ -933,7 +1159,8 @@ object Engine {
         fun cap(id: Int): String =
             (caps?.hasCapability(id) ?: false).toString()
         return mapOf(
-            "net" to LivingLog.hash8(AetherSupervisor.networkKey),
+            "net" to LivingLog.pseudonym(boundKey, "network"),
+            "netBound" to (boundKey == AetherSupervisor.networkKey).toString(),
             "transport" to transport,
             "validated" to cap(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED),
             "captive" to cap(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
@@ -944,24 +1171,50 @@ object Engine {
         )
     }
 
+    private fun networkFields(): Map<String, String> =
+        networkFields(AetherSupervisor.networkKey)
+
     /** One compact ground line when the upstream road changes. */
     fun logNetworkGround(event: String) {
         LivingLog.log("NET", "network ground", mapOf("event" to event) + networkFields())
     }
 
+    private fun aimGhostLead(combo: GhostEntryGuard.Combination, lead: GhostEntryGuard.Lead) {
+        val carrier = AetherSupervisor.Carrier.values()
+            .firstOrNull { it.type == combo.carrier }
+        ghostLeadCarrier = when {
+            carrier == null -> null
+            lead == GhostEntryGuard.Lead.SAME_CARRIER -> carrier
+            carrier == AetherSupervisor.Carrier.H2 ->
+                AetherSupervisor.Carrier.H3_STUN
+            else -> AetherSupervisor.Carrier.H2
+        }
+    }
+
+    /**
+     * Condemn the bound combination as a ghost for this
+     * incident and aim the next entry start at the escape.
+     * An exact combination already recorded in this incident
+     * is ALREADY_CONDEMNED: the standing avoidance already
+     * aims the escape, so the caller may restart on it, but
+     * nothing is recorded, narrated or budgeted again.
+     * Refuses, condemning nobody, when the binding no longer
+     * stands or the shared incident budget is spent.
+     */
     private fun condemnGhostCombination(
         reason: String,
-        evidence: GhostEntryGuard.Evidence?,
+        binding: GhostBinding?,
     ): CondemnResult {
-        if (evidence == null) return CondemnResult.NO_COMBINATION
-        if (!ghostEvidenceBound(evidence.sessionGen, evidence)) {
+        val capture = binding?.capture ?: return CondemnResult.NO_COMBINATION
+        if (!bindingBound(binding)) {
             LivingLog.log(
                 "ENTRY", "ghost verdict stale, ground moved during witnesses, nobody condemned",
-                mapOf("reason" to reason),
+                mapOf("reason" to reason, "kind" to (binding?.kind ?: "none")) +
+                    comboFields(capture.combination),
             )
             return CondemnResult.STALE_EVIDENCE
         }
-        val combo = evidence.combination
+        val combo = capture.combination
         val outcome = synchronized(ghostIncidentLock) {
             ghostIncident.condemn(combo)?.also { ghostIncident = it.incident }
         } ?: run {
@@ -977,7 +1230,7 @@ object Engine {
                         GhostEntryGuard.Verdict.GHOST,
                         ghostIncident.avoidance, ghostIncident.condemnations,
                     ).name.lowercase(),
-                ),
+                ) + comboFields(combo),
             )
             if (jam) {
                 narrate(
@@ -987,41 +1240,37 @@ object Engine {
             }
             return CondemnResult.BUDGET_SPENT
         }
-        val next = outcome.incident.avoidance
-        val lead = outcome.lead
-        val carrier = AetherSupervisor.Carrier.values()
-            .firstOrNull { it.type == combo.carrier }
-        ghostLeadCarrier = when {
-            carrier == null -> null
-            lead == GhostEntryGuard.Lead.SAME_CARRIER -> carrier
-            carrier == AetherSupervisor.Carrier.H2 ->
-                AetherSupervisor.Carrier.H3_STUN
-            else -> AetherSupervisor.Carrier.H2
+        aimGhostLead(combo, outcome.lead)
+        if (outcome.alreadyCondemned) {
+            LivingLog.log(
+                "ENTRY", "ghost combination already condemned in this incident, escape stands",
+                mapOf(
+                    "reason" to reason,
+                    "lead" to outcome.lead.name.lowercase(),
+                    "condemnations" to outcome.incident.condemnations.toString(),
+                ) + comboFields(combo),
+            )
+            return CondemnResult.ALREADY_CONDEMNED
         }
+        ghostRxBaselineBytes = trafficDownTotalBytes
         if (outcome.firstRecord) {
             appContext?.let { AetherSupervisor.noteGhostCombination(it, combo) }
         }
+        val next = outcome.incident.avoidance
         LivingLog.log(
             "ENTRY", "ghost entry combination condemned for this incident",
             mapOf(
                 "reason" to reason,
-                "carrier" to combo.carrier,
-                "sni" to combo.sni,
-                "fingerprint" to combo.fingerprint,
-                "peer" to if (combo.pinnedPeer) "pinned" else "scan",
-                "lead" to lead.name.lowercase(),
-                "combo" to LivingLog.hash8(
-                    combo.carrier + "|" + combo.sni + "|" +
-                        combo.fingerprint + "|" + (combo.peer ?: "scan"),
-                ),
+                "lead" to outcome.lead.name.lowercase(),
                 "ghostExact" to next.exact.size.toString(),
                 "ghostNames" to next.condemnedNames.size.toString(),
                 "condemnations" to outcome.incident.condemnations.toString(),
                 "entryRttMs" to AetherSupervisor.entryRttMs().toString(),
-            ),
+                "rxBaselineBytes" to ghostRxBaselineBytes.toString(),
+            ) + comboFields(combo),
         )
         narrate(
-            if (lead == GhostEntryGuard.Lead.SAME_CARRIER) {
+            if (outcome.lead == GhostEntryGuard.Lead.SAME_CARRIER) {
                 "Entry road not carrying data, trying another gateway"
             } else {
                 "Entry road not carrying data, trying another name"
@@ -1035,6 +1284,77 @@ object Engine {
     private fun ghostRoadJam(): Boolean = GhostEntryGuard.isCloudflareRoadJam(
         ghostIncident.avoidance, ghostIncident.condemnations,
     )
+
+    /**
+     * The core stands pre-proof on a peer this incident
+     * condemned, by listener or by poll at a proof gate. The
+     * standing name is not condemned for this and no ghost
+     * is recorded: the entry restarts under the same
+     * avoidance, bounded per incident, exactly as the
+     * greeting-time rejection rescans the same name. While
+     * another owner holds the chain the restart is owed and
+     * drains after it; before serving the caller owns the
+     * rescan and only the bound is spent here.
+     */
+    private fun noteCondemnedPeerStanding(
+        gen: Int,
+        combo: GhostEntryGuard.Combination,
+        source: String,
+    ): Boolean {
+        val key = gen.toString() + "|" + entrySpawnGen.get() + "|" +
+            combo.carrier + "|" + combo.sni + "|" + combo.fingerprint +
+            "|" + (combo.peer ?: "scan")
+        synchronized(ghostIncidentLock) {
+            if (key == lastCondemnedMoveKey) return true
+            if (condemnedMoveRestarts >= INCIDENT_MAX_VERDICTS * 2) {
+                LivingLog.log(
+                    "ENTRY", "condemned peer move restart bound spent, standing",
+                    mapOf("source" to source, "restarts" to condemnedMoveRestarts.toString()) +
+                        comboFields(combo),
+                )
+                return false
+            }
+            lastCondemnedMoveKey = key
+            condemnedMoveRestarts++
+        }
+        LivingLog.log(
+            "ENTRY", "standing on condemned peer before proof, restart under same avoidance",
+            mapOf(
+                "source" to source,
+                "restarts" to condemnedMoveRestarts.toString(),
+            ) + comboFields(combo),
+        )
+        if (!sessionAlive(gen) || networkDown || !tunUp || !servingPhase()) return true
+        if (switching.get() || recoveringEntry.get() || reloading.get()) {
+            entryRestartPending.set(true)
+            return true
+        }
+        narrate("Entry gateway rejected, reconnecting", StepKind.ENTRY, StepTone.WARN)
+        thread(name = "wayout-entry-recovery", isDaemon = true) {
+            recoverEntry(gen, "Entry gateway rejected, reconnecting")
+            if (sessionAlive(gen) && servingPhase() && !networkDown) {
+                startWatcher(gen, "condemned peer restart finished")
+            }
+        }
+        return true
+    }
+
+    private fun onCondemnedPeerMove(gen: Int, combo: GhostEntryGuard.Combination) {
+        if (!sessionAlive(gen)) return
+        noteCondemnedPeerStanding(gen, combo, "listener")
+    }
+
+    /**
+     * Poll the standing condemned peer at a proof gate, so a
+     * move the listener missed still cannot be proved
+     * through, clear the incident, or condemn a new name.
+     * True when the gate must refuse the proof.
+     */
+    private fun pollCondemnedPeer(gen: Int, source: String): Boolean {
+        val combo = AetherSupervisor.standingCondemnedPeer() ?: return false
+        noteCondemnedPeerStanding(gen, combo, source)
+        return true
+    }
 
     /**
      * Bounded wait on a jammed Cloudflare road: Mullvad's
@@ -1086,148 +1406,217 @@ object Engine {
      * entry-alone witness first, and only when it fails on
      * every host, the outside-tunnel witness (1.1.1.1,
      * 8.8.8.8, 9.9.9.9, one connect at a time, stop at first
-     * success). Never beside live serving. The evidence is
-     * bound before the witnesses run (or handed in bound by
-     * a caller that already ran the entry witness) and
-     * re-checked after each witness: ground that moved
-     * defers, it never condemns whatever stands now.
-     * Returns the verdict, the outside verdict when it was
-     * judged (so a dead outside road waits through
-     * witnessAndWait without judging twice), and the bound
-     * evidence a condemnation must present.
+     * success). Never beside live serving unless the caller
+     * already holds the entry witness. The binding was
+     * captured before the phase that produced the shape and
+     * is re-checked after each witness: ground that moved
+     * defers with its reason named, it never condemns
+     * whatever stands now. A standing condemned peer whose
+     * exact combination is not recorded defers too: the
+     * escape restart under the same avoidance owns it, and
+     * the standing name is never condemned for a peer move.
      */
     private fun classifyGhost(
         gen: Int,
-        strongZeroShape: Boolean,
-        proved: Int,
+        binding: GhostBinding?,
         reason: String,
         knownEntryWitness: Boolean? = null,
         entryWitnessKnown: Boolean = false,
-        boundEvidence: GhostEntryGuard.Evidence? = null,
-        tested: Int = 0,
+        knownEntryLegs: String = "entry:not-judged",
     ): GhostClassification {
         val result = classifyGhostInner(
-            gen, strongZeroShape, proved, reason,
-            knownEntryWitness, entryWitnessKnown, boundEvidence,
+            gen, binding, reason, knownEntryWitness, entryWitnessKnown, knownEntryLegs,
         )
-        if (strongZeroShape) {
-            val verdict = result.verdict
-            val outside = result.outside
-            val road = GhostEntryGuard.roadClass(
-                verdict, ghostIncident.avoidance, ghostIncident.condemnations,
-            )
-            val layer = when (road) {
-                GhostEntryGuard.RoadClass.ENTRY_COMBINATION_GHOST -> "entry"
-                GhostEntryGuard.RoadClass.CLOUDFLARE_ROAD_JAM -> "cloudflare-road"
-                GhostEntryGuard.RoadClass.USER_NETWORK_DEAD,
-                GhostEntryGuard.RoadClass.USER_NETWORK_UNKNOWN -> "outside"
-                GhostEntryGuard.RoadClass.EXIT_POOL_SUSPECT -> "exit-pool"
-                GhostEntryGuard.RoadClass.NO_VERDICT -> "unknown"
-            }
-            val upstreamBytes = if (bridgeIsHev) -1L else {
-                val rx = counter(28); val tx = counter(29)
-                if (rx >= 0L && tx >= 0L) rx + tx else -1L
-            }
-            val proofBytes = maxOf(
-                trafficDownTotalBytes + trafficUpTotalBytes, upstreamBytes,
-            )
-            LivingLog.log(
-                "INCIDENT", "verdict",
-                mapOf(
-                    "layer" to layer,
-                    "roadClass" to road.name.lowercase(),
-                    "verdict" to verdict.name.lowercase(),
-                    "reason" to reason,
-                    "tested" to tested.toString(),
-                    "proved" to proved.toString(),
-                    "entryLegs" to lastEntryWitnessLegs,
-                    "outside" to (outside?.state?.name?.lowercase() ?: "not-judged"),
-                    "outsideMs" to (outside?.latencyMs?.toString() ?: "-1"),
-                    "outsideAttempts" to (outside?.attempts ?: "none"),
-                    "bulkBytes" to (trafficDownTotalBytes + trafficUpTotalBytes).toString(),
-                    "upstreamBytes" to upstreamBytes.toString(),
-                    "proofBytes" to proofBytes.toString(),
-                    "dataPlane" to if (proofBytes >= GhostEntryGuard.RX_PROOF_BYTES) {
-                        "proven"
-                    } else {
-                        "unproven"
-                    },
-                    "legs" to ("zero:" + if (tested >= 5 && proved == 0) "pass" else "weak" +
-                        ",entry:" + when (lastEntryWitnessAlive) {
-                            true -> "alive"
-                            false -> "dead"
-                            null -> "unknown"
-                        } +
-                        ",outside:" + (outside?.state?.name?.lowercase() ?: "not-judged")),
-                    "confidence" to when {
-                        verdict == GhostEntryGuard.Verdict.GHOST &&
-                            outside != null -> "high"
-                        verdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE -> "high"
-                        verdict == GhostEntryGuard.Verdict.ENTRY_ALIVE -> "high"
-                        lastEntryWitnessAlive == false -> "medium"
-                        else -> "low"
-                    },
-                    "tun" to tunUp.toString(),
-                    "dns" to if (tunUp) "tun-1.1.1.1" else "not-reached",
-                    "phase" to phase.name,
-                ) + comboFields() + networkFields() +
-                    (appContext?.let { AetherSupervisor.memoryEvidence(it) }
-                        ?: mapOf("memLead" to "unknown")),
-            )
+        if (binding != null && binding.strongZeroShape) {
+            logIncidentVerdict(gen, binding, reason, result)
         }
         return result
     }
 
+    private fun logIncidentVerdict(
+        gen: Int,
+        binding: GhostBinding,
+        reason: String,
+        result: GhostClassification,
+    ) {
+        val verdict = result.verdict
+        val outside = result.outside
+        // Honest road class: a defer for stale evidence, a
+        // busy gate or a condemned peer says nothing about
+        // the user network, so it never reads as unknown
+        // outside road. Only an outside witness that could
+        // not answer earns that class.
+        val road = if (verdict == GhostEntryGuard.Verdict.DEFER &&
+            result.deferReason != "outside-unknown"
+        ) {
+            GhostEntryGuard.RoadClass.NO_VERDICT
+        } else {
+            GhostEntryGuard.roadClass(
+                verdict, ghostIncident.avoidance, ghostIncident.condemnations,
+            )
+        }
+        val layer = when (road) {
+            GhostEntryGuard.RoadClass.ENTRY_COMBINATION_GHOST -> "entry"
+            GhostEntryGuard.RoadClass.CLOUDFLARE_ROAD_JAM -> "cloudflare-road"
+            GhostEntryGuard.RoadClass.USER_NETWORK_DEAD,
+            GhostEntryGuard.RoadClass.USER_NETWORK_UNKNOWN -> "outside"
+            GhostEntryGuard.RoadClass.EXIT_POOL_SUSPECT -> "exit-pool"
+            GhostEntryGuard.RoadClass.NO_VERDICT -> "unknown"
+        }
+        val capture = binding.capture
+        val boundNow = bindingBound(binding)
+        val rxDelta = ghostRxDeltaBytes()
+        val dataProved = binding.proved > 0 || rxDelta >= GhostEntryGuard.RX_PROOF_BYTES
+        val zeroLeg = if (binding.strongZeroShape && binding.proved == 0) "pass" else "weak"
+        val entryLeg = when (result.entryWitness) {
+            true -> "alive"
+            false -> "dead"
+            null -> "unknown"
+        }
+        val outsideLeg = outside?.state?.name?.lowercase() ?: "not-judged"
+        val memoryFields = if (boundNow) {
+            appContext?.let { AetherSupervisor.memoryEvidence(it) }
+                ?: mapOf("memLead" to "unknown")
+        } else {
+            mapOf("memLead" to "stale-binding")
+        }
+        LivingLog.log(
+            "INCIDENT", "verdict",
+            mapOf(
+                "incidentId" to ("g" + gen + "-e" + ownershipEpoch.get() +
+                    "-c" + ghostIncident.condemnations),
+                "gen" to gen.toString(),
+                "epoch" to ownershipEpoch.get().toString(),
+                "condemnations" to ghostIncident.condemnations.toString(),
+                "layer" to layer,
+                "roadClass" to road.name.lowercase(),
+                "verdict" to verdict.name.lowercase(),
+                "deferReason" to (result.deferReason ?: "none"),
+                "reason" to reason,
+                "kind" to binding.kind,
+                "tested" to binding.tested.toString(),
+                "proved" to binding.proved.toString(),
+                "poolSize" to binding.poolSize.toString(),
+                "soleExact" to binding.soleExact.toString(),
+                "strongZeroShape" to binding.strongZeroShape.toString(),
+                "bound" to boundNow.toString(),
+                "spawnGen" to (capture?.entrySpawnGen?.toString() ?: "-1"),
+                "entryLegs" to result.entryLegs,
+                "outside" to outsideLeg,
+                "outsideMs" to (outside?.latencyMs?.toString() ?: "-1"),
+                "outsideAttempts" to (outside?.attempts ?: "none"),
+                "sessionDownBytes" to trafficDownTotalBytes.toString(),
+                "sessionUpBytes" to trafficUpTotalBytes.toString(),
+                "rxBaselineBytes" to ghostRxBaselineBytes.toString(),
+                "rxDeltaBytes" to rxDelta.toString(),
+                "dataPlane" to if (dataProved) "proven" else "unproven",
+                "legs" to ("(zero:" + zeroLeg + ",entry:" + entryLeg +
+                    ",outside:" + outsideLeg + ")"),
+                "confidence" to when {
+                    verdict == GhostEntryGuard.Verdict.GHOST &&
+                        outside != null && boundNow -> "high"
+                    verdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE && boundNow -> "high"
+                    verdict == GhostEntryGuard.Verdict.ENTRY_ALIVE &&
+                        (binding.proved > 0 || result.entryWitness == true) -> "high"
+                    result.entryWitness == false && boundNow -> "medium"
+                    else -> "low"
+                },
+                "tun" to tunUp.toString(),
+                "dns" to if (tunUp) "tun-1.1.1.1" else "not-reached",
+                "phase" to phase.name,
+            ) + comboFields(capture?.combination) +
+                networkFields(capture?.networkKey) + memoryFields,
+        )
+    }
+
     private fun classifyGhostInner(
         gen: Int,
-        strongZeroShape: Boolean,
-        proved: Int,
+        binding: GhostBinding?,
         reason: String,
         knownEntryWitness: Boolean? = null,
         entryWitnessKnown: Boolean = false,
-        boundEvidence: GhostEntryGuard.Evidence? = null,
+        knownEntryLegs: String = "entry:not-judged",
     ): GhostClassification {
         fun result(
             verdict: GhostEntryGuard.Verdict,
             outside: NetworkWitness.Verdict? = null,
-            evidence: GhostEntryGuard.Evidence? = null,
-        ) = GhostClassification(verdict, outside, evidence)
+            entryWitness: Boolean? = null,
+            entryLegs: String = "entry:not-judged",
+            deferReason: String? = null,
+        ) = GhostClassification(verdict, outside, binding, entryWitness, entryLegs, deferReason)
         if (!sessionAlive(gen) || networkDown) {
-            return result(GhostEntryGuard.Verdict.NO_VERDICT)
-        }
-        // No new probing beside live serving: a caller that
-        // already holds the entry-witness verdict (watcher,
-        // recovery, handover) passes it in and only the
-        // outside witness runs.
-        if (servingRunning() && !entryWitnessKnown) {
-            return result(GhostEntryGuard.Verdict.NO_VERDICT)
-        }
-        if (!strongZeroShape) return result(GhostEntryGuard.Verdict.NO_VERDICT)
-        if (proved > 0) return result(GhostEntryGuard.Verdict.ENTRY_ALIVE)
-        val evidence = boundEvidence ?: captureGhostEvidence(gen, strongZeroShape, proved)
-        if (evidence == null || evidence.strongZeroShape != strongZeroShape ||
-            evidence.proved != proved || !ghostEvidenceBound(gen, evidence)
-        ) {
-            return result(GhostEntryGuard.Verdict.DEFER)
-        }
-        val entryWitness = if (entryWitnessKnown) {
-            knownEntryWitness
-        } else {
-            entryAliveWitness()
-        }
-        if (!ghostEvidenceBound(gen, evidence)) {
-            return result(GhostEntryGuard.Verdict.DEFER)
-        }
-        if (entryWitness != false) {
             return result(
-                GhostEntryGuard.classify(
-                    strongZeroShape, proved, entryWitness, outside = null,
-                ),
-                evidence = evidence,
+                GhostEntryGuard.Verdict.NO_VERDICT,
+                deferReason = if (networkDown) "network-down" else "session-ended",
             )
         }
-        val context = appContext
-            ?: return result(GhostEntryGuard.Verdict.DEFER, evidence = evidence)
+        if (binding == null) {
+            return result(GhostEntryGuard.Verdict.DEFER, deferReason = "no-binding")
+        }
+        if (binding.proved > 0) {
+            return result(
+                GhostEntryGuard.Verdict.ENTRY_ALIVE,
+                entryWitness = knownEntryWitness,
+                entryLegs = knownEntryLegs,
+            )
+        }
+        if (!binding.strongZeroShape) {
+            return result(GhostEntryGuard.Verdict.NO_VERDICT, deferReason = "weak-shape")
+        }
+        if (binding.capture == null) {
+            return result(GhostEntryGuard.Verdict.DEFER, deferReason = "no-combination")
+        }
+        if (binding.capture.sessionGen != gen || !bindingBound(binding)) {
+            return result(GhostEntryGuard.Verdict.DEFER, deferReason = "stale-evidence")
+        }
+        // Standing condemned peer, exact combination not
+        // recorded: a scan or core move landed on a peer
+        // this incident condemned. Restart under the same
+        // avoidance, never condemn the standing name. An
+        // exact recorded combination classifies normally,
+        // so its duplicate verdict escapes as already
+        // condemned instead of deferring forever.
+        val standing = AetherSupervisor.standingCondemnedPeer()
+        if (standing != null && standing !in ghostIncident.recorded) {
+            noteCondemnedPeerStanding(gen, standing, "classify:$reason")
+            return result(
+                GhostEntryGuard.Verdict.DEFER,
+                deferReason = "condemned-peer",
+            )
+        }
+        if (servingRunning() && !entryWitnessKnown) {
+            return result(GhostEntryGuard.Verdict.NO_VERDICT, deferReason = "serving-live")
+        }
+        val witness = if (entryWitnessKnown) {
+            EntryWitness(knownEntryWitness, knownEntryLegs)
+        } else {
+            entryAliveWitnessDetail()
+        }
+        if (!bindingBound(binding)) {
+            return result(
+                GhostEntryGuard.Verdict.DEFER,
+                entryWitness = witness.alive,
+                entryLegs = witness.legs,
+                deferReason = "stale-evidence",
+            )
+        }
+        if (witness.alive != false) {
+            return result(
+                GhostEntryGuard.classify(
+                    strongZeroShape = true, proved = 0,
+                    entryWitness = witness.alive, outside = null,
+                ),
+                entryWitness = witness.alive,
+                entryLegs = witness.legs,
+                deferReason = if (witness.alive == null) "gate-busy" else null,
+            )
+        }
+        val context = appContext ?: return result(
+            GhostEntryGuard.Verdict.DEFER,
+            entryWitness = false,
+            entryLegs = witness.legs,
+            deferReason = "no-context",
+        )
         narrate("Checking network outside tunnel", StepKind.NET, StepTone.WARN)
         val outside = NetworkWitness.judge(context, PING_DELAY_MS)
         LivingLog.log(
@@ -1240,8 +1629,14 @@ object Engine {
                 "attempts" to outside.attempts,
             ),
         )
-        if (!ghostEvidenceBound(gen, evidence)) {
-            return result(GhostEntryGuard.Verdict.DEFER)
+        if (!bindingBound(binding)) {
+            return result(
+                GhostEntryGuard.Verdict.DEFER,
+                outside = outside,
+                entryWitness = false,
+                entryLegs = witness.legs,
+                deferReason = "stale-evidence",
+            )
         }
         val mapped = when (outside.state) {
             NetworkWitness.State.ONLINE -> GhostEntryGuard.Outside.ONLINE
@@ -1250,12 +1645,20 @@ object Engine {
             NetworkWitness.State.INTERNATIONAL_DEAD -> GhostEntryGuard.Outside.DEAD
             NetworkWitness.State.UNKNOWN -> GhostEntryGuard.Outside.UNKNOWN
         }
+        val verdict = GhostEntryGuard.classify(
+            strongZeroShape = true, proved = 0,
+            entryWitness = false, outside = mapped,
+        )
         return result(
-            GhostEntryGuard.classify(
-                strongZeroShape, proved, entryWitness = false, outside = mapped,
-            ),
+            verdict,
             outside = outside,
-            evidence = evidence,
+            entryWitness = false,
+            entryLegs = witness.legs,
+            deferReason = if (verdict == GhostEntryGuard.Verdict.DEFER) {
+                "outside-unknown"
+            } else {
+                null
+            },
         )
     }
 
@@ -1526,8 +1929,6 @@ object Engine {
     @Volatile
     private var connectedSinceMs = 0L
     @Volatile private var sessionStartedMs = 0L
-    @Volatile private var lastEntryWitnessLegs = "none"
-    @Volatile private var lastEntryWitnessAlive: Boolean? = null
 
     val connectedAtMs: Long
         get() = connectedSinceMs
@@ -1621,6 +2022,14 @@ object Engine {
     ): Boolean {
         if (!sessionAlive(gen)) return false
         entryOwnerGen = gen
+        // New spawn ground: evidence captured under the old
+        // spawn defers from here, and an escape restart
+        // rebases ghost received proof, so bytes from the
+        // old road never clear the incident.
+        entrySpawnGen.incrementAndGet()
+        if (!ghostIncident.avoidance.isEmpty) {
+            ghostRxBaselineBytes = trafficDownTotalBytes
+        }
         val started = runCatching {
             AetherSupervisor.start(
                 context, reason,
@@ -1656,6 +2065,7 @@ object Engine {
             return false
         }
         entryOwnerGen = 0
+        entrySpawnGen.incrementAndGet()
         runCatching { AetherSupervisor.stop(reason) }
         return true
     }
@@ -1907,6 +2317,7 @@ object Engine {
             wakeClaim.set(null)
             bumpEpoch("state transition")
             AetherSupervisor.deathListener = null
+            AetherSupervisor.condemnedPeerMoveListener = null
             cancelAllBatches("kill switch blocking hold")
             val dyingPrepare = prepareThread
             if (dyingPrepare != null && dyingPrepare !== Thread.currentThread()) {
@@ -1922,6 +2333,7 @@ object Engine {
         synchronized(coreStartLock) { servingOwnerGen = 0 }
         entryOwnerGen = 0
         runCatching { CoreManager.stopServing("kill switch blocking hold") }
+        entrySpawnGen.incrementAndGet()
         runCatching { AetherSupervisor.stop("kill switch blocking hold") }
         synchronized(lifecycleLock) {
             activeCandidate = null
@@ -1976,10 +2388,15 @@ object Engine {
     @Volatile
     private var seedServedAfterEntryDeath = false
 
-    /** Single-flight background list refresh, generation-bound. */
+    /** Single-flight background list refresh with one pending slot. */
     private val listRefreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val listRefreshLock = Any()
     @Volatile
     private var listRefreshGen = -1
+    @Volatile
+    private var listRefreshPendingGen = -1
+    @Volatile
+    private var listRefreshPendingContext: Context? = null
 
     /**
      * Routing as this session really runs it, snapshotted at
@@ -2028,25 +2445,87 @@ object Engine {
     // is the flagged configs, Favorites is the starred configs.
     // Selection from a pool is random order, checked first.
 
+    /**
+     * Fired after background selection validation clears a
+     * stale stored pool, so a surface showing the pool name
+     * can redraw. MainActivity does not register it yet; the
+     * state listener fires beside it either way.
+     */
+    @Volatile
+    var selectionValidationListener: (() -> Unit)? = null
+
+    private val selectionGen = AtomicInteger(0)
+
     fun loadSelection(context: Context) {
         appContext = context.applicationContext
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        selectedCountryCode = prefs.getString(KEY_COUNTRY, null)
-        // A subscription or single removed while the app was dead
-        // leaves a stored code pointing nowhere; clear it to
-        // Automatic instead of selecting an empty pool.
-        val subId = subIdOf(selectedCountryCode)
-        val oneId = oneIdOf(selectedCountryCode)
-        val stale = (subId != null && Subscriptions.kindOf(context, subId) != Subscriptions.Kind.SUB) ||
-            (oneId != null && Subscriptions.kindOf(context, oneId) != Subscriptions.Kind.SINGLE)
-        if (stale) {
+        val stored = prefs.getString(KEY_COUNTRY, null)
+        // Optimistic: the stored code stands at once and no
+        // subscription store parse runs on the calling
+        // thread, which is the UI thread at app start. A
+        // subscription or single removed while the app was
+        // dead leaves a stored code pointing nowhere; the
+        // background validation below clears it to Automatic
+        // instead of selecting an empty pool. It shares the
+        // Subscriptions storage lock with the menu prewarm,
+        // so the store parses once, off the UI thread,
+        // whichever of the two reaches it first.
+        selectedCountryCode = stored
+        val subId = subIdOf(stored)
+        val oneId = oneIdOf(stored)
+        if (subId == null && oneId == null) return
+        val gen = selectionGen.incrementAndGet()
+        val appCtx = context.applicationContext
+        thread(name = "wayout-selection-validate", isDaemon = true) {
+            val stale = runCatching {
+                (subId != null &&
+                    Subscriptions.kindOf(appCtx, subId) != Subscriptions.Kind.SUB) ||
+                    (oneId != null &&
+                        Subscriptions.kindOf(appCtx, oneId) != Subscriptions.Kind.SINGLE)
+            }.getOrDefault(false)
+            if (!stale) return@thread
+            // Only the exact stored code this validation
+            // judged may clear: a newer user choice stands.
+            if (gen != selectionGen.get() || selectedCountryCode != stored) return@thread
             LivingLog.log(
                 "POOL", "stored subscription selection gone, cleared to automatic",
-                mapOf("pool" to (selectedCountryCode ?: "automatic")),
+                mapOf("pool" to (stored ?: "automatic")),
             )
             selectedCountryCode = null
             prefs.edit().putString(KEY_COUNTRY, null).apply()
+            fireStateListener()
+            runCatching { selectionValidationListener?.invoke() }
         }
+    }
+
+    /**
+     * Connect-thread backstop for the optimistic selection:
+     * before selection judges a pool, a stored subscription
+     * code that points nowhere clears to Automatic here, on
+     * the connect thread where a store parse is allowed, so
+     * the background validation race can never select an
+     * empty pool. No-op for every other pool.
+     */
+    private fun validateSelectionForConnect(context: Context) {
+        val stored = selectedCountryCode ?: return
+        val subId = subIdOf(stored)
+        val oneId = oneIdOf(stored)
+        if (subId == null && oneId == null) return
+        val stale = runCatching {
+            (subId != null &&
+                Subscriptions.kindOf(context, subId) != Subscriptions.Kind.SUB) ||
+                (oneId != null &&
+                    Subscriptions.kindOf(context, oneId) != Subscriptions.Kind.SINGLE)
+        }.getOrDefault(false)
+        if (!stale || selectedCountryCode != stored) return
+        LivingLog.log(
+            "POOL", "stored subscription selection gone at connect, cleared to automatic",
+            mapOf("pool" to stored),
+        )
+        selectionGen.incrementAndGet()
+        selectedCountryCode = null
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_COUNTRY, null).apply()
     }
 
     const val SAVED_CODE: String = "SAVED"
@@ -2161,6 +2640,7 @@ object Engine {
         }
         val code = ONE_CODE_PREFIX + id
         val poolChanged = selectedCountryCode != code
+        selectionGen.incrementAndGet()
         selectedCountryCode = code
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_COUNTRY, code).apply()
@@ -2254,6 +2734,7 @@ object Engine {
             LivingLog.log("POOL", "exact saved pick cleared by pool choice")
         }
         val changed = selectedCountryCode != code
+        selectionGen.incrementAndGet()
         selectedCountryCode = code
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_COUNTRY, code).apply()
         LivingLog.log("APP", "pool selection", mapOf("pool" to (code ?: "automatic")))
@@ -2925,8 +3406,11 @@ object Engine {
             if (servingRunning()) stopServingForTeardown("stale serving stopped at prepare claim")
             if (entryOwnerGen != gen && entryRunning()) {
                 entryOwnerGen = 0
+                entrySpawnGen.incrementAndGet()
                 runCatching { AetherSupervisor.stop("stale entry stopped at prepare claim") }
             }
+            AetherSupervisor.deathListener = null
+            AetherSupervisor.condemnedPeerMoveListener = null
             // New session, new ground (slice 1): queued switches,
             // epochs and single-flight flags from any earlier
             // session are reset, never carried into this one.
@@ -2975,7 +3459,6 @@ object Engine {
                 spares.clear()
             }
             staleListRefreshPending = false
-            listRefreshGen = -1
             sessionRouting = false
             watcherSuspicion = false
             lastVerdictWasEntry = null
@@ -3090,6 +3573,7 @@ object Engine {
             }
         }
         AetherSupervisor.deathListener = { onEntryDied(gen) }
+        AetherSupervisor.condemnedPeerMoveListener = { combo -> onCondemnedPeerMove(gen, combo) }
         noteNetworkKey(context)
         noteInitialNetwork(context)
         // Offline pause in every connect phase (slice 1):
@@ -3100,15 +3584,18 @@ object Engine {
         // loaded list, a real failure with network up, or
         // the session ending.
         var body: String? = null
-        // List rounds on a condemned entry road, bounded by
-        // the same incident verdict count as selection: a
-        // fetch that dies on the entry flips carrier and
-        // retries the fetch, never a terminal No list beside
-        // a tunnel that greeted fine. The flip rides the
-        // founded forgetRememberedGateway road, so the other
-        // carrier leads with its own proven peers.
+        var listSource = ListSeed.Source.NONE
+        // List rounds on a dead entry road, bounded by the
+        // same incident verdict count as selection: a fetch
+        // that dies on the entry retries the fetch, never a
+        // terminal No list beside a tunnel that greeted
+        // fine. Only a confirmed ghost whose condemnation
+        // stands flips the remembered gateway; every other
+        // verdict retries plain on the same road, so a defer
+        // or a live entry never flips blind back to a
+        // remembered ghost.
         var listRounds = 0
-        var listFlipPending = false
+        var listForgetPending = false
         // Geo overlap: routing data downloads beside list and
         // selection, not serially after a config already
         // answered. Fresh install log 2026-12-16: exit found
@@ -3123,9 +3610,9 @@ object Engine {
             if (!waitForNetwork(gen)) return false
             setPhase(Phase.ENTRY, "Connecting entry")
             noteNetworkKey(context)
-            val flipEntry = listFlipPending
-            listFlipPending = false
-            if (!startEntryForPrepare(gen, context, flipEntry)) {
+            val forgetEntry = listForgetPending
+            listForgetPending = false
+            if (!startEntryForPrepare(gen, context, forgetEntry)) {
                 if (!sessionAlive(gen)) return false
                 if (networkDown) {
                     narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
@@ -3159,7 +3646,15 @@ object Engine {
             }
             setPhase(Phase.LIST, "Fetching list")
             val (listDeathBase, _) = AetherSupervisor.tunnelDeathEvidence()
-            body = loadList(context)
+            // Bound before the list phase runs: a fetch that
+            // dies condemns the combination that stood when
+            // it started, never whatever stands afterwards.
+            val listBinding = captureBinding(
+                gen, "list", strongZeroShape = true, proved = 0,
+            )
+            val loaded = loadList(context, gen)
+            body = loaded.body
+            listSource = loaded.source
             if (body != null && seedServedAfterEntryDeath) {
                 seedServedAfterEntryDeath = false
                 // The seed stands behind this connect, but the
@@ -3169,25 +3664,26 @@ object Engine {
                 // retries the fetch on the escape road (seed
                 // still behind it); entry alive or defer keeps
                 // the seed and selection judges the pool.
-                val (ghostVerdict, outsideVerdict, ghostEvidence) = classifyGhost(
-                    gen, strongZeroShape = true, proved = 0,
-                    reason = "list fetch died, seed served",
+                val classified = classifyGhost(
+                    gen, listBinding, "list fetch died, seed served",
                 )
+                val ghostVerdict = classified.verdict
                 if (ghostVerdict == GhostEntryGuard.Verdict.GHOST) {
                     lastFailureWasGhost = true
+                    val condemnResult = condemnGhostCombination(
+                        "list fetch died, seed served", classified.binding,
+                    )
                     if (listRounds < INCIDENT_MAX_VERDICTS * 2 &&
-                        condemnGhostCombination(
-                            "list fetch died, seed served", ghostEvidence,
-                        ) == CondemnResult.CONDEMNED
+                        condemnFlipAllowed(ghostVerdict, condemnResult)
                     ) {
                         listRounds++
                         body = null
-                        listFlipPending = true
+                        listForgetPending = true
                         continue
                     }
                     if (ghostRoadJam() && roadJamWait(gen)) {
                         body = null
-                        listFlipPending = true
+                        listForgetPending = false
                         continue
                     }
                     // Budget spent: seed still serves selection;
@@ -3196,11 +3692,11 @@ object Engine {
                 } else if (ghostVerdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE) {
                     when (witnessAndWait(
                         gen, "seed list ghost check, outside dead",
-                        preJudged = outsideVerdict,
+                        preJudged = classified.outside,
                     )) {
                         ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> {
                             body = null
-                            listFlipPending = true
+                            listForgetPending = false
                             continue
                         }
                         ShitWait.SESSION_ENDED -> return false
@@ -3227,6 +3723,7 @@ object Engine {
                     )
                     narrate("List unavailable, using cached configs", StepKind.LIST, StepTone.WARN)
                     body = ""
+                    listSource = ListSeed.Source.NONE
                     break
                 }
                 // Entry-death evidence during the fetch, or a
@@ -3250,26 +3747,27 @@ object Engine {
                 // ghosts. Bounded by two carriers times the
                 // incident verdict length.
                 if (entryCondemned) {
-                    val (ghostVerdict, outsideVerdict, ghostEvidence) = classifyGhost(
-                        gen, strongZeroShape = true, proved = 0,
-                        reason = "list fetch died on entry road",
+                    val classified = classifyGhost(
+                        gen, listBinding, "list fetch died on entry road",
                     )
+                    val ghostVerdict = classified.verdict
                     if (ghostVerdict == GhostEntryGuard.Verdict.GHOST) {
                         lastFailureWasGhost = true
                         // Phase rounds are a local safety only;
                         // the shared incident budget inside the
                         // condemnation is the total bound.
+                        val condemnResult = condemnGhostCombination(
+                            "list fetch died on entry road", classified.binding,
+                        )
                         if (listRounds < INCIDENT_MAX_VERDICTS * 2 &&
-                            condemnGhostCombination(
-                                "list fetch died on entry road", ghostEvidence,
-                            ) == CondemnResult.CONDEMNED
+                            condemnFlipAllowed(ghostVerdict, condemnResult)
                         ) {
                             listRounds++
-                            listFlipPending = true
+                            listForgetPending = true
                             continue
                         }
                         if (ghostRoadJam() && roadJamWait(gen)) {
-                            listFlipPending = true
+                            listForgetPending = false
                             continue
                         }
                         setPhase(
@@ -3286,11 +3784,11 @@ object Engine {
                     if (ghostVerdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE) {
                         when (witnessAndWait(
                             gen, "list ghost check, outside dead",
-                            preJudged = outsideVerdict,
+                            preJudged = classified.outside,
                         )) {
                             ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> {
                                 listRounds = 0
-                                listFlipPending = true
+                                listForgetPending = false
                                 continue
                             }
                             ShitWait.SESSION_ENDED -> return false
@@ -3299,9 +3797,11 @@ object Engine {
                     }
                 }
                 if (entryCondemned && listRounds < INCIDENT_MAX_VERDICTS - 1) {
+                    // No ghost verdict stands, so no flip: a
+                    // plain retry on the same road, bounded.
                     listRounds++
                     LivingLog.log(
-                        "LIST", "list fetch died on entry road, flipping carrier and retrying",
+                        "LIST", "list fetch died on entry road, retrying plain",
                         mapOf(
                             "round" to listRounds.toString(),
                             "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
@@ -3309,10 +3809,10 @@ object Engine {
                         ),
                     )
                     narrate(
-                        "List fetch failed, trying the other entry road",
+                        "List fetch failed, retrying",
                         StepKind.LIST, StepTone.WARN,
                     )
-                    listFlipPending = true
+                    listForgetPending = false
                     continue
                 }
                 if (entryCondemned) {
@@ -3325,7 +3825,7 @@ object Engine {
                     when (witnessAndWait(gen, "list fetch entry death rounds spent")) {
                         ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> {
                             listRounds = 0
-                            listFlipPending = true
+                            listForgetPending = false
                             continue
                         }
                         ShitWait.SESSION_ENDED -> return false
@@ -3350,6 +3850,7 @@ object Engine {
         )
         noteConnectFloor(45)
         if (!sessionAlive(gen)) return false
+        validateSelectionForConnect(context)
         setPhase(Phase.TESTING, "Checking configs")
         // One scan budget per selection round, across
         // pool-change re-picks: 48 tested, 36 s of network-up
@@ -3372,7 +3873,8 @@ object Engine {
         lastFailureWasGhost = false
         var poorRoadRescanned = false
         var geoChecked = false
-        fun rescanGateway(reason: String): Boolean {
+        var staleListRecovered = false
+        fun rescanGateway(reason: String, forget: Boolean = false): Boolean {
             if (!sessionAlive(gen) || networkDown) return false
             LivingLog.log(
                 "ENTRY", "selection gateway rescan",
@@ -3387,7 +3889,10 @@ object Engine {
             clearDeadMemory("gateway rescan, $reason")
             val started = startEntryOwned(
                 gen, context, "selection gateway rescan, $reason",
-                forgetRememberedGateway = true,
+                // Forget only on a confirmed ghost escape;
+                // poor road, pool suspect, defer and outside
+                // recovery rescan plain.
+                forgetRememberedGateway = forget,
             )
             if (!sessionAlive(gen)) return false
             if (!started) return false
@@ -3417,32 +3922,36 @@ object Engine {
                 // Ghost classification before any rescan: a
                 // greeted entry that carries no data must not
                 // flip carriers back to remembered ghosts
-                // (2026-12-19 log). Entry witness first, then
-                // the sequential outside witness only when the
-                // entry witness fails on every host.
+                // (2026-12-19 log). The batch evidence was
+                // bound before the batch ran; a sole pick is
+                // the pool-of-one shape, a small pool
+                // exhausting whole is the whole-pool shape,
+                // and neither is fabricated from the pick
+                // merely failing.
+                val pickEvidence = lastPickEvidence
                 var ghostVerdict = GhostEntryGuard.Verdict.NO_VERDICT
                 var outsideVerdict: NetworkWitness.Verdict? = null
-                var ghostEvidence: GhostEntryGuard.Evidence? = null
-                if (lastPickZeroAnswer && sessionAlive(gen) && !networkDown) {
-                    val strong = GhostEntryGuard.clusterShape(
-                        lastPickTested, lastPickProved,
-                    ) || solePick
+                var ghostBinding: GhostBinding? = null
+                var deferReason: String? = null
+                if (pickEvidence.zeroAnswer && sessionAlive(gen) && !networkDown) {
                     val classified = classifyGhost(
-                        gen, strong, lastPickProved,
-                        "zero-answer selection round",
-                        tested = lastPickTested,
+                        gen, pickEvidence.binding(), "zero-answer selection round",
                     )
                     ghostVerdict = classified.verdict
                     outsideVerdict = classified.outside
-                    ghostEvidence = classified.evidence
+                    ghostBinding = classified.binding
+                    deferReason = classified.deferReason
                     LivingLog.log(
                         "ENTRY", "ghost classification, selection round",
                         mapOf(
                             "verdict" to ghostVerdict.name.lowercase(),
-                            "tested" to lastPickTested.toString(),
-                            "proved" to lastPickProved.toString(),
+                            "deferReason" to (deferReason ?: "none"),
+                            "tested" to pickEvidence.tested.toString(),
+                            "proved" to pickEvidence.proved.toString(),
+                            "poolSize" to pickEvidence.poolSize.toString(),
                             "solePick" to solePick.toString(),
                             "ghostRounds" to ghostRounds.toString(),
+                            "listSource" to listSource.name.lowercase(),
                         ),
                     )
                 }
@@ -3455,18 +3964,20 @@ object Engine {
                     // incident verdict length, inside the
                     // reload budget. Each round condemns one
                     // more combination, so the sequence always
-                    // progresses and always ends.
+                    // progresses and always ends. An already
+                    // condemned duplicate escapes on the
+                    // standing avoidance without recording or
+                    // narrating again.
                     val withinBound = ghostRounds <
                         INCIDENT_MAX_VERDICTS * 2 &&
                         nowMs() - ghostEscapeStartedAtMs < RELOAD_BUDGET_MS
-                    if (withinBound &&
-                        condemnGhostCombination(
-                            "zero-answer selection round", ghostEvidence,
-                        ) == CondemnResult.CONDEMNED
-                    ) {
+                    val condemnResult = condemnGhostCombination(
+                        "zero-answer selection round", ghostBinding,
+                    )
+                    if (withinBound && condemnFlipAllowed(ghostVerdict, condemnResult)) {
                         ghostRounds++
                         selectionAttempts = 0
-                        if (rescanGateway("ghost entry escape")) continue
+                        if (rescanGateway("ghost entry escape", forget = true)) continue
                         if (!sessionAlive(gen)) return false
                         if (networkDown) {
                             if (!waitForNetwork(gen)) return false
@@ -3517,10 +4028,128 @@ object Engine {
                     }
                     break
                 }
-                if (!solePick && lastPickZeroAnswer &&
+                // Stale-cache recovery, once per connect,
+                // after the ghost verdict: neither ghost nor
+                // outside-dead, so the list itself is suspect.
+                // A stale cache that proved zero exits would
+                // otherwise serve every later connect the
+                // same dead list, because the refresh queued
+                // after TUN up never arrives. Download first,
+                // seed behind it, latch set before the attempt
+                // so failure cannot loop. Sole picks and
+                // pools that do not draw on the mixed list
+                // (Saved, subscription) never recover here.
+                val recoverySource = if (
+                    selectedCountryCode == SAVED_CODE ||
+                    subIdOf(selectedCountryCode) != null ||
+                    oneIdOf(selectedCountryCode) != null
+                ) {
+                    ListSeed.Source.NONE
+                } else {
+                    listSource
+                }
+                if (ListSeed.staleCacheRecovery(
+                        source = recoverySource,
+                        zeroProved = pickEvidence.zeroAnswer,
+                        solePick = solePick,
+                        alreadyRecovered = staleListRecovered,
+                    ) == ListSeed.StaleRecovery.DOWNLOAD_THEN_SEED &&
+                    sessionAlive(gen) && !networkDown
+                ) {
+                    staleListRecovered = true
+                    LivingLog.log(
+                        "LIST", "stale cached list proved zero exits, recovering once in connect path",
+                        mapOf(
+                            "tested" to pickEvidence.tested.toString(),
+                            "verdict" to ghostVerdict.name.lowercase(),
+                            "pool" to (selectedCountryCode ?: "automatic"),
+                        ),
+                    )
+                    narrate("Cached list may be stale, fetching fresh list", StepKind.LIST, StepTone.WARN)
+                    setPhase(Phase.LIST, "Fetching fresh list")
+                    val seedText = ListSeed.read(context)
+                    val seedUsable = seedText != null && ListSeed.isUsableListBody(seedText)
+                    val recoveryCapture = captureSpawn(gen)
+                    lastListFetchEntryCondemned = false
+                    val downloaded = fetchListBody(
+                        timeoutMs = if (seedUsable) {
+                            ListSeed.FETCH_TIMEOUT_WITH_SEED_MS
+                        } else {
+                            ListSeed.FETCH_TIMEOUT_WITHOUT_SEED_MS
+                        },
+                        capture = recoveryCapture,
+                    )
+                    var recoveredBody: String? = null
+                    var recoveredSource = ListSeed.Source.NONE
+                    if (downloaded != null && ListSeed.isUsableListBody(downloaded)) {
+                        if (sessionAlive(gen) &&
+                            spawnBound(recoveryCapture, allowEpochMove = true)
+                        ) {
+                            storeCache(context, downloaded)
+                        }
+                        recoveredBody = downloaded
+                        recoveredSource = ListSeed.Source.DOWNLOADED
+                        staleListRefreshPending = false
+                    } else if (seedUsable && seedText != null) {
+                        LivingLog.log(
+                            "LIST", "stale list recovery download failed, using built-in seed list",
+                            mapOf("bytes" to seedText.length.toString()),
+                        )
+                        narrate("Fresh list unavailable, using built-in list", StepKind.LIST, StepTone.WARN)
+                        recoveredBody = seedText
+                        recoveredSource = ListSeed.Source.SEED
+                        staleListRefreshPending = true
+                    }
+                    if (!sessionAlive(gen)) return false
+                    if (networkDown) {
+                        if (!waitForNetwork(gen)) return false
+                        continue
+                    }
+                    if (recoveredBody != null) {
+                        body = recoveredBody
+                        listSource = recoveredSource
+                        setCandidates(parseListCached(recoveredBody))
+                        clearDeadMemory("stale list recovered")
+                        LivingLog.log(
+                            "LIST", "stale list recovered, selection retries on recovered list",
+                            mapOf(
+                                "source" to recoveredSource.name.lowercase(),
+                                "candidates" to candidates.size.toString(),
+                            ),
+                        )
+                        narrate("Checking configs from fresh list", StepKind.LIST)
+                        selectionAttempts = 0
+                        selectionRounds = 0
+                        scanBudget = ScanBudget()
+                        setPhase(Phase.TESTING, "Checking configs")
+                        continue
+                    }
+                    LivingLog.log("LIST", "stale list recovery found no usable list, keeping stale list")
+                    setPhase(Phase.TESTING, "Checking configs")
+                }
+                // Standing condemned peer: plain rescan under
+                // the same avoidance, bounded like a selection
+                // round, never a name condemnation.
+                if ((pickEvidence.condemnedPeer || deferReason == "condemned-peer") &&
+                    !solePick && selectionRounds < INCIDENT_MAX_VERDICTS - 1 &&
+                    sessionAlive(gen) && !networkDown
+                ) {
+                    selectionRounds++
+                    selectionAttempts = 0
+                    if (rescanGateway("condemned peer rescan")) continue
+                    if (!sessionAlive(gen)) return false
+                    if (networkDown) {
+                        if (!waitForNetwork(gen)) return false
+                        continue
+                    }
+                }
+                if (!solePick && pickEvidence.zeroAnswer &&
                     selectionRounds < INCIDENT_MAX_VERDICTS - 1 &&
                     sessionAlive(gen) && !networkDown
                 ) {
+                    // Entry alive, deferred or no verdict: the
+                    // pool or the road is suspect, nobody is
+                    // condemned and the rescan is plain.
                     selectionRounds++
                     selectionAttempts = 0
                     if (rescanGateway("zero-answer selection round")) continue
@@ -3537,9 +4166,9 @@ object Engine {
                 // pool suspect. Dead outside waits and retries
                 // selection fresh; a live outside road keeps
                 // the honest failure below. Empty pools never
-                // reach the witness: lastPickZeroAnswer is
-                // false when nothing was tested.
-                if (lastPickZeroAnswer && sessionAlive(gen) && !networkDown &&
+                // reach the witness: zeroAnswer is false when
+                // nothing was tested.
+                if (pickEvidence.zeroAnswer && sessionAlive(gen) && !networkDown &&
                     ghostVerdict != GhostEntryGuard.Verdict.ENTRY_ALIVE
                 ) {
                     when (witnessAndWait(gen, "selection exhausted zero answers")) {
@@ -3688,6 +4317,7 @@ object Engine {
             mapOf("name" to first.name, "endpoint" to redactedEndpoint(first)),
         )
         logLanPosture(context, "connect serve")
+        lastServeEvidence = ServeEvidence(captureSpawn(gen), lastFillEvidence, proofFailed = false)
         val servingStarted = startServingForPrepare(gen, listOf(first), sessionRouting)
         if (!servingStarted) {
             if (sessionAlive(gen)) {
@@ -3735,14 +4365,22 @@ object Engine {
             }
             proof = runCatching { CoreManager.fetchTrace(CoreManager.SOCKS_PORT, 12_000) }.getOrNull()
         }
-        if (proof != null && owns(gen, proofEpoch) && activeCandidate?.raw == first.raw) {
+        val condemnedStanding = proof != null && pollCondemnedPeer(gen, "connect proof")
+        if (condemnedStanding) entryRestartPending.set(true)
+        lastServeEvidence = lastServeEvidence?.copy(
+            proofFailed = proof == null || condemnedStanding,
+            condemnedPeer = condemnedStanding,
+        )
+        if (proof != null && !condemnedStanding && owns(gen, proofEpoch) &&
+            activeCandidate?.raw == first.raw
+        ) {
             activeName = first.name
             pingMs = picked.delayMs
             exitIp = proof.ip
             exitCountry = proof.country
             rememberProvenCountry(first.raw, proof.country)
             consumeExactPickOnProof(context, first.raw)
-            resetIncident()
+            resetStallIncident()
             LivingLog.log(
                 "CHAIN",
                 "exit proven through serving socks",
@@ -3806,9 +4444,8 @@ object Engine {
             noteStep("Bypass LAN on, local traffic direct", StepKind.NET)
         }
         markConnectedIfProven(gen)
-        if (staleListRefreshPending) {
+        if (staleListRefreshPending && startListRefresh(context, gen)) {
             staleListRefreshPending = false
-            startListRefresh(context, gen)
         }
         // Selected subscription cache stale past the refresh age:
         // refresh in background through the tunnel after TUN up,
@@ -3919,6 +4556,9 @@ object Engine {
                         releaseProbePermits(1, "proof retry")
                     }
                     if (!sessionAlive(gen) || activeCandidate?.raw != activeRaw) return@thread
+                    if (proof != null && pollCondemnedPeer(gen, "proof retry")) {
+                        return@thread
+                    }
                     if (proof != null) {
                         activeCandidate?.let { activeName = it.name }
                         exitIp = proof.ip
@@ -3927,7 +4567,7 @@ object Engine {
                         appContext?.let { consumeExactPickOnProof(it, activeRaw) }
                         watcherSuspicion = false
                         lastVerdictWasEntry = null
-                        resetIncident()
+                        resetStallIncident()
                         LivingLog.log(
                             "CHAIN", "exit proven after tun up",
                             mapOf("ip" to redactedIp(proof.ip), "loc" to proof.country),
@@ -4051,53 +4691,89 @@ object Engine {
     /**
      * Ghost classification after a re-serve, the same three
      * legs as every other road: serve proof failed, the
-     * spare refill met the cluster minimum proving none
-     * (added spares and country rejections both prove the
-     * entry carried traffic), the entry-alone witness fails
-     * on every host, and the sequential outside witness
-     * answers. Proof failure alone, a refill under the
-     * cluster minimum or no refill at all never condemns:
-     * the exit itself may have died, and the watcher judges
-     * from there. The entry witness here is the one the old
-     * condemnation already ran beside the unproven serve;
-     * no probing is added beside live traffic, and the
-     * outside witness runs only after the entry witness
-     * fails, exactly as in classifyGhost.
+     * refill bound to this serve met the strong zero shape
+     * proving none (added spares and country rejections
+     * both prove the entry carried traffic, and a small
+     * refill pool exhausting whole counts beside the
+     * cluster leg), the entry-alone witness fails on every
+     * host, and the sequential outside witness answers.
+     * Proof failure alone, a refill under the shape or no
+     * refill at all never condemns: the exit itself may
+     * have died, and the watcher judges from there. The
+     * binding was captured before the serve, so a refill or
+     * combination from earlier ground defers instead of
+     * condemning behind this serve.
      */
     private fun classifyServeGhost(gen: Int, reason: String): GhostClassification {
-        if (!lastServeProofFailed || networkDown || !sessionAlive(gen)) {
-            return GhostClassification(GhostEntryGuard.Verdict.NO_VERDICT, null, null)
-        }
-        val proved = GhostEntryGuard.serveProved(
-            lastSpareFillAdded, lastSpareFillCountryRejected,
-        )
-        val strong = GhostEntryGuard.serveStrongShape(
-            lastSpareFillTested, lastSpareFillAdded, lastSpareFillCountryRejected,
-        )
-        if (!strong || proved > 0) {
+        val serve = lastServeEvidence
+        if (serve == null || !serve.proofFailed || networkDown || !sessionAlive(gen)) {
             return GhostClassification(
-                GhostEntryGuard.classify(strong, proved, null, null), null, null,
+                GhostEntryGuard.Verdict.NO_VERDICT, null, null,
+                deferReason = "no-serve-proof-failure",
             )
         }
-        // Bind before the entry witness runs, so ground that
-        // moves during either witness defers.
-        val evidence = captureGhostEvidence(gen, strongZeroShape = true, proved = 0)
-            ?: return GhostClassification(GhostEntryGuard.Verdict.DEFER, null, null)
+        if (serve.condemnedPeer) {
+            return GhostClassification(
+                GhostEntryGuard.Verdict.DEFER, null, null,
+                deferReason = "condemned-peer",
+            )
+        }
+        val fill = serve.fill
+        val serveCapture = serve.capture
+        val fillCapture = fill.capture
+        if (serveCapture != null && fillCapture != null &&
+            (serveCapture.sessionGen != fillCapture.sessionGen ||
+                serveCapture.combination != fillCapture.combination ||
+                serveCapture.networkKey != fillCapture.networkKey ||
+                serveCapture.entrySpawnGen != fillCapture.entrySpawnGen ||
+                serveCapture.ownershipEpoch != fillCapture.ownershipEpoch)
+        ) {
+            return GhostClassification(
+                GhostEntryGuard.Verdict.DEFER, null, null,
+                deferReason = "stale-fill-evidence",
+            )
+        }
+        val binding = GhostBinding(
+            kind = "serve",
+            capture = serve.capture ?: fill.capture,
+            strongZeroShape = fill.strongZeroShape,
+            proved = fill.proved,
+            tested = fill.tested,
+            poolSize = fill.poolSize,
+            soleExact = fill.soleExact,
+            allowEpochMove = true,
+        )
+        if (!fill.batchRan || (!fill.strongZeroShape && fill.proved == 0)) {
+            return GhostClassification(
+                GhostEntryGuard.Verdict.NO_VERDICT, null, binding,
+                deferReason = "weak-shape",
+            )
+        }
+        if (fill.proved > 0) {
+            return GhostClassification(
+                GhostEntryGuard.Verdict.ENTRY_ALIVE, null, binding,
+            )
+        }
+        val witness = entryAliveWitnessDetail()
         return classifyGhost(
-            gen, strongZeroShape = true, proved = 0, reason = reason,
-            knownEntryWitness = entryAliveWitness(), entryWitnessKnown = true,
-            boundEvidence = evidence,
+            gen, binding, reason,
+            knownEntryWitness = witness.alive, entryWitnessKnown = true,
+            knownEntryLegs = witness.legs,
         )
     }
 
-    private fun entryAliveWitness(timeoutMs: Long = PING_TIMEOUT_MS): Boolean? {
-        if (!entryRunning()) {
-            lastEntryWitnessLegs = "entry:not-running"
-            lastEntryWitnessAlive = false
-            return false
+    /** Entry witness verdict with its legs, bound to the call that ran it. */
+    private data class EntryWitness(val alive: Boolean?, val legs: String)
+
+    private fun entryAliveWitness(timeoutMs: Long = PING_TIMEOUT_MS): Boolean? =
+        entryAliveWitnessDetail(timeoutMs).alive
+
+    private fun entryAliveWitnessDetail(timeoutMs: Long = PING_TIMEOUT_MS): EntryWitness {
+        if (!entryRunning()) return EntryWitness(false, "entry:not-running")
+        if (timeoutMs <= 0L) return EntryWitness(null, "entry:no-budget")
+        if (!tryProbePermits(1, "entry witness")) {
+            return EntryWitness(null, "entry:gate-busy")
         }
-        if (timeoutMs <= 0L) return null
-        if (!tryProbePermits(1, "entry witness")) return null
         return try {
             // The verdict witness gets Mullvad's full ping
             // timeout, not the 5 s flow timeout: entryAlive
@@ -4114,9 +4790,7 @@ object Engine {
             val (alive, legs) = CoreManager.entryAliveDetail(
                 timeoutMs.coerceAtMost(PING_TIMEOUT_MS).toInt(),
             )
-            lastEntryWitnessLegs = legs
-            lastEntryWitnessAlive = alive
-            alive
+            EntryWitness(alive, legs)
         } catch (e: Throwable) {
             LivingLog.log(
                 "NET", "entry witness threw, counted not alive",
@@ -4124,7 +4798,7 @@ object Engine {
                     "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
                 ),
             )
-            false
+            EntryWitness(false, "entry:witness-threw")
         } finally {
             releaseProbePermits(1, "entry witness")
         }
@@ -4169,9 +4843,10 @@ object Engine {
         refillWindow: Boolean,
         excludeRaw: String?,
     ): Boolean {
-        lastSpareFillTested = 0
-        lastSpareFillAdded = 0
-        lastSpareFillCountryRejected = 0
+        // Evidence resets before the phase: a skipped or
+        // gate-busy fill leaves no shape behind for a later
+        // serve or watcher verdict to borrow.
+        lastFillEvidence = BatchEvidence.empty("fill")
         // Total deadline from here: listening wait, permit
         // yield, batch, country proof, cancel and witness
         // all spend the same deadlineMs (finding 4).
@@ -4288,7 +4963,24 @@ object Engine {
         // per spare slot, replacements only as probes finish,
         // so filling one spare never launches fifteen measures.
         val concurrency = minOf(REAL_PING_CONCURRENCY - 1, ordered.size, need * 2)
+        // Distinct eligible pool this refill draws from:
+        // pool minus serving, held spares, the excluded
+        // config, country-proven-outside and remembered
+        // dead, exactly the orderedCandidates strict road.
+        val eligiblePoolSize = poolCandidates()
+            .distinctBy { it.raw }
+            .count { candidate ->
+                candidate.raw != activeCandidate?.raw &&
+                    candidate.raw !in held && candidate.raw != excludeRaw &&
+                    !isDeadRemembered(candidate.raw) &&
+                    (required == null ||
+                        provenCountryKnown(candidate.raw)?.equals(required, ignoreCase = true) != false)
+            }
         if (!tryProbePermits(concurrency, "spare fill")) {
+            lastFillEvidence = BatchEvidence(
+                kind = "fill", capture = captureSpawn(gen),
+                poolSize = eligiblePoolSize, gateBusy = true,
+            )
             LivingLog.log(
                 "POOL", "spare fill yielded, probe gate busy",
                 mapOf(
@@ -4303,6 +4995,7 @@ object Engine {
             fillSparesGated(
                 gen, need, epochAtStart, poolAtStart, ordered, concurrency,
                 usedHosts, deadlineMs, fillStartedAt, refillWindow,
+                captureSpawn(gen), eligiblePoolSize,
             )
         } finally {
             releaseProbePermits(concurrency, "spare fill")
@@ -4320,6 +5013,8 @@ object Engine {
         deadlineMs: Long,
         fillStartedAt: Long,
         refillWindow: Boolean,
+        capture: SpawnCapture?,
+        eligiblePoolSize: Int,
     ): Boolean {
         val batch = UUID.randomUUID().toString()
         checkBatches.add(batch)
@@ -4344,6 +5039,12 @@ object Engine {
         val failedRaws = ArrayList<String>()
         var batchCancelled = false
         var countryRejected = 0
+        // Distinct identities actually tested and proved.
+        // Exceptions are neither: a measure that threw did
+        // not test its candidate.
+        val testedRaws = HashSet<String>()
+        val provedRaws = HashSet<String>()
+        val addedRaws = HashSet<String>()
         val required = requiredCountry()
         // Work stops one connectivity interval before the
         // total deadline, reserving it for cancel and witness.
@@ -4379,10 +5080,10 @@ object Engine {
                     CoreManager.measureCandidateDelay(candidate, batch)
                 } catch (e: InterruptedException) {
                     Thread.currentThread().interrupt()
-                    -1L
+                    -3L
                 } catch (e: Throwable) {
                     LivingLog.log(
-                        "POOL", "spare candidate measure threw, counted no reply",
+                        "POOL", "spare candidate measure threw, not tested",
                         mapOf(
                             "name" to candidate.name,
                             "error" to LivingLog.redact(
@@ -4390,7 +5091,7 @@ object Engine {
                             ),
                         ),
                     )
-                    -1L
+                    -3L
                 }
                 if (delay < 0 || required == null) {
                     Triple(candidate, delay, null)
@@ -4449,7 +5150,12 @@ object Engine {
                     if (spareCount() < SPARE_TARGET && submitNext()) inFlight++
                     continue
                 }
-                if (delay == -2L) countryRejected++
+                if (delay != -3L) testedRaws.add(candidate.raw)
+                if (delay == -2L) {
+                    countryRejected++
+                    provedRaws.add(candidate.raw)
+                }
+                if (delay >= 0) provedRaws.add(candidate.raw)
                 if (delay == -1L && epochAtStart == spareEpoch.get() &&
                     batch !in cancelledBatches && genuineFailure(checkRebuild = false)
                 ) {
@@ -4474,6 +5180,7 @@ object Engine {
                                 )
                                 usedHosts.add(dataCenterKey(candidate))
                                 added++
+                                addedRaws.add(candidate.raw)
                             }
                         }
                         LivingLog.log(
@@ -4512,6 +5219,7 @@ object Engine {
                         )
                         usedHosts.add(dataCenterKey(candidate))
                         added++
+                        addedRaws.add(candidate.raw)
                     }
                 }
             }
@@ -4554,8 +5262,8 @@ object Engine {
         // A country rejection still proves the chain carried
         // traffic, so it counts as proved beside added spares.
         val clusterGuardBlocks = !DeadMemoryGuard.shouldBrandFailures(
-            distinctTested = finished,
-            proved = added + countryRejected,
+            distinctTested = testedRaws.size,
+            proved = provedRaws.size,
             distinctFailed = failedRaws.distinct().size,
             cancelled = batchCancelled,
         )
@@ -4564,7 +5272,7 @@ object Engine {
                 "POOL",
                 "outage cluster guard: all-fail spare round, nobody branded dead",
                 mapOf(
-                    "tested" to finished.toString(),
+                    "tested" to testedRaws.size.toString(),
                     "failed" to failedRaws.distinct().size.toString(),
                     "added" to added.toString(),
                     "countryRejected" to countryRejected.toString(),
@@ -4582,7 +5290,7 @@ object Engine {
         LivingLog.log(
             "POOL", "spare fill round done",
             mapOf(
-                "spares" to spareCount().toString(), "tested" to finished.toString(),
+                "spares" to spareCount().toString(), "tested" to testedRaws.size.toString(),
                 "submitted" to submitted.toString(), "added" to added.toString(),
                 "failed" to failedRaws.size.toString(),
                 "countryRejected" to countryRejected.toString(),
@@ -4591,9 +5299,35 @@ object Engine {
                 "spareAges" to spareAgesField(),
             ) + stateFields(),
         )
-        lastSpareFillTested = finished
-        lastSpareFillAdded = added
-        lastSpareFillCountryRejected = countryRejected
+        // Proof gate poll: spares proved through a peer
+        // this incident condemned are not proof and do not
+        // stand in the ready set.
+        val condemnedStanding = provedRaws.isNotEmpty() &&
+            pollCondemnedPeer(gen, "spare fill")
+        if (condemnedStanding && addedRaws.isNotEmpty()) {
+            synchronized(spareLock) {
+                spares.removeAll { it.candidate.raw in addedRaws }
+            }
+            added = 0
+        }
+        if (provedRaws.isNotEmpty() && !condemnedStanding &&
+            spawnBound(capture, allowEpochMove = true)
+        ) {
+            AetherSupervisor.noteRxProof()
+            checkGhostRxProof()
+        }
+        publishBatchEvidence(
+            BatchEvidence(
+                kind = "fill",
+                capture = capture,
+                tested = testedRaws.size,
+                proved = provedRaws.size,
+                poolSize = eligiblePoolSize,
+                batchRan = submitted > 0 && !batchCancelled,
+                condemnedPeer = condemnedStanding,
+                completedAtMs = nowMs(),
+            ),
+        )
         if (spareCount() < SPARE_TARGET) {
             LivingLog.log(
                 "POOL",
@@ -4601,7 +5335,7 @@ object Engine {
                 mapOf("spares" to spareCount().toString(), "target" to SPARE_TARGET.toString()),
             )
         }
-        return added > 0
+        return added > 0 && !condemnedStanding
     }
 
 
@@ -5569,49 +6303,10 @@ object Engine {
      * 48 tested, 36 s total, the audit H3 multiples of
      * PattNG values named at pickChecked.
      */
-    /** Last pickChecked ended on a busy probe gate, not on no answer. */
-    @Volatile
-    private var lastPickGateBusy = false
-
-    /**
-     * Last pickChecked ran a full batch and nothing answered.
-     * Connect selection reads this to rescan the gateway and
-     * retry instead of failing on a poor entry road (device
-     * log 2026-12-13: 2400 ms exitloc road, 41 tested, zero
-     * answered, thousands untried, connect failed).
-     */
-    @Volatile
-    private var lastPickZeroAnswer = false
-
-    /** Distinct candidates the last checked batch actually tested. */
-    @Volatile
-    private var lastPickTested = 0
-
-    /** Candidates that proved the chain in the last batch. */
-    @Volatile
-    private var lastPickProved = 0
-
-    // Last spare-fill round evidence, for entry condemnation:
-    // a refill that tested candidates and added none behind a
-    // greeted entry is data-plane death evidence, the same
-    // shape as a zero-answer selection round.
-    @Volatile
-    private var lastSpareFillTested = 0
-    @Volatile
-    private var lastSpareFillAdded = 0
-
-    // Country rejections in the last refill: delay answered,
-    // country proof failed, so the entry carried traffic.
-    @Volatile
-    private var lastSpareFillCountryRejected = 0
-
-    // Last serve proof outcome: true only on a genuine proof
-    // failure, never on a busy proof gate.
-    @Volatile
-    private var lastServeProofFailed = false
-
-    // Owed entry restart must flip carrier (zero-answer
-    // switch condemned the standing road).
+    // Owed entry restart flip authorization: set only when
+    // a switch ghost condemnation stands, cleared on drain,
+    // network ground change and session change. Plain owed
+    // restarts never set it.
     private val entryRestartForgetGateway =
         java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -5669,6 +6364,61 @@ object Engine {
         return started
     }
 
+    /**
+     * Distinct eligible pool one checked batch draws from,
+     * mirroring orderedCandidates: a sole exact or pinned
+     * pick is a pool of one, country-proven-outside configs
+     * never enter, remembered dead enter only when nothing
+     * live stands, and a different-data-center batch draws
+     * from the other-host subset when one exists.
+     */
+    private fun eligiblePickPoolSize(
+        exclude: ProxyCandidate?,
+        differentDataCenterFrom: ProxyCandidate?,
+        excludeRaws: Set<String>,
+        exactRaw: String?,
+        required: String?,
+    ): Int {
+        if (exactRaw != null) return 1
+        if (exclude == null) {
+            val context = appContext
+            if (context != null && SavedExits.pinned(context) != null) return 1
+            if (context != null &&
+                (selectedCountryCode == SAVED_CODE || oneIdOf(selectedCountryCode) != null) &&
+                SavedExits.exactPick(context) != null
+            ) return 1
+        }
+        val seen = HashSet<String>()
+        var live = 0
+        var liveOther = 0
+        var dead = 0
+        var deadOther = 0
+        for (candidate in poolCandidates()) {
+            if (candidate.raw == exclude?.raw) continue
+            if (candidate.raw in excludeRaws) continue
+            if (!seen.add(candidate.raw)) continue
+            if (required != null) {
+                val known = provenCountryKnown(candidate.raw)
+                if (known != null && !known.equals(required, ignoreCase = true)) continue
+            }
+            val otherDc = differentDataCenterFrom == null ||
+                !sameDataCenter(candidate, differentDataCenterFrom)
+            if (isDeadRemembered(candidate.raw)) {
+                dead++
+                if (otherDc) deadOther++
+            } else {
+                live++
+                if (otherDc) liveOther++
+            }
+        }
+        return when {
+            live > 0 && differentDataCenterFrom != null && liveOther > 0 -> liveOther
+            live > 0 -> live
+            differentDataCenterFrom != null && deadOther > 0 -> deadOther
+            else -> dead
+        }
+    }
+
     private fun pickChecked(
         gen: Int,
         exclude: ProxyCandidate?,
@@ -5694,10 +6444,10 @@ object Engine {
         // guard is unconditional, TUN up or not: a switch with
         // no spare ready tears serving down first and only
         // then batches, never a fallback batch beside serving.
-        lastPickGateBusy = false
-        lastPickZeroAnswer = false
-        lastPickTested = 0
-        lastPickProved = 0
+        // Evidence resets before the phase: a budget-spent,
+        // gate-busy or empty-pool pick leaves no shape
+        // behind for a later switch to classify.
+        lastPickEvidence = BatchEvidence.empty("pick")
         if (servingRunning()) {
             LivingLog.log(
                 "POOL", "checked selection beside live serving refused, ready spares only",
@@ -5748,7 +6498,6 @@ object Engine {
             segmentStartMs = nowMs()
             val context = appContext ?: return null
             if (budgetRemainingMs() <= 0L) {
-                if (entryDeathResumePending) lastPickZeroAnswer = true
                 commitBudgetSegment()
                 LivingLog.log("CHAIN", "checked selection scan budget spent before batch")
                 return null
@@ -5759,13 +6508,11 @@ object Engine {
                     narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
                     continue
                 }
-                if (entryDeathResumePending) lastPickZeroAnswer = true
                 LivingLog.log("CHAIN", "checked selection cannot run, entry down")
                 commitBudgetSegment()
                 return null
             }
             if (budgetRemainingMs() <= 0L) {
-                if (entryDeathResumePending) lastPickZeroAnswer = true
                 commitBudgetSegment()
                 LivingLog.log("CHAIN", "checked selection scan budget spent in entry wait")
                 return null
@@ -5779,7 +6526,6 @@ object Engine {
             }
             val required = requiredCountry()
             if (budget.spent()) {
-                if (entryDeathResumePending) lastPickZeroAnswer = true
                 LivingLog.log(
                     "CHAIN", "checked selection scan budget spent for this switch",
                     mapOf("tested" to budget.tested.toString(), "upTimeMs" to budget.upTimeMs.toString()),
@@ -5808,7 +6554,14 @@ object Engine {
             if (permits == 0) {
                 // Gate busy is not no-answering: the caller
                 // narrates busy and no candidate is branded.
-                lastPickGateBusy = true
+                lastPickEvidence = BatchEvidence(
+                    kind = "pick", capture = captureSpawn(gen),
+                    poolSize = eligiblePickPoolSize(
+                        exclude, differentDataCenterFrom, excludeRaws, exactRaw, required,
+                    ),
+                    soleExact = exactRaw != null,
+                    gateBusy = true,
+                )
                 commitBudgetSegment()
                 return null
             }
@@ -5864,9 +6617,21 @@ object Engine {
             val completion =
                 ExecutorCompletionService<Triple<ProxyCandidate, Long, String?>>(pool)
             val startedAt = nowMs()
+            // Bound before the batch runs: combination,
+            // network, epoch and spawn this segment judges.
+            val segmentCapture = captureSpawn(gen)
+            val segmentPoolSize = eligiblePickPoolSize(
+                exclude, differentDataCenterFrom, excludeRaws, exactRaw, required,
+            )
+            val segmentSoleExact = exactRaw != null || segmentPoolSize == 1
             var submitted = 0
             var tested = 0
+            var completed = 0
             var countryRejected = 0
+            val testedRaws = HashSet<String>()
+            val provedRaws = HashSet<String>()
+            var condemnedStanding = false
+            var rxProofNoted = false
             var networkLost = false
             var entryLost = false
             var entryDeathCancelAwaitMs: Long? = null
@@ -5911,9 +6676,9 @@ object Engine {
                 // proved; the success flush below passes a
                 // proved candidate by construction. The
                 // failures stay listed for the batch-end log.
-                val proved = countryRejected + provedInRound
+                val proved = provedRaws.size + provedInRound
                 if (!DeadMemoryGuard.shouldBrandFailures(
-                        distinctTested = tested,
+                        distinctTested = testedRaws.size,
                         proved = proved,
                         distinctFailed = failedRaws.distinct().size,
                         cancelled = batch in cancelledBatches,
@@ -5942,8 +6707,8 @@ object Engine {
                 // brands nobody, so the witness probe itself
                 // is not spent either.
                 if (!DeadMemoryGuard.shouldBrandFailures(
-                        distinctTested = tested,
-                        proved = countryRejected,
+                        distinctTested = testedRaws.size,
+                        proved = provedRaws.size,
                         distinctFailed = failedRaws.distinct().size,
                         cancelled = batch in cancelledBatches,
                     )
@@ -5995,10 +6760,10 @@ object Engine {
                         CoreManager.measureCandidateDelay(candidate, batch)
                     } catch (e: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        -1L
+                        -3L
                     } catch (e: Throwable) {
                         LivingLog.log(
-                            "CHAIN", "candidate measure threw, counted no reply",
+                            "CHAIN", "candidate measure threw, not tested",
                             mapOf(
                                 "name" to candidate.name,
                                 "error" to LivingLog.redact(
@@ -6039,7 +6804,6 @@ object Engine {
                     if (networkDown || handoverDuringConnect.get()) { networkLost = true; break }
                     if (entryDiedSinceBatch()) { entryLost = true; break }
                     if (budgetRemainingMs() <= CONNECTIVITY_CHECK_INTERVAL_MS) {
-                        lastPickZeroAnswer = tested > 0
                         LivingLog.log(
                             "CHAIN", "checked selection batch deadline, no answer yet",
                             mapOf(
@@ -6063,39 +6827,54 @@ object Engine {
                     val (candidate, delay, provenCountry) = try {
                         finished.get()
                     } catch (e: Exception) {
+                        // A thrown result tested nobody.
                         LivingLog.log(
-                            "CHAIN", "candidate measure result threw, counted no reply",
+                            "CHAIN", "candidate measure result threw, not tested",
                             mapOf(
                                 "error" to LivingLog.redact(
                                     (e.message ?: e.javaClass.simpleName).take(512),
                                 ),
                             ),
                         )
-                        tested++
-                        lastPickTested = tested
+                        completed++
                         if (evidenceGate && !entryProvenInBatch &&
-                            tested >= initialWindow
+                            completed >= initialWindow
                         ) {
                             evidenceGateStopped = true
                         }
                         if (submitNext()) inFlight++
                         continue
                     }
-                    tested++
-                    lastPickTested = tested
+                    completed++
+                    if (delay != -3L) {
+                        testedRaws.add(candidate.raw)
+                        tested = testedRaws.size
+                    }
                     if (delay == -1L) failedRaws.add(candidate.raw)
                     if (delay == -2L) {
                         countryRejected++
-                        lastPickProved = countryRejected
+                        provedRaws.add(candidate.raw)
                         entryProvenInBatch = true
                     }
+                    if (delay >= 0) provedRaws.add(candidate.raw)
+                    if (provedRaws.isNotEmpty() && !rxProofNoted &&
+                        spawnBound(segmentCapture, allowEpochMove = true)
+                    ) {
+                        rxProofNoted = true
+                        AetherSupervisor.noteRxProof()
+                        checkGhostRxProof()
+                    }
                     if (evidenceGate && !entryProvenInBatch &&
-                        tested >= initialWindow
+                        completed >= initialWindow
                     ) {
                         evidenceGateStopped = true
                     }
                     if (delay >= 0) {
-                        flushDead(entryProven = true, provedInRound = 1)
+                        if (pollCondemnedPeer(gen, "checked selection")) {
+                            condemnedStanding = true
+                            return null
+                        }
+                        flushDead(entryProven = true, provedInRound = 0)
                         LivingLog.log(
                             "CHAIN",
                             "first answering config checked and selected",
@@ -6153,7 +6932,6 @@ object Engine {
                     } else {
                         0L
                     }
-                    lastPickZeroAnswer = !resume && submitted > 0
                     LivingLog.log(
                         "CHAIN",
                         "entry tunnel died during checked selection, batch paused, candidates refunded",
@@ -6169,7 +6947,6 @@ object Engine {
                     )
                     if (!resume) return null
                 } else if (!networkLost) {
-                    lastPickZeroAnswer = tested > 0
                     LivingLog.log(
                         "CHAIN",
                         if (evidenceGateStopped) {
@@ -6199,6 +6976,25 @@ object Engine {
                 Thread.currentThread().interrupt()
                 return null
             } finally {
+                // Immutable segment evidence, published on
+                // every exit road. A network-lost or
+                // entry-died segment ran on dead ground and
+                // publishes no shape; the resumed segment
+                // captures and publishes its own.
+                publishBatchEvidence(
+                    BatchEvidence(
+                        kind = "pick",
+                        capture = segmentCapture,
+                        tested = testedRaws.size,
+                        proved = provedRaws.size,
+                        poolSize = segmentPoolSize,
+                        soleExact = segmentSoleExact,
+                        batchRan = submitted > 0 && !networkLost && !entryLost &&
+                            batch !in cancelledBatches,
+                        condemnedPeer = condemnedStanding,
+                        completedAtMs = nowMs(),
+                    ),
+                )
                 // Cancel and await bounded before permits
                 // release and before any serving start: no
                 // measure from this batch is in flight beside
@@ -6603,10 +7399,17 @@ object Engine {
                 Thread.currentThread().isInterrupted
             ) return
             if (delay >= 0) {
+                if (pollCondemnedPeer(gen, "watcher ping")) {
+                    watcherSuspicion = true
+                    LivingLog.log("NET", "watcher ping reply on condemned peer, proof refused")
+                    return
+                }
                 activeCandidate?.let { activeName = it.name }
                 watcherSuspicion = false
                 lastVerdictWasEntry = null
-                resetIncident()
+                // Small proof: stall incident resets, ghost
+                // incident stands until bulk RX clears it.
+                resetStallIncident()
                 val now = nowMs()
                 lastReplyMs = now
                 timeoutReferenceMs = now
@@ -6788,6 +7591,7 @@ object Engine {
             ) {
                 lastCoreDownMs = now
                 lastReceivedFlowMs = now
+                checkGhostRxProof()
             }
             if (prevCoreUpBytes >= 0L &&
                 coreUpNow - prevCoreUpBytes >= CORE_FLOW_MIN_BYTES
@@ -7375,11 +8179,17 @@ object Engine {
                 return
             }
             if (proof != null) {
+                if (pollCondemnedPeer(gen, "watcher flowing trace")) {
+                    watcherSuspicion = true
+                    return
+                }
                 exitIp = proof.ip
                 exitCountry = proof.country
                 watcherSuspicion = false
                 lastVerdictWasEntry = null
-                resetIncident()
+                // Small proof: stall resets, ghost stands
+                // until bulk RX clears it.
+                resetStallIncident()
                 LivingLog.log(
                     "NET",
                     "traffic flowing and exit proven, entry not condemned, no switch",
@@ -7394,19 +8204,29 @@ object Engine {
             )
             lastVerdictWasEntry = false
         } else {
-            // Bind the combination before the entry witness
-            // runs, so a road that moves during either witness
-            // defers instead of condemning whatever stands.
-            val ghostEvidence = captureGhostEvidence(
-                gen, strongZeroShape = true, proved = 0,
-            )
-            val witness = if (entryRunning()) entryAliveWitness() else false
-            if (witness == null) {
+            // Entry process not running is plain recovery:
+            // no witness, no classification, no condemnation.
+            if (!entryRunning()) {
+                lastVerdictWasEntry = true
+                LivingLog.log(
+                    "NET",
+                    "watcher verdict: entry process not running, plain entry recovery, no classification",
+                    mapOf("retryAttempt" to retryAttempt.toString()),
+                )
+                recoverEntry(
+                    gen, "Entry down, reconnecting", epoch, token,
+                    forgetRememberedGateway = false,
+                )
+                return
+            }
+            val witness = entryAliveWitnessDetail()
+            if (witness.alive == null) {
+                // DEFER refunds the verdict and moves nothing.
                 if (!pinnedNow) incidentVerdicts = (incidentVerdicts - 1).coerceAtLeast(0)
                 LivingLog.log("NET", "watcher verdict deferred, probe gate busy for entry witness")
                 return
             }
-            val entryAlive = witness
+            val entryAlive = witness.alive
             if (!verdictCurrent() || !owns(gen, epoch) || activeCandidate?.raw != current?.raw) {
                 LivingLog.log("NET", "watcher verdict stale, ownership moved during entry probe")
                 return
@@ -7416,48 +8236,114 @@ object Engine {
                 queueStallSwitch(gen, epoch)
                 return
             }
-            if (!entryAlive && lastVerdictWasEntry != true) {
-                lastVerdictWasEntry = true
+            if (entryAlive) {
+                // ENTRY_ALIVE switches the exit.
+                val action = GhostEntryGuard.watcherAction(
+                    entryAlive = true,
+                    verdict = GhostEntryGuard.Verdict.ENTRY_ALIVE,
+                    condemnSucceeded = false,
+                    alreadyCondemned = false,
+                    lastVerdictWasEntry = lastVerdictWasEntry == true,
+                )
                 LivingLog.log(
-                    "NET", "watcher verdict: entry dead on every witness, restarting entry, keeping exit",
-                    mapOf("retryAttempt" to retryAttempt.toString()),
+                    "NET", "watcher verdict: entry alive, switching exit",
+                    mapOf("action" to action.name, "retryAttempt" to retryAttempt.toString()),
                 )
-                // Outside witness before condemning: a dead
-                // user network waits instead of restarting
-                // entry into it; a live outside road confirms
-                // the ghost and the exact combination is
-                // condemned for this incident.
-                val (ghostVerdict, outsideVerdict, boundEvidence) = classifyGhost(
-                    gen, strongZeroShape = true, proved = 0,
-                    reason = "watcher entry dead verdict",
-                    knownEntryWitness = false, entryWitnessKnown = true,
-                    boundEvidence = ghostEvidence,
-                )
-                if (ghostVerdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE) {
-                    witnessAndWait(
-                        gen, "watcher ghost check, outside dead",
-                        preJudged = outsideVerdict,
+                lastVerdictWasEntry = false
+            } else {
+                // Bound strong shape only: the last completed
+                // cluster refill or teardown batch, same
+                // combination and epoch. No batch, no shape,
+                // restart without condemning. The watcher
+                // never fabricates a zero shape.
+                val batch = lastBatchEvidence
+                val comboNow = AetherSupervisor.currentCombination()
+                val boundStrong = batch.batchRan && batch.strongZeroShape &&
+                    batch.capture?.sessionGen == gen &&
+                    batch.capture?.combination == comboNow &&
+                    batch.capture?.ownershipEpoch == epoch &&
+                    batch.capture?.networkKey == AetherSupervisor.networkKey
+                var verdict = GhostEntryGuard.Verdict.NO_VERDICT
+                var condemnResult: CondemnResult? = null
+                var outsideVerdict: NetworkWitness.Verdict? = null
+                if (boundStrong) {
+                    val outcome = classifyGhost(
+                        gen, batch.binding(),
+                        reason = "watcher entry dead verdict",
+                        knownEntryWitness = false,
+                        knownEntryLegs = witness.legs,
                     )
-                    return
+                    verdict = outcome.verdict
+                    outsideVerdict = outcome.outside
+                    if (verdict == GhostEntryGuard.Verdict.GHOST) {
+                        condemnResult = condemnGhostCombination(
+                            "watcher entry dead verdict", outcome.binding,
+                        )
+                        if (condemnResult == CondemnResult.BUDGET_SPENT && ghostRoadJam()) {
+                            roadJamWait(gen)
+                        }
+                    }
+                } else {
+                    LivingLog.log(
+                        "NET",
+                        "watcher verdict: entry dead, no bound strong shape, restart without condemning",
+                        mapOf(
+                            "batchKind" to batch.kind,
+                            "batchRan" to batch.batchRan.toString(),
+                            "tested" to batch.tested.toString(),
+                            "proved" to batch.proved.toString(),
+                            "poolSize" to batch.poolSize.toString(),
+                        ),
+                    )
                 }
-                if (ghostVerdict == GhostEntryGuard.Verdict.GHOST) {
-                    condemnGhostCombination("watcher entry dead verdict", boundEvidence)
-                    if (ghostRoadJam()) roadJamWait(gen)
-                }
-                recoverEntry(
-                    gen, "Entry down, reconnecting", epoch, token,
-                    forgetRememberedGateway = true,
+                val action = GhostEntryGuard.watcherAction(
+                    entryAlive = false,
+                    verdict = verdict,
+                    condemnSucceeded = condemnResult == CondemnResult.CONDEMNED,
+                    alreadyCondemned = condemnResult == CondemnResult.ALREADY_CONDEMNED,
+                    lastVerdictWasEntry = lastVerdictWasEntry == true,
                 )
-                return
-            }
-            if (!entryAlive) {
                 LivingLog.log(
-                    "NET",
-                    "watcher verdict: entry restart did not cure the stall, alternating to exit switch",
-                    mapOf("retryAttempt" to retryAttempt.toString()),
+                    "NET", "watcher verdict action",
+                    mapOf(
+                        "action" to action.name,
+                        "verdict" to verdict.name,
+                        "condemn" to (condemnResult?.name ?: "none"),
+                        "boundStrong" to boundStrong.toString(),
+                        "retryAttempt" to retryAttempt.toString(),
+                    ),
                 )
+                when (action) {
+                    GhostEntryGuard.WatcherAction.WAIT_OUTSIDE -> {
+                        witnessAndWait(
+                            gen, "watcher ghost check, outside dead",
+                            preJudged = outsideVerdict,
+                        )
+                        return
+                    }
+                    GhostEntryGuard.WatcherAction.DEFER -> {
+                        if (!pinnedNow) {
+                            incidentVerdicts = (incidentVerdicts - 1).coerceAtLeast(0)
+                        }
+                        return
+                    }
+                    GhostEntryGuard.WatcherAction.RECOVER_ENTRY -> {
+                        val flip = condemnFlipAllowed(verdict, condemnResult)
+                        lastVerdictWasEntry = true
+                        recoverEntry(
+                            gen, "Entry down, reconnecting", epoch, token,
+                            forgetRememberedGateway = flip,
+                        )
+                        return
+                    }
+                    GhostEntryGuard.WatcherAction.SWITCH_EXIT -> {
+                        // Second verdict alternates only after
+                        // fresh classification above, never by
+                        // bypassing it.
+                        lastVerdictWasEntry = false
+                    }
+                }
             }
-            lastVerdictWasEntry = false
         }
         // Pin check before consuming spares or a batch: a pin
         // set at any point up to here aborts the switch
@@ -7523,6 +8409,7 @@ object Engine {
      * recovery is that owner's work, never a second recovery.
      */
     private fun onEntryDied(gen: Int) {
+        if (sessionAlive(gen)) entrySpawnGen.incrementAndGet()
         if (!sessionAlive(gen) || !servingPhase() || networkDown) return
         if (!tunUp) {
             // Death before TUN up is owed work for TUN up,
@@ -7683,12 +8570,14 @@ object Engine {
                 // budget is the total bound, and the recovery
                 // watchdog bounds the time.
                 var ghostRounds = 0
-                var flipTried = forgetRememberedGateway
+                var flipAuthorized = forgetRememberedGateway
                 while (true) {
                     noteNetworkKey(context)
+                    val startFlip = flipAuthorized
+                    flipAuthorized = false
                     if (!startEntryOwned(
                             gen, context, "entry recovery",
-                            forgetRememberedGateway = flipTried,
+                            forgetRememberedGateway = startFlip,
                         )
                     ) {
                         LivingLog.log("NET", "entry recovery restart failed")
@@ -7698,9 +8587,7 @@ object Engine {
                         stopEntryIfOwned(gen, "entry recovery finished after session ended")
                         break
                     }
-                    lastSpareFillTested = 0
-                    lastSpareFillAdded = 0
-                    lastSpareFillCountryRejected = 0
+                    lastFillEvidence = BatchEvidence.empty("fill")
                     if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
                         stopServingForTeardown("entry recovery spare refill")
                         narrate("Checking spare exits", StepKind.POOL)
@@ -7730,28 +8617,35 @@ object Engine {
                         break
                     }
                     ghostRounds++
-                    flipTried = true
+                    val fill = lastServeEvidence?.fill ?: lastFillEvidence
                     LivingLog.log(
                         "NET", "recovery entry greeted but carries nothing, ghost escape",
                         mapOf(
                             "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
-                            "refillTested" to lastSpareFillTested.toString(),
-                            "refillAdded" to lastSpareFillAdded.toString(),
-                            "refillCountryRejected" to
-                                lastSpareFillCountryRejected.toString(),
+                            "refillTested" to fill.tested.toString(),
+                            "refillProved" to fill.proved.toString(),
+                            "refillPoolSize" to fill.poolSize.toString(),
                             "ghostRounds" to ghostRounds.toString(),
                         ),
                     )
                     // A refused condemnation (stale evidence or
                     // shared budget spent) never flips blind:
                     // flipping without avoidance could oscillate
-                    // back to the remembered ghost.
-                    if (condemnGhostCombination(
-                            "recovery serve proof failed", classified.evidence,
-                        ) != CondemnResult.CONDEMNED
-                    ) {
+                    // back to the remembered ghost. An already
+                    // condemned duplicate escapes on the
+                    // standing avoidance, recording nothing.
+                    val condemnResult = condemnGhostCombination(
+                        "recovery serve proof failed", classified.binding,
+                    )
+                    if (!condemnFlipAllowed(classified.verdict, condemnResult)) {
+                        if (condemnResult == CondemnResult.BUDGET_SPENT &&
+                            ghostRoadJam()
+                        ) {
+                            roadJamWait(gen)
+                        }
                         break
                     }
+                    flipAuthorized = true
                     staleSpares("entry recovery ghost escape")
                     clearDeadMemory("entry recovery ghost escape")
                 }
@@ -8051,6 +8945,162 @@ object Engine {
         }
     }
 
+
+    /** Shared switch ghost outcome, stall and user alike. */
+    private enum class SwitchGhostAction {
+        NONE, ESCAPE_OWED, WAIT_OUTSIDE, DEFER, POOL_SUSPECT, JAM, CONDEMNED_PEER,
+    }
+
+    private data class SwitchGhostOutcome(
+        val action: SwitchGhostAction,
+        val classification: GhostClassification? = null,
+        val condemnResult: CondemnResult? = null,
+    )
+
+    private fun switchGhostOutcome(
+        gen: Int,
+        classified: GhostClassification,
+        reason: String,
+    ): SwitchGhostOutcome = when (classified.verdict) {
+        GhostEntryGuard.Verdict.GHOST -> {
+            val result = condemnGhostCombination(reason, classified.binding)
+            when {
+                condemnFlipAllowed(classified.verdict, result) ->
+                    SwitchGhostOutcome(SwitchGhostAction.ESCAPE_OWED, classified, result)
+                result == CondemnResult.BUDGET_SPENT && ghostRoadJam() ->
+                    SwitchGhostOutcome(SwitchGhostAction.JAM, classified, result)
+                else -> SwitchGhostOutcome(SwitchGhostAction.DEFER, classified, result)
+            }
+        }
+        GhostEntryGuard.Verdict.WAIT_OUTSIDE ->
+            SwitchGhostOutcome(SwitchGhostAction.WAIT_OUTSIDE, classified)
+        GhostEntryGuard.Verdict.DEFER ->
+            SwitchGhostOutcome(SwitchGhostAction.DEFER, classified)
+        GhostEntryGuard.Verdict.ENTRY_ALIVE,
+        GhostEntryGuard.Verdict.NO_VERDICT ->
+            SwitchGhostOutcome(SwitchGhostAction.POOL_SUSPECT, classified)
+    }
+
+    /**
+     * Classify a switch batch whenever it actually ran,
+     * teardown or not, from its immutable evidence. A
+     * budget-spent or gate-busy pick ran no batch and
+     * classifies nothing; a condemned peer owes the plain
+     * restart under the same avoidance, never a name
+     * condemnation.
+     */
+    private fun classifySwitchBatch(
+        gen: Int,
+        evidence: BatchEvidence,
+        reason: String,
+    ): SwitchGhostOutcome {
+        if (evidence.condemnedPeer) {
+            entryRestartPending.set(true)
+            return SwitchGhostOutcome(SwitchGhostAction.CONDEMNED_PEER)
+        }
+        if (!evidence.batchRan || networkDown || !sessionAlive(gen)) {
+            return SwitchGhostOutcome(SwitchGhostAction.NONE)
+        }
+        val classified = classifyGhost(gen, evidence.binding(), reason)
+        LivingLog.log(
+            "NET", "switch batch ghost classification",
+            mapOf(
+                "reason" to reason,
+                "verdict" to classified.verdict.name.lowercase(),
+                "deferReason" to (classified.deferReason ?: "none"),
+                "tested" to evidence.tested.toString(),
+                "proved" to evidence.proved.toString(),
+                "poolSize" to evidence.poolSize.toString(),
+                "soleExact" to evidence.soleExact.toString(),
+            ),
+        )
+        return switchGhostOutcome(gen, classified, reason)
+    }
+
+    /** Serve-proof ghost classification inside a switch. */
+    private fun classifySwitchServeProof(
+        gen: Int,
+        reason: String,
+    ): SwitchGhostOutcome {
+        val serve = lastServeEvidence
+        if (serve == null || !serve.proofFailed || networkDown || !sessionAlive(gen)) {
+            return SwitchGhostOutcome(SwitchGhostAction.NONE)
+        }
+        if (serve.condemnedPeer) {
+            entryRestartPending.set(true)
+            return SwitchGhostOutcome(SwitchGhostAction.CONDEMNED_PEER)
+        }
+        val classified = classifyServeGhost(gen, reason)
+        LivingLog.log(
+            "NET", "switch serve proof ghost classification",
+            mapOf(
+                "reason" to reason,
+                "verdict" to classified.verdict.name.lowercase(),
+                "deferReason" to (classified.deferReason ?: "none"),
+                "refillTested" to serve.fill.tested.toString(),
+                "refillProved" to serve.fill.proved.toString(),
+                "refillPoolSize" to serve.fill.poolSize.toString(),
+            ),
+        )
+        return switchGhostOutcome(gen, classified, reason)
+    }
+
+    /**
+     * Act on a switch ghost outcome after the previous exit
+     * stands restored. True when the switch stops here:
+     * escape owed with flip authorization, outside wait,
+     * jam wait, condemned-peer restart, or a defer that
+     * must not pile another batch onto a busy or unknown
+     * road. Pool suspect and stale-evidence defer return
+     * false, the plain next attempt or staying road.
+     */
+    private fun handleSwitchGhostOutcome(
+        gen: Int,
+        outcome: SwitchGhostOutcome,
+        reason: String,
+    ): Boolean = when (outcome.action) {
+        SwitchGhostAction.ESCAPE_OWED -> {
+            entryRestartForgetGateway.set(true)
+            entryRestartPending.set(true)
+            LivingLog.log(
+                "NET", "switch ghost entry, escape restart owed",
+                mapOf(
+                    "reason" to reason,
+                    "condemn" to (outcome.condemnResult?.name ?: "none"),
+                    "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
+                ),
+            )
+            true
+        }
+        SwitchGhostAction.WAIT_OUTSIDE -> {
+            when (witnessAndWait(
+                gen, reason,
+                preJudged = outcome.classification?.outside,
+            )) {
+                ShitWait.RECOVERED -> {
+                    entryRestartPending.set(true)
+                    narrate("Entry down, reconnecting", StepKind.ENTRY, StepTone.WARN)
+                }
+                ShitWait.NETWORK_DOWN ->
+                    narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
+                ShitWait.SESSION_ENDED, ShitWait.ONLINE_FAULT_OURS -> Unit
+            }
+            true
+        }
+        SwitchGhostAction.JAM -> {
+            roadJamWait(gen)
+            true
+        }
+        SwitchGhostAction.CONDEMNED_PEER -> {
+            entryRestartPending.set(true)
+            narrate("Entry gateway rejected, reconnecting", StepKind.ENTRY, StepTone.WARN)
+            true
+        }
+        SwitchGhostAction.DEFER -> outcome.classification?.deferReason in
+            setOf("gate-busy", "outside-unknown", "condemned-peer", "stale-fill-evidence")
+        SwitchGhostAction.NONE, SwitchGhostAction.POOL_SUSPECT -> false
+    }
+
     private fun switchChecked(
         gen: Int,
         epoch: Int = ownershipEpoch.get(),
@@ -8075,6 +9125,7 @@ object Engine {
         budget: ScanBudget,
     ): Boolean {
         cancelSpareProbes(await = true, reason = "stall switch")
+        var deferRefunded = false
         var tornDownPrevious: ProxyCandidate? = null
         val tried = HashSet<String>()
         activeCandidate?.let { tried.add(it.raw) }
@@ -8105,45 +9156,32 @@ object Engine {
             }
             if (tornDown) tornDownPrevious = current
             if (picked == null) {
+                val evidence = lastPickEvidence
+                // Classify before restoring serving whenever
+                // the batch ran, teardown or not, while no
+                // live session stands beside the witnesses.
+                val outcome = classifySwitchBatch(
+                    gen, evidence, "stall switch batch found no answering config",
+                )
                 if (tornDown) {
-                    // Classify before restoring serving, while
-                    // no live session stands beside the
-                    // witnesses: entry witness, then sequential
-                    // outside witness. Only a confirmed ghost
-                    // owes an entry restart; an entry that
-                    // crosses means the pool failed and no
-                    // combination is condemned.
-                    var ghostOwed = false
-                    if (lastPickZeroAnswer && !networkDown && sessionAlive(gen)) {
-                        val (ghostVerdict, _, ghostEvidence) = classifyGhost(
-                            gen,
-                            strongZeroShape = GhostEntryGuard.clusterShape(
-                                lastPickTested, lastPickProved,
-                            ),
-                            proved = lastPickProved,
-                            reason = "teardown batch zero answers",
-                            tested = lastPickTested,
-                        )
-                        if (ghostVerdict == GhostEntryGuard.Verdict.GHOST) {
-                            ghostOwed = condemnGhostCombination(
-                                "teardown batch zero answers", ghostEvidence,
-                            ) == CondemnResult.CONDEMNED
-                        }
-                    }
                     restoreAfterTeardown(gen, current, "Switch failed, staying")
                     tornDownPrevious = null
-                    if (ghostOwed) {
-                        entryRestartForgetGateway.set(true)
-                        entryRestartPending.set(true)
-                        LivingLog.log(
-                            "NET", "teardown batch ghost entry, escape restart owed",
-                            mapOf(
-                                "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
-                            ),
-                        )
-                    }
                 }
-                if (lastPickGateBusy) {
+                if (outcome.action == SwitchGhostAction.DEFER) {
+                    // Deferred verdict refunds the incident
+                    // verdict this switch spent.
+                    incidentVerdicts = (incidentVerdicts - 1).coerceAtLeast(0)
+                }
+                if (handleSwitchGhostOutcome(
+                        gen, outcome, "stall switch ghost check, outside dead",
+                    )
+                ) {
+                    if (outcome.action == SwitchGhostAction.DEFER) {
+                        narrate("Checking busy, staying", StepKind.POOL, StepTone.WARN)
+                    }
+                    return false
+                }
+                if (evidence.gateBusy) {
                     // Busy gate is not a verdict: refund the
                     // incident verdict this switch spent.
                     incidentVerdicts = (incidentVerdicts - 1).coerceAtLeast(0)
@@ -8171,6 +9209,22 @@ object Engine {
                 return true
             }
             tornDownPrevious = null
+            val serveOutcome = classifySwitchServeProof(
+                gen, "stall switch serve proof failed",
+            )
+            if (serveOutcome.action == SwitchGhostAction.DEFER && !deferRefunded) {
+                deferRefunded = true
+                incidentVerdicts = (incidentVerdicts - 1).coerceAtLeast(0)
+            }
+            if (handleSwitchGhostOutcome(
+                    gen, serveOutcome, "stall switch serve ghost check, outside dead",
+                )
+            ) {
+                if (serveOutcome.action == SwitchGhostAction.DEFER) {
+                    narrate("Checking busy, staying", StepKind.POOL, StepTone.WARN)
+                }
+                return false
+            }
             LivingLog.log(
                 "POOL", "switch attempt failed proof or serving, trying next",
                 mapOf("name" to picked.candidate.name, "attempt" to attempts.toString()),
@@ -8279,6 +9333,10 @@ object Engine {
         }
         // Recapture the previous exit inside the lock (slice 1).
         val previous = activeCandidate
+        // Bound before the serve: spawn plus refill snapshot.
+        lastServeEvidence = ServeEvidence(
+            captureSpawn(gen), lastFillEvidence, proofFailed = false,
+        )
         cancelInFlightProbesBeforeServing("serve checked switch candidate")
         if (!startServingOwned(gen, listOf(next), sessionRouting, "serve checked switch candidate")) {
             LivingLog.log("NET", "switch serving start failed", mapOf("name" to next.name))
@@ -8357,7 +9415,9 @@ object Engine {
         // stands unproven and the proof retry judges it.
         val proofPermit = acquireProbePermitsTimed(1, PING_DELAY_MS, "serving proof")
         if (!proofPermit) {
-            lastServeProofFailed = false
+            lastServeEvidence = lastServeEvidence?.copy(
+                proofFailed = false, condemnedPeer = false,
+            )
             LivingLog.log("CHAIN", "serving proof gate busy, serve stands unproven, retrying proof")
             watcherSuspicion = true
             if (phase == Phase.CONNECTED && tunUp) {
@@ -8400,8 +9460,9 @@ object Engine {
         // pool that is a failed switch, restored like a
         // proof failure, never narrated and kept. A pinned
         // candidate is exempt, the pin is the user order.
+        val condemnedStanding = pollCondemnedPeer(gen, "serve proof")
         val requiredAtServe = requiredCountry()
-        val countryMismatch = proof != null && requireProof &&
+        val countryMismatch = proof != null && !condemnedStanding && requireProof &&
             requiredAtServe != null && proof.country.isNotEmpty() &&
             !proof.country.equals(requiredAtServe, ignoreCase = true) &&
             SavedExits.pinned(context) != next.raw
@@ -8419,7 +9480,8 @@ object Engine {
                 StepKind.POOL, StepTone.WARN,
             )
         }
-        if (proof != null && !countryMismatch && activeCandidate?.raw == next.raw &&
+        if (proof != null && !condemnedStanding && !countryMismatch &&
+            activeCandidate?.raw == next.raw &&
             epochAtStart == ownershipEpoch.get() && !networkDown
         ) {
             activeName = next.name
@@ -8429,9 +9491,13 @@ object Engine {
             rememberProvenCountry(next.raw, proof.country)
             consumeExactPickOnProof(context, next.raw)
             watcherSuspicion = false
-            lastServeProofFailed = false
+            lastServeEvidence = lastServeEvidence?.copy(
+                proofFailed = false, condemnedPeer = false,
+            )
             lastVerdictWasEntry = null
-            resetIncident()
+            // Small proof: stall resets, ghost stands until
+            // bulk received bytes since its baseline clear it.
+            resetStallIncident()
             bumpEpoch("state transition")
             LivingLog.log(
                 "CHAIN",
@@ -8455,11 +9521,18 @@ object Engine {
         // one re-probe interval.
         pingMs = -1
         watcherSuspicion = true
-        lastServeProofFailed = true
+        // Country mismatch proof landed through the entry,
+        // so it is not serve proof failure for ghost shape.
+        lastServeEvidence = lastServeEvidence?.copy(
+            proofFailed = !countryMismatch,
+            condemnedPeer = condemnedStanding,
+        )
+        if (condemnedStanding) entryRestartPending.set(true)
         LivingLog.log(
             "CHAIN", "switch exit proof did not land",
             mapOf(
                 "name" to next.name,
+                "condemnedPeer" to condemnedStanding.toString(),
                 "countryMismatch" to countryMismatch.toString(),
                 "requiredCountry" to (requiredAtServe ?: "none"),
                 "provenCountry" to (proof?.country ?: "none"),
@@ -8469,7 +9542,8 @@ object Engine {
         // a proof failure behind a dead entry, a network
         // loss epoch move, or our own teardown brands
         // nobody.
-        if (requireProof && !countryMismatch && epochAtStart == ownershipEpoch.get() &&
+        if (requireProof && !countryMismatch && !condemnedStanding &&
+            epochAtStart == ownershipEpoch.get() &&
             genuineFailure(checkRebuild = false) && entryAliveWitness() == true
         ) {
             rememberDead(next.raw)
@@ -8902,14 +9976,29 @@ object Engine {
                     }
                     if (tornDown) tornDownPrevious = current
                     if (picked == null) {
+                        val evidence = lastPickEvidence
+                        val outcome = classifySwitchBatch(
+                            gen, evidence, "user switch batch found no answering config",
+                        )
                         if (tornDown) {
                             restoreAfterTeardown(gen, current, "Switch failed, staying")
                             tornDownPrevious = null
                         }
+                        if (handleSwitchGhostOutcome(
+                                gen, outcome, "user switch ghost check, outside dead",
+                            )
+                        ) {
+                            if (outcome.action == SwitchGhostAction.DEFER &&
+                                sessionAlive(gen)
+                            ) {
+                                narrate("Checking busy, staying", StepKind.POOL, StepTone.WARN)
+                            }
+                            return@thread
+                        }
                         if (sessionAlive(gen)) {
                             narrate(
                                 when {
-                                    lastPickGateBusy -> "Checking busy, staying"
+                                    evidence.gateBusy -> "Checking busy, staying"
                                     exactRaw == null -> "No answering config, staying"
                                     oneIdOf(selectedCountryCode) != null ->
                                         "Picked config not answering, staying"
@@ -8975,6 +10064,20 @@ object Engine {
                         restoreAfterTeardown(gen, current, "Switch failed, staying")
                     }
                     tornDownPrevious = null
+                    val serveOutcome = classifySwitchServeProof(
+                        gen, "user switch serve proof failed",
+                    )
+                    if (handleSwitchGhostOutcome(
+                            gen, serveOutcome, "user switch serve ghost check, outside dead",
+                        )
+                    ) {
+                        if (serveOutcome.action == SwitchGhostAction.DEFER &&
+                            sessionAlive(gen)
+                        ) {
+                            narrate("Checking busy, staying", StepKind.POOL, StepTone.WARN)
+                        }
+                        return@thread
+                    }
                     if (exactRaw != null) {
                         narrate(
                             if (oneIdOf(selectedCountryCode) != null) {
@@ -9527,14 +10630,16 @@ object Engine {
                 // entry until FAILED. Local rounds are a
                 // safety; the shared incident budget is the
                 // total bound, the reload watchdog the time.
-                var flipTried = false
+                var flipAuthorized = false
                 var ghostRounds = 0
                 while (true) {
                     noteNetworkKey(context)
                     if (!sessionAlive(gen)) return@withRebuildLock
+                    val startFlip = flipAuthorized
+                    flipAuthorized = false
                     if (!startEntryOwned(
                             gen, context, "handover reload entry restart",
-                            forgetRememberedGateway = flipTried,
+                            forgetRememberedGateway = startFlip,
                         )
                     ) {
                         LivingLog.log("NET", "handover reload entry restart failed")
@@ -9547,9 +10652,7 @@ object Engine {
                         return@withRebuildLock
                     }
                     staleSpares("handover rebuild")
-                    lastSpareFillTested = 0
-                    lastSpareFillAdded = 0
-                    lastSpareFillCountryRejected = 0
+                    lastFillEvidence = BatchEvidence.empty("fill")
                     if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
                         stopServingForTeardown("handover spare refill")
                         narrate("Checking spare exits", StepKind.POOL)
@@ -9590,28 +10693,35 @@ object Engine {
                         break
                     }
                     ghostRounds++
-                    flipTried = true
+                    val fill = lastServeEvidence?.fill ?: lastFillEvidence
                     LivingLog.log(
                         "NET", "handover entry greeted but carries nothing, ghost escape",
                         mapOf(
                             "carrier" to (AetherSupervisor.runningCarrier?.type ?: "none"),
-                            "refillTested" to lastSpareFillTested.toString(),
-                            "refillAdded" to lastSpareFillAdded.toString(),
-                            "refillCountryRejected" to
-                                lastSpareFillCountryRejected.toString(),
+                            "refillTested" to fill.tested.toString(),
+                            "refillProved" to fill.proved.toString(),
+                            "refillPoolSize" to fill.poolSize.toString(),
                             "ghostRounds" to ghostRounds.toString(),
                         ),
                     )
                     // A refused condemnation (stale evidence or
                     // shared budget spent) never flips blind:
                     // flipping without avoidance could oscillate
-                    // back to the remembered ghost.
-                    if (condemnGhostCombination(
-                            "handover serve proof failed", classified.evidence,
-                        ) != CondemnResult.CONDEMNED
-                    ) {
+                    // back to the remembered ghost. An already
+                    // condemned duplicate escapes on the
+                    // standing avoidance, recording nothing.
+                    val condemnResult = condemnGhostCombination(
+                        "handover serve proof failed", classified.binding,
+                    )
+                    if (!condemnFlipAllowed(classified.verdict, condemnResult)) {
+                        if (condemnResult == CondemnResult.BUDGET_SPENT &&
+                            ghostRoadJam()
+                        ) {
+                            roadJamWait(gen)
+                        }
                         break
                     }
+                    flipAuthorized = true
                     clearDeadMemory("handover ghost escape")
                 }
             }
@@ -10056,6 +11166,7 @@ object Engine {
             cleannessForcePending.clear()
             bumpEpoch("state transition")
             AetherSupervisor.deathListener = null
+            AetherSupervisor.condemnedPeerMoveListener = null
             cancelAllBatches("engine shutdown")
             // Interrupt the dying prepare so its waits, batch
             // polls and measure joins end now; reconnect then
@@ -10112,6 +11223,7 @@ object Engine {
             synchronized(coreStartLock) { servingOwnerGen = 0 }
             entryOwnerGen = 0
             runCatching { CoreManager.stopServing("engine shutdown") }
+            entrySpawnGen.incrementAndGet()
             runCatching { AetherSupervisor.stop("engine shutdown") }
             activeCandidate = null
             activeName = ""
@@ -10126,7 +11238,6 @@ object Engine {
             tunUp = false
             narrationGen.incrementAndGet()
             staleListRefreshPending = false
-            listRefreshGen = -1
             sessionRouting = false
             if (failedReason != null) {
                 setPhase(Phase.FAILED, failedReason)
@@ -10153,7 +11264,10 @@ object Engine {
      * 12 hours here matches the publisher's own cadence, the
      * named adaptation.
      */
-    private fun loadList(context: Context): String? {
+    /** The list serving a connect and where it came from. */
+    private data class LoadedList(val body: String?, val source: ListSeed.Source)
+
+    private fun loadList(context: Context, gen: Int): LoadedList {
         val cache = File(context.filesDir, "mixed_cache.txt")
         // Junk guard: an oversized cache is never read whole, and
         // a body counts as the list only at ListSeed's usable
@@ -10189,7 +11303,8 @@ object Engine {
                 mapOf("bytes" to cachedText.length.toString(), "ageMs" to ageMs.toString()),
             )
             narrate("Reading cached list", StepKind.LIST)
-            return cachedText
+            staleListRefreshPending = false
+            return LoadedList(cachedText, ListSeed.Source.FRESH_CACHE)
         }
         if (plan.useCache) {
             // Stale cache serves connect at once; the refresh
@@ -10198,23 +11313,35 @@ object Engine {
             // killed the tunnel before testing even started
             // (device log 2026-12-12). Named adaptation:
             // PattNG subscription updates never block connect.
+            // A zero-proved selection round on this stale
+            // list recovers once in the connect path instead,
+            // ListSeed.staleCacheRecovery, because TUN up and
+            // its refresh never arrive when nothing connects.
             LivingLog.log(
                 "LIST", "cached list stale, using it now, refresh queued after connect",
                 mapOf("ageMs" to ageMs.toString()),
             )
             narrate("Reading cached list", StepKind.LIST)
             staleListRefreshPending = true
-            return cachedText
+            return LoadedList(cachedText, ListSeed.Source.STALE_CACHE)
         }
         if (cache.exists()) {
             LivingLog.log("LIST", "on-device cache unusable, fetching")
         }
         lastListFetchEntryCondemned = false
         seedServedAfterEntryDeath = false
-        val body = fetchListBody(plan.fetchTimeoutMs)
+        val capture = captureSpawn(gen)
+        val body = fetchListBody(plan.fetchTimeoutMs, capture)
         if (body != null) {
-            storeCache(context, body)
-            return body
+            // Store is a fetch side effect: only the bound
+            // generation and spawn may write the cache.
+            if (sessionAlive(gen) && spawnBound(capture, allowEpochMove = true)) {
+                storeCache(context, body)
+            } else {
+                LivingLog.log("LIST", "downloaded list not stored, generation or spawn moved")
+            }
+            staleListRefreshPending = false
+            return LoadedList(body, ListSeed.Source.DOWNLOADED)
         }
         if (plan.seedFallback && seedText != null) {
             // First start on a road where the download dies:
@@ -10232,14 +11359,26 @@ object Engine {
             narrate("List download failed, using built-in list", StepKind.LIST, StepTone.WARN)
             staleListRefreshPending = true
             seedServedAfterEntryDeath = lastListFetchEntryCondemned
-            return seedText
+            return LoadedList(seedText, ListSeed.Source.SEED)
         }
         LivingLog.log("LIST", "no list available from any route")
-        return null
+        return LoadedList(null, ListSeed.Source.NONE)
     }
 
-    /** Tunnel-only list fetch, user ruling 2026-12-11: no direct fallback. */
-    private fun fetchListBody(timeoutMs: Int = ListSeed.FETCH_TIMEOUT_WITHOUT_SEED_MS): String? {
+    /**
+     * Tunnel-only list fetch, user ruling 2026-12-11: no
+     * direct fallback. Side effects, the entry-death flag
+     * and the received-bytes winner credit, land only while
+     * the bound generation and spawn still stand: a fetch
+     * that finishes after an entry restart must not credit
+     * or condemn the road that replaced it.
+     */
+    private fun fetchListBody(
+        timeoutMs: Int = ListSeed.FETCH_TIMEOUT_WITHOUT_SEED_MS,
+        capture: SpawnCapture? = null,
+    ): String? {
+        fun bound(): Boolean =
+            capture != null && spawnBound(capture, allowEpochMove = true)
         try {
             val response = SocksHttp.get(
                 AetherSupervisor.PORT,
@@ -10254,19 +11393,27 @@ object Engine {
             }
             if (response.status == 200 && ListSeed.isUsableList(fetchedCount)) {
                 LivingLog.log("LIST", "list fetched through tunnel", mapOf("bytes" to response.body.length.toString()))
-                // The whole body arrived through this entry
-                // spawn: received-bytes proof at the same
-                // 4096 gate, so this carrier, SNI and
-                // fingerprint commit as the network winner
-                // before selection starts.
-                AetherSupervisor.noteEntryReceivedBytes(
-                    response.body.length.toLong(), "list fetch",
-                )
+                if (bound()) {
+                    // The whole body arrived through this
+                    // entry spawn: received-bytes proof at
+                    // the same 4096 gate, so this carrier,
+                    // SNI and fingerprint commit as the
+                    // network winner before selection starts.
+                    AetherSupervisor.noteEntryReceivedBytes(
+                        response.body.length.toLong(), "list fetch",
+                    )
+                    if (response.body.length >= GhostEntryGuard.RX_PROOF_BYTES) {
+                        AetherSupervisor.noteRxProof()
+                    }
+                    lastListFetchEntryCondemned = false
+                } else {
+                    LivingLog.log("LIST", "list fetch proof dropped, spawn moved during fetch")
+                }
                 return response.body
             }
             // An HTTP answer rode the tunnel whole, even an
             // unusable one: the road carried, not condemned.
-            lastListFetchEntryCondemned = false
+            if (bound()) lastListFetchEntryCondemned = false
             LivingLog.log(
                 "LIST", "tunnel fetch unusable",
                 mapOf(
@@ -10277,46 +11424,97 @@ object Engine {
         } catch (e: Exception) {
             // Dial or body failure through a greeted tunnel:
             // the entry road died under the fetch.
-            lastListFetchEntryCondemned = true
+            if (bound()) lastListFetchEntryCondemned = true
             LivingLog.log("LIST", "tunnel fetch failed", mapOf("error" to (e.message ?: e.javaClass.simpleName)))
         }
         return null
     }
 
     /**
-     * Background list refresh (major 10): single-flight,
-     * generation-bound, bounded retry with backoff while
-     * this session lives, and never overwriting a cache
-     * stored after the fetch began. A disconnect or new
-     * session cancels by generation check before every
-     * attempt and before the store; the fetch socket itself
-     * is bounded by its timeout. Never in connect path.
+     * Background list refresh (major 10): single-flight with
+     * one pending slot, generation and spawn bound, bounded
+     * retry with backoff while this session lives, and never
+     * overwriting a cache stored after the fetch began. A
+     * refresh asked for while another runs queues and drains
+     * when the old one finishes, so a new session's stale
+     * list is never dropped behind a dying session's refresh.
+     * Offline time burns no attempt: the attempt waits for
+     * the network instead of spending its delay into it.
+     * Fetch side effects land only for the bound generation
+     * and spawn. Never in connect path. True when started or
+     * queued; the caller clears its pending flag only then.
      */
-    private fun startListRefresh(context: Context, gen: Int) {
-        if (!listRefreshRunning.compareAndSet(false, true)) {
-            LivingLog.log("LIST", "list refresh already running, not starting another")
-            return
+    private fun startListRefresh(context: Context, gen: Int): Boolean {
+        synchronized(listRefreshLock) {
+            if (listRefreshRunning.get()) {
+                if (listRefreshGen == gen) return true
+                listRefreshPendingGen = gen
+                listRefreshPendingContext = context.applicationContext
+                LivingLog.log(
+                    "LIST", "list refresh queued behind running refresh",
+                    mapOf("gen" to gen.toString(), "runningGen" to listRefreshGen.toString()),
+                )
+                return true
+            }
+            listRefreshRunning.set(true)
+            listRefreshGen = gen
         }
-        listRefreshGen = gen
+        val appCtx = context.applicationContext
         thread(name = "wayout-list-refresh", isDaemon = true) {
             try {
                 val delaysMs = longArrayOf(30_000L, 120_000L, 300_000L)
-                for ((attempt, delayMs) in delaysMs.withIndex()) {
+                var attempt = 0
+                while (attempt < delaysMs.size) {
                     try {
-                        Thread.sleep(delayMs)
+                        Thread.sleep(delaysMs[attempt])
                     } catch (e: InterruptedException) {
                         return@thread
                     }
-                    if (!sessionAlive(gen) || listRefreshGen != gen || networkDown) {
-                        if (networkDown && sessionAlive(gen)) continue
-                        return@thread
+                    // Offline waits inside the same attempt.
+                    while (sessionAlive(gen) && networkDown) {
+                        try {
+                            Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
+                        } catch (e: InterruptedException) {
+                            return@thread
+                        }
                     }
-                    val cache = File(context.filesDir, "mixed_cache.txt")
+                    if (!sessionAlive(gen)) return@thread
+                    var capture = captureSpawn(gen)
+                    while (capture == null && sessionAlive(gen)) {
+                        // Entry restarting or not greeted yet:
+                        // wait inside this attempt instead of
+                        // fetching unbound or burning it.
+                        try {
+                            Thread.sleep(CONNECTIVITY_CHECK_INTERVAL_MS)
+                        } catch (e: InterruptedException) {
+                            return@thread
+                        }
+                        if (!networkDown) capture = captureSpawn(gen)
+                    }
+                    if (!sessionAlive(gen)) return@thread
+                    val cache = File(appCtx.filesDir, "mixed_cache.txt")
                     val stampBefore = cache.length() to cache.lastModified()
                     val fetchStartedAt = System.currentTimeMillis()
-                    val body = fetchListBody()
-                    if (!sessionAlive(gen) || listRefreshGen != gen) return@thread
+                    val body = fetchListBody(capture = capture)
+                    if (!sessionAlive(gen)) return@thread
+                    if (body == null && networkDown) {
+                        // The network died under the fetch:
+                        // not a failed attempt, wait and retry
+                        // the same one on return.
+                        LivingLog.log(
+                            "LIST", "list refresh fetch interrupted by network loss, attempt kept",
+                            mapOf("attempt" to (attempt + 1).toString()),
+                        )
+                        continue
+                    }
                     if (body != null) {
+                        if (!spawnBound(capture, allowEpochMove = true)) {
+                            LivingLog.log(
+                                "LIST", "list refresh result dropped, spawn moved during fetch",
+                            )
+                            attempt++
+                            continue
+                        }
                         val stampNow = cache.length() to cache.lastModified()
                         if (stampNow != stampBefore &&
                             cache.lastModified() >= fetchStartedAt
@@ -10327,7 +11525,8 @@ object Engine {
                             )
                             return@thread
                         }
-                        storeCache(context, body)
+                        storeCache(appCtx, body)
+                        staleListRefreshPending = false
                         LivingLog.log(
                             "LIST",
                             "stale list refreshed in background for next connect",
@@ -10339,11 +11538,29 @@ object Engine {
                         "LIST", "background list refresh attempt failed",
                         mapOf("attempt" to (attempt + 1).toString()),
                     )
+                    attempt++
                 }
             } finally {
-                listRefreshRunning.set(false)
+                val pendingGen: Int
+                val pendingContext: Context?
+                synchronized(listRefreshLock) {
+                    listRefreshRunning.set(false)
+                    listRefreshGen = -1
+                    pendingGen = listRefreshPendingGen
+                    pendingContext = listRefreshPendingContext
+                    listRefreshPendingGen = -1
+                    listRefreshPendingContext = null
+                }
+                if (pendingGen >= 0 && pendingContext != null && sessionAlive(pendingGen)) {
+                    LivingLog.log(
+                        "LIST", "queued list refresh draining",
+                        mapOf("gen" to pendingGen.toString()),
+                    )
+                    startListRefresh(pendingContext, pendingGen)
+                }
             }
         }
+        return true
     }
 
     private val storeCacheLock = Any()

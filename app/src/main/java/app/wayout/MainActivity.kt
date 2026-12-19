@@ -11,6 +11,7 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -92,6 +93,7 @@ import app.wayout.engine.formatRate
 import app.wayout.engine.StepKind
 import app.wayout.engine.StepTone
 import app.wayout.proxy.Countries
+import app.wayout.proxy.ListSeed
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1533,6 +1535,20 @@ class MainActivity : Activity() {
         handler.removeCallbacks(ticker)
         handler.post(ticker)
         if (::pulseRing.isInitialized) updateRings(force = true, displayPhase = apparentPhase())
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Reconstructible caches only: the built-in seed text
+        // is megabytes held for a fallback read and re-reads
+        // from its asset on demand, so it goes first under
+        // real pressure. Preserved overlay and session state
+        // is the user's standing place, never a cache, and
+        // stands. A connect already holding the seed string
+        // keeps its own reference; only the cached copy drops.
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            ListSeed.releaseCachedText()
+        }
     }
 
     override fun onDestroy() {
@@ -5235,21 +5251,34 @@ class MainActivity : Activity() {
         )
         content.addView(titleRow)
         content.addView(TextView(this).apply {
-            text = L10n.t("WayOut ${info.version} is on GitHub. " +
-                "You have ${BuildConfig.VERSION_NAME}.")
+            // Each sentence translated on its own road, or the
+            // Persian dialogue reads this line in English.
+            text = L10n.updateSubtitle(info.version, BuildConfig.VERSION_NAME)
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(8), 0, 0)
         })
-        if (info.notes.isNotEmpty()) {
-            content.addView(releaseNotesCard(info.notes), topMarginParams())
+        // No card for a note with nothing in it: headings
+        // alone, blank sections or a lone rule parse to no
+        // blocks, and an empty padded card is not a note.
+        val noteBlocks = ReleaseNotes.parse(
+            ReleaseNotes.select(info.notes, L10n.isFa),
+        )
+        if (noteBlocks.isNotEmpty()) {
+            content.addView(releaseNotesCard(noteBlocks), topMarginParams())
         }
-        // Centered pair in the app's own button language, the same
-        // shapes the rest of the app wears: Later is the tonal
-        // secondaryContainer button (Next exit's shape), Download
-        // is the filled primary button (Start Test, Check now).
-        // Palette colors carry every theme; rajdhaniBold carries
-        // Vazirmatn in Persian, so both languages stay themed.
+        // The pair rides pinned in the sheet footer, outside
+        // the scroll, so Later and Download stay reachable
+        // however long the notes run. In the app's own button
+        // language, the same shapes the rest of the app wears:
+        // Later is the tonal secondaryContainer button (Next
+        // exit's shape), Download is the filled primary button
+        // (Start Test, Check now). Palette colors carry every
+        // theme; rajdhaniBold carries Vazirmatn in Persian, so
+        // both languages stay themed. Equal weights share the
+        // footer width, so a narrow split window squeezes
+        // both buttons instead of clipping one off the edge,
+        // and each keeps the full 48dp touch height.
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -5262,7 +5291,9 @@ class MainActivity : Activity() {
             setTextColor(palette.onSecondaryContainer)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             minWidth = 0
-            setPadding(pctW(0.06f), 0, pctW(0.06f), 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, dp(8), 0)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
@@ -5274,7 +5305,12 @@ class MainActivity : Activity() {
             }
         }
         addPressScale(laterButton)
-        buttons.addView(laterButton)
+        buttons.addView(
+            laterButton,
+            LinearLayout.LayoutParams(
+                0, dp(DesignTokens.Component.MinTouchDp), 1f,
+            ),
+        )
         val downloadButton = Button(this).apply {
             text = L10n.t(if (info.apkUrl.isNotEmpty()) "Download" else "Open release")
             textSize = DesignTokens.Type.Body
@@ -5283,7 +5319,9 @@ class MainActivity : Activity() {
             setTextColor(palette.onPrimary)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             minWidth = 0
-            setPadding(pctW(0.06f), 0, pctW(0.06f), 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, dp(8), 0)
             val states = StateListDrawable()
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
@@ -5301,16 +5339,14 @@ class MainActivity : Activity() {
         buttons.addView(
             downloadButton,
             LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                0, dp(DesignTokens.Component.MinTouchDp), 1f,
             ).apply { marginStart = dp(DesignTokens.Space.S2) },
         )
-        content.addView(buttons, topMarginParams())
         session.addOnDismissed {
             updateDialogOpen = false
             unregisterOverlay(OverlayKind.UPDATE)
         }
-        finishSheet(session, content, OverlayKind.UPDATE)
+        finishSheet(session, content, OverlayKind.UPDATE, footer = buttons)
     }
 
     /**
@@ -5324,9 +5360,12 @@ class MainActivity : Activity() {
      * carries Vazirmatn in Persian, and the whole card flips
      * direction with the language. Long notes scroll inside
      * the sheet, whose scroll position survives rotation.
+     * The caller parses first and only builds the card when
+     * a block exists, so a blank note shows no empty card.
      */
-    private fun releaseNotesCard(body: String): LinearLayout {
-        val note = ReleaseNotes.select(body, L10n.isFa)
+    private fun releaseNotesCard(
+        blocks: List<ReleaseNotes.Block>,
+    ): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(
@@ -5343,7 +5382,7 @@ class MainActivity : Activity() {
             }
         }
         var first = true
-        for (block in ReleaseNotes.parse(note)) {
+        for (block in blocks) {
             val view: View = when (block) {
                 is ReleaseNotes.Block.Heading -> TextView(this).apply {
                     text = releaseSegments(block.segments)
@@ -8455,11 +8494,19 @@ class MainActivity : Activity() {
         // The sheet growing (drag to fullscreen, window resize,
         // rotation) changes the viewport under a pinned
         // reader: stay on the newest entry through it, judged
-        // after the content is measured at the new size. An
-        // unpinned reader keeps their place, and a finger
-        // holding the list turns it into a release catch up.
-        scroll.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (bottom - top != oldBottom - oldTop &&
+        // after the content is measured at the new size. A
+        // width-only resize counts too, it rewraps every row
+        // and moves the bottom the same way. An unpinned
+        // reader keeps their place, and a finger holding the
+        // list turns it into a release catch up.
+        scroll.addOnLayoutChangeListener {
+                _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (HistoryAutoScroll.viewportResized(
+                    oldWidthPx = oldRight - oldLeft,
+                    oldHeightPx = oldBottom - oldTop,
+                    newWidthPx = right - left,
+                    newHeightPx = bottom - top,
+                ) &&
                 historyScroll === scroll &&
                 historySession?.isDismissed == false &&
                 historyPinned
@@ -8584,10 +8631,12 @@ class MainActivity : Activity() {
      * one judgement after the pending layout pass measures
      * the new rows. Judging earlier lands one entry short,
      * and judging twice in one frame turns the glide into
-     * the ScrollView's instant retarget. A normal request
-     * supersedes a waiting release judgement, whose entry
-     * it already covers; the pin and the finger are still
-     * rechecked when the judgement runs.
+     * the ScrollView's instant retarget. Coalescing never
+     * erases a waiting release velocity: a plain request
+     * landing on top of it (a new entry, a resize) keeps
+     * the release judgement, or the follow would snap back
+     * and kill a fling toward history. The pin and the
+     * finger are still rechecked when the judgement runs.
      */
     private fun requestHistoryFollow(
         instant: Boolean = false,
@@ -8596,8 +8645,19 @@ class MainActivity : Activity() {
         val scroll = historyScroll ?: return
         val session = historySession ?: return
         if (session.isDismissed) return
-        historyFollowInstant = historyFollowInstant || instant
-        historyReleaseVelocityY = releaseVelocityY
+        val waiting = if (historyFollowAfterLayout) {
+            HistoryAutoScroll.FollowRequest(
+                historyFollowInstant, historyReleaseVelocityY,
+            )
+        } else {
+            null
+        }
+        val merged = HistoryAutoScroll.coalesceFollow(
+            waiting,
+            HistoryAutoScroll.FollowRequest(instant, releaseVelocityY),
+        )
+        historyFollowInstant = merged.instant
+        historyReleaseVelocityY = merged.releaseVelocityY
         if (historyFollowAfterLayout) return
         historyFollowAfterLayout = true
         afterHistoryLayout(scroll, session) {
@@ -10204,13 +10264,30 @@ class MainActivity : Activity() {
         session.show()
     }
 
+    /**
+     * Content in the sheet scroll, with an optional [footer]
+     * pinned below it, outside the scroll, for controls that
+     * must stay reachable however long the content runs (the
+     * update dialogue's buttons). No footer, the sheet is
+     * exactly what it was: handle, then the weighted scroll.
+     */
     private fun finishSheet(
         session: SheetSession,
         content: LinearLayout,
         kind: OverlayKind? = null,
+        footer: View? = null,
     ): ScrollView {
         val scroll = SheetScrollView(session).apply { addView(content) }
         session.sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (footer != null) {
+            session.sheet.addView(
+                footer,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = pctH(0.014f) },
+            )
+        }
         if (kind != null) {
             scroll.setOnScrollChangeListener { _, _, y, _, _ ->
                 preservedScrollY[kind] = y
@@ -11006,18 +11083,50 @@ class MainActivity : Activity() {
         // The export reads, redacts and writes a file; that work
         // runs off the UI thread and only the chooser opens here,
         // so a slow disk cannot freeze the screen behind the tap.
+        // Every step is guarded: a failed export, a missing or
+        // empty file, a FileProvider refusal and a chooser with
+        // no handler each end in a toast and a log line, never a
+        // crash on the tap.
         val appContext = applicationContext
         Thread({
-            val file = LivingLog.exportFile(appContext)
+            val file = runCatching { LivingLog.exportFile(appContext) }
+                .onFailure { error ->
+                    LivingLog.log(
+                        "APP", "share log export failed",
+                        mapOf("error" to (error.message ?: error.javaClass.simpleName)),
+                    )
+                }
+                .getOrNull()
             runOnUiThread {
                 if (!alive()) return@runOnUiThread
-                val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (file == null || !file.isFile || file.length() <= 0L) {
+                    LivingLog.log(
+                        "APP", "share log refused, export file missing or empty",
+                        mapOf("bytes" to (file?.length() ?: -1L).toString()),
+                    )
+                    toast("Failed.")
+                    return@runOnUiThread
                 }
-                startActivity(Intent.createChooser(intent, "Share log"))
+                val shared = runCatching {
+                    val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        // The clip carries the grant through the
+                        // chooser to the app the user picks; the
+                        // flag alone does not always survive it.
+                        clipData = ClipData.newRawUri("", uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(intent, L10n.t("Share log")))
+                }
+                shared.onFailure { error ->
+                    LivingLog.log(
+                        "APP", "share log chooser failed",
+                        mapOf("error" to (error.message ?: error.javaClass.simpleName)),
+                    )
+                    if (alive()) toast("Failed.")
+                }
             }
         }, "wayout-share-log").start()
     }

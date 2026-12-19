@@ -136,6 +136,14 @@ object Subscriptions {
     private var loaded = false
     private var entries: MutableList<Stored> = ArrayList()
     private var corruptPendingBackup = false
+    private var corruptPendingFile: File? = null
+    // Neither file could be read: persist refuses until a load
+    // succeeds, and the load retries only when the files change.
+    private var loadFailed = false
+    private var loadFailedSignature: String? = null
+    // Size of the file this state loaded from, when past the
+    // write cap: persist may hold or shrink it, never grow it.
+    private var grandfatherBytes = 0L
     // True only when the main file on disk is known-good, so
     // persist rotates it to .bak; a corrupt main never rotates
     // over the good backup it recovered from.
@@ -552,7 +560,10 @@ object Subscriptions {
             val entry = entries.firstOrNull { it.id == id && it.kind == Kind.SUB && it.url == url }
                 ?: return false
             val others = entries.sumOf { it.configs.size } - entry.configs.size
-            if (others + raws.size > MAX_TOTAL_CONFIGS) {
+            // Grandfathered total: a refresh may hold or shrink
+            // a store loaded past today's cap, never grow it.
+            val totalCap = maxOf(MAX_TOTAL_CONFIGS, others + entry.configs.size)
+            if (others + raws.size > totalCap) {
                 LivingLog.log(
                     "SUB", "subscription refresh refused, stored config cap reached",
                     mapOf("cap" to MAX_TOTAL_CONFIGS.toString()),
@@ -566,7 +577,7 @@ object Subscriptions {
                     (other.raw?.length ?: 0)) * 3L
                 for (config in other.configs) bytes += config.length * 3L + 4
             }
-            if (bytes > MAX_FILE_BYTES) {
+            if (bytes > maxOf(MAX_FILE_BYTES, grandfatherBytes)) {
                 LivingLog.log("SUB", "subscription refresh refused, stored size cap reached")
                 return false
             }
@@ -772,10 +783,10 @@ object Subscriptions {
         return cleanName(stem)
     }
 
-    private fun cleanName(raw: String?): String? {
+    private fun cleanName(raw: String?, capChars: Int = MAX_NAME_CHARS): String? {
         val cleaned = raw?.replace(controlOrFormat, " ")
             ?.replace(whitespaceRun, " ")?.trim().orEmpty()
-        return cleaned.take(MAX_NAME_CHARS).trim().ifEmpty { null }
+        return cleaned.take(capChars).trim().ifEmpty { null }
     }
 
     private fun defaultSingleName(candidate: ProxyCandidate): String =
@@ -831,47 +842,103 @@ object Subscriptions {
      * persist may replace it; every dropped or trimmed item
      * counts as loss, so nothing is silently overwritten.
      */
+    private fun fileSignature(file: File, backup: File): String =
+        listOf(file, backup).joinToString("|") {
+            if (it.isFile) "${it.length()}:${it.lastModified()}" else "missing"
+        }
+
     private fun ensureLoaded(context: Context) {
         if (loaded) return
-        loaded = true
-        val dir = context.applicationContext.filesDir
+        val dir = runCatching { context.applicationContext.filesDir }.getOrNull()
+        if (dir == null) {
+            loadFailed = true
+            LivingLog.log("SUB", "subscriptions load failed, files directory unreadable")
+            return
+        }
         val file = File(dir, FILE_NAME)
         val backup = File(dir, "$FILE_NAME.bak")
-        if (!file.isFile && !backup.isFile) return
-        val main = if (file.isFile) parseStoredFile(file) else null
-        if (main != null) {
-            mainKnownGood = main.second == 0
-            entries = main.first
-            if (main.second > 0) {
-                backupCorrupt(file, "partial, ${main.second} items skipped or trimmed")
+        // A failed load retries only when the files change:
+        // re-parsing and re-backing-up the same corrupt bytes
+        // on every read would copy them without bound.
+        if (loadFailed && fileSignature(file, backup) == loadFailedSignature) return
+        try {
+            if (!file.isFile && !backup.isFile) {
+                loaded = true
+                loadFailed = false
+                loadFailedSignature = null
+                return
             }
-        } else {
-            if (file.isFile) {
-                backupCorrupt(
-                    file,
-                    if (file.length() > MAX_FILE_BYTES) "oversized" else "unparseable",
-                )
-            }
-            val recovered = if (backup.isFile) parseStoredFile(backup) else null
-            if (recovered != null && recovered.first.isNotEmpty()) {
+            val main = if (file.isFile) parseStoredFile(file) else null
+            if (main != null) {
+                mainKnownGood = main.second == 0
+                grandfatherBytes = file.length()
+                entries = main.first
+                if (main.second > 0) {
+                    backupCorrupt(file, "partial, ${main.second} items skipped or trimmed")
+                }
+            } else {
+                if (file.isFile) {
+                    backupCorrupt(file, "unparseable")
+                }
+                val recovered = if (backup.isFile) parseStoredFile(backup) else null
+                if (recovered == null) {
+                    // Neither file read: the load failed whole.
+                    // Loaded never stands, memory stays empty and
+                    // persist refuses, so the unreadable files
+                    // survive instead of being overwritten by
+                    // the first new subscription.
+                    loadFailed = true
+                    loadFailedSignature = fileSignature(file, backup)
+                    LivingLog.log(
+                        "SUB", "subscriptions load failed, stored file kept untouched",
+                        mapOf(
+                            "mainBytes" to if (file.isFile) file.length().toString() else "missing",
+                            "backupBytes" to if (backup.isFile) backup.length().toString() else "missing",
+                        ),
+                    )
+                    return
+                }
+                mainKnownGood = false
+                grandfatherBytes = backup.length()
                 entries = recovered.first
-                LivingLog.log(
-                    "SUB", "subscriptions recovered from backup",
-                    mapOf("entries" to entries.size.toString()),
-                )
-            } else if (recovered != null) {
-                entries = recovered.first
+                if (recovered.second > 0) {
+                    backupCorrupt(
+                        backup,
+                        "partial backup, ${recovered.second} items skipped or trimmed",
+                    )
+                }
+                if (entries.isNotEmpty()) {
+                    LivingLog.log(
+                        "SUB", "subscriptions recovered from backup",
+                        mapOf("entries" to entries.size.toString()),
+                    )
+                }
             }
+            // Loaded stands only now, after a parse or a
+            // recovery actually committed.
+            loaded = true
+            loadFailed = false
+            loadFailedSignature = null
+            LivingLog.log(
+                "SUB", "subscriptions loaded",
+                mapOf(
+                    "entries" to entries.size.toString(),
+                    "singles" to entries.count { it.kind == Kind.SINGLE }.toString(),
+                    "subs" to entries.count { it.kind == Kind.SUB }.toString(),
+                    "configs" to entries.sumOf { it.configs.size }.toString(),
+                ),
+            )
+        } catch (e: Throwable) {
+            // A throw after the commit (the log line) must not
+            // un-load a state that already parsed whole.
+            if (loaded) return
+            loadFailed = true
+            loadFailedSignature = runCatching { fileSignature(file, backup) }.getOrNull()
+            LivingLog.log(
+                "SUB", "subscriptions load failed, stored file kept untouched",
+                mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+            )
         }
-        LivingLog.log(
-            "SUB", "subscriptions loaded",
-            mapOf(
-                "entries" to entries.size.toString(),
-                "singles" to entries.count { it.kind == Kind.SINGLE }.toString(),
-                "subs" to entries.count { it.kind == Kind.SUB }.toString(),
-                "configs" to entries.sumOf { it.configs.size }.toString(),
-            ),
-        )
     }
 
     /** Entries plus loss count, or null when the file cannot be read whole. */
@@ -883,14 +950,16 @@ object Subscriptions {
             val parsed = ArrayList<Stored>()
             val seenIds = HashSet<String>()
             var skipped = 0
-            var totalConfigs = 0
             for (i in 0 until array.length()) {
                 val item = array.optJSONObject(i)
                 val id = item?.optString("id").orEmpty()
                 val kind = runCatching { Kind.valueOf(item?.optString("kind").orEmpty()) }.getOrNull()
-                if (item == null || id.isEmpty() || kind == null || !seenIds.add(id) ||
-                    parsed.size >= MAX_ENTRIES
-                ) {
+                // Grandfathered caps: entry count, configs per
+                // subscription, total configs and name length
+                // bind new adds, never trim stored history.
+                // Line length stays bound by ProxyLink.parse
+                // itself; the file byte cap bounds the read.
+                if (item == null || id.isEmpty() || kind == null || !seenIds.add(id)) {
                     skipped++
                     continue
                 }
@@ -907,14 +976,6 @@ object Subscriptions {
                         if (storedConfig.isNotEmpty()) skipped++
                         continue
                     }
-                    if (configs.size >= MAX_CONFIGS) {
-                        // Trimming past the cap is loss: count
-                        // this and every remaining config so the
-                        // original is backed up before a persist
-                        // may drop them for good.
-                        skipped += configsArray.length() - j
-                        break
-                    }
                     configs.add(config)
                 }
                 val rawStored = item.optString("raw")
@@ -926,16 +987,14 @@ object Subscriptions {
                     Kind.SINGLE -> raw != null && raw.length <= MAX_LINE_CHARS &&
                         ProxyLink.parse(raw) != null
                     Kind.SUB -> configs.isNotEmpty() &&
-                        (url == null || parseUrl(url) != null) &&
-                        totalConfigs + configs.size <= MAX_TOTAL_CONFIGS
+                        (url == null || parseUrl(url) != null)
                 }
-                if (valid && kind == Kind.SUB) totalConfigs += configs.size
                 if (!valid) {
                     skipped++
                     continue
                 }
                 val storedName = item.optString("name")
-                val name = cleanName(storedName) ?: "Subscription"
+                val name = cleanName(storedName, capChars = Int.MAX_VALUE) ?: "Subscription"
                 if (name != storedName) skipped++
                 val fetchedStored = item.optLong("fetchedAt", 0L)
                 val fetchedAt = fetchedStored.coerceIn(0L, System.currentTimeMillis())
@@ -965,6 +1024,7 @@ object Subscriptions {
         val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
         if (!copied) runCatching { backup.delete() }
         corruptPendingBackup = !copied
+        corruptPendingFile = if (copied) null else file
         LivingLog.log(
             "SUB", "subscriptions file corrupt, backed up",
             mapOf("reason" to reason, "backup" to if (copied) backup.name else "failed"),
@@ -979,6 +1039,13 @@ object Subscriptions {
      * report, memory and disk never diverge silently.
      */
     private fun persist(context: Context): Boolean {
+        if (!loaded || loadFailed) {
+            // A failed load holds no truth to write: refusing
+            // keeps the unreadable stored file whole instead
+            // of overwriting it with empty or partial memory.
+            LivingLog.log("SUB", "subscriptions persist refused, load did not succeed")
+            return false
+        }
         val root = JSONObject()
         root.put("version", 1)
         val array = JSONArray()
@@ -1007,19 +1074,27 @@ object Subscriptions {
                 else -> 3
             }
         }
-        if (textBytes > MAX_FILE_BYTES) {
-            // The write cap is the load cap: never write a file
-            // the next load would refuse whole.
+        // The write cap is the load cap: never write a file
+        // the next load would refuse whole. A grandfathered
+        // store may persist at or below its loaded size,
+        // never grow past it.
+        if (textBytes > maxOf(MAX_FILE_BYTES, grandfatherBytes)) {
             LivingLog.log("SUB", "subscriptions persist refused, stored size cap reached")
             return false
         }
         val dir = context.applicationContext.filesDir
         val file = File(dir, FILE_NAME)
-        if (corruptPendingBackup && file.isFile) {
-            backupCorrupt(file, "retry before persist")
-            if (corruptPendingBackup) {
-                LivingLog.log("SUB", "subscriptions persist refused, corrupt file not yet backed up")
-                return false
+        if (corruptPendingBackup) {
+            val pending = corruptPendingFile?.takeIf { it.isFile }
+            if (pending == null) {
+                corruptPendingBackup = false
+                corruptPendingFile = null
+            } else {
+                backupCorrupt(pending, "retry before persist")
+                if (corruptPendingBackup) {
+                    LivingLog.log("SUB", "subscriptions persist refused, corrupt file not yet backed up")
+                    return false
+                }
             }
         }
         val temp = File(dir, "$FILE_NAME.tmp")
@@ -1048,6 +1123,7 @@ object Subscriptions {
             LivingLog.log("SUB", "subscriptions persist failed, previous file kept")
         } else {
             mainKnownGood = true
+            grandfatherBytes = textBytes
         }
         return done
     }

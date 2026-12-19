@@ -63,6 +63,58 @@ object HistoryAutoScroll {
     }
 
     /**
+     * True when the viewport changed size, in either
+     * dimension. A width-only resize (a split-screen divider
+     * dragged sideways, a fold opening) rewraps every row
+     * and moves the bottom just as a height change does, so
+     * a pinned reader is owed the same follow; judging only
+     * the height left them stranded above the newest entry.
+     * Moving without resizing owes nothing.
+     */
+    fun viewportResized(
+        oldWidthPx: Int,
+        oldHeightPx: Int,
+        newWidthPx: Int,
+        newHeightPx: Int,
+    ): Boolean = oldWidthPx != newWidthPx || oldHeightPx != newHeightPx
+
+    /**
+     * One follow waiting for the layout pass that measures
+     * the new rows. [instant] lands directly instead of
+     * gliding; [releaseVelocityY] carries a release that
+     * owed a catch up, judged by [releaseAction], or null
+     * for a plain follow judged by [followAction].
+     */
+    data class FollowRequest(
+        val instant: Boolean,
+        val releaseVelocityY: Float?,
+    )
+
+    /**
+     * Two follow requests coalesced into the one judgement
+     * that runs after layout. Instant sticks from either
+     * request. A waiting release velocity is never erased
+     * by a later plain request (a new entry, a resize, a
+     * glide landing short): erasing it turned the release
+     * judgement into a plain follow, which snapped back to
+     * the bottom and killed a fling toward history the
+     * release had already decided to leave alone. A later
+     * release replaces an earlier one, the reader's newest
+     * ending wins.
+     */
+    fun coalesceFollow(
+        waiting: FollowRequest?,
+        incoming: FollowRequest,
+    ): FollowRequest {
+        if (waiting == null) return incoming
+        return FollowRequest(
+            instant = waiting.instant || incoming.instant,
+            releaseVelocityY = incoming.releaseVelocityY
+                ?: waiting.releaseVelocityY,
+        )
+    }
+
+    /**
      * What releasing the list may do. Only an entry that
      * landed while the finger held the list is owed a catch
      * up: a plain nudge up within the pin threshold, released

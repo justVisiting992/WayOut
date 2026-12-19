@@ -57,6 +57,20 @@ object CoreManager {
     @Volatile
     private var inited = false
 
+    /**
+     * A native init failure, latched for this process. Seq,
+     * initCoreEnv and the version read are one native bring-up:
+     * when any of them throws, including a linkage Error, the
+     * Go runtime may stand half-initialized, and re-entering it
+     * on every retry can crash or loop on poisoned state
+     * instead of failing honestly. Later init calls rethrow
+     * this failure at once; only a process restart retries the
+     * native road. [inited] is set only after the version read
+     * proves the core answers, never before it.
+     */
+    @Volatile
+    private var initFailure: Throwable? = null
+
     /** The directory initCoreEnv points the core at (the app's filesDir), kept so serving builds can check the geo files where the core will look for them. */
     @Volatile
     private var coreEnvDir: File? = null
@@ -110,23 +124,59 @@ object CoreManager {
     fun init(context: Context) {
         appContext = context.applicationContext
         if (inited) return
-        coreEnvDir = context.filesDir
-        Seq.setContext(context.applicationContext)
-        // A crash or a killed process can leave core logs behind;
-        // they hold dial errors with destinations, so they do not
-        // survive into the next process.
-        deleteCoreLogs(context.filesDir)
+        initFailure?.let { failure ->
+            // Latched, see initFailure: fail fast on the same
+            // honest failure instead of re-entering native
+            // init. Engine's prepare catch turns this into its
+            // localized failure narration, the existing road.
+            LivingLog.log(
+                "CHAIN", "core init refused, native init already failed in this process",
+                mapOf(
+                    "error" to LivingLog.redact(
+                        (failure.message ?: failure.javaClass.simpleName).take(512),
+                    ),
+                ),
+            )
+            throw IllegalStateException("Core failed to initialize", failure)
+        }
+        var provenVersion = ""
         try {
+            Seq.setContext(context.applicationContext)
+            // A crash or a killed process can leave core logs behind;
+            // they hold dial errors with destinations, so they do not
+            // survive into the next process.
+            deleteCoreLogs(context.filesDir)
             Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
-        } catch (e: Exception) {
+            // Proven, not assumed: the version read is the core
+            // answering through the same native road serving
+            // will use. A blank version is no proof.
+            val version = Libv2ray.checkVersionX()
+            if (version.isNullOrBlank()) {
+                throw IllegalStateException("Core version unreadable")
+            }
+            coreEnvDir = context.filesDir
+            provenVersion = version
+            inited = true
+        } catch (e: Throwable) {
+            // Throwable, not Exception: a missing or broken
+            // native library throws UnsatisfiedLinkError, and
+            // that must reach Engine's failure road as a failed
+            // connect, never crash the thread or leave inited
+            // standing over a core that never proved itself.
+            initFailure = e
+            inited = false
             LivingLog.log(
                 "CHAIN", "core init failed",
-                mapOf("error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512))),
+                mapOf(
+                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                    "errorType" to e.javaClass.simpleName,
+                ),
             )
-            throw e
+            throw IllegalStateException("Core failed to initialize", e)
         }
-        inited = true
-        LivingLog.log("CHAIN", "core ready", mapOf("version" to Libv2ray.checkVersionX()))
+        // Outside the native try: a logging failure must never
+        // un-prove a core that already answered.
+        LivingLog.log("CHAIN", "core ready", mapOf("version" to provenVersion))
     }
 
     // One lifecycle lock serializes serving starts and stops,

@@ -100,14 +100,93 @@ class ProxyLinkTest {
 
     @Test
     fun junkCandidateLinesDoNotStarveTheRealList() {
-        // Distinct candidate-shaped junk lines enter the
-        // dedupe set. Past the old 20,000 seen cap collection
-        // stopped outright, so real configs after the junk
-        // never parsed.
-        val junk = (1..20_001).joinToString("\n") {
+        // Distinct candidate-shaped junk lines once entered
+        // the dedupe set, and past its 65,536 cap collection
+        // stopped outright, so a real list behind that much
+        // junk never parsed. Junk is now judged and
+        // forgotten; only parseable distinct lines are
+        // stored, and the scan runs past any junk count.
+        val junk = (1..70_000).joinToString("\n") {
             "trojan://pass@bad_host!.example:443#junk$it"
         }
         val parsed = ProxyLink.parseAll(junk + "\n" + links(5))
         assertEquals(5, parsed.size)
+        assertEquals("Exit1", parsed.first().name)
+        assertEquals("Exit5", parsed.last().name)
+    }
+
+    @Test
+    fun junkBetweenAndAfterValidLinesChangesNothing() {
+        val junk = (1..1_000).joinToString("\n") {
+            "vless://id@bad_host!.example:443#junk$it"
+        }
+        val parsed = ProxyLink.parseAll(
+            links(3) + "\n" + junk + "\n" +
+                "trojan://pass9@example.com:443#Exit9\n" + junk,
+        )
+        assertEquals(listOf("Exit1", "Exit2", "Exit3", "Exit9"), parsed.map { it.name })
+    }
+
+    @Test
+    fun duplicatesLandOnceHoweverOftenTheyRepeat() {
+        val a = "trojan://secretpass@example.org:8443#A"
+        val b = "trojan://secretpass@example.org:8443#B"
+        val blob = b64("$a\n$b")
+        // The same valid lines plain, repeated, and again
+        // inside a blob (itself repeated): each lands once,
+        // in first-seen order.
+        val body = buildString {
+            repeat(5_000) { appendLine(a) }
+            appendLine(b)
+            appendLine(blob)
+            appendLine(blob)
+            repeat(5_000) { appendLine(b) }
+        }
+        val parsed = ProxyLink.parseAll(body)
+        assertEquals(listOf("A", "B"), parsed.map { it.name })
+    }
+
+    @Test
+    fun junkBlobsDoNotStarveTheRealBlob() {
+        // Blob expansions were once budgeted at 8 and deduped
+        // by hash: junk blobs ahead of the real one spent the
+        // budget and the real blob never expanded. Junk blobs
+        // of every shape now cost one decode each and the
+        // real blob behind them still lands.
+        val junkBlobs = buildList {
+            // Decodes cleanly, carries no config at all.
+            repeat(20) { add(b64("hello world, no configs here, just text $it")) }
+            // Decodes to candidate-shaped junk that parses to nothing.
+            repeat(20) {
+                add(b64("trojan://pass@bad_host!.example:443#junk$it"))
+            }
+            // Not base64 at all.
+            repeat(20) { add("!!!!not-base64-junk-line-$it!!!!") }
+            // The same junk blob repeated: no hash budget to spend.
+            repeat(20) { add(b64("same junk blob, repeated and repeated")) }
+        }
+        val realBlob = b64(links(5))
+        val parsed = ProxyLink.parseAll(
+            junkBlobs.joinToString("\n") + "\n" + realBlob,
+        )
+        assertEquals(5, parsed.size)
+        assertEquals("Exit5", parsed.last().name)
+    }
+
+    @Test
+    fun junkBlobsAndJunkLinesTogetherHideNothing() {
+        val junkBlobs = (1..50).joinToString("\n") {
+            b64("junk blob number $it with no config inside it")
+        }
+        val junkLines = (1..70_000).joinToString("\n") {
+            "trojan://pass@bad_host!.example:443#junk$it"
+        }
+        val parsed = ProxyLink.parseAll(
+            junkBlobs + "\n" + junkLines + "\n" + b64(links(3)) +
+                "\n" + links(2),
+        )
+        // Three from the blob, then the same first two plain:
+        // duplicates, so three distinct in total.
+        assertEquals(listOf("Exit1", "Exit2", "Exit3"), parsed.map { it.name })
     }
 }

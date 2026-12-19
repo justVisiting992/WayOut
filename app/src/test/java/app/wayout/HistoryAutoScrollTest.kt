@@ -1,6 +1,7 @@
 package app.wayout
 
 import app.wayout.HistoryAutoScroll.Follow
+import app.wayout.HistoryAutoScroll.FollowRequest
 import app.wayout.HistoryAutoScroll.Glide
 import app.wayout.HistoryAutoScroll.WindowShift
 import org.junit.Assert.assertEquals
@@ -339,5 +340,98 @@ class HistoryAutoScrollTest {
                 listOf("a", "b", "c"), listOf("a", "b"),
             ),
         )
+    }
+
+    // Viewport resize: either dimension owes a follow.
+
+    @Test
+    fun widthOnlyResizeCounts() {
+        // A split-screen divider dragged sideways rewraps
+        // every row and moves the bottom: same follow as a
+        // height change, in both directions.
+        assertTrue(
+            HistoryAutoScroll.viewportResized(
+                oldWidthPx = 1000, oldHeightPx = 800,
+                newWidthPx = 600, newHeightPx = 800,
+            ),
+        )
+        assertTrue(
+            HistoryAutoScroll.viewportResized(
+                oldWidthPx = 600, oldHeightPx = 800,
+                newWidthPx = 1000, newHeightPx = 800,
+            ),
+        )
+    }
+
+    @Test
+    fun heightOnlyAndBothDimensionsCount() {
+        assertTrue(
+            HistoryAutoScroll.viewportResized(1000, 800, 1000, 1200),
+        )
+        assertTrue(
+            HistoryAutoScroll.viewportResized(1000, 800, 1200, 600),
+        )
+    }
+
+    @Test
+    fun sameSizeOwesNoFollow() {
+        // Moving without resizing, and the settled layout
+        // pass after a resize, change nothing.
+        assertFalse(
+            HistoryAutoScroll.viewportResized(1000, 800, 1000, 800),
+        )
+    }
+
+    // Coalescing follow requests waiting on layout.
+
+    @Test
+    fun plainRequestNeverErasesWaitingReleaseVelocity() {
+        // The release flung toward history and its judgement
+        // is waiting on layout; a new entry's plain request
+        // coalescing on top must keep the velocity, or the
+        // follow snaps back and kills the fling.
+        val merged = HistoryAutoScroll.coalesceFollow(
+            waiting = FollowRequest(instant = false, releaseVelocityY = 900f),
+            incoming = FollowRequest(instant = false, releaseVelocityY = null),
+        )
+        assertEquals(900f, merged.releaseVelocityY)
+        assertFalse(merged.instant)
+        // Same for an instant plain request, a resize: the
+        // velocity survives and instant sticks.
+        val resized = HistoryAutoScroll.coalesceFollow(
+            waiting = FollowRequest(instant = false, releaseVelocityY = -900f),
+            incoming = FollowRequest(instant = true, releaseVelocityY = null),
+        )
+        assertEquals(-900f, resized.releaseVelocityY)
+        assertTrue(resized.instant)
+    }
+
+    @Test
+    fun releaseRequestSetsAndReplacesVelocity() {
+        // A release landing on a waiting plain request
+        // brings its velocity with it.
+        val merged = HistoryAutoScroll.coalesceFollow(
+            waiting = FollowRequest(instant = true, releaseVelocityY = null),
+            incoming = FollowRequest(instant = false, releaseVelocityY = 40f),
+        )
+        assertEquals(40f, merged.releaseVelocityY)
+        assertTrue(merged.instant)
+        // Two releases: the reader's newest ending wins.
+        val replaced = HistoryAutoScroll.coalesceFollow(
+            waiting = FollowRequest(instant = false, releaseVelocityY = 900f),
+            incoming = FollowRequest(instant = false, releaseVelocityY = 0f),
+        )
+        assertEquals(0f, replaced.releaseVelocityY)
+    }
+
+    @Test
+    fun plainRequestsAndNoWaitingRequest() {
+        val merged = HistoryAutoScroll.coalesceFollow(
+            waiting = FollowRequest(instant = false, releaseVelocityY = null),
+            incoming = FollowRequest(instant = true, releaseVelocityY = null),
+        )
+        assertEquals(FollowRequest(instant = true, releaseVelocityY = null), merged)
+        val incoming = FollowRequest(instant = false, releaseVelocityY = 900f)
+        assertEquals(incoming, HistoryAutoScroll.coalesceFollow(null, incoming))
     }
 }

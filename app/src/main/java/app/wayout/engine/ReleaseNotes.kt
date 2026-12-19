@@ -40,32 +40,112 @@ object ReleaseNotes {
         data class Paragraph(val segments: List<Segment>) : Block
     }
 
+    /** One headed section: its language heading and raw text. */
+    private data class Section(val heading: String, val text: String)
+
     /**
-     * The note in the asked language. Both headings present:
-     * the asked section only. One heading only: that section,
-     * whichever language it is, a note in the other language
-     * beats no note. No headings (older releases): the whole
-     * body, so pre-bilingual releases still read whole.
+     * The headed sections in body order. Every language
+     * heading ends the section before it, whichever language
+     * it names, so a repeated or quoted heading can never
+     * smuggle the other language, or a second copy of the
+     * same one, into the note the app shows. Text before the
+     * first heading belongs to no section.
      */
-    fun select(body: String, persian: Boolean): String {
-        val lines = body.replace("\r\n", "\n").lines()
-        var englishAt = -1
-        var persianAt = -1
-        for ((i, line) in lines.withIndex()) {
-            when (line.trim()) {
-                ENGLISH_HEADING -> if (englishAt < 0) englishAt = i
-                PERSIAN_HEADING -> if (persianAt < 0) persianAt = i
+    private fun sections(body: String): List<Section> {
+        val out = ArrayList<Section>()
+        var heading: String? = null
+        var text = StringBuilder()
+        fun flush() {
+            val current = heading ?: return
+            out.add(Section(current, text.toString()))
+        }
+        for (line in body.replace("\r\n", "\n").replace('\r', '\n').lines()) {
+            val trimmed = line.trim()
+            if (trimmed == ENGLISH_HEADING || trimmed == PERSIAN_HEADING) {
+                flush()
+                heading = trimmed
+                text = StringBuilder()
+            } else if (heading != null) {
+                if (text.isNotEmpty()) text.append('\n')
+                text.append(line)
             }
         }
-        if (englishAt < 0 && persianAt < 0) return body.trim()
-        fun section(from: Int, other: Int): String {
-            val end = if (other > from) other else lines.size
-            return lines.subList(from + 1, end).joinToString("\n").trim()
+        flush()
+        return out
+    }
+
+    /**
+     * The note in the asked language. Both headings present:
+     * the asked section only. The asked section missing or
+     * blank: the other language's section, a note in the
+     * other language beats no note. Both blank: blank, so
+     * the dialogue shows no notes card at all. No headings
+     * (older releases): the whole body, so pre-bilingual
+     * releases still read whole.
+     */
+    fun select(body: String, persian: Boolean): String {
+        val headed = sections(body)
+        if (headed.isEmpty()) return body.trim()
+        val wantedHeading = if (persian) PERSIAN_HEADING else ENGLISH_HEADING
+        val otherHeading = if (persian) ENGLISH_HEADING else PERSIAN_HEADING
+        val wanted = headed.firstOrNull { it.heading == wantedHeading }
+            ?.text?.trim().orEmpty()
+        if (wanted.isNotEmpty()) return wanted
+        return headed.firstOrNull { it.heading == otherHeading }
+            ?.text?.trim().orEmpty()
+    }
+
+    /** The per-language cap [capPerLanguage] applies by default. */
+    const val MAX_CHARS_PER_LANGUAGE = 12000
+
+    /**
+     * Bounds a release body at [limitPerLanguage] characters
+     * per language, never for the body as a whole: capping
+     * the whole body let a long English note, which comes
+     * first, starve the Persian note out of existence before
+     * [select] ever saw it. The first section of each
+     * language is kept in body order, trimmed and capped;
+     * the preamble and repeated sections are dropped, which
+     * loses nothing the app could show, since [select] never
+     * reaches them, and keeps a hostile body of repeated
+     * headings bounded at two capped notes. A body with no
+     * language heading is one note and caps whole. A cap
+     * never splits a surrogate pair, and never leaves a
+     * truncated last line standing as a language heading
+     * the original line was not.
+     */
+    fun capPerLanguage(
+        body: String,
+        limitPerLanguage: Int = MAX_CHARS_PER_LANGUAGE,
+    ): String {
+        val limit = limitPerLanguage.coerceAtLeast(0)
+        val headed = sections(body)
+        if (headed.isEmpty()) return capText(body.trim(), limit)
+        val kept = ArrayList<Section>()
+        for (section in headed) {
+            if (kept.none { it.heading == section.heading }) kept.add(section)
         }
-        val wanted = if (persian) persianAt else englishAt
-        val other = if (persian) englishAt else persianAt
-        if (wanted >= 0) return section(wanted, other)
-        return section(other, wanted)
+        return kept.joinToString("\n\n") { section ->
+            section.heading + "\n\n" + capText(section.text.trim(), limit)
+        }
+    }
+
+    /** [text] at most [limit] chars, surrogate pair whole. */
+    private fun capText(text: String, limit: Int): String {
+        if (text.length <= limit) return text
+        var end = limit
+        // Cutting between a high and low surrogate would
+        // leave half a character at the end of the note.
+        if (end > 0 && text[end - 1].isHighSurrogate()) end--
+        var capped = text.substring(0, end)
+        // A longer line cut down to exactly a language
+        // heading would end the section early on the next
+        // select; the line was not a heading, so it goes.
+        val lastLine = capped.substringAfterLast('\n').trim()
+        if (lastLine == ENGLISH_HEADING || lastLine == PERSIAN_HEADING) {
+            capped = capped.substringBeforeLast('\n', "").trimEnd()
+        }
+        return capped
     }
 
     /** Markdown-lite blocks. Blank lines separate; wrapped lines join. */

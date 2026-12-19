@@ -25,10 +25,14 @@ import java.net.URL
  *   app's domain-target SOCKS road, never HttpURLConnection over
  *   a SOCKS proxy: that road may resolve the GitHub host on the
  *   phone first, leaking the query beside the tunnel.
- * - Result carries the release page and the APK asset that fits
- *   this phone (HWA asset choice copied: ABI match, then
- *   universal, then first APK). Opening or downloading is the
- *   caller's road; no in-app installer yet.
+ * - Result carries the release page and the APK asset for
+ *   this phone's primary ABI only, exactly: no downgrade to
+ *   a lesser ABI the phone also runs (an arm64 phone is never
+ *   handed the armv7 APK), no universal or unnamed APK. When
+ *   no exact asset exists, x86 phones included, the APK fields
+ *   stay empty and the caller opens the release page instead.
+ *   Opening or downloading is the caller's road; no in-app
+ *   installer yet.
  * - Beta channel (user ruling, 2026-12-13): releases are tagged
  *   beta and marked prerelease on GitHub, and the checker must
  *   still see them. HWA reads /releases/latest, which by GitHub
@@ -125,14 +129,18 @@ object UpdateChecker {
                     // The body carries both release notes,
                     // English and Persian (ReleaseNotes); the
                     // dialogue shows the app language only. The
-                    // cap holds both notes whole with room to
-                    // grow, and still bounds a hostile body.
-                    notes = json.optString("body")
-                        .replace("\r\n", "\n")
-                        // Format characters go, except ZWNJ/ZWJ:
-                        // Persian words are built with them.
-                        .replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), "")
-                        .trim().take(12000),
+                    // cap is per language, never for the body
+                    // as a whole: capping the whole body let
+                    // the English note, which comes first,
+                    // starve the Persian note out before the
+                    // dialogue could select it.
+                    notes = ReleaseNotes.capPerLanguage(
+                        json.optString("body")
+                            .replace("\r\n", "\n")
+                            // Format characters go, except ZWNJ/ZWJ:
+                            // Persian words are built with them.
+                            .replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), ""),
+                    ),
                     releaseUrl = json.optString("html_url")
                         .takeIf { isGithubHttps(it) } ?: RELEASES_URL,
                     apkName = chosen?.optString("name").orEmpty(),
@@ -172,34 +180,29 @@ object UpdateChecker {
 
     /**
      * Which release asset fits this phone, by index into
-     * [names]. The phone's supported ABIs are tried in their
-     * own order, so an arm64 phone takes the arm64 APK and
-     * only falls to the armv7 APK if no arm64 asset exists,
-     * while an armv7-only phone takes armv7. Then a universal
-     * APK, then the first APK naming no ABI. An APK named for
-     * an ABI this phone does not support is never chosen.
-     * First match wins per seat, as HWA's loop intends: a
-     * later debug or duplicate asset never replaces the
-     * release asset. Internal so unit tests can pin it.
+     * [names]: the exact asset for the phone's primary ABI,
+     * the first of [supportedAbis], and nothing else. An
+     * arm64 phone also runs armv7 code, but it is never
+     * downgraded to the armv7 APK when the arm64 asset is
+     * missing; an x86 phone, for which no split is built,
+     * matches nothing. No exact asset means null, the APK
+     * fields stay empty, and the caller opens the release
+     * page instead of downloading the wrong build. The asset
+     * must name the primary ABI alone: a name carrying a
+     * second ABI beside it is not the exact split asset, and
+     * a universal or unnamed APK is never guessed at. First
+     * match wins, as HWA's loop intends: a later debug or
+     * duplicate asset never replaces the release asset.
+     * Internal so unit tests can pin it.
      */
     internal fun chooseAssetIndex(
         names: List<String>,
         supportedAbis: List<String>,
     ): Int? {
-        val apks = names.indices.filter {
-            names[it].lowercase().endsWith(".apk")
-        }
-        for (abi in supportedAbis) {
-            val hit = apks.firstOrNull {
-                abi in namedAbisOf(names[it].lowercase())
-            }
-            if (hit != null) return hit
-        }
-        apks.firstOrNull {
-            names[it].lowercase().contains("universal")
-        }?.let { return it }
-        return apks.firstOrNull {
-            namedAbisOf(names[it].lowercase()).isEmpty()
+        val primaryAbi = supportedAbis.firstOrNull() ?: return null
+        return names.indices.firstOrNull {
+            val lower = names[it].lowercase()
+            lower.endsWith(".apk") && namedAbisOf(lower) == listOf(primaryAbi)
         }
     }
 

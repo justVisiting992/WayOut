@@ -23,8 +23,14 @@ import java.io.ByteArrayOutputStream
  * shipping a seedless APK.
  *
  * Precedence, decided in [plan] and nowhere else: an
- * existing usable cache always wins, fresh or stale,
- * exactly as before this seed existed. Usable means
+ * existing usable cache always wins first, fresh or stale,
+ * exactly as before this seed existed. The one exception
+ * is after the fact, in [staleCacheRecovery]: a stale
+ * cache that served a selection round proving zero exits
+ * may be recovered once in the connect path, download
+ * first and seed behind it, because the refresh queued
+ * after TUN up never arrives when nothing connects.
+ * Usable means
  * [isUsableList]: a cache that parses to a handful of
  * configs, a torn or truncated body or an old tiny list
  * left by an earlier install, is not a usable cache and
@@ -96,6 +102,80 @@ object ListSeed {
     /** True when [candidateCount] parseable configs make a usable mixed list. */
     fun isUsableList(candidateCount: Int): Boolean =
         candidateCount >= MIN_USABLE_CONFIGS
+
+    /**
+     * True when [body] itself is a usable mixed list: the
+     * floor judged on the exact distinct parseable count
+     * [ProxyLink.parseAll] returns, so junk lines, junk
+     * blobs and verbatim duplicates never inflate a torn or
+     * tiny body past the floor, and junk ahead of the real
+     * list never hides it from the count. The candidate cap
+     * sits far above the floor, so the verdict is exact
+     * even when the count itself is capped. Callers that
+     * already hold the parse (the Engine parse cache) judge
+     * its size with [isUsableList] instead of parsing twice;
+     * both roads count the same distinct parseable configs.
+     */
+    fun isUsableListBody(body: String): Boolean =
+        isUsableList(ProxyLink.parseAll(body).size)
+
+    /** Where the list serving this connect came from. */
+    enum class Source { FRESH_CACHE, STALE_CACHE, DOWNLOADED, SEED, NONE }
+
+    /** What a zero-proved selection round may do about its list. */
+    enum class StaleRecovery {
+        /** Keep the current list; the fault is not a stale cache. */
+        NONE,
+
+        /**
+         * Recover once in the connect path: try the live
+         * download first, and serve the seed only when the
+         * download fails or lands unusable.
+         */
+        DOWNLOAD_THEN_SEED,
+    }
+
+    /**
+     * The stale-cache trap and its one escape. A stale
+     * cache serves the connect at once and queues its
+     * refresh after TUN up; when every tested exit from it
+     * proves zero, TUN never comes up, the refresh never
+     * runs, and the next connect serves the same dead list
+     * again. So a zero-proved round on a stale-cache list
+     * recovers once, in the connect path: download first,
+     * seed behind it, then selection retries on the
+     * recovered list.
+     *
+     * Every other shape keeps the current list. A fresh
+     * cache, a download or the seed proving zero is the
+     * road or the entry, not list age, and replacing the
+     * list cannot fix it. A sole pick (pinned or exact) is
+     * the user's one chosen exit: the list behind it is
+     * not what failed, and recovery must never swap the
+     * pool under a sole pick. [alreadyRecovered] is the
+     * caller's once-per-connect latch, set before the
+     * recovery attempt starts, so a failed download and an
+     * unusable seed cannot loop the connect. [zeroProved]
+     * means a real round tested configs and none proved,
+     * never an empty pool that tested nothing. The caller
+     * passes [Source.NONE] when the selected pool does not
+     * draw on the mixed list at all (Saved, subscription),
+     * so list recovery never fires for a pool it cannot
+     * change.
+     */
+    fun staleCacheRecovery(
+        source: Source,
+        zeroProved: Boolean,
+        solePick: Boolean,
+        alreadyRecovered: Boolean,
+    ): StaleRecovery =
+        if (source == Source.STALE_CACHE && zeroProved &&
+            !solePick && !alreadyRecovered
+        ) {
+            StaleRecovery.DOWNLOAD_THEN_SEED
+        } else {
+            StaleRecovery.NONE
+        }
 
     data class Plan(
         /** Serve the on-device cache now; no fetch in the connect path. */
@@ -180,6 +260,22 @@ object ListSeed {
             }.getOrNull()
             readAttempted = true
             return cachedText
+        }
+    }
+
+    /**
+     * Drops the cached seed text under memory pressure. The
+     * text is reconstructible from the asset, so releasing it
+     * loses nothing: a caller already holding the string keeps
+     * its own reference, and the next [read] re-reads the asset
+     * instead of serving a stale null. Synchronized with [read]
+     * so a release can never interleave with a read and leave
+     * readAttempted standing over a dropped text.
+     */
+    fun releaseCachedText() {
+        synchronized(this) {
+            cachedText = null
+            readAttempted = false
         }
     }
 }

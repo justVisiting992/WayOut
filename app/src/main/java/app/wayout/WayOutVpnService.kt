@@ -95,6 +95,7 @@ class WayOutVpnService : VpnService() {
     private var pendingStartId = 0
     private var pendingNextExit = false
     private var pendingSystemStart = false
+    private var pendingStickyRestart = false
 
     /**
      * This session's snapshot, taken at setup: effective VPN
@@ -102,6 +103,12 @@ class WayOutVpnService : VpnService() {
      * saved mode is Proxy only), kill switch, and whether
      * Android started us. Settings apply next connection, so
      * mid-session pref reads never move a standing session.
+     * A sticky restart (null intent after the process was
+     * killed) is not a system always-on start: it restores
+     * the desired mode persisted at the killed session's
+     * setup, so a proxy-only session restarts proxy-only
+     * instead of being forced into a TUN it never asked for.
+     * Always-on standing still forces VPN on every road.
      */
     @Volatile
     private var sessionVpnMode = true
@@ -109,6 +116,8 @@ class WayOutVpnService : VpnService() {
     private var sessionKillSwitch = false
     @Volatile
     private var sessionSystemStart = false
+    @Volatile
+    private var sessionStickyRestart = false
 
     /** Generation standing in the kill-switch blocking hold, 0 when none. */
     @Volatile
@@ -390,6 +399,44 @@ class WayOutVpnService : VpnService() {
      */
     private var statsOwnerGen = 0
 
+    /**
+     * The desired mode of the standing session, persisted at
+     * setup so a sticky restart after a process kill restores
+     * the mode that session actually ran, even when the saved
+     * setting was changed mid-session for the next connection.
+     * Committed, not applied: the kill this survives can land
+     * at any moment after setup. Null when no session has
+     * persisted one yet; the saved mode then decides.
+     */
+    private fun persistedDesiredVpnMode(): Boolean? = runCatching {
+        val prefs = getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_DESIRED_VPN_MODE)) {
+            prefs.getBoolean(KEY_DESIRED_VPN_MODE, true)
+        } else {
+            null
+        }
+    }.getOrNull()
+
+    private fun persistDesiredVpnMode(vpnMode: Boolean) {
+        runCatching {
+            getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_DESIRED_VPN_MODE, vpnMode)
+                .commit()
+        }
+    }
+
+    private fun clearPersistedDesiredVpnMode() {
+        // Applied, not committed: this runs on the main thread
+        // inside onStartCommand, and a clear lost to a kill
+        // during teardown only leaves the stopped session's
+        // mode as the sticky fallback, never a wrong TUN.
+        runCatching {
+            getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).edit()
+                .remove(KEY_DESIRED_VPN_MODE)
+                .apply()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // PattNG's ensureForeground, copied: every start command
         // enters or re-enters foreground before any branch can
@@ -403,12 +450,16 @@ class WayOutVpnService : VpnService() {
         // no startForeground and the system killed the app with
         // ForegroundServiceDidNotStartInTimeException.
         ensureForeground()
-        // Android's always-on start arrives with no app action:
-        // a null intent on process restart, or the VpnService
-        // interface action. Our own starts always carry
-        // ACTION_START, so anything else unnamed is the system.
-        val systemStart = intent == null || intent.action == null ||
-            intent.action == SERVICE_INTERFACE
+        // Android's always-on start carries the VpnService
+        // interface action. A null or actionless intent is a
+        // sticky restart after the process was killed, not a
+        // system order to raise a TUN: it restores the killed
+        // session's persisted desired mode at setup, so a
+        // proxy-only session restarts proxy-only. Our own
+        // starts always carry ACTION_START. Always-on standing
+        // is judged live at setup and forces VPN either way.
+        val systemStart = intent?.action == SERVICE_INTERFACE
+        val stickyRestart = intent == null || intent.action == null
         if (intent?.action == ACTION_REPOST_NOTIFICATION) {
             // Windscribe's blocking notification reposts itself
             // when dismissed: the hold must stay visible with
@@ -463,6 +514,9 @@ class WayOutVpnService : VpnService() {
                 return START_STICKY
             }
             if (!alwaysOnNow) Engine.alwaysOnActive = false
+            // The session is ending by the user's hand: no
+            // sticky restart may resurrect its desired mode.
+            clearPersistedDesiredVpnMode()
             Engine.claimPowerIntent(
                 false,
                 intent.getIntExtra(EXTRA_POWER_GENERATION, 0).takeIf { it > 0 },
@@ -480,6 +534,7 @@ class WayOutVpnService : VpnService() {
                         pendingStartId = 0
                         pendingNextExit = false
                         pendingSystemStart = false
+                        pendingStickyRestart = false
                         teardownStopStartId = maxOf(teardownStopStartId, startId)
                     }
                     working -> liveGen = serviceGen.get()
@@ -487,6 +542,7 @@ class WayOutVpnService : VpnService() {
                         pendingStartId = 0
                         pendingNextExit = false
                         pendingSystemStart = false
+                        pendingStickyRestart = false
                         shell = true
                     }
                 }
@@ -579,6 +635,7 @@ class WayOutVpnService : VpnService() {
                 teardownPending || engineThread?.isAlive == true -> {
                     pendingStartId = startId
                     pendingSystemStart = pendingSystemStart || systemStart
+                    pendingStickyRestart = pendingStickyRestart || stickyRestart
                     recordedPending = true
                 }
                 else -> {
@@ -586,6 +643,7 @@ class WayOutVpnService : VpnService() {
                     gen = serviceGen.incrementAndGet()
                     sessionStartId = startId
                     sessionSystemStart = systemStart
+                    sessionStickyRestart = stickyRestart
                     blockingGen = 0
                     retryClaimGen = 0
                     bridgeIsHev = false
@@ -874,31 +932,46 @@ class WayOutVpnService : VpnService() {
         // Session snapshot. Always-on and lockdown are
         // Android's switches, readable only here on the
         // running service; publish them for the main screen,
-        // tile and notification. A system start, or always-on
-        // standing, forces VPN mode for this session even when
-        // the saved mode is Proxy only: Android started a VPN
-        // service and lockdown would otherwise block the whole
-        // phone behind a proxy-only session with no TUN.
+        // tile and notification. A system always-on start, or
+        // always-on standing, forces VPN mode for this session
+        // even when the saved mode is Proxy only: Android
+        // started a VPN service and lockdown would otherwise
+        // block the whole phone behind a proxy-only session
+        // with no TUN. A sticky restart forces nothing: it
+        // restores the killed session's persisted desired
+        // mode, falling back to the saved mode, so proxy-only
+        // restarts proxy-only. The effective mode is persisted
+        // here, before prepare, so a kill at any later point
+        // restarts this same session shape.
         val alwaysOn = runCatching { isAlwaysOn }.getOrDefault(false)
         val lockdown = runCatching { isLockdownEnabled }.getOrDefault(false)
+        val savedVpnMode = Engine.isVpnMode(this)
+        val desiredVpnMode = if (sessionStickyRestart) {
+            persistedDesiredVpnMode() ?: savedVpnMode
+        } else {
+            savedVpnMode
+        }
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return false
             Engine.alwaysOnActive = alwaysOn
             Engine.lockdownActive = lockdown
-            sessionVpnMode = Engine.isVpnMode(this) || sessionSystemStart || alwaysOn
+            sessionVpnMode = desiredVpnMode || sessionSystemStart || alwaysOn
             sessionKillSwitch = sessionVpnMode && Engine.killSwitch(this)
             if (retry) {
                 blockingGen = 0
                 Engine.clearBlockingHold()
             }
         }
+        persistDesiredVpnMode(sessionVpnMode)
         LivingLog.log(
             "APP", "session snapshot",
             mapOf(
                 "vpnMode" to sessionVpnMode.toString(),
-                "savedVpnMode" to Engine.isVpnMode(this).toString(),
+                "savedVpnMode" to savedVpnMode.toString(),
+                "desiredVpnMode" to desiredVpnMode.toString(),
                 "killSwitch" to sessionKillSwitch.toString(),
                 "systemStart" to sessionSystemStart.toString(),
+                "stickyRestart" to sessionStickyRestart.toString(),
                 "alwaysOn" to alwaysOn.toString(),
                 "lockdown" to lockdown.toString(),
                 "retry" to retry.toString(),
@@ -1029,6 +1102,7 @@ class WayOutVpnService : VpnService() {
                 pendingStartId = 0
                 pendingNextExit = false
                 pendingSystemStart = false
+                pendingStickyRestart = false
                 deferredStopStartId = 0
                 teardownStopStartId = 0
                 clearForeground = true
@@ -1042,6 +1116,8 @@ class WayOutVpnService : VpnService() {
                 pendingNextExit = false
                 sessionSystemStart = pendingSystemStart
                 pendingSystemStart = false
+                sessionStickyRestart = pendingStickyRestart
+                pendingStickyRestart = false
                 blockingGen = 0
                 bridgeDeadHold = false
                 retryClaimGen = 0
@@ -3224,6 +3300,7 @@ class WayOutVpnService : VpnService() {
             pendingStartId = 0
             pendingNextExit = false
             pendingSystemStart = false
+            pendingStickyRestart = false
             if (working && !teardownPending) liveGen = serviceGen.get()
             if (teardownPending) teardownStopStartId = maxOf(teardownStopStartId, sessionStartId)
         }
@@ -3254,6 +3331,7 @@ class WayOutVpnService : VpnService() {
             pendingStartId = 0
             pendingNextExit = false
             pendingSystemStart = false
+            pendingStickyRestart = false
             nextExitAfterTunGen = 0
             if (teardownPending) {
                 // Queued deferred work re-judges its generation
@@ -3311,6 +3389,8 @@ class WayOutVpnService : VpnService() {
         const val EXTRA_POWER_GENERATION = "app.wayout.POWER_GENERATION"
         const val EXTRA_STOP_SOURCE = "app.wayout.STOP_SOURCE"
         private const val ACTION_REPOST_NOTIFICATION = "app.wayout.REPOST_NOTIFICATION"
+        private const val SERVICE_PREFS = "wayout_service"
+        private const val KEY_DESIRED_VPN_MODE = "desired_vpn_mode"
         private const val CHANNEL_ID = "wayout"
         private const val NOTIFICATION_ID = 1
         private const val REQ_OPEN = 0

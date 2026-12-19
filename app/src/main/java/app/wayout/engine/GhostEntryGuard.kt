@@ -36,11 +36,14 @@ package app.wayout.engine
  * always progresses: peer, scan, other carrier, next SNI,
  * next fingerprint. It cannot oscillate back to a ghost.
  *
- * Persistent memory is gentler still: a peer ghosting in
- * two separate incidents is demoted from the pinned lead
- * (scan first, same name), never removed from the proven
- * list, and one RX-proven success clears the record. One
- * transient ghost changes nothing persistent.
+ * Persistent memory is gentler still: a bounded record
+ * list per carrier, keyed by name and peer, so alternating
+ * ghosts cannot forget each other. A peer ghosting in two
+ * separate incidents is demoted from the pinned lead
+ * (scan first, same name, no next peer promoted), never
+ * removed from the proven list, and one RX-proven success
+ * clears only the matching record. One transient ghost
+ * changes nothing persistent.
  */
 object GhostEntryGuard {
 
@@ -149,6 +152,161 @@ object GhostEntryGuard {
     ): Boolean = clusterShape(refillTested, serveProved(added, countryRejected))
 
     /**
+     * Whole-pool exhaustion shape: every distinct candidate
+     * the pool holds was tested and none proved. A small
+     * pool (Saved exits, a thin country) can never reach
+     * the cluster minimum, so without this leg its whole
+     * pool dying together could never be a ghost shape and
+     * the entry would be insisted on forever; a sole pick
+     * is the pool-of-one case. [poolSize] is the distinct
+     * eligible pool, [distinctTested] the distinct
+     * candidates actually tested from it: testing part of
+     * a larger pool is the cluster leg's job, not this
+     * one's, and an empty pool proves nothing.
+     */
+    fun wholePoolExhaustedShape(
+        distinctTested: Int,
+        proved: Int,
+        poolSize: Int,
+    ): Boolean = proved == 0 && poolSize > 0 &&
+        distinctTested >= poolSize
+
+    /** Either strong zero shape: cluster round or whole pool. */
+    fun strongZeroShape(
+        distinctTested: Int,
+        proved: Int,
+        poolSize: Int,
+    ): Boolean = clusterShape(distinctTested, proved) ||
+        wholePoolExhaustedShape(distinctTested, proved, poolSize)
+
+    /**
+     * A carrier flip (forget-remembered restart, list or
+     * selection rescan on the other road) is allowed only
+     * on a confirmed ghost whose condemnation actually
+     * landed, so the restart rides the grown avoidance
+     * instead of flipping blind back to a remembered
+     * ghost. Entry alive suspects the pool, outside dead
+     * waits, unknown defers, no verdict decides nothing:
+     * none of them flips. An already-condemned duplicate
+     * counts as condemn success here, because the standing
+     * avoidance already aims the escape; it records and
+     * burns nothing again.
+     */
+    fun flipAllowed(
+        verdict: Verdict,
+        condemnSucceeded: Boolean,
+        alreadyCondemned: Boolean = false,
+    ): Boolean = verdict == Verdict.GHOST &&
+        (condemnSucceeded || alreadyCondemned)
+
+    /** What the stall watcher does with one verdict round. */
+    enum class WatcherAction {
+        /** Evidence incomplete or condemnation refused: judge again later, move nothing. */
+        DEFER,
+
+        /** Outside road dead: wait it out, condemn and flip nobody. */
+        WAIT_OUTSIDE,
+
+        /** Confirmed ghost, condemnation landed: restart the entry on the escape. */
+        RECOVER_ENTRY,
+
+        /** Entry carries or entry restart did not cure: the exit is suspect, switch it. */
+        SWITCH_EXIT,
+    }
+
+    /**
+     * The watcher decision table, pure. [entryAlive] is the
+     * entry-alone witness: null is a busy probe gate and
+     * defers, true means the entry carries small data so
+     * the exit is suspect. Entry dead runs the three-leg
+     * [verdict]: outside dead waits, unknown defers, a
+     * ghost recovers the entry only when its condemnation
+     * landed (a refused condemnation never flips blind),
+     * entry alive switches the exit, and no verdict moves
+     * nothing. A fresh condemnation always progresses the
+     * escape, so it recovers the entry even after an entry
+     * restart. Entry dead again after an entry restart
+     * ([lastVerdictWasEntry]) with only an already-standing
+     * condemnation, or a refused one, alternates to the
+     * exit switch instead of restarting the same escape;
+     * a fresh verdict saying wait or defer still wins,
+     * because switching exits through a dead or unknown
+     * outside road proves nothing.
+     */
+    fun watcherAction(
+        entryAlive: Boolean?,
+        verdict: Verdict?,
+        condemnSucceeded: Boolean = false,
+        alreadyCondemned: Boolean = false,
+        lastVerdictWasEntry: Boolean = false,
+    ): WatcherAction {
+        if (entryAlive == null) return WatcherAction.DEFER
+        if (entryAlive) return WatcherAction.SWITCH_EXIT
+        return when (verdict) {
+            Verdict.WAIT_OUTSIDE -> WatcherAction.WAIT_OUTSIDE
+            Verdict.DEFER, Verdict.NO_VERDICT, null -> WatcherAction.DEFER
+            Verdict.ENTRY_ALIVE -> WatcherAction.SWITCH_EXIT
+            Verdict.GHOST -> when {
+                condemnSucceeded -> WatcherAction.RECOVER_ENTRY
+                lastVerdictWasEntry -> WatcherAction.SWITCH_EXIT
+                alreadyCondemned -> WatcherAction.RECOVER_ENTRY
+                else -> WatcherAction.DEFER
+            }
+        }
+    }
+
+    /**
+     * Scan-selected condemned peer rejection. Avoidance
+     * filters the pinned peer list and condemned names
+     * from the plan, but an endpoint-less scan can still
+     * select a peer this incident already condemned, and
+     * the core can move to one on its own. Accepting that
+     * greeting would stand the escape back on the ghost.
+     * The greeting is rejected and the same name rescans,
+     * bounded per start; the name is NOT condemned for
+     * this, because the peer verdict already stands and a
+     * fresh peer under the same name may carry.
+     */
+    enum class GreetingPeerVerdict { ACCEPT, REJECT_CONDEMNED_PEER }
+
+    /** Rejected condemned-peer greetings one start absorbs before moving to the next plan. */
+    const val MAX_CONDEMNED_PEER_REJECTIONS_PER_START = 3
+
+    fun peerCondemned(
+        avoidance: Avoidance,
+        carrier: String,
+        peer: String?,
+    ): Boolean = peer != null && (carrier to peer) in avoidance.condemnedPeers
+
+    fun greetingPeerVerdict(
+        avoidance: Avoidance,
+        carrier: String,
+        peer: String?,
+    ): GreetingPeerVerdict =
+        if (peerCondemned(avoidance, carrier, peer)) {
+            GreetingPeerVerdict.REJECT_CONDEMNED_PEER
+        } else {
+            GreetingPeerVerdict.ACCEPT
+        }
+
+    /**
+     * The core moved (or first revealed) its gateway after
+     * greeting acceptance, before bulk RX proof, onto a
+     * peer this incident condemned: the same rejection as
+     * at greeting, never a new name condemnation. After
+     * RX proof the road carried, so a later move is the
+     * watcher's to judge, not this guard's.
+     */
+    fun movedToCondemnedPeer(
+        avoidance: Avoidance,
+        carrier: String,
+        previousPeer: String?,
+        newPeer: String?,
+        rxProved: Boolean,
+    ): Boolean = !rxProved && newPeer != previousPeer &&
+        peerCondemned(avoidance, carrier, newPeer)
+
+    /**
      * Evidence snapshot bound before the witnesses run: the
      * exact combination, session, network ground and
      * ownership epoch the zero shape was gathered under.
@@ -205,13 +363,44 @@ object GhostEntryGuard {
             val incident: Incident,
             val lead: Lead,
             val firstRecord: Boolean,
+            /**
+             * The exact combination was already recorded in
+             * this incident: avoidance and the condemnation
+             * budget stand unchanged, nothing is recorded
+             * again, and the duplicate never counts toward a
+             * Cloudflare-road jam. The caller may still run
+             * the escape restart the standing avoidance
+             * already aims (flipAllowed counts this as
+             * condemn success), but must not record a second
+             * persistent ghost incident for it.
+             */
+            val alreadyCondemned: Boolean = false,
         )
 
         val budgetSpent: Boolean
             get() = condemnations >= MAX_CONDEMNATIONS_PER_INCIDENT
 
-        /** Null when the shared incident budget is spent. */
+        /**
+         * Null when the shared incident budget is spent on a
+         * new combination. Condemning an exact combination
+         * already recorded is idempotent, budget spent or
+         * not: the same incident stands, flagged
+         * [Outcome.alreadyCondemned], with the lead the
+         * standing avoidance already gives it.
+         */
         fun condemn(combo: Combination): Outcome? {
+            if (combo in recorded) {
+                return Outcome(
+                    incident = this,
+                    lead = if (combo.nameKey in avoidance.condemnedNames) {
+                        Lead.OTHER_CARRIER
+                    } else {
+                        Lead.SAME_CARRIER
+                    },
+                    firstRecord = false,
+                    alreadyCondemned = true,
+                )
+            }
             if (budgetSpent) return null
             val (next, lead) = GhostEntryGuard.condemn(avoidance, combo)
             return Outcome(
@@ -221,9 +410,21 @@ object GhostEntryGuard {
                     condemnations = condemnations + 1,
                 ),
                 lead = lead,
-                firstRecord = combo !in recorded,
+                firstRecord = true,
             )
         }
+
+        /**
+         * Received-bytes proof judged against the RX gate:
+         * small received deltas (greeting drip, witness
+         * bytes, keepalives) preserve the incident whole,
+         * avoidance included, so a ghost cannot be
+         * un-condemned by trickle. Only bulk received bytes
+         * at or past [RX_PROOF_BYTES] clear it, because the
+         * road then actually carried.
+         */
+        fun afterProof(rxDelta: Long): Incident =
+            if (rxDelta >= RX_PROOF_BYTES) EMPTY else this
 
         /** Outside-dead waiting changes nothing in the incident. */
         fun afterOutsideWait(): Incident = this
@@ -360,29 +561,47 @@ object GhostEntryGuard {
         receivedBytes >= RX_PROOF_BYTES || provedCandidates > 0
 
     /**
-     * Persistent ghost evidence for one carrier, bounded and
-     * decaying, never deleted. [incidents] counts separate
-     * incidents of the exact combination, [nameIncidents]
-     * separate incidents of the same SNI and fingerprint on
-     * any peer, so recurrence under a fresh peer still
-     * teaches the name. Both cap at [MAX_MEMORY_INCIDENTS]
-     * and decay one step per [MEMORY_DECAY_MS] without
-     * recurrence, so demotion lifts with time instead of
-     * insisting forever. The learned winner and proven peer
-     * list stand untouched beside this record; demotion only
-     * removes the memory lead: the peer scans first instead
-     * of pinning, the name rotates in its natural place
-     * instead of leading. An RX-proven success clears the
-     * record whole, because the road just carried bulk.
+     * Persistent ghost evidence for one carrier: a bounded
+     * list of records, one per exact combination keyed by
+     * SNI, fingerprint and peer, where a null peer is the
+     * name-only record a scan ghost with no revealed
+     * gateway leaves. A single record per carrier forgot
+     * every earlier combination the moment another ghosted,
+     * so alternating ghosts never demoted anything; the
+     * list keeps them all, bounded by
+     * [MAX_MEMORY_RECORDS] with the stalest evicted first.
+     *
+     * [incidents] counts separate incidents of the exact
+     * combination, [nameIncidents] separate incidents of
+     * the same SNI and fingerprint on any peer, so
+     * recurrence under a fresh peer still teaches the
+     * name. Both cap at [MAX_MEMORY_INCIDENTS] and decay
+     * one step per [MEMORY_DECAY_MS] without recurrence,
+     * so demotion lifts with time instead of insisting
+     * forever. Decay is applied BEFORE a new incident
+     * increments: a record that decayed to zero and ghosts
+     * again starts at one, it does not resurrect its old
+     * count. The learned winner and proven peer list stand
+     * untouched beside these records; demotion only
+     * removes the memory lead: a demoted head peer scans
+     * first with no peer pinned behind it, a demoted name
+     * rotates in its natural place with no peer pinned
+     * under it. An RX-proven success clears only the
+     * matching record, because only that road just
+     * carried bulk.
      */
     data class MemoryEvidence(
         val sni: String,
         val fingerprint: String,
-        val peer: String,
+        val peer: String?,
         val incidents: Int,
         val nameIncidents: Int,
         val lastGhostAtMs: Long,
     ) {
+        /** Exact record key: name plus peer, null peer name-only. */
+        val key: Triple<String, String, String?>
+            get() = Triple(sni, fingerprint, peer)
+
         private fun decayed(count: Int, nowMs: Long): Int {
             if (lastGhostAtMs <= 0L || nowMs <= lastGhostAtMs) return count
             val steps = (nowMs - lastGhostAtMs) / MEMORY_DECAY_MS
@@ -395,49 +614,236 @@ object GhostEntryGuard {
             decayed(nameIncidents, nowMs)
 
         fun peerDemoted(nowMs: Long): Boolean =
-            shouldDemotePeer(effectiveIncidents(nowMs))
+            peer != null && shouldDemotePeer(effectiveIncidents(nowMs))
 
         fun nameDemoted(nowMs: Long): Boolean =
             effectiveNameIncidents(nowMs) >= 2
 
-        /** Proven peers that may still pin as the memory lead. */
+        /**
+         * Proven peers that may still pin as the memory
+         * lead beside this one record. A demoted head peer
+         * means scan first: no peer pins at all, the next
+         * proven peer is not promoted into the lead the
+         * evidence just removed. A demoted peer behind the
+         * head simply leaves the pin queue.
+         */
         fun leadPeers(peers: List<String>, nowMs: Long): List<String> =
-            if (peerDemoted(nowMs)) peers.filter { it != peer } else peers
+            leadPeers(listOf(this), peers, nowMs)
 
-        /** RX bulk proof clears the record; memory leads again. */
+        /** RX bulk proof of this exact road clears the record. */
         fun clearedByRx(): MemoryEvidence? = null
 
+        /**
+         * This record beside an RX-proven combination:
+         * cleared only when the proof matches it. A
+         * name-only record is cleared by any peer proving
+         * under its name; a peer record only by that peer
+         * proving under its name, so an unknown or moved
+         * gateway credits nobody.
+         */
+        fun clearedByRx(
+            proofSni: String,
+            proofFingerprint: String,
+            proofPeer: String?,
+        ): MemoryEvidence? =
+            if (sni == proofSni && fingerprint == proofFingerprint &&
+                (peer == null || peer == proofPeer)
+            ) {
+                null
+            } else {
+                this
+            }
+
         companion object {
-            /** Record one separate ghost incident, bounded. */
+            /**
+             * Record one separate ghost incident into the
+             * carrier's bounded record list. The matching
+             * exact record increments from its decayed
+             * count; same-name records keep their own exact
+             * counts and take the fresh name count, so
+             * alternating peers under one name demote both
+             * peers and the name. A null-peer combination
+             * records name-only evidence.
+             */
+            fun recordGhost(
+                records: List<MemoryEvidence>,
+                combo: Combination,
+                nowMs: Long,
+            ): List<MemoryEvidence> {
+                val nameBase = records
+                    .filter { it.sni == combo.sni && it.fingerprint == combo.fingerprint }
+                    .maxOfOrNull { it.effectiveNameIncidents(nowMs) } ?: 0
+                val nameIncidents = minOf(nameBase + 1, MAX_MEMORY_INCIDENTS)
+                val exact = records.firstOrNull {
+                    it.sni == combo.sni && it.fingerprint == combo.fingerprint &&
+                        it.peer == combo.peer
+                }
+                val recorded = MemoryEvidence(
+                    sni = combo.sni,
+                    fingerprint = combo.fingerprint,
+                    peer = combo.peer,
+                    incidents = minOf(
+                        (exact?.effectiveIncidents(nowMs) ?: 0) + 1,
+                        MAX_MEMORY_INCIDENTS,
+                    ),
+                    nameIncidents = nameIncidents,
+                    lastGhostAtMs = nowMs,
+                )
+                val kept = records.mapNotNull { old ->
+                    when {
+                        old.key == recorded.key -> null
+                        old.sni == combo.sni &&
+                            old.fingerprint == combo.fingerprint ->
+                            old.copy(
+                                nameIncidents = maxOf(
+                                    old.effectiveNameIncidents(nowMs),
+                                    nameIncidents,
+                                ),
+                            )
+                        else -> old
+                    }
+                }
+                return boundRecords(kept + recorded, nowMs, keep = recorded.key)
+            }
+
+            /**
+             * One-record form kept for callers holding a
+             * single record: the matching record after this
+             * incident, decay applied before the increment.
+             */
             fun recordGhost(
                 old: MemoryEvidence?,
                 combo: Combination,
                 nowMs: Long,
-            ): MemoryEvidence {
-                val peer = combo.peer ?: old?.peer ?: ""
-                val sameName = old != null && old.sni == combo.sni &&
-                    old.fingerprint == combo.fingerprint
-                val sameExact = sameName && old.peer == peer
-                return MemoryEvidence(
-                    sni = combo.sni,
-                    fingerprint = combo.fingerprint,
-                    peer = peer,
-                    incidents = when {
-                        sameExact -> minOf(old.incidents + 1, MAX_MEMORY_INCIDENTS)
-                        else -> 1
-                    },
-                    nameIncidents = when {
-                        sameName -> minOf(old.nameIncidents + 1, MAX_MEMORY_INCIDENTS)
-                        else -> 1
-                    },
-                    lastGhostAtMs = nowMs,
-                )
+            ): MemoryEvidence =
+                recordGhost(listOfNotNull(old), combo, nowMs)
+                    .first { it.key == Triple(combo.sni, combo.fingerprint, combo.peer) }
+
+            /**
+             * Bound the list: fully decayed records evict
+             * first, then the stalest, never the record
+             * just written. Dedupe by exact key keeps the
+             * freshest evidence, which is also how a
+             * migrated old single record merges in.
+             */
+            fun boundRecords(
+                records: List<MemoryEvidence>,
+                nowMs: Long,
+                keep: Triple<String, String, String?>? = null,
+            ): List<MemoryEvidence> {
+                val deduped = records
+                    .groupBy { it.key }
+                    .values
+                    .map { group ->
+                        group.maxWithOrNull(
+                            compareBy<MemoryEvidence> { it.lastGhostAtMs }
+                                .thenBy { it.incidents }
+                                .thenBy { it.nameIncidents },
+                        )!!
+                    }
+                if (deduped.size <= MAX_MEMORY_RECORDS) return deduped
+                val evictable = deduped
+                    .filter { it.key != keep }
+                    .sortedWith(
+                        compareBy<MemoryEvidence> {
+                            if (it.effectiveIncidents(nowMs) == 0 &&
+                                it.effectiveNameIncidents(nowMs) == 0
+                            ) {
+                                0
+                            } else {
+                                1
+                            }
+                        }.thenBy { it.lastGhostAtMs }
+                            .thenBy { it.effectiveIncidents(nowMs) },
+                    )
+                val evict = evictable
+                    .take(deduped.size - MAX_MEMORY_RECORDS)
+                    .map { it.key }
+                    .toSet()
+                return deduped.filter { it.key !in evict }
             }
         }
     }
 
     const val MAX_MEMORY_INCIDENTS = 4
 
+    /** Ghost records kept per carrier, stalest evicted past this. */
+    const val MAX_MEMORY_RECORDS = 8
+
     /** One decay step per week without recurrence. */
     const val MEMORY_DECAY_MS = 7L * 24L * 60L * 60L * 1000L
+
+    /** The exact record for one combination, if it stands. */
+    fun memoryRecord(
+        records: List<MemoryEvidence>,
+        sni: String,
+        fingerprint: String,
+        peer: String?,
+    ): MemoryEvidence? = records.firstOrNull {
+        it.sni == sni && it.fingerprint == fingerprint && it.peer == peer
+    }
+
+    /** Name demotion for one SNI and fingerprint, any peer. */
+    fun nameDemoted(
+        records: List<MemoryEvidence>,
+        sni: String,
+        fingerprint: String,
+        nowMs: Long,
+    ): Boolean = records.any {
+        it.sni == sni && it.fingerprint == fingerprint && it.nameDemoted(nowMs)
+    }
+
+    /**
+     * SNI demotion under any fingerprint. The prescribed
+     * MCI name is fronted by SNI alone, so a name that
+     * ghosted demoted under any fingerprint is not
+     * re-fronted by prescription; it keeps its natural
+     * rotation place.
+     */
+    fun sniDemoted(
+        records: List<MemoryEvidence>,
+        sni: String,
+        nowMs: Long,
+    ): Boolean = records.any { it.sni == sni && it.nameDemoted(nowMs) }
+
+    /** Peers demoted from the pinned lead under any name. */
+    fun demotedPeers(
+        records: List<MemoryEvidence>,
+        nowMs: Long,
+    ): Set<String> = records
+        .filter { it.peerDemoted(nowMs) }
+        .mapNotNull { it.peer }
+        .toSet()
+
+    /**
+     * Proven peers that may pin beside the whole record
+     * list. A demoted head peer scans first: the pin list
+     * is empty and the next peer is not promoted into the
+     * removed lead. Demoted peers behind the head leave
+     * the queue; the proven list itself is never touched.
+     */
+    fun leadPeers(
+        records: List<MemoryEvidence>,
+        peers: List<String>,
+        nowMs: Long,
+    ): List<String> {
+        val demoted = demotedPeers(records, nowMs)
+        if (peers.firstOrNull() in demoted) return emptyList()
+        return peers.filter { it !in demoted }
+    }
+
+    /**
+     * RX bulk proof clears only the matching record:
+     * same name, and the same peer or a name-only record.
+     * Every other combination's evidence stands, because
+     * this proof says nothing about its road.
+     */
+    fun clearedByRx(
+        records: List<MemoryEvidence>,
+        sni: String,
+        fingerprint: String,
+        peer: String?,
+    ): List<MemoryEvidence> = records.mapNotNull {
+        it.clearedByRx(sni, fingerprint, peer)
+    }
 }

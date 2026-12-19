@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091
 . scripts/pins.env
 
-for tool in curl tar unzip sha256sum; do
+for tool in curl tar unzip sha256sum python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "fetch-cores: $tool is required but not on PATH" >&2
     exit 1
@@ -28,9 +28,19 @@ for tool in curl tar unzip sha256sum; do
 done
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+seed_tmp=""
+trap 'rm -rf "$work"; [ -z "$seed_tmp" ] || rm -f "$seed_tmp"' EXIT
 
-mkdir -p app/libs app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+mkdir -p app/libs app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a \
+  app/src/main/assets
+
+# No stale seed survives a failed run: the previous seed is
+# removed before anything is fetched, so any failure below
+# (a core, the seed fetch, its validation) leaves no seed
+# asset for a later packaging step to pick up by accident.
+# A fresh seed is installed only at the end, atomically.
+rm -f app/src/main/assets/mixed_seed.txt \
+  app/src/main/assets/.mixed_seed.txt.*
 
 fetch() {
   # fetch <url> <sha256> <dest>
@@ -77,21 +87,26 @@ cp "$work/hev-armv7/libhev-socks5-tunnel.so" app/src/main/jniLibs/armeabi-v7a/
 # carries the list as of that build. No sha pin: the list
 # republishes every 12 hours by design. The guards instead:
 # the fetch must succeed, the body must hold at least 1000
-# config links, and it must stay under the app's own 16 MiB
-# list cap. Any failure stops the build loudly rather than
-# silently shipping a seedless APK.
+# distinct parseable configs (the exact count the app's own
+# ProxyLink road returns, junk and verbatim duplicates never
+# counted), and it must fit the app's own 16 MiB list cap,
+# exactly 16 MiB included: the same boundary ListSeed, the
+# cache and the list fetch enforce. The validator is the one
+# scripts/verify-apk.sh owns and runs again on the extracted
+# APK asset, so the fetch road and the APK road cannot
+# drift. Any failure stops the build loudly rather than
+# silently shipping a seedless or stale-seeded APK.
 echo "Seed list mixed_iran.txt"
-mkdir -p app/src/main/assets
-curl -fsSL --retry 3 -o "$work/mixed_seed.txt" \
+curl -fsSL --retry 3 --max-filesize 16777216 -o "$work/mixed_seed.txt" \
   "https://raw.githubusercontent.com/justVisiting992/xray-Config-Collector/main/mixed_iran.txt"
-seed_links="$(grep -c '://' "$work/mixed_seed.txt" || true)"
-seed_bytes="$(wc -c < "$work/mixed_seed.txt")"
-if [ "$seed_links" -lt 1000 ] || [ "$seed_bytes" -ge 16777216 ]; then
-  echo "fetch-cores: seed list unusable: $seed_links links, $seed_bytes bytes" >&2
-  exit 1
-fi
-cp "$work/mixed_seed.txt" app/src/main/assets/mixed_seed.txt
-echo "Seed list: $seed_links links, $seed_bytes bytes"
+scripts/verify-apk.sh --validate-seed "$work/mixed_seed.txt"
+# Atomic install: copy beside the destination, then rename
+# over it, so the asset is never a half-written file and a
+# reader never sees a torn seed.
+seed_tmp="$(mktemp app/src/main/assets/.mixed_seed.txt.XXXXXX)"
+cp "$work/mixed_seed.txt" "$seed_tmp"
+mv -f "$seed_tmp" app/src/main/assets/mixed_seed.txt
+seed_tmp=""
 
 echo "Cores in place:"
 ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/ app/src/main/assets/
