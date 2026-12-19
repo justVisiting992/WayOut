@@ -155,27 +155,34 @@ jobs:
         if: steps.mode.outputs.release != 'true'
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      # Built-APK guard: badging must carry the code versionName
-      # and versionCode and arm64-v8a native code only. The
-      # script reads the APK itself with aapt2 from the SDK
-      # build-tools on the runner.
-      - name: Verify debug APK
+      # Built-APK guard, per ABI split: badging must carry the
+      # code versionName, the split versionCode for that ABI,
+      # exactly that ABI's native code, the seed list and every
+      # bundled core for that ABI. The script reads the APK
+      # itself with aapt2 from the SDK build-tools on the runner.
+      - name: Verify debug APKs
         if: steps.mode.outputs.release != 'true'
-        run: bash scripts/verify-apk.sh app/build/outputs/apk/debug/app-debug.apk
+        run: |
+          bash scripts/verify-apk.sh app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          bash scripts/verify-apk.sh app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
 
-      - name: Upload APK
+      - name: Upload APKs
         if: steps.mode.outputs.release != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wayout-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+            app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
+          if-no-files-found: error
 
       # Copied from HWA Converter's workflow, one named adaptation:
-      # WayOut ships a single arm64-v8a APK (no ABI splits), so the
-      # release asset is app-release.apk renamed to
-      # WayOut-v0.9.0-beta-arm64-v8a.apk. The ABI in the name is what
-      # the in-app update checker matches on.
-      - name: Build signed release APK
+      # WayOut ships two ABI splits, arm64-v8a and armeabi-v7a,
+      # renamed to WayOut-<version>-arm64-v8a.apk and
+      # WayOut-<version>-armeabi-v7a.apk in the publish job. The
+      # ABI in each name is what the in-app update checker
+      # matches on.
+      - name: Build signed release APKs
         if: steps.mode.outputs.release == 'true'
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -187,16 +194,20 @@ jobs:
       # SHA-256 fingerprint must match the pin in
       # scripts/pins.env, derived from the published signed APK,
       # so a wrong keystore fails here instead of publishing.
-      - name: Verify release APK
+      - name: Verify release APKs
         if: steps.mode.outputs.release == 'true'
-        run: bash scripts/verify-apk.sh app/build/outputs/apk/release/app-release.apk --release
+        run: |
+          bash scripts/verify-apk.sh app/build/outputs/apk/release/app-arm64-v8a-release.apk --release
+          bash scripts/verify-apk.sh app/build/outputs/apk/release/app-armeabi-v7a-release.apk --release
 
-      - name: Upload release APK
+      - name: Upload release APKs
         if: steps.mode.outputs.release == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wayout-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: |
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk
+            app/build/outputs/apk/release/app-armeabi-v7a-release.apk
           if-no-files-found: error
 
   # Publishing is its own job so the write token exists only
@@ -221,7 +232,7 @@ jobs:
           git fetch --depth=1 origin "${{ github.ref }}"
           git checkout FETCH_HEAD
 
-      - name: Download release APK
+      - name: Download release APKs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: wayout-release
@@ -243,8 +254,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp dist-in/app-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
-          APK="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          cp dist-in/app-arm64-v8a-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          cp dist-in/app-armeabi-v7a-release.apk "dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
+          APK_ARM64="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          APK_ARMV7="dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
           NOTES="docs/releases/${RELEASE_VERSION}.md"
           PRE=""
           case "${RELEASE_VERSION}" in *-*) PRE="--prerelease" ;; esac
@@ -254,7 +267,7 @@ jobs:
               exit 1
             fi
             echo "Bot-created release already exists, refreshing asset and notes."
-            gh release upload "${RELEASE_VERSION}" "$APK" --clobber
+            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" --clobber
             if [ -n "$PRE" ]; then
               gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease
             else
@@ -274,6 +287,7 @@ jobs:
               --notes-file "$NOTES" \
               $PRE \
               $TARGET \
-              "$APK"
+              "$APK_ARM64" \
+              "$APK_ARMV7"
           fi
           gh release view "${RELEASE_VERSION}" --json author,tagName,isPrerelease,url
