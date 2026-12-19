@@ -495,7 +495,7 @@ class WayOutVpnService : VpnService() {
                 stopForegroundAndClear(guardSeq)
                 stopSelf(startId)
             } else if (liveGen != 0) {
-                stopAll(liveGen, stopStartId = startId)
+                stopAll(liveGen, stopStartId = startId, initiator = intent.getStringExtra(EXTRA_STOP_SOURCE) ?: "user")
             }
             return START_NOT_STICKY
         }
@@ -643,7 +643,7 @@ class WayOutVpnService : VpnService() {
                 mapOf("error" to (e.message ?: e.javaClass.simpleName)),
             )
             if (markFailedIfCurrent(gen, "Engine error")) {
-                stopAll(gen, preserveFailure = true)
+                stopAll(gen, preserveFailure = true, initiator = "failure")
             }
         }
     }
@@ -798,7 +798,7 @@ class WayOutVpnService : VpnService() {
             }
         }
         if (!hold) {
-            stopAll(gen, preserveFailure = true)
+            stopAll(gen, preserveFailure = true, initiator = "failure")
             return
         }
         Engine.enterBlockingHold()
@@ -1599,6 +1599,13 @@ class WayOutVpnService : VpnService() {
         if (!isCurrent(gen)) return TunResult.Stale
         val tun = builder.establish()
         if (tun == null) {
+            LivingLog.log(
+                "INCIDENT", "verdict",
+                mapOf(
+                    "layer" to "tun", "verdict" to "establish-null",
+                    "dns" to "1.1.1.1", "tun" to "false",
+                ),
+            )
             LivingLog.log("TUN", "establish returned null")
             return if (isCurrent(gen)) TunResult.Failed("Tunnel failed") else TunResult.Stale
         }
@@ -2105,9 +2112,18 @@ class WayOutVpnService : VpnService() {
         if (!isCurrent(gen)) return
         // Each engine call guarded: a throw here must not kill
         // the callback thread or skip the calls after it.
-        if (lost) runCatching { Engine.onNetworkLost() }
-        availableChanged?.let { runCatching { Engine.onNetworkAvailable(changed = it) } }
-        captiveReport?.let { runCatching { Engine.onCaptivePortal(it) } }
+        if (lost) {
+            runCatching { Engine.logNetworkGround("lost") }
+            runCatching { Engine.onNetworkLost() }
+        }
+        availableChanged?.let {
+            runCatching { Engine.logNetworkGround(if (it) "changed" else "available") }
+            runCatching { Engine.onNetworkAvailable(changed = it) }
+        }
+        captiveReport?.let {
+            runCatching { Engine.logNetworkGround(if (it) "captive" else "captive-clear") }
+            runCatching { Engine.onCaptivePortal(it) }
+        }
     }
 
     /**
@@ -2875,6 +2891,7 @@ class WayOutVpnService : VpnService() {
     /** The same stop the app itself sends: ACTION_STOP into onStartCommand, which runs stopAll. */
     private fun stopIntent(): PendingIntent {
         val intent = Intent(this, WayOutVpnService::class.java).setAction(ACTION_STOP)
+            .putExtra(EXTRA_STOP_SOURCE, "notification")
         return PendingIntent.getService(
             this, REQ_STOP, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -2960,7 +2977,7 @@ class WayOutVpnService : VpnService() {
      * work; a watchdog names a teardown that outlives its
      * bound instead of letting the pending start wait silent.
      */
-    private fun stopAll(gen: Int, preserveFailure: Boolean = false, stopStartId: Int = 0) {
+    private fun stopAll(gen: Int, preserveFailure: Boolean = false, stopStartId: Int = 0, initiator: String = "internal") {
         val claimedDescriptor: ParcelFileDescriptor?
         val claimedStartId: Int
         val claimedStats: Thread?
@@ -3012,6 +3029,7 @@ class WayOutVpnService : VpnService() {
                     engineToWake = claimedEngine,
                     wasWorking = wasWorking,
                     preserveFailure = preserveFailure,
+                    initiator = initiator,
                     reason = "service teardown",
                 )
             } finally {
@@ -3079,6 +3097,7 @@ class WayOutVpnService : VpnService() {
         engineToWake: Thread?,
         wasWorking: Boolean,
         preserveFailure: Boolean,
+        initiator: String = "internal",
         reason: String,
     ) {
         releaseLanWakeLock()
@@ -3095,7 +3114,7 @@ class WayOutVpnService : VpnService() {
             runCatching { unregisterWakeReceiver() }
             runCatching { unregisterNetworkCallback() }
             runCatching { clearOwnListeners() }
-            runCatching { Engine.shutdown(preserveFailure) }.onFailure {
+            runCatching { Engine.shutdown(preserveFailure, initiator) }.onFailure {
                 LivingLog.log(
                     "APP", "engine shutdown failed during teardown",
                     mapOf("error" to (it.message ?: it.javaClass.simpleName)),
@@ -3208,7 +3227,7 @@ class WayOutVpnService : VpnService() {
             if (working && !teardownPending) liveGen = serviceGen.get()
             if (teardownPending) teardownStopStartId = maxOf(teardownStopStartId, sessionStartId)
         }
-        if (liveGen != 0) stopAll(liveGen)
+        if (liveGen != 0) stopAll(liveGen, initiator = "system")
         super.onRevoke()
     }
 
@@ -3290,6 +3309,7 @@ class WayOutVpnService : VpnService() {
         const val ACTION_NEXT_EXIT = "app.wayout.NEXT_EXIT"
         const val ACTION_RETRY = "app.wayout.RETRY"
         const val EXTRA_POWER_GENERATION = "app.wayout.POWER_GENERATION"
+        const val EXTRA_STOP_SOURCE = "app.wayout.STOP_SOURCE"
         private const val ACTION_REPOST_NOTIFICATION = "app.wayout.REPOST_NOTIFICATION"
         private const val CHANNEL_ID = "wayout"
         private const val NOTIFICATION_ID = 1

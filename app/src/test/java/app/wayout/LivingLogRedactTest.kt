@@ -55,6 +55,42 @@ class LivingLogRedactTest {
     }
 
     @Test
+    fun extraQuoteAfterRedactedIsRepaired() {
+        val line =
+            """{"cat":"CHAIN","msg":"trace proof failed","host":"[redacted]"","error":"Read timed out"}"""
+        assertEquals(
+            """{"cat":"CHAIN","msg":"trace proof failed","host":"[redacted]","error":"Read timed out"}""",
+            LivingLog.redact(line),
+        )
+    }
+
+    @Test
+    fun tornClosingBraceIsRepaired() {
+        val line =
+            """{"cat":"CHAIN","name":"Switzerland SS 09","endpoint":"example.com:443""""
+        val redacted = LivingLog.redact(line)
+        assertTrue(redacted.endsWith("}"))
+        assertFalse(redacted.contains("example.com"))
+    }
+
+    @Test
+    fun manufacturerBrandModelAreRedacted() {
+        val line =
+            """{"manufacturer":"Xiaomi","brand":"Xiaomi","model":"2506BPN68G"}"""
+        val redacted = LivingLog.redact(line)
+        assertFalse(redacted.contains("Xiaomi"))
+        assertFalse(redacted.contains("2506BPN68G"))
+    }
+
+    @Test
+    fun hash8IsStableAndHidesValue() {
+        assertEquals(LivingLog.hash8("gateway-a"), LivingLog.hash8("gateway-a"))
+        assertFalse(LivingLog.hash8("gateway-a") == LivingLog.hash8("gateway-b"))
+        assertEquals(8, LivingLog.hash8("gateway-a").length)
+        assertEquals("none", LivingLog.hash8(null))
+    }
+
+    @Test
     fun clockTimesSurvive() {
         val line = """{"t":"2026-12-17T15:46:36.123","msg":"plain"}"""
         assertEquals(line, LivingLog.redact(line))

@@ -844,6 +844,52 @@ object Engine {
      * count once per incident per combination. False when no
      * combination stands.
      */
+    private fun comboFields(): Map<String, String> {
+        val combo = AetherSupervisor.currentCombination()
+        return if (combo == null) {
+            mapOf("combo" to "none")
+        } else {
+            mapOf(
+                "combo" to LivingLog.hash8(
+                    combo.carrier + "|" + combo.sni + "|" +
+                        combo.fingerprint + "|" + (combo.peer ?: "scan"),
+                ),
+                "carrier" to combo.carrier,
+                "sni" to combo.sni,
+                "fp" to combo.fingerprint,
+                "peer" to if (combo.pinnedPeer) "pinned" else "scan",
+            )
+        }
+    }
+
+    private fun networkFields(): Map<String, String> {
+        val caps = upstreamCaps
+        val transport = when {
+            caps == null -> "unknown"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        fun cap(id: Int): String =
+            (caps?.hasCapability(id) ?: false).toString()
+        return mapOf(
+            "net" to LivingLog.hash8(AetherSupervisor.networkKey),
+            "transport" to transport,
+            "validated" to cap(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            "captive" to cap(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+            "metered" to (!(caps?.hasCapability(
+                android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED,
+            ) ?: true)).toString(),
+            "mci" to AetherSupervisor.mciNetwork.toString(),
+        )
+    }
+
+    /** One compact ground line when the upstream road changes. */
+    fun logNetworkGround(event: String) {
+        LivingLog.log("NET", "network ground", mapOf("event" to event) + networkFields())
+    }
+
     private fun condemnGhostCombination(reason: String): Boolean {
         val combo = AetherSupervisor.currentCombination() ?: return false
         val (next, lead) = GhostEntryGuard.condemn(ghostAvoidance, combo)
@@ -870,6 +916,10 @@ object Engine {
                 "fingerprint" to combo.fingerprint,
                 "peer" to if (combo.pinnedPeer) "pinned" else "scan",
                 "lead" to lead.name.lowercase(),
+                "combo" to LivingLog.hash8(
+                    combo.carrier + "|" + combo.sni + "|" +
+                        combo.fingerprint + "|" + (combo.peer ?: "scan"),
+                ),
                 "ghostExact" to next.exact.size.toString(),
                 "ghostNames" to next.condemnedNames.size.toString(),
                 "entryRttMs" to AetherSupervisor.entryRttMs().toString(),
@@ -897,6 +947,83 @@ object Engine {
      * without judging twice.
      */
     private fun classifyGhost(
+        gen: Int,
+        strongZeroShape: Boolean,
+        proved: Int,
+        reason: String,
+        knownEntryWitness: Boolean? = null,
+        entryWitnessKnown: Boolean = false,
+        tested: Int = 0,
+    ): Pair<GhostEntryGuard.Verdict, NetworkWitness.Verdict?> {
+        val result = classifyGhostInner(
+            gen, strongZeroShape, proved, reason,
+            knownEntryWitness, entryWitnessKnown,
+        )
+        if (strongZeroShape) {
+            val verdict = result.first
+            val outside = result.second
+            val layer = when (verdict) {
+                GhostEntryGuard.Verdict.GHOST -> "entry"
+                GhostEntryGuard.Verdict.WAIT_OUTSIDE -> "outside"
+                GhostEntryGuard.Verdict.ENTRY_ALIVE -> "exit-pool"
+                else -> "unknown"
+            }
+            val upstreamBytes = if (bridgeIsHev) -1L else {
+                val rx = counter(28); val tx = counter(29)
+                if (rx >= 0L && tx >= 0L) rx + tx else -1L
+            }
+            LivingLog.log(
+                "INCIDENT", "verdict",
+                mapOf(
+                    "layer" to layer,
+                    "verdict" to verdict.name.lowercase(),
+                    "reason" to reason,
+                    "tested" to tested.toString(),
+                    "proved" to proved.toString(),
+                    "entryLegs" to lastEntryWitnessLegs,
+                    "outside" to (outside?.state?.name?.lowercase() ?: "not-judged"),
+                    "outsideMs" to (outside?.latencyMs?.toString() ?: "-1"),
+                    "outsideAttempts" to (outside?.attempts ?: "none"),
+                    "bulkBytes" to (trafficDownTotalBytes + trafficUpTotalBytes).toString(),
+                    "upstreamBytes" to upstreamBytes.toString(),
+                    "proofBytes" to maxOf(
+                        trafficDownTotalBytes + trafficUpTotalBytes, upstreamBytes,
+                    ).toString(),
+                    "dataPlane" to if (maxOf(
+                            trafficDownTotalBytes + trafficUpTotalBytes, upstreamBytes,
+                        ) >= 4096L
+                    ) {
+                        "proven"
+                    } else {
+                        "unproven"
+                    },
+                    "legs" to ("zero:" + if (tested >= 5 && proved == 0) "pass" else "weak" +
+                        ",entry:" + when (lastEntryWitnessAlive) {
+                            true -> "alive"
+                            false -> "dead"
+                            null -> "unknown"
+                        } +
+                        ",outside:" + (outside?.state?.name?.lowercase() ?: "not-judged")),
+                    "confidence" to when {
+                        verdict == GhostEntryGuard.Verdict.GHOST &&
+                            outside != null -> "high"
+                        verdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE -> "high"
+                        verdict == GhostEntryGuard.Verdict.ENTRY_ALIVE -> "high"
+                        lastEntryWitnessAlive == false -> "medium"
+                        else -> "low"
+                    },
+                    "tun" to tunUp.toString(),
+                    "dns" to if (tunUp) "tun-1.1.1.1" else "not-reached",
+                    "phase" to phase.name,
+                ) + comboFields() + networkFields() +
+                    (appContext?.let { AetherSupervisor.memoryEvidence(it) }
+                        ?: mapOf("memLead" to "unknown")),
+            )
+        }
+        return result
+    }
+
+    private fun classifyGhostInner(
         gen: Int,
         strongZeroShape: Boolean,
         proved: Int,
@@ -1213,6 +1340,9 @@ object Engine {
 
     @Volatile
     private var connectedSinceMs = 0L
+    @Volatile private var sessionStartedMs = 0L
+    @Volatile private var lastEntryWitnessLegs = "none"
+    @Volatile private var lastEntryWitnessAlive: Boolean? = null
 
     val connectedAtMs: Long
         get() = connectedSinceMs
@@ -2587,6 +2717,7 @@ object Engine {
                 ) + stateFields(),
             )
             activeGen = gen
+            sessionStartedMs = nowMs()
             prepareInFlightGen = gen
             // A serving or entry core still running at claim
             // is a stale leftover of the ended session: stop
@@ -3027,6 +3158,7 @@ object Engine {
                     val classified = classifyGhost(
                         gen, strong, lastPickProved,
                         "zero-answer selection round",
+                        tested = lastPickTested,
                     )
                     ghostVerdict = classified.first
                     outsideVerdict = classified.second
@@ -3660,7 +3792,11 @@ object Engine {
     }
 
     private fun entryAliveWitness(timeoutMs: Long = PING_TIMEOUT_MS): Boolean? {
-        if (!entryRunning()) return false
+        if (!entryRunning()) {
+            lastEntryWitnessLegs = "entry:not-running"
+            lastEntryWitnessAlive = false
+            return false
+        }
         if (timeoutMs <= 0L) return null
         if (!tryProbePermits(1, "entry witness")) return null
         return try {
@@ -3676,7 +3812,12 @@ object Engine {
             // witness and was restarted under a working
             // exit. 15 s leaves each trace host about 2.5 s
             // and each delay URL about 3.75 s.
-            CoreManager.entryAlive(timeoutMs.coerceAtMost(PING_TIMEOUT_MS).toInt())
+            val (alive, legs) = CoreManager.entryAliveDetail(
+                timeoutMs.coerceAtMost(PING_TIMEOUT_MS).toInt(),
+            )
+            lastEntryWitnessLegs = legs
+            lastEntryWitnessAlive = alive
+            alive
         } catch (e: Throwable) {
             LivingLog.log(
                 "NET", "entry witness threw, counted not alive",
@@ -6035,7 +6176,7 @@ object Engine {
         }
 
         fun maybeLogTickSummary(now: Long, force: Boolean = false) {
-            if (!force && now - summaryLastMs < HEARTBEAT_PING_INTERVAL_MS) return
+            if (!force && now - summaryLastMs < HEARTBEAT_PING_INTERVAL_MS * 6) return
             if (tickSeq == summaryTickStartSeq) return
             val windowMs = (now - summaryWindowStartMs).coerceAtLeast(1L)
             val coreDownDelta = (trafficDownTotalBytes - windowCoreDownStart).coerceAtLeast(0L)
@@ -6043,36 +6184,17 @@ object Engine {
             LivingLog.log(
                 "NET", "watcher tick summary",
                 mapOf(
-                    "batchGen" to gen.toString(),
-                    "loopWatcherToken" to token.toString(),
-                    "tickSeq" to tickSeq.toString(),
                     "windowMs" to windowMs.toString(),
-                    "ticksInWindow" to (tickSeq - summaryTickStartSeq).toString(),
-                    "windowTxBytes" to windowTxBytes.toString(),
-                    "windowRxBytes" to windowRxBytes.toString(),
-                    "txRateBps" to (windowTxBytes * 1000L / windowMs).toString(),
-                    "rxRateBps" to (windowRxBytes * 1000L / windowMs).toString(),
-                    "txTotalBytes" to prevTickTx.toString(),
-                    "rxTotalBytes" to prevTickRx.toString(),
-                    "coreDownDeltaBytes" to coreDownDelta.toString(),
-                    "coreUpDeltaBytes" to coreUpDelta.toString(),
-                    "coreDownRateBps" to (coreDownDelta * 1000L / windowMs).toString(),
-                    "coreUpRateBps" to (coreUpDelta * 1000L / windowMs).toString(),
-                    "coreDownTotalBytes" to trafficDownTotalBytes.toString(),
-                    "coreUpTotalBytes" to trafficUpTotalBytes.toString(),
-                    "evaluation" to lastEvaluation,
-                    "connecting" to connecting.toString(),
-                    "heartbeatSuspended" to heartbeatSuspended.toString(),
-                    "counterBlind" to counterBlind.toString(),
-                    "frozenBlind" to frozenBlind.toString(),
-                    "retryAttempt" to retryAttempt.toString(),
+                    "ticks" to (tickSeq - summaryTickStartSeq).toString(),
+                    "txBytes" to windowTxBytes.toString(),
+                    "rxBytes" to windowRxBytes.toString(),
+                    "coreDownBytes" to coreDownDelta.toString(),
+                    "coreUpBytes" to coreUpDelta.toString(),
+                    "eval" to lastEvaluation,
                     "pingMs" to pingMs.toString(),
-                    "sinceLastRequestMs" to (lastRequestMs?.let { now - it } ?: -1L).toString(),
-                    "sinceLastReplyMs" to (lastReplyMs?.let { now - it } ?: -1L).toString(),
-                    "sinceCounterTxMs" to (lastCounterTxMs?.let { now - it } ?: -1L).toString(),
-                    "sinceCounterRxMs" to (lastCounterRxMs?.let { now - it } ?: -1L).toString(),
-                    "probeGateFree" to probeGate.availablePermits().toString(),
-                    "probeGateWaiting" to probeGate.queueLength.toString(),
+                    "suspended" to heartbeatSuspended.toString(),
+                    "blind" to counterBlind.toString(),
+                    "frozenBlind" to frozenBlind.toString(),
                 ),
             )
             summaryLastMs = now
@@ -6459,6 +6581,7 @@ object Engine {
                     val weakExpected = !bridgeIsHev && frozenFlowFresh && activeFlows > 0L
                     if (upstreamMoved || totalsMoved || weakExpected) {
                         val replyBefore = lastReplyMs ?: 0L
+                        val probeStartedMs = nowMs()
                         sendPing(flowGuard = false)
                         if (!sessionAlive(gen) || token != watcherGen.get()) return
                         val probeOk = (lastReplyMs ?: 0L) > replyBefore &&
@@ -6473,9 +6596,30 @@ object Engine {
                                 mapOf(
                                     "bridge" to if (bridgeIsHev) "hev" else "zeptun",
                                     "frozenMs" to (now - frozenSinceMs).toString(),
+                                    "frozenFlowFresh" to frozenFlowFresh.toString(),
+                                    "weakExpected" to weakExpected.toString(),
                                     "upstreamMoved" to upstreamMoved.toString(),
                                     "totalsMoved" to totalsMoved.toString(),
                                     "activeFlows" to activeFlows.toString(),
+                                    "tunDeltaBytes" to ((tx - frozenTx) + (rx - frozenRx)).toString(),
+                                    "upstreamDeltaBytes" to if (frozenUpstream >= 0L &&
+                                        upstreamRxNow >= 0L && upstreamTxNow >= 0L
+                                    ) {
+                                        (upstreamRxNow + upstreamTxNow - frozenUpstream).toString()
+                                    } else {
+                                        "-1"
+                                    },
+                                    "totalsDeltaBytes" to if (frozenTotalsBytes >= 0L) {
+                                        (publishedTotalsBytes() - frozenTotalsBytes).toString()
+                                    } else {
+                                        "-1"
+                                    },
+                                    "moveFloorBytes" to CORE_FLOW_MIN_BYTES.toString(),
+                                    "busyFloorBytes" to SPARE_BUSY_BYTES_PER_SEC.toString(),
+                                    "sinceCounterRxMs" to (lastCounterRxMs?.let { now - it } ?: -1L).toString(),
+                                    "sinceCounterTxMs" to (lastCounterTxMs?.let { now - it } ?: -1L).toString(),
+                                    "probeMs" to (nowMs() - probeStartedMs).toString(),
+                                    "screenOn" to screenOn().toString(),
                                 ),
                             )
                             if (firstSignal) {
@@ -6514,7 +6658,17 @@ object Engine {
                 lastBridgeSignalMs = now
                 LivingLog.log(
                     "NET", "bridge dead, signalling service",
-                    mapOf("bridge" to if (bridgeIsHev) "hev" else "zeptun"),
+                    mapOf(
+                        "bridge" to if (bridgeIsHev) "hev" else "zeptun",
+                        "counterBlind" to counterBlind.toString(),
+                        "blindMs" to if (counterBlindSinceMs > 0L) {
+                            (now - counterBlindSinceMs).toString()
+                        } else {
+                            "-1"
+                        },
+                        "frozenFlowFresh" to frozenFlowFresh.toString(),
+                        "screenOn" to screenOn().toString(),
+                    ),
                 )
                 runCatching { bridgeFailureListener?.invoke() }
                 if (!sessionAlive(gen) || token != watcherGen.get()) return
@@ -7610,6 +7764,7 @@ object Engine {
                             ),
                             proved = lastPickProved,
                             reason = "teardown batch zero answers",
+                            tested = lastPickTested,
                         )
                         if (ghostVerdict == GhostEntryGuard.Verdict.GHOST) {
                             ghostOwed =
@@ -9414,9 +9569,15 @@ object Engine {
 
     private fun counter(index: Int): Long = runCatching { Zeptun.counterSafe(index) }.getOrDefault(-1L)
 
+    private fun screenOn(): Boolean = runCatching {
+        val pm = appContext?.getSystemService(Context.POWER_SERVICE)
+            as? android.os.PowerManager
+        pm?.isInteractive ?: false
+    }.getOrDefault(false)
+
     // -------------------------------------------------------------- shutdown
 
-    fun shutdown(preserveFailure: Boolean = false) {
+    fun shutdown(preserveFailure: Boolean = false, initiator: String = "internal") {
         // Claim first under the lifecycle lock, generation
         // bumped and stopped set, so every actor checkpoint
         // from here reads this session as dead. Teardown then
@@ -9450,6 +9611,19 @@ object Engine {
                 genAfter = sessionGen.incrementAndGet()
                 stopped = true
             }
+            LivingLog.log(
+                "INCIDENT", "stop",
+                mapOf(
+                    "initiator" to initiator,
+                    "phase" to phase.name,
+                    "elapsedMs" to if (sessionStartedMs > 0L) {
+                        (nowMs() - sessionStartedMs).toString()
+                    } else {
+                        "-1"
+                    },
+                    "preserveFailure" to preserveFailure.toString(),
+                ) + comboFields() + networkFields(),
+            )
             LivingLog.log(
                 "APP", "session generation changed, shutdown claimed",
                 mapOf(

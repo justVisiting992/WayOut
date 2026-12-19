@@ -513,6 +513,47 @@ object AetherSupervisor {
     }
 
     /**
+     * Memory evidence for the incident verdict: whether the
+     * standing combination is the learned lead insisting,
+     * how old that memory is, and whether this exact
+     * combination has ghosted before. Compact fields only,
+     * no peer address.
+     */
+    fun memoryEvidence(context: Context): Map<String, String> {
+        val combo = currentCombination()
+        val key = networkKey
+        if (combo == null || key == null) return mapOf("memLead" to "unknown")
+        val workDir = File(context.filesDir, "aether")
+        val learned = learnedFor(workDir, key)
+            ?: return mapOf("memLead" to "none", "ghostIncidents" to "0")
+        val carrier = Carrier.values().firstOrNull { it.type == combo.carrier }
+        val winner = carrier?.let { learned.winnerFor(it) }
+        val ghost = carrier?.let { learned.ghostFor(it) }
+        val now = System.currentTimeMillis()
+        val lead = winner != null && winner.sni == combo.sni &&
+            winner.fingerprint.type == combo.fingerprint &&
+            (combo.peer == null || combo.peer in winner.peers)
+        val ghostSame = ghost != null && ghost.sni == combo.sni &&
+            ghost.fingerprint == combo.fingerprint && ghost.peer == combo.peer
+        return mapOf(
+            "memLead" to lead.toString(),
+            "memAgeMs" to if (winner != null && winner.learnedAtMs > 0L) {
+                (now - winner.learnedAtMs).coerceAtLeast(0L).toString()
+            } else {
+                "-1"
+            },
+            "memPeers" to (winner?.peers?.size ?: 0).toString(),
+            "memLastCarrier" to (learned.lastCarrier?.type ?: "none"),
+            "ghostIncidents" to (if (ghostSame) ghost!!.incidents else 0).toString(),
+            "ghostAgeMs" to if (ghostSame && ghost!!.lastGhostAtMs > 0L) {
+                (now - ghost.lastGhostAtMs).coerceAtLeast(0L).toString()
+            } else {
+                "-1"
+            },
+        )
+    }
+
+    /**
      * The ENTRY stage callback: invoked with a short human status text
      * whenever Aether's own output moves to a new stage (provisioning,
      * registration, gateway hunt, tunnel setup). The engine installs it
@@ -1340,6 +1381,7 @@ object AetherSupervisor {
         val fingerprint: AetherFingerprint,
         val sni: String?,
         val peers: List<String>,
+        val learnedAtMs: Long = 0L,
     )
 
     /**
@@ -1357,6 +1399,7 @@ object AetherSupervisor {
         val fingerprint: String,
         val peer: String,
         val incidents: Int,
+        val lastGhostAtMs: Long = 0L,
     )
 
     private class Learned(
@@ -1426,6 +1469,7 @@ object AetherSupervisor {
                     fingerprint,
                     obj.optString("sni").takeIf { it in SNIS },
                     peers.take(MAX_PROVEN_PEERS),
+                    obj.optLong("learnedAtMs", 0L),
                 )
             }
             val h2 = parseWinner(entry)
@@ -1437,7 +1481,7 @@ object AetherSupervisor {
                 val sni = ghost.optString("sni").takeIf { it in SNIS } ?: return null
                 val fingerprint = ghost.optString("fingerprint")
                     .takeIf { AetherFingerprint.fromString(it) != null } ?: return null
-                return GhostRecord(sni, fingerprint, peer, ghost.optInt("incidents", 0))
+                return GhostRecord(sni, fingerprint, peer, ghost.optInt("incidents", 0), ghost.optLong("lastGhostAtMs", 0L))
             }
             Learned(
                 h2, h3,

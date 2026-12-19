@@ -1504,7 +1504,12 @@ object CoreManager {
     }
 
     /** A trace fetch through any local SOCKS port: the serving instance, or an OpenExit port for one candidate's chain. */
-    fun fetchTrace(socksPort: Int, timeoutMs: Int): ExitProof? {
+    fun fetchTrace(socksPort: Int, timeoutMs: Int): ExitProof? =
+        fetchTraceLegs(socksPort, timeoutMs).first
+
+    fun fetchTraceLegs(
+        socksPort: Int, timeoutMs: Int,
+    ): Pair<ExitProof?, List<WitnessLeg>> {
         // Trace host fallback, named adaptation: PattNG proves a
         // chain by measureDelay alone and never gates on a trace
         // host. One trace host refusing through an exit (device
@@ -1519,51 +1524,72 @@ object CoreManager {
         // a slow first host left the others their full share
         // past the deadline the caller set. Each host gets an
         // equal share of what actually remains.
-        if (timeoutMs <= 0) return null
+        if (timeoutMs <= 0) return null to emptyList()
         val hosts = listOf(TRACE_HOST, "cp.cloudflare.com", "one.one.one.one")
         val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+        val legs = mutableListOf<WitnessLeg>()
         for ((index, host) in hosts.withIndex()) {
             val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
             if (remainingMs <= 0) break
             val shareMs = (remainingMs / (hosts.size - index)).toInt().coerceAtLeast(1)
-            val proof = fetchTraceHost(socksPort, host, shareMs)
-            if (proof != null) return proof
+            val (proof, leg) = fetchTraceHostLeg(socksPort, host, shareMs)
+            legs.add(leg)
+            if (proof != null) return proof to legs
         }
-        return null
+        return null to legs
     }
 
-    private fun fetchTraceHost(socksPort: Int, host: String, timeoutMs: Int): ExitProof? {
+    /** One witness leg, compact: kind:outcome:elapsedMs/shareMs. */
+    data class WitnessLeg(val text: String, val answered: Boolean)
+
+    private fun errorKind(e: Exception): String {
+        val msg = (e.message ?: "").lowercase()
+        return when {
+            e is java.net.SocketTimeoutException || "timed out" in msg ||
+                "deadline" in msg -> "timeout"
+            "socks" in msg -> "socks"
+            e is javax.net.ssl.SSLException || "ssl" in msg || "tls" in msg -> "tls"
+            e is java.net.UnknownHostException || "unable to resolve" in msg -> "dns"
+            e is java.net.ConnectException -> "connect"
+            else -> e.javaClass.simpleName.lowercase().take(16)
+        }
+    }
+
+    private fun fetchTraceHost(socksPort: Int, host: String, timeoutMs: Int): ExitProof? =
+        fetchTraceHostLeg(socksPort, host, timeoutMs).first
+
+    private fun fetchTraceHostLeg(
+        socksPort: Int, host: String, timeoutMs: Int,
+    ): Pair<ExitProof?, WitnessLeg> {
+        val started = System.nanoTime()
+        fun leg(outcome: String, answered: Boolean) = WitnessLeg(
+            "trace:" + outcome + ":" +
+                ((System.nanoTime() - started) / 1_000_000L) + "/" + timeoutMs,
+            answered,
+        )
         return try {
             val response = SocksHttp.get(socksPort, host, TRACE_PATH, timeoutMs)
             if (response.status != 200) {
-                LivingLog.log(
-                    "CHAIN", "trace proof failed",
-                    mapOf("host" to host, "status" to response.status.toString()),
-                )
-                return null
+                return null to leg("status" + response.status, false)
             }
             val fields = HashMap<String, String>()
             for (line in response.body.lines()) {
                 val eq = line.indexOf('=')
                 if (eq > 0) fields[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
             }
-            val ip = fields["ip"] ?: return null
+            val ip = fields["ip"] ?: return null to leg("noip", false)
             // The trace body is remote text: its ip field is proven
             // a literal before it names the exit, feeds cleanness,
             // or reaches the screen. A loc that is not a country
             // code shape is dropped, not displayed.
             if (!Cleanness.isValidIpLiteral(ip)) {
-                LivingLog.log("CHAIN", "trace proof refused, ip field is not an IP literal")
-                return null
+                return null to leg("badip", false)
             }
             val loc = fields["loc"]?.takeIf { it.length == 2 && it.all { c -> c.isLetter() } } ?: ""
-            ExitProof(ip = ip, country = loc, warp = fields["warp"] ?: "?")
+            ExitProof(ip = ip, country = loc, warp = fields["warp"] ?: "?") to
+                leg("ok", true)
         } catch (e: Exception) {
-            LivingLog.log(
-                "CHAIN", "trace proof failed",
-                mapOf("host" to host, "error" to (e.message ?: e.javaClass.simpleName)),
-            )
-            null
+            null to leg(errorKind(e), false)
         }
     }
 
@@ -1806,29 +1832,44 @@ object CoreManager {
      * witness gets [timeoutMs]; witnesses run only until the
      * first answer, all inside the one total budget.
      */
-    fun entryAlive(timeoutMs: Int): Boolean {
+    fun entryAlive(timeoutMs: Int): Boolean = entryAliveDetail(timeoutMs).first
+
+    /** Entry witness verdict plus its compact per-host legs. */
+    fun entryAliveDetail(timeoutMs: Int): Pair<Boolean, String> {
         // timeoutMs is the total across all witnesses, split
         // like fetchTrace: trace first with half, then each
         // delay URL with an equal share of what remains.
-        if (timeoutMs <= 0) return false
+        if (timeoutMs <= 0) return false to "none"
         val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
         fun remainingMs(): Long = (deadlineNanos - System.nanoTime()) / 1_000_000L
         val traceShare = (remainingMs() / 2).toInt().coerceAtLeast(1)
-        if (fetchTrace(AetherSupervisor.PORT, traceShare) != null) return true
+        val (proof, traceLegs) = fetchTraceLegs(AetherSupervisor.PORT, traceShare)
+        val legs = traceLegs.map { it.text }.toMutableList()
+        if (proof != null) return true to legs.joinToString(",")
         val witnesses = listOf(
-            "www.gstatic.com" to "/generate_204",
-            "www.google.com" to "/generate_204",
+            "gstatic" to "www.gstatic.com",
+            "google" to "www.google.com",
         )
         for ((index, witness) in witnesses.withIndex()) {
             val remaining = remainingMs()
             if (remaining <= 0) break
             val shareMs = (remaining / (witnesses.size - index)).toInt().coerceAtLeast(1)
-            val answered = runCatching {
-                SocksHttp.get(AetherSupervisor.PORT, witness.first, witness.second, shareMs).status == 204
-            }.getOrDefault(false)
-            if (answered) return true
+            val started = System.nanoTime()
+            val outcome = try {
+                val status = SocksHttp.get(
+                    AetherSupervisor.PORT, witness.second, "/generate_204", shareMs,
+                ).status
+                if (status == 204) "ok" else "status" + status
+            } catch (e: Exception) {
+                errorKind(e)
+            }
+            legs.add(
+                witness.first + ":" + outcome + ":" +
+                    ((System.nanoTime() - started) / 1_000_000L) + "/" + shareMs,
+            )
+            if (outcome == "ok") return true to legs.joinToString(",")
         }
-        return false
+        return false to legs.joinToString(",")
     }
 
     /**

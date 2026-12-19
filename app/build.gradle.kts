@@ -18,6 +18,28 @@ android {
         targetSdk = 35
         versionCode = 22
         versionName = "0.9.18-beta"
+        // Log header truth: exact build and core versions,
+        // read from the one pins file and the CI commit, so
+        // an exported log names its build without guessing.
+        val pins = rootProject.file("scripts/pins.env").readLines()
+            .mapNotNull { line ->
+                val eq = line.indexOf('=')
+                if (eq <= 0 || line.startsWith("#")) null
+                else line.substring(0, eq).trim() to
+                    line.substring(eq + 1).trim().trim('"')
+            }.toMap()
+        buildConfigField(
+            "String", "BUILD_COMMIT",
+            "\"" + (System.getenv("WAYOUT_BUILD_COMMIT")
+                ?: System.getenv("GITHUB_SHA") ?: "local") + "\"",
+        )
+        buildConfigField(
+            "String", "CORE_VERSIONS",
+            "\"aether " + (pins["AETHER_VERSION"] ?: "?") +
+                " xray " + (pins["LIBV2RAY_VERSION"] ?: "?") +
+                " zeptun " + (pins["ZEPTUN_VERSION"] ?: "?") +
+                " hev " + (pins["HEV_VERSION"] ?: "?") + "\"",
+        )
         ndk {
             abiFilters += "arm64-v8a"
         }

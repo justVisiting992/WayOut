@@ -189,8 +189,6 @@ object BatteryReliability {
                     "APP", "battery settings opened",
                     mapOf(
                         "road" to road,
-                        "manufacturer" to Build.MANUFACTURER,
-                        "brand" to Build.BRAND,
                         "family" to family,
                     ),
                 )

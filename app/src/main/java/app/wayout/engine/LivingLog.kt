@@ -51,7 +51,7 @@ object LivingLog {
 
     // SimpleDateFormat is not thread-safe: one per thread (audit medium).
     private val stamp = ThreadLocal.withInitial {
-        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US)
     }
 
     // One Date per thread beside its format: a log line must
@@ -101,6 +101,14 @@ object LivingLog {
         }
         return "unknown"
     }
+    /** Privacy-safe identity: SHA-256 prefix, equality without the value. */
+    fun hash8(value: String?): String {
+        if (value.isNullOrEmpty()) return "none"
+        return java.security.MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .take(4).joinToString("") { "%02x".format(it) }
+    }
+
     private val writer = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(MAX_QUEUE_LINES),
@@ -231,15 +239,12 @@ object LivingLog {
         // The line is built directly, no intermediate field map:
         // this runs on core callback threads beside live
         // traffic, and every allocation here is battery.
-        val caller = callerName(0)
         val line = buildString(256) {
             append("{\"t\":\"").append(stampNow()).append("\"")
             append(",\"cat\":\"").append(escape(cap(category, MAX_CATEGORY_CHARS))).append("\"")
             append(",\"msg\":\"")
                 .append(escape(cap(scrubText(message), MAX_MESSAGE_CHARS))).append("\"")
             append(",\"seq\":\"").append(lineSeq.incrementAndGet()).append("\"")
-            append(",\"thread\":\"").append(escape(Thread.currentThread().name)).append("\"")
-            append(",\"caller\":\"").append(escape(caller)).append("\"")
             for ((key, value) in fields) {
                 append(",\"").append(escape(cap(key, MAX_FIELD_KEY_CHARS))).append("\":\"")
                     .append(
@@ -366,7 +371,7 @@ object LivingLog {
         if (interrupted) Thread.currentThread().interrupt()
         if (!done) {
             val fallback = File(dir, "wayout-log-$stamp-header.jsonl")
-            runCatching { fallback.writeText(exportHeader() + "\n") }
+            runCatching { fallback.writeText(exportHeader(appContext) + "\n") }
             return fallback
         }
         return out
@@ -405,7 +410,7 @@ object LivingLog {
         val temp = File(out.parentFile, out.name + ".tmp")
         try {
             temp.bufferedWriter().use { sink ->
-                sink.write(exportHeader())
+                sink.write(exportHeader(context))
                 sink.newLine()
                 if (!haveSnapshot || !snapshot.isFile) return@use
                 var written = 0L
@@ -436,14 +441,39 @@ object LivingLog {
         }
     }
 
-    private fun exportHeader(): String = buildString {
+    // Header truth, one compact line: exact build, cores, list
+    // ground. No device model or manufacturer: they identify
+    // the phone and explain nothing the Android version does not.
+    private fun exportHeader(context: Context): String = buildString {
         append("{\"t\":\"").append(stampNow()).append("\"")
         append(",\"cat\":\"APP\",\"msg\":\"log export\"")
         append(",\"app\":\"WayOut ").append(app.wayout.BuildConfig.VERSION_NAME).append("\"")
-        // No device model: it identifies the phone model in a
-        // shareable file and explains nothing the Android version
-        // does not.
+        append(",\"code\":\"").append(app.wayout.BuildConfig.VERSION_CODE).append("\"")
+        append(",\"build\":\"").append(app.wayout.BuildConfig.BUILD_COMMIT.take(12)).append("\"")
+        append(",\"cores\":\"").append(app.wayout.BuildConfig.CORE_VERSIONS).append("\"")
         append(",\"android\":\"").append(android.os.Build.VERSION.SDK_INT).append("\"")
+        val cache = File(context.filesDir, "mixed_cache.txt")
+        append(",\"cacheAgeMs\":\"")
+            .append(if (cache.isFile) (System.currentTimeMillis() - cache.lastModified()).coerceAtLeast(0L) else -1L)
+            .append("\"")
+        append(",\"cacheBytes\":\"").append(if (cache.isFile) cache.length() else -1L).append("\"")
+        var seedBytes = -1L
+        var seedCount = -1L
+        runCatching {
+            context.assets.open("mixed_seed.txt").use { input ->
+                val buf = ByteArray(64 * 1024)
+                seedBytes = 0L
+                seedCount = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    seedBytes += n
+                    for (i in 0 until n) if (buf[i] == '\n'.code.toByte()) seedCount++
+                }
+            }
+        }
+        append(",\"seedBytes\":\"").append(seedBytes).append("\"")
+        append(",\"seedCount\":\"").append(seedCount).append("\"")
         append("}")
     }
 
@@ -473,8 +503,12 @@ object LivingLog {
         }
     }
 
-    private fun cap(value: String, maxChars: Int): String =
-        if (value.length <= maxChars) value else value.take(maxChars) + "...[truncated]"
+    private fun cap(value: String, maxChars: Int): String {
+        if (value.length <= maxChars) return value
+        var end = maxChars
+        if (end > 0 && value[end - 1].isHighSurrogate()) end--
+        return value.substring(0, end) + "...[truncated]"
+    }
 
     // Destination and address shapes the core and Aether lines carry.
     // Xray access lines name the target as tcp:host:port or
@@ -493,7 +527,7 @@ object LivingLog {
     // host and server names, auth and UUID values. The key
     // stays readable, the value goes.
     private val identityFieldReg = Regex(
-        """(?i)"(networkkey|network|ssid|operator|host|hostname|server|endpoint|address|auth|authorization|uuid|privatekey|private_key)"(\s*:\s*)"[^"]*""",
+        """(?i)"(networkkey|network|ssid|operator|host|hostname|server|endpoint|address|auth|authorization|uuid|privatekey|private_key|manufacturer|brand|model|device)"(\s*:\s*)"[^"]*""",
     )
     private val uuidReg = Regex(
         """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""",
@@ -580,6 +614,11 @@ object LivingLog {
                 if (value.contains("::") || value.count { it == ':' } >= 3) "[ip]" else value
             }
         }
+        // Exported lines must stay valid JSON: repair the two
+        // shapes seen in real exports, an extra quote after a
+        // redacted value and a torn closing brace.
+        result = Regex("\"\\[redacted\\]\"\"+").replace(result, "\"[redacted]\"")
+        if (result.startsWith("{") && !result.endsWith("}")) result += "}"
         return result
     }
 

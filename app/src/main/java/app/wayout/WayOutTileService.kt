@@ -185,7 +185,8 @@ class WayOutTileService : TileService() {
         runCatching {
             startService(
                 Intent(this, WayOutVpnService::class.java)
-                    .setAction(WayOutVpnService.ACTION_STOP),
+                    .setAction(WayOutVpnService.ACTION_STOP)
+                    .putExtra(WayOutVpnService.EXTRA_STOP_SOURCE, "tile"),
             )
         }
         repaintSoon()
