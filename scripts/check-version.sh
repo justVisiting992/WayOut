@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 . scripts/pins.env
 
 version_name="$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
-version_code="$(sed -n 's/.*versionCode *= *\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
+version_code="$(sed -n 's/.*baseVersionCode *= *\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
 if [ -z "$version_name" ] || [ -z "$version_code" ]; then
   echo "::error::Could not read versionName/versionCode from app/build.gradle.kts" >&2
   exit 1

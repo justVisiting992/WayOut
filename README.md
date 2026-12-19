@@ -20,7 +20,7 @@ the entry first.
 ![Exit](https://img.shields.io/badge/EXIT-CHAINED_CONFIGS-00C853?style=for-the-badge&labelColor=404040)
 ![Checked first](https://img.shields.io/badge/CHECKED--FIRST-THEN_SERVED-7B1FA2?style=for-the-badge&labelColor=404040)
 
-![Android](https://img.shields.io/badge/Android-arm64--v8a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
+![Android](https://img.shields.io/badge/Android-arm64--v8a_%2B_armeabi--v7a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
 ![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI-1E88E5?style=for-the-badge&labelColor=404040)
 ![Updates](https://img.shields.io/badge/UPDATES-VIA_GITHUB-FF9800?style=for-the-badge&labelColor=404040)
 
@@ -48,7 +48,12 @@ unless you want to.
 
 </div>
 
-Android 10 (API 29) and up, arm64 phones only. Older versions live on the
+Android 10 (API 29) and up, arm64 and armv7 phones and tablets.
+Each release carries two APKs: `arm64-v8a` for almost every phone
+since 2015, and `armeabi-v7a` for older 32-bit ARM phones. If you
+are not sure, try arm64 first; it refuses to install on a phone
+that cannot run it, and then the armv7 one is yours. Older versions
+live on the
 **[releases page](https://github.com/justVisiting992/WayOut/releases)**.
 Updates install over the old version and keep your settings and saved
 WARP identity.
@@ -199,13 +204,14 @@ its sha256 pin, and places them where the build expects them:
 `app/libs/libv2ray.aar` for AndroidLibXrayLite, and
 `libaether.so`, `libzeptun.so`, `libzeptun-jni.so` and
 `libhev-socks5-tunnel.so` under
-`app/src/main/jniLibs/arm64-v8a/`. It also downloads the current
+`app/src/main/jniLibs/arm64-v8a/` and
+`app/src/main/jniLibs/armeabi-v7a/`. It also downloads the current
 Collector exit list into `app/src/main/assets/mixed_seed.txt`, the
 built-in seed list a fresh install falls back to when its first
 list download fails. Those files are gitignored and
 never committed. The same script runs in CI, so a local build and
 the GitHub Actions build bundle the exact same cores. The debug
-APK lands at `app/build/outputs/apk/debug/app-debug.apk`. Release
+APKs land at `app/build/outputs/apk/debug/`, one per ABI. Release
 builds are signed in GitHub Actions only; a local release build
 without the keystore stays unsigned on purpose.
 

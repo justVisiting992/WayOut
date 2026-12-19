@@ -6,10 +6,13 @@
 #
 # Where files land (all gitignored, never committed):
 #   app/libs/libv2ray.aar                              AndroidLibXrayLite
-#   app/src/main/jniLibs/arm64-v8a/libaether.so        Aether
-#   app/src/main/jniLibs/arm64-v8a/libzeptun.so        Zeptun
-#   app/src/main/jniLibs/arm64-v8a/libzeptun-jni.so    Zeptun JNI
-#   app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so  hev fallback
+#   app/src/main/jniLibs/<abi>/libaether.so            Aether
+#   app/src/main/jniLibs/<abi>/libzeptun.so            Zeptun
+#   app/src/main/jniLibs/<abi>/libzeptun-jni.so        Zeptun JNI
+#   app/src/main/jniLibs/<abi>/libhev-socks5-tunnel.so hev fallback
+# <abi> is arm64-v8a and armeabi-v7a, the two shipped splits.
+# AndroidLibXrayLite's one AAR already carries libgojni.so for
+# both; the splits pick the folder per APK.
 #   app/src/main/assets/mixed_seed.txt                 seed exit list
 set -euo pipefail
 
@@ -27,7 +30,7 @@ done
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-mkdir -p app/libs app/src/main/jniLibs/arm64-v8a
+mkdir -p app/libs app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
 
 fetch() {
   # fetch <url> <sha256> <dest>
@@ -39,9 +42,14 @@ echo "AndroidLibXrayLite $LIBV2RAY_VERSION"
 fetch "$LIBV2RAY_URL" "$LIBV2RAY_SHA256" app/libs/libv2ray.aar
 
 echo "Aether $AETHER_VERSION"
-fetch "$AETHER_URL" "$AETHER_SHA256" "$work/aether.tar.gz"
-tar xzf "$work/aether.tar.gz" -C "$work"
-cp "$work/aether" app/src/main/jniLibs/arm64-v8a/libaether.so
+fetch "$AETHER_URL" "$AETHER_SHA256" "$work/aether-arm64.tar.gz"
+mkdir -p "$work/aether-arm64"
+tar --no-same-owner -xzf "$work/aether-arm64.tar.gz" -C "$work/aether-arm64"
+cp "$work/aether-arm64/aether" app/src/main/jniLibs/arm64-v8a/libaether.so
+fetch "$AETHER_ARMV7_URL" "$AETHER_ARMV7_SHA256" "$work/aether-armv7.tar.gz"
+mkdir -p "$work/aether-armv7"
+tar --no-same-owner -xzf "$work/aether-armv7.tar.gz" -C "$work/aether-armv7"
+cp "$work/aether-armv7/aether" app/src/main/jniLibs/armeabi-v7a/libaether.so
 
 echo "Zeptun $ZEPTUN_VERSION"
 fetch "$ZEPTUN_URL" "$ZEPTUN_SHA256" "$work/zeptun.zip"
@@ -49,11 +57,17 @@ unzip -o -q "$work/zeptun.zip" -d "$work/zeptun"
 cp "$work/zeptun/jniLibs/arm64-v8a/libzeptun.so" \
   "$work/zeptun/jniLibs/arm64-v8a/libzeptun-jni.so" \
   app/src/main/jniLibs/arm64-v8a/
+cp "$work/zeptun/jniLibs/armeabi-v7a/libzeptun.so" \
+  "$work/zeptun/jniLibs/armeabi-v7a/libzeptun-jni.so" \
+  app/src/main/jniLibs/armeabi-v7a/
 
 echo "hev-socks5-tunnel $HEV_VERSION"
-fetch "$HEV_URL" "$HEV_SHA256" "$work/hev.zip"
-unzip -o -q "$work/hev.zip" -d "$work/hev"
-cp "$work/hev/libhev-socks5-tunnel.so" app/src/main/jniLibs/arm64-v8a/
+fetch "$HEV_URL" "$HEV_SHA256" "$work/hev-arm64.zip"
+unzip -o -q "$work/hev-arm64.zip" -d "$work/hev-arm64"
+cp "$work/hev-arm64/libhev-socks5-tunnel.so" app/src/main/jniLibs/arm64-v8a/
+fetch "$HEV_ARMV7_URL" "$HEV_ARMV7_SHA256" "$work/hev-armv7.zip"
+unzip -o -q "$work/hev-armv7.zip" -d "$work/hev-armv7"
+cp "$work/hev-armv7/libhev-socks5-tunnel.so" app/src/main/jniLibs/armeabi-v7a/
 
 # Built-in seed list: the entire Collector mixed_iran.txt as
 # of this build, shipped in the APK so a fresh install still
@@ -80,4 +94,4 @@ cp "$work/mixed_seed.txt" app/src/main/assets/mixed_seed.txt
 echo "Seed list: $seed_links links, $seed_bytes bytes"
 
 echo "Cores in place:"
-ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/
+ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/ app/src/main/assets/

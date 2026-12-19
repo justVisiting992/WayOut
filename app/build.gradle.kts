@@ -8,6 +8,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Base versionCode. The ABI splits add their offsets on top
+// (arm64-v8a +1, armeabi-v7a +2, below); scripts/check-version.sh
+// and scripts/verify-apk.sh read this base, so it is the one
+// number a version bump edits, past both offsets of the last
+// release.
+val baseVersionCode = 22
+
 android {
     namespace = "app.wayout"
     compileSdk = 35
@@ -16,7 +23,7 @@ android {
         applicationId = "app.wayout"
         minSdk = 29
         targetSdk = 35
-        versionCode = 22
+        versionCode = baseVersionCode
         versionName = "0.9.18-beta"
         // Log header truth: exact build and core versions,
         // read from the one pins file and the CI commit, so
@@ -41,7 +48,22 @@ android {
                 " hev " + (pins["HEV_VERSION"] ?: "?") + "\"",
         )
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    // Two APKs, one per ABI, no universal and no x86 (user
+    // order, 2026-12-19: armv7 joins this publish). Every
+    // bundled core publishes both ABIs at the pinned version,
+    // so the splits only choose which native folder ships.
+    // The ABI in each release asset name is what the in-app
+    // update checker matches on.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 
@@ -85,6 +107,34 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+        }
+    }
+}
+
+// Split versionCodes, PattNG's offsets: arm64-v8a base + 1,
+// armeabi-v7a base + 2, so the two APKs of one version never
+// share a code and neither reads as a downgrade of the other.
+// The base is baseVersionCode at the top of this file, and
+// the next release bumps the base past both offsets.
+// scripts/verify-apk.sh computes the same expected code per
+// ABI from that base, so a drift here fails the build guard.
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters
+                .find {
+                    it.filterType ==
+                        com.android.build.api.variant.FilterConfiguration
+                            .FilterType.ABI
+                }?.identifier
+            val offset = when (abi) {
+                "arm64-v8a" -> 1
+                "armeabi-v7a" -> 2
+                else -> 0
+            }
+            if (offset != 0) {
+                output.versionCode.set(baseVersionCode + offset)
+            }
         }
     }
 }

@@ -43,4 +43,52 @@ class UpdateCheckerTest {
             UpdateChecker.namedAbisOf("wayout-v1.0.0-universal.apk"),
         )
     }
+
+    @Test
+    fun assetChoiceFollowsPhoneAbiOrder() {
+        val both = listOf(
+            "WayOut-v0.9.18-beta-armeabi-v7a.apk",
+            "WayOut-v0.9.18-beta-arm64-v8a.apk",
+        )
+        // Arm64 phone: arm64 asset even when listed second.
+        assertEquals(
+            1,
+            UpdateChecker.chooseAssetIndex(
+                both, listOf("arm64-v8a", "armeabi-v7a", "armeabi"),
+            ),
+        )
+        // Armv7-only phone: the armv7 asset.
+        assertEquals(
+            0,
+            UpdateChecker.chooseAssetIndex(
+                both, listOf("armeabi-v7a", "armeabi"),
+            ),
+        )
+        // Arm64 phone, arm64 asset missing: armv7 still runs.
+        assertEquals(
+            0,
+            UpdateChecker.chooseAssetIndex(
+                listOf("WayOut-v0.9.18-beta-armeabi-v7a.apk"),
+                listOf("arm64-v8a", "armeabi-v7a", "armeabi"),
+            ),
+        )
+        // No supported ABI named: universal, then unnamed.
+        assertEquals(
+            1,
+            UpdateChecker.chooseAssetIndex(
+                listOf(
+                    "WayOut-v1.0.0-x86_64.apk",
+                    "WayOut-v1.0.0-universal.apk",
+                ),
+                listOf("armeabi-v7a", "armeabi"),
+            ),
+        )
+        assertEquals(
+            null,
+            UpdateChecker.chooseAssetIndex(
+                listOf("WayOut-v1.0.0-x86_64.apk"),
+                listOf("armeabi-v7a", "armeabi"),
+            ),
+        )
+    }
 }

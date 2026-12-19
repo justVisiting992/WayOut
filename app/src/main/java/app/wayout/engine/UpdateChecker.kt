@@ -108,27 +108,17 @@ object UpdateChecker {
                 return@synchronized UpdateCheckResult.UpToDate
             }
             val assets = json.optJSONArray("assets")
-            val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
-            var byAbi: JSONObject? = null
-            var universal: JSONObject? = null
-            var firstApk: JSONObject? = null
+            val assetList = ArrayList<JSONObject>()
             if (assets != null) {
                 for (i in 0 until assets.length()) {
-                    val asset = assets.optJSONObject(i) ?: continue
-                    val name = asset.optString("name")
-                    val lower = name.lowercase()
-                    if (!lower.endsWith(".apk")) continue
-                    // First match wins per seat, as HWA's loop
-                    // intends: a later debug or duplicate asset
-                    // never replaces the release asset. An APK
-                    // named for another ABI is never the fallback.
-                    val namedAbis = namedAbisOf(lower)
-                    if (byAbi == null && abi.isNotEmpty() && abi in namedAbis) byAbi = asset
-                    if (universal == null && lower.contains("universal")) universal = asset
-                    if (firstApk == null && namedAbis.isEmpty()) firstApk = asset
+                    assets.optJSONObject(i)?.let { assetList.add(it) }
                 }
             }
-            val chosen = byAbi ?: universal ?: firstApk
+            val chosenIndex = chooseAssetIndex(
+                assetList.map { it.optString("name") },
+                Build.SUPPORTED_ABIS.toList(),
+            )
+            val chosen = chosenIndex?.let { assetList[it] }
             UpdateCheckResult.Available(
                 UpdateInfo(
                     version = remote,
@@ -179,6 +169,39 @@ object UpdateChecker {
             (host == "github.com" || host.endsWith(".github.com") ||
                 host.endsWith(".githubusercontent.com"))
     }.getOrDefault(false)
+
+    /**
+     * Which release asset fits this phone, by index into
+     * [names]. The phone's supported ABIs are tried in their
+     * own order, so an arm64 phone takes the arm64 APK and
+     * only falls to the armv7 APK if no arm64 asset exists,
+     * while an armv7-only phone takes armv7. Then a universal
+     * APK, then the first APK naming no ABI. An APK named for
+     * an ABI this phone does not support is never chosen.
+     * First match wins per seat, as HWA's loop intends: a
+     * later debug or duplicate asset never replaces the
+     * release asset. Internal so unit tests can pin it.
+     */
+    internal fun chooseAssetIndex(
+        names: List<String>,
+        supportedAbis: List<String>,
+    ): Int? {
+        val apks = names.indices.filter {
+            names[it].lowercase().endsWith(".apk")
+        }
+        for (abi in supportedAbis) {
+            val hit = apks.firstOrNull {
+                abi in namedAbisOf(names[it].lowercase())
+            }
+            if (hit != null) return hit
+        }
+        apks.firstOrNull {
+            names[it].lowercase().contains("universal")
+        }?.let { return it }
+        return apks.firstOrNull {
+            namedAbisOf(names[it].lowercase()).isEmpty()
+        }
+    }
 
     /**
      * ABI names an asset carries, longest first with matched

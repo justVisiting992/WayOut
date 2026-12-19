@@ -26,7 +26,7 @@
 ![Exit](https://img.shields.io/badge/EXIT-CHAINED_CONFIGS-00C853?style=for-the-badge&labelColor=404040)
 ![Checked first](https://img.shields.io/badge/CHECKED--FIRST-THEN_SERVED-7B1FA2?style=for-the-badge&labelColor=404040)
 
-![Android](https://img.shields.io/badge/Android-arm64--v8a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
+![Android](https://img.shields.io/badge/Android-arm64--v8a_%2B_armeabi--v7a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
 ![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI-1E88E5?style=for-the-badge&labelColor=404040)
 ![Updates](https://img.shields.io/badge/UPDATES-VIA_GITHUB-FF9800?style=for-the-badge&labelColor=404040)
 
@@ -58,7 +58,11 @@
 
 </div>
 
-برای Android 10 (API 29) و بالاتر، فقط گوشی‌های arm64. نسخه‌های قبلی در
+برای Android 10 (API 29) و بالاتر، گوشی‌ها و تبلت‌های arm64 و armv7.
+هر نسخه دو APK دارد: `arm64-v8a` برای تقریباً همهٔ گوشی‌های بعد از
+۲۰۱۵ و `armeabi-v7a` برای گوشی‌های قدیمی‌تر ۳۲ بیتی. اگر مطمئن
+نیستید، اول arm64 را امتحان کنید؛ روی گوشی‌ای که نتواند اجراش کند
+اصلاً نصب نمی‌شود و آن وقت نوبت نسخهٔ armv7 است. نسخه‌های قبلی در
 **[صفحهٔ نسخه‌ها](https://github.com/justVisiting992/WayOut/releases)**
 هستند. نسخهٔ جدید روی نسخهٔ قبلی نصب می‌شود و تنظیمات و هویت
 ذخیره‌شدهٔ WARP می‌ماند.
@@ -338,7 +342,8 @@ cd WayOut
 
 - `app/libs/libv2ray.aar` برای AndroidLibXrayLite
 - `libaether.so` و `libzeptun.so` و `libzeptun-jni.so` و
-  `libhev-socks5-tunnel.so` در `app/src/main/jniLibs/arm64-v8a/`
+  `libhev-socks5-tunnel.so` در `app/src/main/jniLibs/arm64-v8a/` و
+  `app/src/main/jniLibs/armeabi-v7a/`
 - `app/src/main/assets/mixed_seed.txt` برای فهرست فعلی خروجی‌های
   Collector؛ همان فهرست داخلی‌ای که نصب تازه وقتی اولین دانلود
   فهرستش نشد به آن برمی‌گردد
@@ -346,7 +351,7 @@ cd WayOut
 این فایل‌ها در gitignore هستند
 و هیچ‌وقت commit نمی‌شوند. همین اسکریپت در CI هم اجرا می‌شود، پس
 ساخت محلی و ساخت GitHub Actions دقیقاً همان هسته‌ها را همراه
-دارند. APK دیباگ در `app/build/outputs/apk/debug/app-debug.apk`
+دارند. APKهای دیباگ در `app/build/outputs/apk/debug/`، برای هر معماری یکی،
 ساخته می‌شود. ساخت نسخهٔ رسمی فقط در GitHub Actions امضا می‌شود و
 ساخت محلی بدون keystore عمداً بدون امضا می‌ماند.
 
