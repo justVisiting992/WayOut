@@ -47,9 +47,8 @@ android {
                 " zeptun " + (pins["ZEPTUN_VERSION"] ?: "?") +
                 " hev " + (pins["HEV_VERSION"] ?: "?") + "\"",
         )
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        // No ndk abiFilters: AGP refuses abiFilters beside ABI
+        // splits, and the splits below are the filter.
     }
 
     // Two APKs, one per ABI, no universal and no x86 (user
