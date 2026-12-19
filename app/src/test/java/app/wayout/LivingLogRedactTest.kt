@@ -217,6 +217,31 @@ class LivingLogRedactTest {
     }
 
     @Test
+    fun bareDashlessUuidAndSchemeLessHostPortAreRedacted() {
+        // The whole scrubbed string is the credential: no marker
+        // punctuation for the fast path to notice.
+        val bare = "123e4567e89b12d3a456426614174000"
+        assertEquals("[uuid]", LivingLog.redact(bare))
+        // The real road: a private subscription names the config
+        // with its own dashless UUID, kept as candidate name.
+        val line = "{\"name\":\"$bare\",\"country\":\"CH\"}"
+        val redacted = LivingLog.redact(line)
+        assertAbsent(redacted, bare)
+        assertTrue(redacted.contains("\"name\":\"[uuid]\""))
+        assertTrue(redacted.contains("\"country\":\"CH\""))
+        assertValidJson(redacted)
+        // Scheme-less destination in free text goes; a file:line
+        // stack frame and a clock time survive.
+        val free = LivingLog.redact(
+            "dial node.example.net:8443/path failed at Engine.kt:6834 23:46",
+        )
+        assertAbsent(free, "node.example.net")
+        assertTrue(free.contains("[destination]"))
+        assertTrue(free.contains("Engine.kt:6834"))
+        assertTrue(free.contains("23:46"))
+    }
+
+    @Test
     fun pemAndLongBase64AreRedacted() {
         val pem = "key -----BEGIN PRIVATE KEY-----\n" +
             "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCsecretpemmaterial\n" +

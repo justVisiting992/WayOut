@@ -268,9 +268,15 @@ object Announcements {
         return links
     }
 
-    /** Plain text only: format controls stripped, capped. */
+    /**
+     * Plain text only: format controls stripped, capped. ZWNJ and
+     * ZWJ survive, as in UpdateChecker: Persian words are built
+     * with ZWNJ (قابلیت‌های), and stripping it fuses the word into
+     * a shape no Persian reader wrote. Every other format control
+     * (bidi overrides, zero-width space, BOM) still goes.
+     */
     private fun clean(text: String, cap: Int): String =
-        text.replace(Regex("[\\p{Cf}]"), "").trim().take(cap)
+        text.replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), "").trim().take(cap)
 
     private fun isHttps(url: String): Boolean = runCatching {
         val parsed = URL(url)

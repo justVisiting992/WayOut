@@ -495,6 +495,20 @@ object LivingLog {
         """\b(tcp|udp):(\[[^\]]+]|[^\s:"']+):(\d{1,5})\b""",
     )
 
+    // A scheme-less host:port in free text ("dial node.example.net:8443")
+    // is a destination identity urlReg cannot see. The callback spares
+    // file:line stack frames (Engine.kt:6834), whose suffix is a file
+    // extension, and ports outside the real range.
+    private val hostPortReg = Regex(
+        """(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+""" +
+            """([A-Za-z]{2,}):(\d{1,5})(?![0-9])(?:/[^\s"'<>\])}]*)?""",
+    )
+    private val fileExtensions = setOf(
+        "kt", "java", "json", "txt", "md", "xml", "yml", "yaml", "gradle",
+        "properties", "log", "so", "apk", "zip", "html", "css", "js",
+        "ts", "py", "sh", "toml", "cfg", "ini",
+    )
+
     private val emailReg = Regex(
         """\b[^\s@:"',;|)\]}]+@[^\s@:"',;|)\]}]+\.[A-Za-z]{2,}\b""",
     )
@@ -558,7 +572,13 @@ object LivingLog {
      * Redacts credential and identity shapes inside free text, message
      * or field value, before it enters the file and again on export.
      * Fast path: text with no marker at all (a candidate name, a
-     * country, a fingerprint kind, a count) returns untouched.
+     * country, a fingerprint kind, a count) returns untouched. A
+     * bare 32-hex dashless UUID is a marker by itself: it carries
+     * no punctuation, so without this check a private subscription
+     * naming a config with its own UUID would leak the credential
+     * through the kept candidate name into the shared log. Users
+     * in Iran share these logs for diagnosis, so the file must be
+     * safe to hand over whole.
      */
     private fun scrubText(text: String): String {
         if (text.isEmpty()) return text
@@ -568,7 +588,8 @@ object LivingLog {
             '{' in text || '[' in text || '%' in text ||
             assignFragments.any { it in lower } ||
             "bearer" in lower || "basic" in lower || "begin" in lower ||
-            text.length >= 40
+            text.length >= 40 ||
+            (text.length >= 32 && uuidNoDashReg.containsMatchIn(text))
         if (!hasMarker) return text
 
         var result = text
@@ -659,6 +680,17 @@ object LivingLog {
         if ("tcp:" in lower || "udp:" in lower) {
             result = destinationReg.replace(result) { match ->
                 match.groupValues[1] + ":[destination]"
+            }
+        }
+        if ('.' in result && ':' in result) {
+            result = hostPortReg.replace(result) { match ->
+                val suffix = match.groupValues[1].lowercase(Locale.ROOT)
+                val port = match.groupValues[2].toIntOrNull() ?: 0
+                if (suffix in fileExtensions || port !in 1..65535) {
+                    match.value
+                } else {
+                    "[destination]"
+                }
             }
         }
         if ('@' in result) {

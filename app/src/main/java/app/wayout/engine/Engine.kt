@@ -6839,7 +6839,14 @@ object Engine {
                                 ),
                             ),
                         )
-                        -1L
+                        // -3 is not tested, exactly as in
+                        // fillSparesGated: a measure that threw
+                        // tested nobody, so the candidate is
+                        // neither counted nor branded dead. -1
+                        // here branded it for a local failure
+                        // that says nothing about the road in
+                        // Iran or anywhere else.
+                        -3L
                     }
                     if (delay < 0 || required == null) {
                         Triple(candidate, delay, null)

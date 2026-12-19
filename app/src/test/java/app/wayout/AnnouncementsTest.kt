@@ -65,6 +65,19 @@ class AnnouncementsTest {
     }
 
     @Test
+    fun persianZwnjSurvivesCleaning() {
+        // قابلیت‌های carries ZWNJ; stripping it fuses the word.
+        // Other format controls still go.
+        val parsed = Announcements.parse(
+            "{\"announcements\":[{\"id\":\"fa-note\"," +
+                "\"body_fa\":\"قابلیت\u200cهای جدید\u200b\u202e\"," +
+                "\"body_en\":\"New\"}]}",
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("قابلیت\u200cهای جدید", parsed[0].body(isFa = true))
+    }
+
+    @Test
     fun emptyAndBrokenFilesShowNothing() {
         assertTrue(Announcements.parse("""{"announcements": []}""").isEmpty())
         assertTrue(Announcements.parse("not json").isEmpty())

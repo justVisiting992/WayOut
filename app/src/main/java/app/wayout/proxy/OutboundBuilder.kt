@@ -1085,6 +1085,14 @@ object OutboundBuilder {
                 "v", "ps", "add", "port", "id", "aid", "scy", "net", "type", "host",
                 "path", "tls", "sni", "alpn", "fp", "cs", "cp", "esr", "insecure",
                 "allowInsecure", "allow_insecure", "ech", "vcn", "pcs", "dialMode", "tut",
+                // fm and echOutbound are lifted only so
+                // rejectUnsupported can refuse them by name.
+                // Left off this list they were invisible, and a
+                // vmess link asking for finalMask or an ECH
+                // outbound was silently built without it:
+                // weaker TLS than the link requested, on a road
+                // where DPI reads exactly that difference.
+                "fm", "echOutbound",
             )
             val map = HashMap<String, String>()
             for (key in keys) ProxyLink.jsonField(json, key)?.let { map[key] = it }

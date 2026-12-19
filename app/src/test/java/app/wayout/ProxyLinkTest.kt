@@ -1,11 +1,13 @@
 package app.wayout
 
+import app.wayout.proxy.OutboundBuilder
 import app.wayout.proxy.ProxyLink
 import app.wayout.proxy.ProxyProtocol
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -76,6 +78,26 @@ class ProxyLinkTest {
         val noNet = """{"ps":"VM","add":"example.com","port":"443",""" +
             """"id":"123e4567-e89b-12d3-a456-426614174000"}"""
         assertNull(ProxyLink.parse("vmess://${b64(noNet)}"))
+    }
+
+    @Test
+    fun vmessFinalMaskAndEchOutboundRejectByName() {
+        // fm and echOutbound must reach rejectUnsupported: built
+        // without them, the outbound is weaker than the link asked.
+        for ((key, value) in listOf("fm" to "mask", "echOutbound" to "ech-node")) {
+            val json = "{\"v\":\"2\",\"ps\":\"VM\",\"add\":\"example.com\"," +
+                "\"port\":\"443\",\"id\":\"123e4567-e89b-12d3-a456-426614174000\"," +
+                "\"aid\":\"0\",\"net\":\"ws\",\"$key\":\"$value\"}"
+            val candidate = ProxyLink.parse("vmess://${b64(json)}")
+            assertNotNull(candidate)
+            val built = OutboundBuilder.buildOutboundChecked(candidate!!)
+            assertNull(built.outbound)
+            assertTrue(
+                (built.rejectReason ?: "").contains(
+                    if (key == "fm") "finalMask" else "echOutbound",
+                ),
+            )
+        }
     }
 
     @Test
