@@ -615,6 +615,11 @@ object L10n {
         "List unavailable, using cached configs" to "فهرست در دسترس نیست؛ از کانفیگ‌های ذخیره‌شده استفاده می‌شود",
         "List fetch failed, trying the other entry road" to "گرفتن فهرست نشد؛ راه دیگر ورودی را امتحان می‌کنم",
         "Entry road dead, trying the other entry road" to "راه ورودی جواب نمی‌دهد؛ راه دیگر را امتحان می‌کنم",
+        "Entry road not carrying data" to "راه ورودی داده رد نمی‌کند",
+        "Entry road not carrying data, trying another gateway" to
+            "راه ورودی داده رد نمی‌کند؛ دروازهٔ دیگری را امتحان می‌کنم",
+        "Entry road not carrying data, trying another name" to
+            "راه ورودی داده رد نمی‌کند؛ نام دیگری را امتحان می‌کنم",
         "Local network proxy open without authentication" to "پروکسی شبکهٔ محلی بدون رمز باز است",
         "Network back" to "شبکه برگشت",
         "Network back, reconnecting entry" to "شبکه برگشت؛ ورودی دوباره وصل می‌شود",
