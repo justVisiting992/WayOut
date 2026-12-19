@@ -53,6 +53,29 @@ object Countries {
 
     private val byCode = ALL.associateBy { it.code }
 
+    /** Minimum cached configs for a country to appear in the selection list. */
+    const val MIN_SELECTABLE_CONFIGS = 10
+
+    /**
+     * Countries shown in the selection list (user order
+     * 2026-12-19): a country with fewer than
+     * [MIN_SELECTABLE_CONFIGS] configs in the cached list is
+     * omitted, exactly 10 is shown. The one exception is the
+     * currently selected country: if its count later falls
+     * below the threshold it stays visible with its checkmark,
+     * so the selection never silently vanishes from the list
+     * while the country card still names it, and serving is
+     * untouched. Picking another pool ends the exception.
+     * Automatic, Saved and Subscriptions are separate rows and
+     * never pass through here.
+     */
+    fun visible(
+        countries: List<Pair<Country, Int>>,
+        selectedCode: String?,
+    ): List<Pair<Country, Int>> = countries.filter { (country, count) ->
+        count >= MIN_SELECTABLE_CONFIGS || country.code == selectedCode
+    }
+
     fun of(code: String?): Country? = code?.let {
         val upper = it.uppercase()
         byCode[upper] ?: CountryNames.nameOf(upper)?.let { name -> Country(upper, name) }
@@ -60,11 +83,15 @@ object Countries {
 
     /**
      * Selectable countries, dynamic from the cached mixed list:
-     * every country flag found in a cached config name becomes
-     * selectable, with its config count, unioned with the
-     * default 23 so a country the list rotated out stays
-     * pickable. Cache empty or unreadable: the default 23
-     * alone, no counts. Sorted by name. Junk flags with no ISO
+     * every country flag found in a cached config name is
+     * counted, unioned with the default 23. The selection list
+     * then shows only countries at or above
+     * [MIN_SELECTABLE_CONFIGS] through [visible], so a country
+     * the list rotated out, or one with only a handful of
+     * configs, is omitted. Cache empty or unreadable: the
+     * default 23 alone, no counts, so no country row shows
+     * until a list lands and is counted. Sorted by name. Junk
+     * flags with no ISO
      * name never become countries. Selection, pool and the
      * country proof gate are code-generic in Engine, so any
      * country found here rides the same checked road.

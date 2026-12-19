@@ -7054,8 +7054,13 @@ class MainActivity : Activity() {
         list.addView(subscriptionsEntry(session))
         list.addView(countryRow(session, null, "🌐 Automatic", "Any country. Random order, first that answers serves."))
         // Every country row loaded at once (user order
-        // 2026-12-13): no Show more collapse step.
-        val countries = Countries.selectable(this)
+        // 2026-12-13): no Show more collapse step. Countries
+        // with fewer than 10 cached configs are omitted (user
+        // order 2026-12-19); the selected country stays visible
+        // even below the threshold, see Countries.visible.
+        val countries = Countries.visible(
+            Countries.selectable(this), Engine.selectedCountryCode,
+        )
         for ((country, count) in countries) {
             list.addView(
                 countryRow(
