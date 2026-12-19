@@ -1,11 +1,11 @@
 package app.wayout
 
 /**
- * The Session steps sheet auto-scroll decision, pure so the
- * burst case is unit-tested: the sheet stays pinned to the
- * newest entry while the reader is at or near the bottom,
- * and a reader who scrolled up into history is never yanked
- * down by a new entry landing.
+ * The Session steps sheet auto-scroll decisions, pure so the
+ * burst and race cases are unit-tested: the sheet stays
+ * pinned to the newest entry while the reader is at or near
+ * the bottom, and a reader who scrolled up into history is
+ * never yanked down by a new entry landing.
  *
  * The pinned state is tracked from the reader's own scroll
  * position, never recomputed after appending: a burst of
@@ -60,5 +60,134 @@ object HistoryAutoScroll {
         if (!pinned || touching || distancePx <= 0) return Follow.NONE
         if (!animatorsEnabled || distancePx > viewportPx) return Follow.JUMP
         return Follow.SMOOTH
+    }
+
+    /**
+     * What releasing the list may do. Only an entry that
+     * landed while the finger held the list is owed a catch
+     * up: a plain nudge up within the pin threshold, released
+     * with nothing new below, stays where the reader put it,
+     * and a fling toward history is the reader leaving, so
+     * the catch up is dropped instead of snapping back to
+     * the bottom and killing the fling. [fingerVelocityY] is
+     * the finger's own velocity, positive moving down the
+     * screen toward history, the ScrollView.fling sign. A
+     * fling toward the newest entry and a slow release both
+     * catch up; a cancelled gesture passes zero velocity,
+     * because the system starts no fling for it. The caller
+     * clears its pending flag either way.
+     */
+    fun releaseAction(
+        pinned: Boolean,
+        followPending: Boolean,
+        distancePx: Int,
+        viewportPx: Int,
+        animatorsEnabled: Boolean,
+        fingerVelocityY: Float,
+        minFlingVelocity: Float,
+    ): Follow {
+        if (!followPending) return Follow.NONE
+        if (fingerVelocityY > minFlingVelocity) return Follow.NONE
+        return followAction(
+            pinned = pinned,
+            touching = false,
+            distancePx = distancePx,
+            viewportPx = viewportPx,
+            animatorsEnabled = animatorsEnabled,
+        )
+    }
+
+    enum class Glide {
+        /** Still travelling toward the target: pin stays frozen. */
+        CONTINUE,
+
+        /** At the bottom: the glide is done, pin is live again. */
+        LANDED,
+
+        /**
+         * Reached the target but the bottom grew past it (an
+         * entry landed mid-glide after the last follow check):
+         * the glide is done and a fresh follow is owed, or the
+         * auto-scrolling flag would stick and freeze the pin.
+         */
+        LANDED_SHORT,
+
+        /**
+         * Moved against the glide: someone else owns the
+         * position now (wheel, keyboard, accessibility, a
+         * layout jump the scroller pulled back). The glide is
+         * done and this position is the reader's, so the pin
+         * is recomputed from it instead of staying frozen
+         * while the reader sits in history.
+         */
+        INTERRUPTED,
+
+        /**
+         * A jump superseded the glide while its scroller was
+         * still draining toward the old target (animators
+         * turned off mid-glide is the road here, since a jump
+         * cannot abort a ScrollView scroller), and the drain
+         * has reached that target: a fresh follow lands back
+         * on the bottom for good.
+         */
+        SUPERSEDED_DRAINED,
+    }
+
+    /**
+     * One scroll change while our own glide owns the list.
+     * The glide only ever moves down toward [targetY], so
+     * reaching the target short of the bottom and moving
+     * back up are both endings, never positions to freeze
+     * the pin on. [superseded] marks the draining scroller
+     * after a jump: it only ever moves up toward the old
+     * target, and moving down again is the reader.
+     */
+    fun glideEvent(
+        scrollY: Int,
+        targetY: Int,
+        lastY: Int,
+        distancePx: Int,
+        superseded: Boolean,
+    ): Glide {
+        if (superseded) {
+            if (scrollY > lastY) return Glide.INTERRUPTED
+            if (scrollY <= targetY + 1) return Glide.SUPERSEDED_DRAINED
+            return Glide.CONTINUE
+        }
+        if (distancePx <= 1) return Glide.LANDED
+        if (scrollY >= targetY) return Glide.LANDED_SHORT
+        if (scrollY < lastY) return Glide.INTERRUPTED
+        return Glide.CONTINUE
+    }
+
+    /** Rows to drop from the top and the first row to append. */
+    data class WindowShift(val drop: Int, val appendFrom: Int)
+
+    /**
+     * How the rendered rows become [steps] by dropping a
+     * prefix and appending a suffix, or null when no prefix
+     * drop lines the two up and a full rebuild is the only
+     * honest road (history cleared, a fresh session). The
+     * bounded history window sliding at its cap is the case
+     * that matters: size stays at the cap, the oldest rows
+     * leave and new ones land, and dropping plus appending
+     * keeps every surviving row view in place instead of
+     * rebuilding the whole list under the reader. The
+     * largest overlap wins, so an append-only update drops
+     * nothing. Steps carry their timestamps, so equal steps
+     * are the same step, never a coincidence to line up on.
+     */
+    fun <T> windowShift(rendered: List<T>, steps: List<T>): WindowShift? {
+        if (rendered.isEmpty()) return WindowShift(drop = 0, appendFrom = 0)
+        for (drop in 0 until rendered.size) {
+            val overlap = rendered.size - drop
+            if (overlap > steps.size) continue
+            if (rendered.subList(drop, rendered.size) ==
+                steps.subList(0, overlap)
+            ) {
+                return WindowShift(drop = drop, appendFrom = overlap)
+            }
+        }
+        return null
     }
 }

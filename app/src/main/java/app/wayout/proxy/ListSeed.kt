@@ -24,8 +24,13 @@ import java.io.ByteArrayOutputStream
  *
  * Precedence, decided in [plan] and nowhere else: an
  * existing usable cache always wins, fresh or stale,
- * exactly as before this seed existed. The seed is read
- * only when no usable cache exists. Even then the live
+ * exactly as before this seed existed. Usable means
+ * [isUsableList]: a cache that parses to a handful of
+ * configs, a torn or truncated body or an old tiny list
+ * left by an earlier install, is not a usable cache and
+ * never beats the fresh seed baked into a newer APK.
+ * The seed is read only when no usable cache exists.
+ * Even then the live
  * download is tried first, bounded shorter because a
  * fallback stands behind it, so a healthy road still
  * starts from the freshest list and an old seed can
@@ -57,6 +62,40 @@ object ListSeed {
     // the fetch keeps its full deadline.
     const val FETCH_TIMEOUT_WITH_SEED_MS = 15_000
     const val FETCH_TIMEOUT_WITHOUT_SEED_MS = 45_000
+
+    /**
+     * Minimum parseable configs for a mixed list body to
+     * count as a list at all. This is the same 1,000 floor
+     * scripts/fetch-cores.sh already refuses to ship a seed
+     * below, applied to every road the mixed list takes:
+     * the on-device cache, the seed and a downloaded body.
+     * The real Collector list carries 13,092 configs, so the
+     * floor sits under 8 percent of a real list: ordinary
+     * Collector shrink or swing never trips it, while a body
+     * under it is a torn write, a truncated download or an
+     * old tiny cache, none of which may pose as the list,
+     * lock the seed out for the fresh-cache window, or be
+     * stored over a good cache. One parseable config is a
+     * config, not a list.
+     *
+     * Scope: the Collector mixed list only. Subscriptions,
+     * Saved exits and a picked single config are the user's
+     * own pools and are never gated by this floor.
+     *
+     * Known limit, accepted: a body truncated to a few
+     * thousand configs still passes. A fraction-of-seed test
+     * would catch that, but it would force a seed parse on
+     * every connect to learn the reference count and would
+     * reject a legitimately shrunken fresh list in favour of
+     * an older seed, then re-fetch on every connect. The
+     * absolute floor is the founded guard the build already
+     * uses; the stale-cache refresh heals the rest.
+     */
+    const val MIN_USABLE_CONFIGS = 1_000
+
+    /** True when [candidateCount] parseable configs make a usable mixed list. */
+    fun isUsableList(candidateCount: Int): Boolean =
+        candidateCount >= MIN_USABLE_CONFIGS
 
     data class Plan(
         /** Serve the on-device cache now; no fetch in the connect path. */
@@ -114,8 +153,11 @@ object ListSeed {
      * asset is absent (a build that never ran
      * fetch-cores.sh), unreadable, empty, or past the junk
      * cap; callers then behave exactly as before the seed
-     * existed. Parseability is the caller's check, with
-     * the same parser the cache and the download pass.
+     * existed. Usability is the caller's check, with the
+     * same parser the cache and the download pass and the
+     * [isUsableList] floor: a seed under the floor is no
+     * seed, so it neither shortens the fetch bound nor
+     * serves as the fallback.
      */
     fun read(context: Context): String? {
         if (readAttempted) return cachedText

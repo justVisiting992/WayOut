@@ -52,18 +52,36 @@ object ProxyLink {
      * ID or fingerprint are separate candidates, because one variant can connect where
      * another cannot. Only verbatim repeats of the same link collapse.
      */
-    // Junk guard (slice 3): a list body is a few hundred links.
-    // Lines and candidates are capped so a hostile or corrupt
-    // body cannot grow memory or the pool without bound; the cap
-    // is far above the Collector's published lists.
-    private const val MAX_CANDIDATES = 10_000
+    // Junk guard (slice 3), resized 2026-12-19: the old 10,000
+    // candidate cap truncated the real Collector list, whose
+    // seed alone carries 13,092 configs, so the pool and every
+    // country count silently lied about the tail of the list.
+    // The cap is now 32,768, about 2.5 times the real list, so
+    // Collector growth does not re-truncate it soon. That is
+    // safe on memory because every body that reaches parseAll
+    // is already capped at 16 MiB upstream (the SocksHttp list
+    // fetch, the cache file, the seed asset and subscription
+    // bodies all carry that cap): retained raw lines are
+    // substrings of that body and identities duplicate only
+    // part of a raw line, so retained text is bounded by the
+    // body, not by cap times line length. The cap bounds the
+    // candidate object count and the downstream pool work.
+    // A parse that lands exactly on the cap may have been
+    // truncated; callers that log should say so.
+    const val MAX_CANDIDATES = 32_768
     private const val MAX_LINE_CHARS = 8_192
     private const val MAX_NAME_CHARS = 256
     // Dedupe memory caps: candidate lines remembered whole, junk
     // lines never stored at all, base64 blobs remembered by hash
     // with a small expansion budget. A hostile body of junk
-    // lines cannot grow the seen set line by line.
-    private const val MAX_SEEN_RAW = 20_000
+    // lines cannot grow the seen set line by line. The seen cap
+    // is twice the candidate cap, so it never becomes the
+    // truncation that bites first: a real list can carry as
+    // many distinct junk candidate-shaped lines as real configs
+    // before either cap stops collection. Seen strings are the
+    // same substrings of the 16 MiB body, so this bounds hash
+    // entries, not retained text beyond the body.
+    private const val MAX_SEEN_RAW = 65_536
     private const val MAX_BLOB_EXPANSIONS = 8
 
     fun parseAll(body: String): List<ProxyCandidate> {

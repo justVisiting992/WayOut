@@ -52,6 +52,7 @@ import android.view.ViewConfiguration
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -251,6 +252,34 @@ class MainActivity : Activity() {
     private var historyPinned: Boolean = true
     private var historyTouching: Boolean = false
     private var historyAutoScrolling: Boolean = false
+    // The glide's target and last position, so its ending is
+    // recognised even when it lands short of a bottom that
+    // grew mid-glide or something else moves the list against
+    // it: either ending clears historyAutoScrolling instead
+    // of leaving the pin frozen on a reader now in history.
+    // Superseded marks a jump that landed while the glide's
+    // scroller still drains toward its old target.
+    private var historyAutoScrollTargetY: Int = 0
+    private var historyAutoScrollLastY: Int = 0
+    private var historyAutoScrollSuperseded: Boolean = false
+    // An entry landed while the finger held the list: the
+    // release owes a catch up, judged by HistoryAutoScroll
+    // .releaseAction. A release with nothing pending is a
+    // nudge or a fling and is left exactly as the reader
+    // made it.
+    private var historyFollowPending: Boolean = false
+    // One follow waiting for the layout pass that measures
+    // the new rows, coalesced: a post() runs before that
+    // pass and judged the distance against the old height,
+    // landing one entry short. Instant and a release's
+    // velocity ride along with the waiting follow.
+    private var historyFollowAfterLayout: Boolean = false
+    private var historyFollowInstant: Boolean = false
+    private var historyReleaseVelocityY: Float? = null
+    // Our own anchor correction when the history window
+    // slides: its scroll change says nothing about the
+    // reader and must not recompute the pin.
+    private var historyAnchorAdjusting: Boolean = false
     private val historyTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private lateinit var countryValueView: TextView
     private lateinit var mainKeySection: FrameLayout
@@ -3815,6 +3844,37 @@ class MainActivity : Activity() {
         private val slopPx: Int =
             ViewConfiguration.get(this@MainActivity).scaledTouchSlop
 
+        /**
+         * The real end of a gesture on this list, with the
+         * finger's velocity in the ScrollView.fling sign
+         * (positive toward the top), zero for a cancel. Fires
+         * for every release, taken over by the sheet or not,
+         * after the content has had the event. This is the
+         * one release a listener can trust: the synthetic
+         * ACTION_CANCEL that hands a drag to the sheet also
+         * reaches touch listeners with the finger still down,
+         * and the real release of a taken-over gesture never
+         * reaches them at all, so a listener reading either
+         * as the end of the touch is wrong both ways. Only
+         * the history sheet sets it; every other sheet
+         * leaves it null.
+         */
+        var onRealTouchEnd: ((velocityY: Float, cancelled: Boolean) -> Unit)? = null
+
+        /**
+         * Ends the content's own drag when the sheet takes
+         * the gesture over. The finger is still down: this
+         * cancel is not a release and nothing may read it
+         * as one (see onRealTouchEnd).
+         */
+        private fun dispatchSyntheticCancel(event: MotionEvent) {
+            val cancel = MotionEvent.obtain(event).apply {
+                action = MotionEvent.ACTION_CANCEL
+            }
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
+        }
+
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -3902,11 +3962,7 @@ class MainActivity : Activity() {
                         ) {
                             takingOver = true
                             if (scrollBefore > 0) scrollTo(0, 0)
-                            val cancel = MotionEvent.obtain(event).apply {
-                                action = MotionEvent.ACTION_CANCEL
-                            }
-                            super.dispatchTouchEvent(cancel)
-                            cancel.recycle()
+                            dispatchSyntheticCancel(event)
                             // The whole past-the-top distance,
                             // slop included: content never
                             // scrolled it, so subtracting slop
@@ -3919,11 +3975,7 @@ class MainActivity : Activity() {
                             session.shouldConsumeNested(true, scrollY)
                         ) {
                             takingOver = true
-                            val cancel = MotionEvent.obtain(event).apply {
-                                action = MotionEvent.ACTION_CANCEL
-                            }
-                            super.dispatchTouchEvent(cancel)
-                            cancel.recycle()
+                            dispatchSyntheticCancel(event)
                             val first = totalDrag - slopPx
                             val leftover = session.applyNestedDelta(first)
                             if (leftover > 0) scrollBy(0, leftover)
@@ -3962,6 +4014,8 @@ class MainActivity : Activity() {
                     tracker = null
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     topPullPx = 0f
+                    val cancelled =
+                        event.actionMasked == MotionEvent.ACTION_CANCEL
                     if (!takingOver) {
                         val handled = super.dispatchTouchEvent(event)
                         // The grab may have frozen an enter or
@@ -3970,11 +4024,15 @@ class MainActivity : Activity() {
                         // nearer rest instead of leaving it
                         // parked between heights.
                         session.resumeAfterTouch()
+                        onRealTouchEnd?.invoke(
+                            if (cancelled) 0f else velocityY, cancelled,
+                        )
                         return handled
                     }
                     takingOver = false
-                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    if (cancelled) {
                         session.cancelDrag()
+                        onRealTouchEnd?.invoke(0f, true)
                         return true
                     }
                     if (session.nestedAtMax && velocityY < -session.minFlingVelocity) {
@@ -3982,6 +4040,7 @@ class MainActivity : Activity() {
                     } else {
                         session.settleRelease(velocityY)
                     }
+                    onRealTouchEnd?.invoke(velocityY, false)
                     return true
                 }
                 else -> return super.dispatchTouchEvent(event)
@@ -7264,7 +7323,7 @@ class MainActivity : Activity() {
             list.addView(
                 countryRow(
                     session, country.code, "${country.flag}  ${country.name}",
-                    if (count > 0) "$count configs in cached list" else null,
+                    if (count > 0) "$count configs in list" else null,
                 ),
             )
         }
@@ -8284,8 +8343,7 @@ class MainActivity : Activity() {
                 historyList = null
                 historyScroll = null
                 historyRendered = emptyList()
-                historyTouching = false
-                historyAutoScrolling = false
+                resetHistoryAutoScrollState()
             }
         }
         session.addOnDismissed {
@@ -8302,9 +8360,11 @@ class MainActivity : Activity() {
         if (session.isDismissed) return
         val restoredY = preservedHistoryScrollY
         historyPinned = preservedHistoryPinned ?: true
-        historyTouching = false
-        historyAutoScrolling = false
+        resetHistoryAutoScrollState()
         scroll.setOnScrollChangeListener { _, _, _, _, _ ->
+            if (historyScroll !== scroll || historyAnchorAdjusting) {
+                return@setOnScrollChangeListener
+            }
             val child = scroll.getChildAt(0)
             if (child == null || scroll.height == 0 || child.height == 0) {
                 return@setOnScrollChangeListener
@@ -8313,8 +8373,40 @@ class MainActivity : Activity() {
                 scroll.scrollY
             if (historyAutoScrolling) {
                 // Our own glide: intermediate positions say
-                // nothing about the reader. Landing clears it.
-                if (distance <= 1) historyAutoScrolling = false
+                // nothing about the reader, but every ending
+                // clears the flag. Landing short of a bottom
+                // that grew owes a fresh follow, and moving
+                // against the glide is the reader taking the
+                // list, so that position recomputes the pin
+                // instead of leaving it frozen.
+                when (
+                    HistoryAutoScroll.glideEvent(
+                        scrollY = scroll.scrollY,
+                        targetY = historyAutoScrollTargetY,
+                        lastY = historyAutoScrollLastY,
+                        distancePx = distance,
+                        superseded = historyAutoScrollSuperseded,
+                    )
+                ) {
+                    HistoryAutoScroll.Glide.CONTINUE ->
+                        historyAutoScrollLastY = scroll.scrollY
+                    HistoryAutoScroll.Glide.LANDED ->
+                        resetHistoryGlide()
+                    HistoryAutoScroll.Glide.LANDED_SHORT -> {
+                        resetHistoryGlide()
+                        requestHistoryFollow()
+                    }
+                    HistoryAutoScroll.Glide.SUPERSEDED_DRAINED -> {
+                        resetHistoryGlide()
+                        requestHistoryFollow(instant = true)
+                    }
+                    HistoryAutoScroll.Glide.INTERRUPTED -> {
+                        resetHistoryGlide()
+                        historyPinned = HistoryAutoScroll.isNearBottom(
+                            scroll.scrollY, scroll.height, child.height, dp(96),
+                        )
+                    }
+                }
             } else {
                 // The reader's own scrolling, touch or fling,
                 // is the pin: near the bottom follows, up in
@@ -8325,37 +8417,57 @@ class MainActivity : Activity() {
             }
         }
         scroll.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    // The finger takes the list over, including
-                    // from our own glide mid-flight.
-                    historyTouching = true
-                    historyAutoScrolling = false
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    historyTouching = false
-                    // Released at the bottom after holding it:
-                    // catch up to whatever landed meanwhile.
-                    scroll.post { scrollHistoryToLatest() }
+            if (historyScroll === scroll &&
+                event.actionMasked == MotionEvent.ACTION_DOWN
+            ) {
+                // The finger takes the list over, including
+                // from our own glide mid-flight. A follow
+                // still waiting for layout becomes the
+                // release's catch up instead of yanking the
+                // list under the finger when layout lands.
+                historyTouching = true
+                resetHistoryGlide()
+                if (historyFollowAfterLayout && historyPinned) {
+                    historyFollowPending = true
                 }
             }
+            // No release handling here: the sheet drag's
+            // synthetic ACTION_CANCEL reaches this listener
+            // with the finger still down, and the real
+            // release of a taken-over gesture never does.
+            // SheetScrollView.onRealTouchEnd below is the
+            // one trustworthy release, velocity included.
             false
         }
-        // The sheet growing (drag to fullscreen, window resize)
-        // changes the viewport under a pinned reader: stay on
-        // the newest entry through it. An unpinned reader
-        // keeps their place.
+        (scroll as? SheetScrollView)?.onRealTouchEnd = { velocityY, _ ->
+            if (historySession === session && historyScroll === scroll) {
+                historyTouching = false
+                val pending = historyFollowPending
+                historyFollowPending = false
+                // Only what landed under the finger is owed:
+                // a nudge or a fling with nothing pending
+                // keeps the reader's own ending untouched.
+                if (pending) {
+                    requestHistoryFollow(releaseVelocityY = velocityY)
+                }
+            }
+        }
+        // The sheet growing (drag to fullscreen, window resize,
+        // rotation) changes the viewport under a pinned
+        // reader: stay on the newest entry through it, judged
+        // after the content is measured at the new size. An
+        // unpinned reader keeps their place, and a finger
+        // holding the list turns it into a release catch up.
         scroll.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
             if (bottom - top != oldBottom - oldTop &&
-                historyPinned && !historyTouching &&
-                historySession?.isDismissed == false
+                historyScroll === scroll &&
+                historySession?.isDismissed == false &&
+                historyPinned
             ) {
-                val child = scroll.getChildAt(0)
-                if (child != null) {
-                    scroll.scrollTo(
-                        0,
-                        HistoryAutoScroll.maxScroll(scroll.height, child.height),
-                    )
+                if (historyTouching) {
+                    historyFollowPending = true
+                } else {
+                    requestHistoryFollow(instant = true)
                 }
             }
         }
@@ -8364,37 +8476,225 @@ class MainActivity : Activity() {
             // Opening lands on the latest entry directly;
             // gliding there under the sheet's own opening
             // animation would read as the list running away.
-            scroll.post { scrollHistoryToLatest(instant = true) }
+            requestHistoryFollow(instant = true)
         } else if (restoredY != null) {
-            scroll.post { scroll.scrollTo(0, restoredY) }
+            // After layout, or scrollTo clamps against the
+            // unmeasured content and the restored place is
+            // lost on rotation.
+            afterHistoryLayout(scroll, session) {
+                if (!historyPinned) scroll.scrollTo(0, restoredY)
+            }
+        }
+    }
+
+    /** Clears the glide tracking; the pin is live again. */
+    private fun resetHistoryGlide() {
+        historyAutoScrolling = false
+        historyAutoScrollSuperseded = false
+    }
+
+    /** Every auto-scroll flag back to a fresh sheet's state. */
+    private fun resetHistoryAutoScrollState() {
+        historyTouching = false
+        resetHistoryGlide()
+        historyFollowPending = false
+        historyFollowAfterLayout = false
+        historyFollowInstant = false
+        historyReleaseVelocityY = null
+        historyAnchorAdjusting = false
+    }
+
+    /**
+     * Runs [block] once the history content is measured at
+     * its current size: at once when no layout is pending,
+     * otherwise on the global layout that ends the pass.
+     * A post() is not this: it runs before the pass and
+     * judges heights the new rows have not reached yet.
+     * A stale sheet's listener removes itself and touches
+     * nothing, so it cannot clear a newer sheet's state.
+     */
+    private fun afterHistoryLayout(
+        scroll: ScrollView,
+        session: SheetSession,
+        block: () -> Unit,
+    ) {
+        val child = scroll.getChildAt(0)
+        if (child == null) return
+        if (scroll.isAttachedToWindow && !child.isLayoutRequested &&
+            scroll.height > 0
+        ) {
+            block()
+            return
+        }
+        if (!scroll.isAttachedToWindow) {
+            // Detached posts run on attach, before layout:
+            // re-ask then, and the layout road takes it.
+            scroll.post {
+                if (historyScroll === scroll &&
+                    historySession === session && !session.isDismissed
+                ) {
+                    afterHistoryLayout(scroll, session, block)
+                }
+            }
+            return
+        }
+        val observer = child.viewTreeObserver
+        if (!observer.isAlive) {
+            // No live observer to wait on: re-ask next frame
+            // rather than dropping the follow and leaving
+            // its coalescing flag raised for good.
+            scroll.post {
+                if (historyScroll === scroll &&
+                    historySession === session && !session.isDismissed
+                ) {
+                    afterHistoryLayout(scroll, session, block)
+                }
+            }
+            return
+        }
+        observer.addOnGlobalLayoutListener(
+            object : ViewTreeObserver.OnGlobalLayoutListener {
+                override fun onGlobalLayout() {
+                    if (historyScroll !== scroll ||
+                        historySession !== session || session.isDismissed
+                    ) {
+                        remove()
+                        return
+                    }
+                    // Layout was requested again mid-pass: the
+                    // heights are still moving, wait for the
+                    // pass that settles them.
+                    if (child.isLayoutRequested) return
+                    remove()
+                    block()
+                }
+
+                private fun remove() {
+                    val current = child.viewTreeObserver
+                    if (current.isAlive) {
+                        current.removeOnGlobalLayoutListener(this)
+                    }
+                }
+            },
+        )
+    }
+
+    /**
+     * Asks for a follow to the newest entry, coalesced into
+     * one judgement after the pending layout pass measures
+     * the new rows. Judging earlier lands one entry short,
+     * and judging twice in one frame turns the glide into
+     * the ScrollView's instant retarget. A normal request
+     * supersedes a waiting release judgement, whose entry
+     * it already covers; the pin and the finger are still
+     * rechecked when the judgement runs.
+     */
+    private fun requestHistoryFollow(
+        instant: Boolean = false,
+        releaseVelocityY: Float? = null,
+    ) {
+        val scroll = historyScroll ?: return
+        val session = historySession ?: return
+        if (session.isDismissed) return
+        historyFollowInstant = historyFollowInstant || instant
+        historyReleaseVelocityY = releaseVelocityY
+        if (historyFollowAfterLayout) return
+        historyFollowAfterLayout = true
+        afterHistoryLayout(scroll, session) {
+            if (historyScroll !== scroll || historySession !== session) {
+                return@afterHistoryLayout
+            }
+            historyFollowAfterLayout = false
+            val followInstant = historyFollowInstant
+            historyFollowInstant = false
+            val velocityY = historyReleaseVelocityY
+            historyReleaseVelocityY = null
+            scrollHistoryToLatest(followInstant, velocityY)
         }
     }
 
     /**
      * Brings the newest Session steps entry into view when the
      * reader is pinned to it. The decision itself is
-     * HistoryAutoScroll.followAction: glide within one
-     * viewport, land directly beyond it, nothing at all for a
-     * reader in history or a finger on the list.
+     * HistoryAutoScroll.followAction, or releaseAction when
+     * [releaseVelocityY] carries a release that owed a catch
+     * up: glide within one viewport, land directly beyond
+     * it, nothing at all for a reader in history or a finger
+     * on the list. Runs only with measured heights, through
+     * requestHistoryFollow.
      */
-    private fun scrollHistoryToLatest(instant: Boolean = false) {
+    private fun scrollHistoryToLatest(
+        instant: Boolean = false,
+        releaseVelocityY: Float? = null,
+    ) {
         val scroll = historyScroll ?: return
         if (historySession?.isDismissed != false) return
         val child = scroll.getChildAt(0) ?: return
+        if (scroll.height == 0 || child.height == 0) return
         val max = HistoryAutoScroll.maxScroll(scroll.height, child.height)
-        when (
+        val animatorsEnabled =
+            !instant && ValueAnimator.areAnimatorsEnabled()
+        val action = if (releaseVelocityY != null) {
+            HistoryAutoScroll.releaseAction(
+                pinned = historyPinned,
+                followPending = true,
+                distancePx = max - scroll.scrollY,
+                viewportPx = scroll.height,
+                animatorsEnabled = animatorsEnabled,
+                fingerVelocityY = releaseVelocityY,
+                minFlingVelocity = ViewConfiguration.get(this)
+                    .scaledMinimumFlingVelocity.toFloat(),
+            )
+        } else {
             HistoryAutoScroll.followAction(
                 pinned = historyPinned,
                 touching = historyTouching,
                 distancePx = max - scroll.scrollY,
                 viewportPx = scroll.height,
-                animatorsEnabled = !instant && ValueAnimator.areAnimatorsEnabled(),
+                animatorsEnabled = animatorsEnabled,
             )
-        ) {
-            HistoryAutoScroll.Follow.NONE -> Unit
-            HistoryAutoScroll.Follow.JUMP -> scroll.scrollTo(0, max)
+        }
+        when (action) {
+            HistoryAutoScroll.Follow.NONE -> {
+                // Already at the newest entry: a glide that
+                // was heading here has landed, whatever its
+                // target said.
+                if (max - scroll.scrollY <= 1) resetHistoryGlide()
+            }
+            HistoryAutoScroll.Follow.JUMP -> {
+                if (historyAutoScrolling &&
+                    ValueAnimator.areAnimatorsEnabled()
+                ) {
+                    // Already gliding to the bottom: retarget
+                    // the same scroller instead of jumping, or
+                    // the scroller pulls the list back to its
+                    // old target and the pin recomputes on the
+                    // way. This covers a burst landing
+                    // mid-glide and the viewport resizing
+                    // under one.
+                    historyAutoScrollSuperseded = false
+                    historyAutoScrollTargetY = max
+                    historyAutoScrollLastY = scroll.scrollY
+                    scroll.smoothScrollTo(0, max)
+                } else {
+                    // A jump cannot abort a ScrollView
+                    // scroller, so a glide still running (its
+                    // animators were turned off mid-flight)
+                    // drains toward its old target after the
+                    // jump: mark it superseded and the drain's
+                    // end lands back on the bottom.
+                    val draining = historyAutoScrolling
+                    historyAutoScrolling = draining
+                    historyAutoScrollSuperseded = draining
+                    historyAutoScrollLastY = max
+                    scroll.scrollTo(0, max)
+                }
+            }
             HistoryAutoScroll.Follow.SMOOTH -> {
                 historyAutoScrolling = true
+                historyAutoScrollSuperseded = false
+                historyAutoScrollTargetY = max
+                historyAutoScrollLastY = scroll.scrollY
                 scroll.smoothScrollTo(0, max)
             }
         }
@@ -8402,10 +8702,12 @@ class MainActivity : Activity() {
 
     /**
      * While the Session steps sheet is open, keeps it live: steps the
-     * narration recorded since the last render are appended (a full
-     * rebuild only when the bounded history window slid past the
-     * rendered prefix), and the list stays pinned to the newest entry.
-     * Called from refresh(), the same cadence that updates the pill.
+     * narration recorded since the last render are appended, the
+     * bounded history window sliding at its cap drops its oldest
+     * rows and appends the new ones in place, and a full rebuild
+     * happens only when the two lists do not line up at all. The
+     * list stays pinned to the newest entry. Called from refresh(),
+     * the same cadence that updates the pill.
      */
     private fun updateOpenHistorySheet() {
         val list = historyList ?: return
@@ -8413,13 +8715,50 @@ class MainActivity : Activity() {
         if (session.isDismissed) return
         val steps = Engine.narrationHistory
         if (steps == historyRendered) return
-        val appendOnly = steps.size > historyRendered.size &&
-            steps.subList(0, historyRendered.size) == historyRendered
-        if (appendOnly) {
+        val shift = HistoryAutoScroll.windowShift(historyRendered, steps)
+        if (shift != null &&
+            (historyRendered.isEmpty() ||
+                list.childCount == historyRendered.size)
+        ) {
             // The empty-state line is the list's only child when
             // nothing had happened yet; it goes before the first row.
-            if (historyRendered.isEmpty()) list.removeAllViews()
-            for (i in historyRendered.size until steps.size) {
+            if (historyRendered.isEmpty()) {
+                list.removeAllViews()
+            } else if (shift.drop > 0) {
+                // The window slid: the surviving rows move up
+                // by the dropped rows' height, margins and
+                // all, which is exactly the first surviving
+                // row's top. Correcting the scroll by that
+                // much keeps the reader's anchor row where it
+                // was instead of shifting the page under them,
+                // and the correction itself is not the
+                // reader scrolling, so the pin does not
+                // recompute on it. Mid-glide the target moves
+                // into the new coordinates and the follow
+                // after layout retargets the scroller.
+                val anchorShiftPx =
+                    list.getChildAt(shift.drop).top - list.getChildAt(0).top
+                repeat(shift.drop) { list.removeViewAt(0) }
+                val scroll = historyScroll
+                if (anchorShiftPx > 0 && scroll != null) {
+                    if (historyAutoScrolling) {
+                        historyAutoScrollTargetY -= anchorShiftPx
+                        historyAutoScrollLastY -= anchorShiftPx
+                    } else if (scroll.scrollY > 0) {
+                        historyAnchorAdjusting = true
+                        try {
+                            scroll.scrollTo(
+                                0,
+                                (scroll.scrollY - anchorShiftPx)
+                                    .coerceAtLeast(0),
+                            )
+                        } finally {
+                            historyAnchorAdjusting = false
+                        }
+                    }
+                }
+            }
+            for (i in shift.appendFrom until steps.size) {
                 list.addView(stepRow(steps[i], historyTimeFormat))
             }
         } else {
@@ -8441,10 +8780,15 @@ class MainActivity : Activity() {
         // own scrolling (see showHistorySheet), so a burst of
         // entries landing between refreshes cannot unpin a
         // reader who never moved, and a reader up in history
-        // is never yanked down. Posted so the new rows are
-        // measured before the distance is judged, and the pin
-        // is rechecked at land time inside the helper.
-        historyScroll?.post { scrollHistoryToLatest() }
+        // is never yanked down. Under a finger the entry
+        // becomes the release's catch up instead. The follow
+        // waits for the layout pass that measures the new
+        // rows, and the pin is rechecked when it runs.
+        if (historyTouching) {
+            if (historyPinned) historyFollowPending = true
+        } else {
+            requestHistoryFollow()
+        }
     }
 
     private fun stepRow(step: NarrationStep, timeFormat: SimpleDateFormat): View {

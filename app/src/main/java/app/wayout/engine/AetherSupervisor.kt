@@ -130,7 +130,7 @@ object AetherSupervisor {
      * every round. 4096 clears keepalive drip and proves
      * the road carries.
      */
-    private const val RX_GATE_BYTES = 4096L
+    private const val RX_GATE_BYTES = GhostEntryGuard.RX_PROOF_BYTES
 
     /**
      * Asha's proven clean-peer list, bounded adaptation: at
@@ -545,6 +545,10 @@ object AetherSupervisor {
             "memPeers" to (winner?.peers?.size ?: 0).toString(),
             "memLastCarrier" to (learned.lastCarrier?.type ?: "none"),
             "ghostIncidents" to (if (ghostSame) ghost!!.incidents else 0).toString(),
+            "ghostNameIncidents" to (ghost?.nameIncidents ?: 0).toString(),
+            "memDemoted" to (ghost?.let {
+                it.peerDemoted(now) || it.nameDemoted(now)
+            } ?: false).toString(),
             "ghostAgeMs" to if (ghostSame && ghost!!.lastGhostAtMs > 0L) {
                 (now - ghost.lastGhostAtMs).coerceAtLeast(0L).toString()
             } else {
@@ -904,18 +908,45 @@ object AetherSupervisor {
         }
         val otherCarrier =
             if (leadCarrier == Carrier.H2) Carrier.H3_STUN else Carrier.H2
+        // Persistent name demotion: a name that ghosted in
+        // two separate incidents (any peer) stops leading
+        // from memory. It stays in the rotation in its
+        // natural place, never deleted, and decay or an
+        // RX-proven commit restores the lead. Insisting on
+        // the remembered name after evidence turned is how
+        // the escape used to oscillate home.
+        val nowMs = System.currentTimeMillis()
+        fun nameDemoted(carrier: Carrier): Boolean {
+            val ghost = learned?.ghostFor(carrier) ?: return false
+            val winner = learned.winnerFor(carrier) ?: return false
+            return ghost.nameDemoted(nowMs) &&
+                winner.sni == ghost.sni &&
+                winner.fingerprint.type == ghost.fingerprint
+        }
+        for (carrier in Carrier.values()) {
+            if (nameDemoted(carrier)) {
+                LivingLog.log(
+                    "ENTRY", "ghost name demoted from memory lead, rotating naturally",
+                    mapOf("carrier" to carrier.type),
+                )
+            }
+        }
         fun fingerprintsFor(carrier: Carrier): List<AetherFingerprint> {
             val list = AetherFingerprint.ROTATION.toMutableList()
-            learned?.winnerFor(carrier)?.fingerprint?.let { winner ->
-                list.remove(winner)
-                list.add(0, winner)
+            if (!nameDemoted(carrier)) {
+                learned?.winnerFor(carrier)?.fingerprint?.let { winner ->
+                    list.remove(winner)
+                    list.add(0, winner)
+                }
             }
             return list
         }
         fun snisFor(carrier: Carrier): List<String> {
             val list = SNIS.toMutableList()
-            learned?.winnerFor(carrier)?.sni?.let { winner ->
-                if (list.remove(winner)) list.add(0, winner)
+            if (!nameDemoted(carrier)) {
+                learned?.winnerFor(carrier)?.sni?.let { winner ->
+                    if (list.remove(winner)) list.add(0, winner)
+                }
             }
             if (startMciNetwork) {
                 // Post 258: grok.com is the MCI h2 name, first
@@ -949,17 +980,15 @@ object AetherSupervisor {
             // ghosted in two separate incidents loses the
             // pinned lead, scan first under the same name; it
             // stays in the proven list, never deleted.
-            val demoted = learned?.ghostFor(carrier)
-                ?.takeIf { GhostEntryGuard.shouldDemotePeer(it.incidents) }
-                ?.peer
-            if (demoted != null && demoted in standing) {
+            val ghost = learned?.ghostFor(carrier)
+            if (ghost != null && ghost.peerDemoted(nowMs) && ghost.peer in standing) {
                 LivingLog.log(
                     "ENTRY", "ghost peer demoted from pinned lead, scanning first",
                     mapOf("carrier" to carrier.type),
                 )
             }
-            return GhostEntryGuard.allowedPeers(avoidance, carrier.type, standing)
-                .filter { it != demoted }
+            val allowed = GhostEntryGuard.allowedPeers(avoidance, carrier.type, standing)
+            return ghost?.leadPeers(allowed, nowMs) ?: allowed
         }
         if (forgetRememberedGateway) {
             LivingLog.log(
@@ -1393,26 +1422,21 @@ object AetherSupervisor {
      * proven peers: a TCP-proven gateway is never pinned into
      * a UDP spawn. "carrier" names the last RX-proven carrier.
      */
-    /** Persistent ghost record for one carrier: gentle demotion only. */
-    private class GhostRecord(
-        val sni: String,
-        val fingerprint: String,
-        val peer: String,
-        val incidents: Int,
-        val lastGhostAtMs: Long = 0L,
-    )
+    // Persistent ghost evidence per carrier is
+    // GhostEntryGuard.MemoryEvidence: bounded, decaying
+    // demotion only, never deletion.
 
     private class Learned(
         val h2: LearnedWinner?,
         val h3: LearnedWinner?,
         val lastCarrier: Carrier?,
-        val ghostH2: GhostRecord? = null,
-        val ghostH3: GhostRecord? = null,
+        val ghostH2: GhostEntryGuard.MemoryEvidence? = null,
+        val ghostH3: GhostEntryGuard.MemoryEvidence? = null,
     ) {
         fun winnerFor(carrier: Carrier): LearnedWinner? =
             if (carrier == Carrier.H2) h2 else h3
 
-        fun ghostFor(carrier: Carrier): GhostRecord? =
+        fun ghostFor(carrier: Carrier): GhostEntryGuard.MemoryEvidence? =
             if (carrier == Carrier.H2) ghostH2 else ghostH3
     }
 
@@ -1475,13 +1499,24 @@ object AetherSupervisor {
             val h2 = parseWinner(entry)
             val h3 = parseWinner(entry.optJSONObject("h3"))
             if (h2 == null && h3 == null) return null
-            fun parseGhost(obj: org.json.JSONObject?): GhostRecord? {
+            fun parseGhost(obj: org.json.JSONObject?): GhostEntryGuard.MemoryEvidence? {
                 val ghost = obj?.optJSONObject("ghost") ?: return null
                 val peer = canonicalGateway(ghost.optString("peer")) ?: return null
                 val sni = ghost.optString("sni").takeIf { it in SNIS } ?: return null
                 val fingerprint = ghost.optString("fingerprint")
                     .takeIf { AetherFingerprint.fromString(it) != null } ?: return null
-                return GhostRecord(sni, fingerprint, peer, ghost.optInt("incidents", 0), ghost.optLong("lastGhostAtMs", 0L))
+                val incidents = ghost.optInt("incidents", 0)
+                return GhostEntryGuard.MemoryEvidence(
+                    sni = sni,
+                    fingerprint = fingerprint,
+                    peer = peer,
+                    incidents = incidents,
+                    // Old stores counted only the exact
+                    // combination; that count is the name
+                    // floor until recurrence teaches more.
+                    nameIncidents = ghost.optInt("nameIncidents", incidents),
+                    lastGhostAtMs = ghost.optLong("lastGhostAtMs", 0L),
+                )
             }
             Learned(
                 h2, h3,
@@ -1531,8 +1566,9 @@ object AetherSupervisor {
             }
             val boundedPeers = peers.take(MAX_PROVEN_PEERS)
             // This save is an RX-proven commit: the carrier's
-            // ghost record clears with it, because the road
-            // just carried received bytes. The fresh winner
+            // ghost evidence clears with it
+            // (MemoryEvidence.clearedByRx), because the road
+            // just carried received bulk bytes. The fresh winner
             // object carries no ghost field; the other
             // carrier's record rides preserved below.
             val winnerObj = org.json.JSONObject()
@@ -1602,11 +1638,15 @@ object AetherSupervisor {
     }
 
     /**
-     * Record one ghost incident against the learned store,
-     * for gentle peer demotion after two separate incidents
-     * (GhostEntryGuard.shouldDemotePeer). Never deletes the
-     * winner or the peer; an RX-proven commit clears it.
-     * Caller records once per incident per combination.
+     * Record one ghost incident against the learned store
+     * as bounded, decaying evidence
+     * (GhostEntryGuard.MemoryEvidence): peer demotion after
+     * two separate incidents of the exact combination, name
+     * demotion after two of the name on any peer. Never
+     * deletes the winner or the peer; an RX-proven commit
+     * clears it. Caller records once per incident per
+     * combination, and only on a confirmed ghost verdict:
+     * dead or unknown outside roads record nothing.
      */
     fun noteGhostCombination(
         context: Context,
@@ -1630,20 +1670,35 @@ object AetherSupervisor {
             } else {
                 entry.optJSONObject("h3") ?: org.json.JSONObject().also { entry.put("h3", it) }
             }
-            val old = carrierObj.optJSONObject("ghost")
-            val same = old != null &&
-                old.optString("sni") == combo.sni &&
-                old.optString("fingerprint") == combo.fingerprint &&
-                canonicalGateway(old.optString("peer")) == peer
-            val incidents = if (same) old!!.optInt("incidents", 0) + 1 else 1
+            val oldObj = carrierObj.optJSONObject("ghost")
+            val old = oldObj?.let {
+                val oldPeer = canonicalGateway(it.optString("peer")) ?: return@let null
+                val oldIncidents = it.optInt("incidents", 0)
+                GhostEntryGuard.MemoryEvidence(
+                    sni = it.optString("sni"),
+                    fingerprint = it.optString("fingerprint"),
+                    peer = oldPeer,
+                    incidents = oldIncidents,
+                    nameIncidents = it.optInt("nameIncidents", oldIncidents),
+                    lastGhostAtMs = it.optLong("lastGhostAtMs", 0L),
+                )
+            }
+            // Bounded evidence: exact-combination and name
+            // recurrence counted separately, capped, decaying
+            // with time. The winner and peer list beside this
+            // record are never touched.
+            val nowMs = System.currentTimeMillis()
+            val evidence = GhostEntryGuard.MemoryEvidence.recordGhost(old, combo, nowMs)
+            val incidents = evidence.incidents
             carrierObj.put(
                 "ghost",
                 org.json.JSONObject()
-                    .put("sni", combo.sni)
-                    .put("fingerprint", combo.fingerprint)
-                    .put("peer", peer)
-                    .put("incidents", incidents)
-                    .put("lastGhostAtMs", System.currentTimeMillis()),
+                    .put("sni", evidence.sni)
+                    .put("fingerprint", evidence.fingerprint)
+                    .put("peer", evidence.peer)
+                    .put("incidents", evidence.incidents)
+                    .put("nameIncidents", evidence.nameIncidents)
+                    .put("lastGhostAtMs", evidence.lastGhostAtMs),
             )
             root.put(key, entry)
             val temp = File(
@@ -1662,7 +1717,9 @@ object AetherSupervisor {
                     "carrier" to carrier.type, "sni" to combo.sni,
                     "fingerprint" to combo.fingerprint,
                     "incidents" to incidents.toString(),
-                    "demoted" to GhostEntryGuard.shouldDemotePeer(incidents).toString(),
+                    "nameIncidents" to evidence.nameIncidents.toString(),
+                    "peerDemoted" to evidence.peerDemoted(nowMs).toString(),
+                    "nameDemoted" to evidence.nameDemoted(nowMs).toString(),
                 ),
             )
         }

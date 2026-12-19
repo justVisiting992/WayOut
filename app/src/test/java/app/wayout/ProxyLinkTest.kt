@@ -78,4 +78,36 @@ class ProxyLinkTest {
         val parsed = ProxyLink.parseAll("$a\n$a\n$b\njunk line\n")
         assertEquals(2, parsed.size)
     }
+
+    private fun links(count: Int): String =
+        (1..count).joinToString("\n") { "trojan://pass$it@example.com:443#Exit$it" }
+
+    @Test
+    fun realSeedSizeParsesWhole() {
+        // The built-in seed carries 13,092 configs. The old
+        // 10,000 cap truncated it and every country count
+        // built on the parse lied about the tail.
+        val parsed = ProxyLink.parseAll(links(13_092))
+        assertEquals(13_092, parsed.size)
+        assertEquals("Exit13092", parsed.last().name)
+    }
+
+    @Test
+    fun candidateCapBoundsAHostileBody() {
+        val parsed = ProxyLink.parseAll(links(ProxyLink.MAX_CANDIDATES + 25))
+        assertEquals(ProxyLink.MAX_CANDIDATES, parsed.size)
+    }
+
+    @Test
+    fun junkCandidateLinesDoNotStarveTheRealList() {
+        // Distinct candidate-shaped junk lines enter the
+        // dedupe set. Past the old 20,000 seen cap collection
+        // stopped outright, so real configs after the junk
+        // never parsed.
+        val junk = (1..20_001).joinToString("\n") {
+            "trojan://pass@bad_host!.example:443#junk$it"
+        }
+        val parsed = ProxyLink.parseAll(junk + "\n" + links(5))
+        assertEquals(5, parsed.size)
+    }
 }

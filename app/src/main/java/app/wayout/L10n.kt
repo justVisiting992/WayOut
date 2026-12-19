@@ -136,7 +136,7 @@ object L10n {
 
     private val PATTERNS: MutableList<Pair<Regex, (MatchResult) -> String>> = mutableListOf(
         Regex("""(\d+) selected""") to { m -> "${faNum(m.groupValues[1])} برنامه انتخاب شده" },
-        Regex("""(\d+) configs in cached list""") to { m -> "${faNum(m.groupValues[1])} کانفیگ در فهرست ذخیره‌شده" },
+        Regex("""(\d+) configs in list""") to { m -> "${faNum(m.groupValues[1])} کانفیگ در فهرست" },
         Regex("""(\d+) configs""") to { m -> "${faNum(m.groupValues[1])} کانفیگ" },
         Regex("""1 config""") to { "۱ کانفیگ" },
         Regex("""Show more apps \((\d+) more\)""") to { m -> "نمایش برنامه‌های بیشتر (${m.groupValues[1]} تای دیگر)" },
@@ -617,6 +617,11 @@ object L10n {
         "List fetch failed, trying the other entry road" to "گرفتن فهرست نشد؛ راه دیگر ورودی را امتحان می‌کنم",
         "Entry road dead, trying the other entry road" to "راه ورودی جواب نمی‌دهد؛ راه دیگر را امتحان می‌کنم",
         "Entry road not carrying data" to "راه ورودی داده رد نمی‌کند",
+        "Road to Cloudflare jammed" to "راه رسیدن به Cloudflare بسته است",
+        "Road to Cloudflare jammed, not your network" to
+            "راه رسیدن به Cloudflare بسته است، شبکه شما نیست",
+        "Road to Cloudflare jammed, waiting" to
+            "راه رسیدن به Cloudflare بسته است؛ صبر می‌کنیم",
         "Entry road not carrying data, trying another gateway" to
             "راه ورودی داده رد نمی‌کند؛ دروازهٔ دیگری را امتحان می‌کنم",
         "Entry road not carrying data, trying another name" to

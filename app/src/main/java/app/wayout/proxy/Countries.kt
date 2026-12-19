@@ -68,13 +68,50 @@ object Countries {
      * untouched. Picking another pool ends the exception.
      * Automatic, Saved and Subscriptions are separate rows and
      * never pass through here.
+     *
+     * The selected country arrives as an object, code and
+     * name together, because a dynamic country outside the
+     * default 23 whose count fell to zero is absent from
+     * [countries] altogether: filtering alone cannot bring
+     * it back. When the selected country is absent it is
+     * resurrected at count 0, inserted in name order so the
+     * menu order [selectable] sorted by is kept. A selected
+     * value that is not a two-letter country code, or EU,
+     * which is a display name and never a selectable
+     * country, resurrects nothing.
+     */
+    fun visible(
+        countries: List<Pair<Country, Int>>,
+        selected: Country?,
+    ): List<Pair<Country, Int>> {
+        val selectedCode = selected?.code?.uppercase()
+            ?.takeIf { code -> code.length == 2 && code.all { it in 'A'..'Z' } && code != "EU" }
+        val shown = countries.filter { (country, count) ->
+            count >= MIN_SELECTABLE_CONFIGS || country.code == selectedCode
+        }
+        if (selected == null || selectedCode == null) return shown
+        if (countries.any { it.first.code == selectedCode }) return shown
+        val resurrected = selected.copy(code = selectedCode) to 0
+        val insertAt = shown.indexOfFirst { it.first.name > resurrected.first.name }
+        return if (insertAt < 0) {
+            shown + resurrected
+        } else {
+            shown.toMutableList().apply { add(insertAt, resurrected) }
+        }
+    }
+
+    /**
+     * Code-only road into [visible]: the selected country
+     * object is rebuilt through [of], the same lookup the
+     * country card names the selection with, so a dynamic
+     * country at zero resurrects with its real name instead
+     * of vanishing. Saved, subscription and picked-single
+     * codes resolve to no country and grant no exception.
      */
     fun visible(
         countries: List<Pair<Country, Int>>,
         selectedCode: String?,
-    ): List<Pair<Country, Int>> = countries.filter { (country, count) ->
-        count >= MIN_SELECTABLE_CONFIGS || country.code == selectedCode
-    }
+    ): List<Pair<Country, Int>> = visible(countries, selectedCode?.let { of(it) })
 
     fun of(code: String?): Country? = code?.let {
         val upper = it.uppercase()
@@ -88,11 +125,15 @@ object Countries {
      * then shows only countries at or above
      * [MIN_SELECTABLE_CONFIGS] through [visible], so a country
      * the list rotated out, or one with only a handful of
-     * configs, is omitted. No usable cache: the built-in
-     * seed list is counted instead, so a fresh install
-     * shows counted country rows before its first download.
-     * Neither cache nor seed: the default 23 alone, no
-     * counts, so no country row shows. Sorted by name. Junk
+     * configs, is omitted. No usable cache, where usable is
+     * the [ListSeed.isUsableList] floor a connect applies:
+     * the built-in seed list is counted instead, so a fresh
+     * install shows counted country rows before its first
+     * download and an old tiny cache cannot shrink the menu
+     * to its own handful of configs while the seed stands
+     * behind it. Neither cache nor seed usable: the default
+     * 23 alone, no counts, so no country row shows. Sorted
+     * by name. Junk
      * flags with no ISO
      * name never become countries. Selection, pool and the
      * country proof gate are code-generic in Engine, so any
@@ -177,19 +218,42 @@ object Countries {
         }
     }
 
+    /**
+     * Which list the country counts read, mirroring the
+     * connect road in Engine.loadList: the cache when it is
+     * a usable list, else the seed when it is, else nothing.
+     * A tiny cache and a tiny seed both lose, so the menu
+     * never promises countries a connect would not serve.
+     * The seed supplier runs only when the cache is
+     * unusable, so a healthy cache never pays the seed
+     * asset read or parse.
+     */
+    internal fun countedCandidates(
+        cacheCandidates: List<ProxyCandidate>,
+        seedCandidates: () -> List<ProxyCandidate>,
+    ): List<ProxyCandidate> =
+        if (ListSeed.isUsableList(cacheCandidates.size)) {
+            cacheCandidates
+        } else {
+            seedCandidates().takeIf { ListSeed.isUsableList(it.size) } ?: emptyList()
+        }
+
     private fun computeSelectable(context: Context): List<Pair<Country, Int>> {
         val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
         val counts = HashMap<String, Int>()
         // Counts read the same list a connect would: the
-        // on-device cache when one stands, else the
+        // on-device cache when it is usable, else the
         // built-in seed, so a fresh install shows country
         // rows with counts before its first download ever
-        // lands. A cache that parses to nothing falls
-        // through to the seed, mirroring Engine.loadList.
+        // lands. A cache under the usable floor, not only
+        // one that parses to nothing, falls through to the
+        // seed, mirroring Engine.loadList.
         // The stamp stays the cache file stamp: storing a
         // downloaded cache changes it and recounts, while
-        // seed counts under an absent cache stand until
-        // then.
+        // seed counts under an absent or tiny cache stand
+        // until then. The seed asset cannot change inside a
+        // process, and a new APK starts a new process, so no
+        // seed stamp is needed beside the cache stamp.
         val cacheText = if (cache.isFile && cache.length() in 1..(16L * 1024 * 1024)) {
             // A read failure throws, so the count retries later
             // instead of caching the default list under this
@@ -199,9 +263,9 @@ object Countries {
         } else {
             null
         }
-        var candidates = cacheText?.let { ProxyLink.parseAll(it) }.orEmpty()
-        if (candidates.isEmpty()) {
-            candidates = ListSeed.read(context)?.let { ProxyLink.parseAll(it) }.orEmpty()
+        val cacheCandidates = cacheText?.let { ProxyLink.parseAll(it) }.orEmpty()
+        val candidates = countedCandidates(cacheCandidates) {
+            ListSeed.read(context)?.let { ProxyLink.parseAll(it) }.orEmpty()
         }
         for (candidate in candidates) {
             val code = ProxyLink.countryCodeOf(candidate.name) ?: continue
