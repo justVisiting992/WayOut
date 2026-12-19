@@ -132,10 +132,17 @@ object UpdateChecker {
             UpdateCheckResult.Available(
                 UpdateInfo(
                     version = remote,
+                    // The body carries both release notes,
+                    // English and Persian (ReleaseNotes); the
+                    // dialogue shows the app language only. The
+                    // cap holds both notes whole with room to
+                    // grow, and still bounds a hostile body.
                     notes = json.optString("body")
                         .replace("\r\n", "\n")
-                        .replace(Regex("[\\p{Cf}]"), "")
-                        .trim().take(2000),
+                        // Format characters go, except ZWNJ/ZWJ:
+                        // Persian words are built with them.
+                        .replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), "")
+                        .trim().take(12000),
                     releaseUrl = json.optString("html_url")
                         .takeIf { isGithubHttps(it) } ?: RELEASES_URL,
                     apkName = chosen?.optString("name").orEmpty(),

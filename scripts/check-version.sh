@@ -63,5 +63,22 @@ for readme in README.md README.fa.md; do
   echo "$readme agrees: v$version_name, fingerprint printed"
 done
 
+# Two release notes from now on (user order, 2026-12-19): the
+# notes file carries English under "## English" and Persian
+# under "## پارسی"; the app shows the app language. A release
+# missing either note fails here, before any build.
+notes="docs/releases/v$version_name.md"
+if [ ! -s "$notes" ]; then
+  echo "::error::Release notes $notes missing or empty" >&2
+  exit 1
+fi
+for heading in "## English" "## پارسی"; do
+  if ! grep -qx "$heading" "$notes"; then
+    echo "::error::$notes lacks the '$heading' release note" >&2
+    exit 1
+  fi
+done
+echo "$notes carries English and Persian notes"
+
 echo "VERSION_NAME=$version_name"
 echo "VERSION_CODE=$version_code"

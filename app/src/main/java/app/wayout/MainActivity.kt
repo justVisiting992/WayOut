@@ -36,6 +36,10 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
 import android.text.SpannableString
+import android.text.SpannableStringBuilder
+import android.text.style.BackgroundColorSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.text.Spanned
 import android.text.TextPaint
 import android.text.TextWatcher
@@ -81,6 +85,7 @@ import app.wayout.engine.Subscriptions
 import app.wayout.engine.UpdateCheckResult
 import app.wayout.engine.UpdateChecker
 import app.wayout.engine.UpdateInfo
+import app.wayout.engine.ReleaseNotes
 import app.wayout.engine.UpdatePrefs
 import app.wayout.engine.formatRate
 import app.wayout.engine.StepKind
@@ -5145,21 +5150,40 @@ class MainActivity : Activity() {
             DesignTokens.Component.SheetFullscreenFraction,
         )
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(sheetTitle("Update available"))
+        // Title with the new version riding as an accent chip,
+        // so the eye lands on what is new before the notes.
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(sheetTitle("Update available"))
+        titleRow.addView(
+            TextView(this).apply {
+                text = "v${info.version}"
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniBold
+                setTextColor(palette.onPrimaryContainer)
+                background = rounded(palette.primaryContainer, DesignTokens.Radius.Full)
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                // A version number reads left to right even
+                // inside the Persian dialogue.
+                textDirection = View.TEXT_DIRECTION_LTR
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(DesignTokens.Space.S2) },
+        )
+        content.addView(titleRow)
         content.addView(TextView(this).apply {
             text = L10n.t("WayOut ${info.version} is on GitHub. " +
                 "You have ${BuildConfig.VERSION_NAME}.")
             textSize = DesignTokens.Type.Body
-            setTextColor(palette.onSurface)
+            setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(8), 0, 0)
         })
         if (info.notes.isNotEmpty()) {
-            content.addView(TextView(this).apply {
-                text = info.notes
-                textSize = DesignTokens.Type.Detail
-                setTextColor(palette.onSurfaceVariant)
-                setPadding(0, dp(10), 0, 0)
-            })
+            content.addView(releaseNotesCard(info.notes), topMarginParams())
         }
         // Centered pair in the app's own button language, the same
         // shapes the rest of the app wears: Later is the tonal
@@ -5228,6 +5252,167 @@ class MainActivity : Activity() {
             unregisterOverlay(OverlayKind.UPDATE)
         }
         finishSheet(session, content, OverlayKind.UPDATE)
+    }
+
+    /**
+     * The release note, styled by the app (user order,
+     * 2026-12-19): the body carries English and Persian notes,
+     * ReleaseNotes.select keeps the app language, and the
+     * markdown-lite blocks render as real headings, bullets
+     * with accent dots, bold, code and tappable https links.
+     * No raw dash or hash ever reaches the eye. The card wears
+     * the palette in every theme and accent, rajdhaniBold
+     * carries Vazirmatn in Persian, and the whole card flips
+     * direction with the language. Long notes scroll inside
+     * the sheet, whose scroll position survives rotation.
+     */
+    private fun releaseNotesCard(body: String): LinearLayout {
+        val note = ReleaseNotes.select(body, L10n.isFa)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(
+                palette.surfaceContainerLow,
+                DesignTokens.Radius.Card,
+                palette.outlineVariant,
+            )
+            val pad = dp(DesignTokens.Component.CardPaddingDp)
+            setPadding(pad, pad, pad, pad)
+            layoutDirection = if (L10n.isFa) {
+                View.LAYOUT_DIRECTION_RTL
+            } else {
+                View.LAYOUT_DIRECTION_LTR
+            }
+        }
+        var first = true
+        for (block in ReleaseNotes.parse(note)) {
+            val view: View = when (block) {
+                is ReleaseNotes.Block.Heading -> TextView(this).apply {
+                    text = releaseSegments(block.segments)
+                    textSize = if (block.level <= 2) {
+                        DesignTokens.Type.SheetTitle
+                    } else {
+                        DesignTokens.Type.Status
+                    }
+                    typeface = rajdhaniBold
+                    setTextColor(palette.primary)
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                }
+                is ReleaseNotes.Block.Bullet -> releaseNoteRow(
+                    marker = "●",
+                    markerSize = 8f,
+                    depth = block.depth,
+                    segments = block.segments,
+                )
+                is ReleaseNotes.Block.Numbered -> releaseNoteRow(
+                    marker = "${block.number}.",
+                    markerSize = DesignTokens.Type.Detail,
+                    depth = 0,
+                    segments = block.segments,
+                )
+                is ReleaseNotes.Block.Paragraph -> TextView(this).apply {
+                    text = releaseSegments(block.segments)
+                    textSize = DesignTokens.Type.Detail
+                    setTextColor(palette.onSurface)
+                    setLineSpacing(0f, 1.3f)
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                }
+            }
+            card.addView(
+                view,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { if (!first) topMargin = dp(10) },
+            )
+            first = false
+        }
+        return card
+    }
+
+    /** One bullet or numbered row: accent marker, hanging text. */
+    private fun releaseNoteRow(
+        marker: String,
+        markerSize: Float,
+        depth: Int,
+        segments: List<ReleaseNotes.Segment>,
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        row.addView(TextView(this).apply {
+            text = marker
+            textSize = markerSize
+            typeface = rajdhaniBold
+            setTextColor(palette.primary)
+            gravity = Gravity.CENTER_HORIZONTAL
+            // Sit on the first text line, not above it.
+            setPadding(0, dp(3), 0, 0)
+        }, LinearLayout.LayoutParams(dp(20), LinearLayout.LayoutParams.WRAP_CONTENT))
+        row.addView(
+            TextView(this).apply {
+                text = releaseSegments(segments)
+                textSize = DesignTokens.Type.Detail
+                setTextColor(palette.onSurface)
+                setLineSpacing(0f, 1.3f)
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.TRANSPARENT
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(depth * 16) },
+        )
+        return row
+    }
+
+    /** Inline segments to spans: bold, code chip, https link. */
+    private fun releaseSegments(
+        segments: List<ReleaseNotes.Segment>,
+    ): CharSequence {
+        val out = SpannableStringBuilder()
+        for (segment in segments) {
+            val start = out.length
+            when (segment) {
+                is ReleaseNotes.Segment.Text -> out.append(segment.text)
+                is ReleaseNotes.Segment.Bold -> {
+                    out.append(segment.text)
+                    out.setSpan(
+                        StyleSpan(Typeface.BOLD), start, out.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+                is ReleaseNotes.Segment.Code -> {
+                    out.append(segment.text)
+                    out.setSpan(
+                        TypefaceSpan("monospace"), start, out.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    out.setSpan(
+                        BackgroundColorSpan(palette.surfaceContainerHigh),
+                        start, out.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+                is ReleaseNotes.Segment.Link -> {
+                    out.append(segment.label)
+                    out.setSpan(
+                        object : ClickableSpan() {
+                            override fun onClick(widget: View) {
+                                openExternal(segment.url)
+                            }
+
+                            override fun updateDrawState(ds: TextPaint) {
+                                ds.color = palette.primary
+                                ds.isUnderlineText = true
+                            }
+                        },
+                        start, out.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+            }
+        }
+        return out
     }
 
     // ------------------------------------------------------- settings panel
@@ -10408,7 +10593,8 @@ class MainActivity : Activity() {
                     .putExtra(
                         WayOutVpnService.EXTRA_POWER_GENERATION,
                         optimisticPowerGen,
-                    ),
+                    )
+                    .putExtra(WayOutVpnService.EXTRA_STOP_SOURCE, "user"),
             )
             return
         }
