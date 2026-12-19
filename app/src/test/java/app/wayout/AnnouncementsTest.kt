@@ -7,6 +7,18 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Announcement invariants, in three families. Parsing: the
+ * documented JSON shape reads whole, broken files and broken
+ * entries show nothing or are skipped rather than fatal, and
+ * caps plus link validation bound what a file can claim.
+ * Showing: expiry holds through its UTC date, dismissed and
+ * expired entries never show, the newest shows first one at a
+ * time, and version targeting includes both bounds. Body
+ * links: https links are found in both languages, unsafe
+ * schemes and userinfo are rejected, sentence punctuation is
+ * trimmed, and a missing language falls back to the other.
+ */
 class AnnouncementsTest {
     private fun entry(
         id: String,

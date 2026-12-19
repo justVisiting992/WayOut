@@ -1,12 +1,21 @@
 package app.wayout.proxy
 
 /**
- * The complete ISO 3166 alpha-2 to English-name table, display data
- * only. A proven exit can land in any country (the trace reports what
- * it reports), while the selectable list in [Countries] is only 23, so
- * name lookup falls back here before it ever falls back to the bare
- * code. Nothing in this table is selectable; it exists so the panel,
- * the notification and the cleanness sheet can name any proven exit.
+ * The complete ISO 3166 alpha-2 to English-name table, display
+ * data only. A proven exit can land in any country (the trace
+ * reports what it reports), and the selectable set in
+ * [Countries] is dynamic from the list, unioned with its
+ * default 23, so name lookup falls back here before it ever
+ * falls back to the bare code. Nothing in this table is
+ * selectable by itself, and a name here never makes a country
+ * selectable: [Countries] also requires configs in the counted
+ * list at or above its threshold. This table exists so the
+ * panel, the notification and the cleanness sheet can name any
+ * proven exit, and so a dynamic country gets its real name.
+ * Lookup is case-insensitive on the code; an unknown code is
+ * null, never a guessed name. EU sits in the table as the
+ * display label Europe; [Countries] still refuses it as a
+ * selectable country, since no trace ever proves EU.
  */
 object CountryNames {
     private val NAMES: Map<String, String> = mapOf(

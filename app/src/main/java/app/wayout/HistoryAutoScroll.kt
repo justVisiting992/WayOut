@@ -15,6 +15,13 @@ package app.wayout
  * moved (2026-12-19 screenshot: three entries in one second,
  * then four, and the sheet stopped following for good).
  */
+// File map: pin judgement (isNearBottom, followAction),
+// resize and coalescing of one waiting follow, release
+// judgement, glide endings, rendered-window shift. Pure
+// decisions only: MainActivity owns views, flags and the
+// actual scroll, and feeds this object measured facts.
+// Pin invariant: pinned is the reader's position before an
+// append, never a measurement after it.
 object HistoryAutoScroll {
 
     enum class Follow { NONE, SMOOTH, JUMP }

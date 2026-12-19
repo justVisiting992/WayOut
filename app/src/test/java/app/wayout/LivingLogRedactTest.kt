@@ -14,6 +14,23 @@ import org.junit.Test
  * scrubbed delimiter-aware, including at the very end of the string.
  * Candidate names, SNI, fingerprint kind, country and timing are
  * evidence, not secrets, and must survive.
+ *
+ * Families: secret shapes (quoted, expanded and recursive
+ * keys, identity and endpoint fields, basic auth, cookies,
+ * proxy links keeping scheme only, addresses, UUIDs, PEM
+ * and long base64, device maker and model) never survive,
+ * including escaped quotes, nested escaped JSON and secrets
+ * at the very end of the string. Evidence shapes (candidate
+ * SNI, fingerprint, country, timing, clock times) do
+ * survive. Export shape: unparseable and oversize lines
+ * become markers, the strict JSON validator rejects torn
+ * shapes, pseudonyms are salted HMAC, build lines cap
+ * fields and bytes and rename reserved or duplicate keys,
+ * rotation keeps the newest whole lines, and the export
+ * budget counts header and marker. Chatter gate dedupes
+ * and refills, and the priority queue evicts chatter for
+ * incident lines.
+ * evidence, not secrets, and must survive.
  */
 class LivingLogRedactTest {
 

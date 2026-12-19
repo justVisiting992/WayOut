@@ -7,6 +7,20 @@ enum class ProxyProtocol { VLESS, VMESS, TROJAN, SHADOWSOCKS, HYSTERIA2 }
 
 enum class Region { NORTH_AMERICA, EUROPE, OTHER, UNKNOWN }
 
+/**
+ * One parsed share link. Credential-bearing: [raw] is the whole
+ * link and [identity] embeds the userinfo or decoded
+ * credentials, so a candidate, its raw and its identity must
+ * never be logged, and the generated toString prints both.
+ * [name] is untrusted display text from the link fragment or
+ * vmess ps field; callers clean it before display. A candidate
+ * is only a parsed claim: OutboundBuilder may still reject it,
+ * the exit may be dead or filtered, and the country flag in
+ * the name is the list's claim, not proof of where traffic
+ * lands. [shares] counts distinct identities on the same
+ * endpoint inside one parseAll body; [workersNative] is a
+ * hostname suffix reading only.
+ */
 data class ProxyCandidate(
     val raw: String,
     val protocol: ProxyProtocol,
@@ -21,10 +35,26 @@ data class ProxyCandidate(
 )
 
 /**
- * Parses proxy share links (vless, vmess, trojan, ss, hysteria2) into the metadata the
- * Internal Proxy engine needs for dedupe and priority ranking. The raw link is kept
- * whole: building the core outbound from it is a separate step, so this parser only
- * extracts identity, endpoint, display name and region, and rejects anything malformed.
+ * Parses proxy share links (vless, vmess, trojan, ss, hysteria2)
+ * into the metadata the engine needs for dedupe and priority
+ * ranking. The raw link is kept whole: building the core
+ * outbound from it is OutboundBuilder's step, so this parser
+ * only extracts identity, endpoint, display name and region,
+ * and rejects anything malformed. Every body here is untrusted
+ * input, from the Collector list, a subscription, a paste or a
+ * stale cache or seed: caps bound line and candidate counts,
+ * host validation touches no resolver, and junk never stops
+ * the scan for the real links behind it. The caller owns the
+ * body size cap; parseAll's memory and CPU bounds assume a
+ * body already capped upstream, as the junk-guard note below
+ * states. Identity is the endpoint plus the credential as
+ * written (percent-decoded only on the shadowsocks roads), so
+ * two encodings of one credential can read as two identities;
+ * verbatim repeats are the only exact collapse. Sections:
+ * single-link parse, whole-body parseAll, per-protocol roads,
+ * host and port grammar, country and region reading from the
+ * name flag, then the vmess JSON field reader and the base64
+ * and percent decoders.
  */
 @OptIn(ExperimentalEncodingApi::class)
 object ProxyLink {

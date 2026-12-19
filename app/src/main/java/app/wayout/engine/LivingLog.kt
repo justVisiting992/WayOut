@@ -51,6 +51,25 @@ import kotlin.concurrent.withLock
  * headers, proxy and subscription links, PEM blocks, addresses) that also
  * match at the very end of the string. Candidate names, SNI, fingerprint
  * kind, country and timing are not secrets and survive.
+ *
+ * Why it exists: Iran-road failures are decided from device logs, so
+ * the log must carry decisive evidence (which layer failed: user
+ * network, Cloudflare road, entry combination, exit pool) without
+ * growing by megabytes, stalling live traffic, or leaking secrets
+ * when shared. Callers log verdicts and counts, not raw payloads;
+ * this file enforces caps, admission, redaction and export bounds
+ * even when a caller hands it hostile or oversize text.
+ *
+ * File map: identity, salt and pseudonyms; crash recorder; key
+ * classification; raw text scrub; strict JSON parse, redact and
+ * re-encode; admission queue and chatter gate; line building and
+ * the writer thread; rotation; bounded redacted export.
+ *
+ * Invariants: log() never does file IO on the caller's thread and
+ * never blocks a core callback behind a slow listener or disk;
+ * dropped lines are counted, never silent; the live file is never
+ * read under the writer for export; export is a redacted snapshot
+ * with its own byte budget and truncation marker.
  */
 object LivingLog {
     private const val MAX_BYTES = 512 * 1024
@@ -162,6 +181,12 @@ object LivingLog {
     /** Legacy name; now the salted [pseudonym], 16 hex chars. */
     fun hash8(value: String?): String = pseudonym(value)
 
+    /**
+     * Init contract: idempotent, safe from any thread, sets the file,
+     * loads the pseudonym salt before stable pseudonyms are needed,
+     * starts the writer and installs the crash recorder once. Logging
+     * before init still queues through the same admission road.
+     */
     fun init(context: Context) {
         synchronized(lock) {
             if (file == null) {
@@ -1273,6 +1298,14 @@ object LivingLog {
         return line
     }
 
+    /**
+     * The one entry point. Admission first (chatter gate, priority
+     * queue), then one capped JSON line, then listeners outside the
+     * lock. Fields are scrubbed before they enter the file; callers
+     * still must not hand in credentials, because redaction is a
+     * safety net, not a licence. A refused line is counted as dropped
+     * and is not announced to listeners as logged.
+     */
     fun log(category: String, message: String, fields: Map<String, String> = emptyMap()) {
         // Chatter admission first, before any line is built: a
         // suppressed repeat costs a hash, not a build and a write.
@@ -1335,6 +1368,10 @@ object LivingLog {
         barrier.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
+    // ------------------------------------------------------------- writer
+    // One writer thread owns the file stream, rotation and export
+    // snapshots. Every other thread only enqueues. That single owner
+    // is what makes append, rotate and snapshot order well defined.
     private fun writerLoop() {
         while (true) {
             var lineToWrite: String? = null
@@ -1536,6 +1573,14 @@ object LivingLog {
         ThreadPoolExecutor.AbortPolicy(),
     )
 
+    /**
+     * Export contract: a redacted, size-bounded share copy produced
+     * off the caller's thread from a writer-thread snapshot, with a
+     * header and a truncation marker when the budget cuts content.
+     * Failure still returns a header-only file that says why, never
+     * an unredacted or partial copy. Old exports and stale snapshots
+     * are cleaned so share copies cannot accumulate.
+     */
     fun exportFile(context: Context): File {
         val appContext = context.applicationContext
         loadSalt(appContext)

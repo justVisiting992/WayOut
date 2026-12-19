@@ -47,27 +47,76 @@ import kotlinx.serialization.json.put
  * (echOutbound, which needs an appended outbound this builder does not
  * own). Unknown query keys with no config meaning are ignored, as
  * PattNG ignores them.
+ *
+ * Caller contract: the candidate must be the one ProxyLink.parse
+ * produced from its own raw link. The builder re-reads the raw
+ * link for credentials and parameters but takes protocol,
+ * server and port from the candidate, so a hand-forged or
+ * edited candidate can build an outbound that matches neither.
+ * The caller also owns the tags: [buildOutboundChecked] always
+ * stamps streamSettings.sockopt.dialerProxy with aetherTag,
+ * replacing any sockopt the protocol road produced and adding
+ * streamSettings when a plain shadowsocks link had none, but
+ * it cannot prove an outbound with that tag exists in the
+ * caller's config or that the tag is unique. The chain holds
+ * only when the caller defines that Aether outbound; an exit
+ * server must never be dialed direct from Iran, where the
+ * direct road is filtered and exposes the attempt.
+ *
+ * Credential rule: the built outbound, Parts and every
+ * userinfo, password, auth and obfs-password value inside them
+ * are credentials. Never log the outbound JSON, a Parts value
+ * or a candidate whole. Reject reasons can embed an untrusted
+ * parameter value (a flow, method, fingerprint or name from
+ * the link), so a reason is for the caller's verdict, not for
+ * a log line verbatim.
+ *
+ * Sections: result and Parts, the checked build and chain
+ * stamping, field ordering, unsupported-field refusal, one
+ * builder per protocol, shared field gates, tlsSettings,
+ * streamSettings with its transport and security roads, the
+ * xhttp extra guard, then partsOf link re-parsing.
  */
 object OutboundBuilder {
 
-    /** The built outbound, or the plain reason the candidate was rejected. Exactly one is non-null. */
+    /**
+     * The built outbound, or the plain reason the candidate was
+     * rejected. Exactly one is non-null. The outbound carries
+     * credentials and must never be logged; see the class doc.
+     */
     data class Result(val outbound: JsonObject?, val rejectReason: String?)
 
     private class Reject(val reason: String) : Exception(reason)
 
     private fun reject(reason: String): Nothing = throw Reject(reason)
 
+    /**
+     * The re-parsed pieces of one raw link. Credential-bearing:
+     * userinfo is the id, password or auth, params and vmess can
+     * carry pins, keys and passwords, so a Parts value must
+     * never be logged. For vmess, params is empty and vmess
+     * holds only the whitelisted keys partsOf lifted out; a
+     * vmess key outside that list is invisible to every road
+     * below, including the unsupported-field refusal.
+     */
     private class Parts(
         val userinfo: String,
         val params: Map<String, String>,
         val vmess: Map<String, String>?,
     ) {
-        /** One field from the query params or the vmess JSON, whichever carries it. */
+        /**
+         * One field by name: the vmess JSON value wins when
+         * present and non-empty, then the query param. An empty
+         * value on either road reads as absent, never as an
+         * explicit empty setting.
+         */
         fun field(param: String, vmessKey: String = param): String? =
             vmess?.get(vmessKey)?.takeIf { it.isNotEmpty() }
                 ?: params[param]?.takeIf { it.isNotEmpty() }
     }
 
+    /** The outbound alone; null on rejection, with the reason
+     *  dropped. Prefer the checked road when the reason matters. */
     fun buildOutbound(
         candidate: ProxyCandidate,
         aetherTag: String = "proxy-proxy-1",
@@ -600,6 +649,23 @@ object OutboundBuilder {
         reject("certificate pin not supported")
     }
 
+    /**
+     * TLS settings contract. SNI falls back in order: the sni
+     * field, the transport host the stream road captured, then
+     * the server itself when it is a domain, never a bare IP,
+     * and every name passes the hostname gate. The pin reads
+     * pcs before pinSHA256 and must be 64 hex digits or base64
+     * of 32 bytes. verifyPeerCertByName is the explicit vcn
+     * when present; otherwise an insecure flag maps to it only
+     * while no pin stands, naming the SNI or the server, so a
+     * pinned link never also weakens name verification. A
+     * forced ALPN (hysteria2 h3) replaces the link alpn whole;
+     * the link value is not read. Fingerprint, ALPN tokens,
+     * cipher suites, curve names, session resumption and the
+     * ECH list are each gated to the shapes the core accepts,
+     * and a value outside them rejects instead of failing the
+     * core load or silently dropping a security field.
+     */
     private fun tlsSettings(
         candidate: ProxyCandidate,
         parts: Parts,
@@ -667,6 +733,26 @@ object OutboundBuilder {
         }
     }
 
+    /**
+     * Stream settings contract. Network aliases normalize to
+     * the core names (raw to tcp, splithttp to xhttp, http and
+     * h2 to h2); kcp, quic and any unknown transport reject.
+     * Security defaults are per protocol: trojan is tls unless
+     * the link says otherwise, vmess reads its tls field, the
+     * rest default to none, and only none, tls and reality
+     * stand. Fields belonging to the other security road
+     * reject by name instead of being dropped into a weaker
+     * outbound, and flow stands only on tls or reality over
+     * tcp. Transport host and path read the vmess fields
+     * before the query params; the captured transport host is
+     * only the SNI fallback, never an override of an explicit
+     * sni. security none emits no security key at all, which
+     * is the fork core's plain road. The xhttp extra object is
+     * untrusted JSON passed through to the core except the
+     * forbidden routing keys, which reject at any depth.
+     * This road never writes sockopt; the checked build stamps
+     * the dialerProxy chain over whatever stands here.
+     */
     private fun streamSettings(
         candidate: ProxyCandidate,
         parts: Parts,
@@ -980,6 +1066,13 @@ object OutboundBuilder {
         else -> false
     }
 
+    /**
+     * Re-reads the candidate raw link into Parts, or null when
+     * it no longer parses. Query values percent-decode exactly
+     * once and a duplicated query key rejects, since picking
+     * one by position could pick the weaker security road.
+     * The fragment, the display name, never enters Parts.
+     */
     private fun partsOf(candidate: ProxyCandidate): Parts? {
         val raw = candidate.raw.trim()
         val schemeEnd = raw.indexOf("://")

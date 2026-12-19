@@ -6,6 +6,19 @@ package app.wayout.engine
  * stored and pinned as [host]:port, and the same gateway in
  * two log spellings compares equal for the RX-gated winner
  * attribution in AetherSupervisor.
+ *
+ * Contract: [of] and [parse] are the only validating roads. They
+ * accept IP literals only, never a hostname, so no DNS lookup and
+ * no resolver reinterpretation can enter a pinned gateway: IPv4
+ * octets reject leading zeros, IPv6 is expanded and re-rendered
+ * with the longest zero run compressed, an embedded IPv4 tail is
+ * folded into hex groups, and the port is decimal 1..65535.
+ * Anything else is null, never a best-effort endpoint. The data
+ * class constructor itself does not validate, so callers must not
+ * hand-forge an endpoint from log text; equality and [toString]
+ * are only canonical for values that came through [of] or
+ * [parse]. Sections: the canonical value, then parsing,
+ * address grammar and rendering in the companion.
  */
 data class AetherEndpoint(val host: String, val port: Int) {
 

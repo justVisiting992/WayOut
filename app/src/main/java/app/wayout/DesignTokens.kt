@@ -20,7 +20,14 @@ import kotlin.math.roundToInt
  * The error roles are M3's baseline error palette (they are not
  * wallpaper-derived on stock Android either).
  *
- * Layer 2, semantic roles: the M3 color roles, resolved two ways.
+ * Layer 2, semantic roles: the M3 color roles. Which palette
+ * fills them is themedPalette's call: the default accent is
+ * the Asha-class Obsidian or Daylight theme, named accents
+ * derive from their hue, and only the Material You accent
+ * resolves the platform dynamic color below. The seed scheme
+ * palette(dark) serves the notification, which has no accent.
+ * Dynamic resolution, when selected, works two ways.
+
  * On API 31+ they come from the platform dynamic color palettes
  * (android.R.color.system_accent1/2 and system_neutral1/2), which is
  * Material You: the phone's own wallpaper tones. The resource suffix
@@ -46,6 +53,12 @@ import kotlin.math.roundToInt
  * type scale, state-layer opacities, and M3 motion (emphasized
  * easings and sheet durations).
  */
+// File map: primitives (seed tones), semantic Palette roles,
+// Asha-class themes and ThemeMode, accent themes, dynamic
+// color, component specs (space, radius, type, motion).
+// Invariant: view code reads Palette roles and specs only,
+// never raw hex, so light, dark, pure black, accents and
+// Material You recolor every surface from one resolution.
 object DesignTokens {
 
     // ---------------------------------------------------------- primitives

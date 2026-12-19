@@ -14,9 +14,24 @@ import java.util.concurrent.TimeUnit
  * arguments, readiness judged by a SOCKS greeting answer on one held
  * connection, and no app-level reconnect loop (Aether owns reconnect,
  * cooldown and reprovisioning). The MASQUE SNI is rotated through the
- * working list on start failure. The author's channel post 258 split
- * the first name by firewall: grok.com first on MCI, chatgpt.com
- * first on Irancell (and everywhere the network is not known MCI).
+ * working list on start failure, always explicit, never auto.
+ * SNI guidance is per firewall base, not per provider name (Dec 2026
+ * observations): known MCI leads grok.com on h2 and www.chess.com on
+ * h3, learned name second, never chrome, --ip both, never --fragment;
+ * Irancell and every unknown road lead chatgpt.com. Wi-Fi carrier is
+ * unknown from the transport, so Wi-Fi reads not-MCI and grok.com
+ * still sits second. www.cloudflare.com was blocked as a MASQUE SNI
+ * around 2026-12-07 and is not in the rotation; it remains only a
+ * trace host elsewhere, which is a different road.
+ *
+ * File map: attempt budgets and evidence windows; carriers and the
+ * SNI rotation; lifecycle lock, cancel sequences and death callback;
+ * spawn state and pending-winner RX gate; start and its rotation plan;
+ * per-network learned memory and ghost records; spawn, output reader
+ * and greeting; stop and stale-process reaping. Greeting is readiness
+ * to try, never proof the road carries: the learned winner commits
+ * only after received bytes past the RX gate, because Dec 2026 logs
+ * show handshake and validation passing while bulk data blackholes.
  *
  * Every start and stop is serialized on one fair lock, PattNG's
  * single-thread lifecycle executor reduced to our single process: a
@@ -158,21 +173,19 @@ object AetherSupervisor {
     private const val MAX_PROVEN_PEERS = 4
 
     /**
-     * The two MASQUE carriers. H2 is the founded primary road.
-     * H3_STUN is Patt post 266's road (masque-h3 IPv4, opener
-     * STUN): the same 2.5.2 core, --h2 dropped and
-     * --opener stun added in PattNG's buildArguments place,
-     * after the fingerprint arguments. The opener sends two
-     * ICE-style STUN binding requests on the UDP flow before
-     * the QUIC handshake, so a firewall that drops an
-     * unrecognised UDP flow after a dozen packets lets the
-     * whole flow through (CluvexStudio Aether docs, Openers).
-     * It is a fallback, never primary: UDP can be blocked or
-     * throttled where TCP passes. The one exception is a
-     * network whose last RX-proven winner was h3, or a road
-     * just condemned (selection zero answers, watcher entry
-     * death): there the proven or uncondemned carrier leads,
-     * because greeting alone proved nothing on 2026-12-15.
+     * The two MASQUE carriers, tested equally since v0.9.14: neither
+     * holds priority. H3_STUN is Patt post 266's road (masque-h3 IPv4,
+     * opener STUN): the same 2.5.2 core, --h2 dropped and --opener stun
+     * added in PattNG's buildArguments place, after the fingerprint
+     * arguments. The opener sends two ICE-style STUN binding requests
+     * on the UDP flow before the QUIC handshake, so a firewall that
+     * drops an unrecognised UDP flow after a dozen packets lets the
+     * whole flow through (CluvexStudio Aether docs, Openers). Which
+     * carrier leads a start comes from evidence only: a ghost escape
+     * lead, the other carrier after a condemned one, the network's
+     * last RX-proven carrier, else an even split by network key. Patt
+     * post 272 (2026-12-17) confirms both roads still work; a new h2
+     * method is held in reserve, not shipped here.
      */
     enum class Carrier(val type: String) { H2("h2"), H3_STUN("h3-stun") }
 
@@ -211,9 +224,12 @@ object AetherSupervisor {
      * whole chatgpt family, www.chess.com third (the author's
      * standing MASQUE SNI in the edited post 223, and PattNG's
      * current default; added 2026-12-15 on the user's order, the
-     * proven firewall names keep their places ahead of it). On a
-     * known MCI network the start moves grok.com to the front; see
-     * [mciNetwork].
+     * proven firewall names keep their places ahead of it). On a known
+     * MCI network the start fronts grok.com on h2 and www.chess.com on
+     * h3, with the learned name second on both, unless ghost demotion
+     * removes that name's lead; see [mciNetwork] and startBody. Order
+     * here is the non-MCI order and must not be re-sorted by taste:
+     * each place is a Dec 2026 firewall observation.
      */
     private val SNIS = listOf(
         "chatgpt.com",
@@ -799,6 +815,17 @@ object AetherSupervisor {
      * arrives while another start or stop holds it queues behind that
      * work instead of racing it.
      */
+    /**
+     * Start contract: serialized on the lifecycle lock, one process at
+     * a time, queued callers never spawn rivals. True means a process
+     * greeted and still stands at return; it does not mean bulk data
+     * crosses, which only RX bytes or proved candidates establish.
+     * False means every planned combination was refused, died, was
+     * cancelled, or spent its evidence budget, with the log naming the
+     * last shape. Avoidance and escape lead come from the ghost
+     * incident and only grow inside it; learned memory is demoted by
+     * ghost records, never deleted by a start.
+     */
     fun start(
         context: Context,
         reason: String = "unspecified",
@@ -926,6 +953,13 @@ object AetherSupervisor {
             lifecycleLock.unlock()
         }
     }
+
+    // ---------------------------------------------------------- start plan
+    // The plan is built whole before any spawn: carrier order, SNI and
+    // fingerprint order per carrier, proven peers on the first plan of
+    // a carrier only, lead pass then deep pass. Building it whole is
+    // what lets avoidance, demotion and the MCI chrome rule apply to
+    // every attempt, not just the first.
 
     private fun startBody(
         context: Context,
@@ -1643,12 +1677,13 @@ object AetherSupervisor {
 
     /**
      * Whether the current network is known MCI cellular, set by the
-     * engine beside [networkKey] (the key itself is a hash and
-     * cannot name the carrier). True puts grok.com first in the SNI
-     * rotation (post 258); false keeps chatgpt.com first, the
-     * Irancell name. Wi-Fi and unknown networks read false: their
-     * firewall cannot be named from the transport, and grok.com
-     * still sits second in the list for them.
+     * engine beside [networkKey] (the key itself is a hash and cannot
+     * name the carrier). True fronts grok.com on h2 and www.chess.com
+     * on h3, learned second, and removes chrome from the plan; false
+     * keeps chatgpt.com first, the Irancell name. Wi-Fi and unknown
+     * networks read false: the firewall base behind Wi-Fi cannot be
+     * named from the transport, so the unknown road keeps the full
+     * rotation with grok.com second rather than guessing MCI.
      */
     @Volatile
     var mciNetwork: Boolean = false
@@ -2072,6 +2107,12 @@ object AetherSupervisor {
             )
         }
     }
+
+    // ------------------------------------------------- spawn and greeting
+    // One spawn owns its reader, stage evidence and gateway. Lines from
+    // a replaced spawn never write the standing spawn's state. The
+    // greeting check proves our process answers SOCKS; bulk proof is
+    // a separate, later gate.
 
     private fun spawn(
         context: Context,
@@ -2654,6 +2695,13 @@ object AetherSupervisor {
      * The cancel flag is set before the lock is taken, so a start
      * holding the lock aborts its greeting wait within one read cycle
      * and frees the lock; the kill itself is serialized behind it.
+     */
+    /**
+     * Stop contract: generation-scoped. A stop cancels starts begun up
+     * to its call and kills the process only if no newer start owns
+     * the entry; a stop aimed at an old session defers behind a newer
+     * start and is spent if that start takes ownership. Cleanup never
+     * waits unbounded and never kills a newer session's entry.
      */
     fun stop(reason: String = "unspecified") {
         val callerFn = LivingLog.callerName(1)

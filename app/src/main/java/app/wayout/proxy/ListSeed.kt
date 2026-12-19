@@ -48,6 +48,16 @@ import java.io.ByteArrayOutputStream
  * background refresh the stale cache queues runs after
  * TUN up and its first success replaces the seed for
  * every later connect.
+ *
+ * Sections: asset and caps, the usable-list floor, source and
+ * stale-recovery verdicts, the precedence [plan], then the
+ * once-per-process asset read. Invariants: the seed is a
+ * bootstrap for a road that cannot fetch yet, never a fresher
+ * truth than a usable cache or a live download, and its age
+ * is the build date, so exits in it rot like any stale list
+ * and still have to prove themselves before serving. Seed
+ * configs carry credentials like every config link and must
+ * never be logged.
  */
 object ListSeed {
     const val ASSET_NAME = "mixed_seed.txt"
@@ -75,9 +85,13 @@ object ListSeed {
      * scripts/fetch-cores.sh already refuses to ship a seed
      * below, applied to every road the mixed list takes:
      * the on-device cache, the seed and a downloaded body.
-     * The real Collector list carries 13,092 configs, so the
-     * floor sits under 8 percent of a real list: ordinary
-     * Collector shrink or swing never trips it, while a body
+     * The real Collector list carried 13,092 parseable configs
+     * when this floor was sized on 2026-12-19, a dated
+     * measurement, not a property of the list, which is
+     * republished on the Collector schedule and swings run to
+     * run. The floor sits under 8 percent of that measured
+     * list, so ordinary Collector shrink or swing never trips
+     * it, while a body
      * under it is a torn write, a truncated download or an
      * old tiny cache, none of which may pose as the list,
      * lock the seed out for the fresh-cache window, or be

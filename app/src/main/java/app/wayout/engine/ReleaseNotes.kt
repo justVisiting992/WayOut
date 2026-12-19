@@ -13,13 +13,23 @@ package app.wayout.engine
  * cannot ship by accident.
  *
  * The parser is markdown-lite and safe by construction: it
- * understands headings, dash/star bullets, numbered items,
+ * understands headings, dash, star or plus bullets, numbered items,
  * paragraphs, **bold**, `code` and [label](https://...) links,
  * and nothing else. No HTML is ever parsed; anything unknown
  * renders as plain text with its markdown marks removed where
  * they are unambiguous. Links are https only, no user info,
  * the announcements road. Pure Kotlin, no Android, so the
  * unit tests pin every rule.
+ *
+ * The body is remote text and is treated as untrusted even
+ * though the maintainer wrote it: caps run before rendering,
+ * unknown markup degrades to plain text, and only an https
+ * link with a dotted host and no user info becomes tappable.
+ * Sections: segment and block model, language section split
+ * and [select], per-language capping, block parsing, then
+ * inline parsing and the link gate. Invariant: [select] never
+ * mixes the two languages, and [capPerLanguage] never lets
+ * the first language starve the second.
  */
 object ReleaseNotes {
 

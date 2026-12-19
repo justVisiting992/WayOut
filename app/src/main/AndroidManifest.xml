@@ -1,9 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Permission map. Every permission below names the one
+         road that needs it; nothing is declared for a
+         maybe-later feature. Network first: INTERNET is the
+         entry road, the exit chain, list and subscription
+         fetches and the update check. ACCESS_NETWORK_STATE
+         reads the underlying network, and
+         CHANGE_NETWORK_STATE is what requesting that
+         underlying network by capability requires, so the
+         VPN never pins itself as its own upstream
+         (WayOutVpnService network callback). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Foreground service: the VPN session runs as a
+         special-use foreground service (declared on the
+         service below) so Android does not kill the tunnel
+         in the background, and POST_NOTIFICATIONS is its
+         visible notification. On Android 13 and up that
+         permission is denied until requested at runtime;
+         MainActivity requests it when the user starts the
+         connection, the declaration alone shows nothing. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -27,6 +45,16 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!-- Application security shape: allowBackup off keeps
+         the saved WARP identity, configs and settings out
+         of cloud and device-transfer backups. Cleartext
+         traffic off means the app own HTTP roads are https
+         only; proxied user traffic is the tunnel business,
+         not this flag. extractNativeLibs on, paired with
+         legacy JNI packaging in app/build.gradle.kts, puts
+         libaether.so on disk as a real file because the app
+         executes it from nativeLibraryDir. supportsRtl for
+         the Persian interface. -->
     <application
         android:label="WayOut"
         android:icon="@mipmap/ic_launcher"
@@ -56,10 +84,19 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
         </activity>
+        <!-- QR scanner: not exported, only WayOut opens it,
+             and the camera permission above is asked at
+             runtime inside it. -->
         <activity
             android:name=".QrScanActivity"
             android:resizeableActivity="true"
             android:exported="false" />
+        <!-- VPN service: not exported and bound only through
+             BIND_VPN_SERVICE, which only the system holds, so
+             no other app can start or bind the tunnel. The
+             specialUse foreground type with the vpn subtype
+             is the Android 14 declaration for a VPN session
+             that must outlive the activity. -->
         <service
             android:name=".WayOutVpnService"
             android:exported="false"
@@ -72,6 +109,10 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn" />
         </service>
+        <!-- Quick Settings tile: exported because the system
+             binds it, guarded by BIND_QUICK_SETTINGS_TILE so
+             only the system can. ACTIVE_TILE keeps its state
+             current with the connection. -->
         <service
             android:name=".WayOutTileService"
             android:exported="true"
@@ -85,6 +126,10 @@
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="true" />
         </service>
+        <!-- FileProvider: not exported, grants temporary
+             per-URI read access only, so an exported log or
+             config file can be shared to one chosen app
+             without exposing the app file space. -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

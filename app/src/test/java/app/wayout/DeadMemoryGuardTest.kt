@@ -5,6 +5,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Outage cluster guard invariants: an all-fail round of at
+ * least 5 distinct configs brands nobody dead, because that
+ * shape reads as a road outage, not five dead exits. Under
+ * 5, or with even one proved chain (a country rejection
+ * still proves traffic crossed), failures brand as before.
+ * A cancelled round brands nobody.
+ */
 class DeadMemoryGuardTest {
 
     @Test

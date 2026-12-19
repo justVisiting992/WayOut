@@ -43,6 +43,20 @@ import java.net.URL
  *   releases. Drafts never count. When a stable release ships
  *   it orders above its betas by the same comparison, so no
  *   channel switch is needed later.
+ *
+ * The GitHub answer is remote input: the body is capped, drafts
+ * and empty tags are skipped, release and asset URLs must be
+ * https on a GitHub host with no user info before they are
+ * handed out, and the notes pass the ReleaseNotes caps before
+ * display. This file proves only that a newer version is
+ * published; it does not download, verify a signature, or
+ * install, and an empty APK url means open the release page,
+ * never guess an asset. MAX_BODY_BYTES is an exact byte cap
+ * on the direct road and a character-length guard on the
+ * tunnel road, where SocksHttp's byte cap is the outer bound.
+ * Sections: result model, check and release choice, asset
+ * choice by primary ABI, fetch roads, version comparison,
+ * then UpdatePrefs.
  */
 data class UpdateInfo(
     val version: String,

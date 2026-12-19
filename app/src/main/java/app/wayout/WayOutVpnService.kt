@@ -58,6 +58,24 @@ import java.util.concurrent.locks.ReentrantLock
  * from the tunnel (ZedSecure's default), because the Aether subprocess
  * shares our UID and cannot protect its own sockets.
  */
+// File map, top to bottom: session fields and locks, start
+// command dispatch, session begin and setup, failure hold,
+// TUN raise and per-app rules, bridge proof and Zeptun to Hev
+// switch, upstream network watching, wake and stats threads,
+// notification, stop and teardown, companion actions.
+//
+// Lifecycle invariant: one generation owns one session.
+// Start, stop, retry, next-exit and system always-on all
+// enter through onStartCommand; notification and tile stops
+// are the same ACTION_STOP the app sends, differing only in
+// the logged source. Teardown claims under lifecycleLock,
+// works outside it, and a start arriving mid-teardown is
+// recorded pending, never run beside the old cores. The TUN
+// descriptor is published and closed only by its generation.
+// Background threads here serve the live tunnel (upstream
+// watch, stats, notification) and stay light: on Iran's
+// roads and vendor battery managers, anything heavier
+// competes with the traffic it exists to carry.
 class WayOutVpnService : VpnService() {
     @Volatile
     private var descriptor: ParcelFileDescriptor? = null
@@ -355,7 +373,7 @@ class WayOutVpnService : VpnService() {
     /** Tile display key last told to SystemUI; guarded by tileLock. */
     private val tileLock = Any()
 
-    // ---------------------------------------------------------- notification
+    // ---------------------------------------------------------- notification state
 
     /** Serializes notification refreshes: they arrive from setPhase on engine threads and from the heartbeat. */
     private val notifyLock = Any()
@@ -437,6 +455,11 @@ class WayOutVpnService : VpnService() {
         }
     }
 
+    // ---------------------------------------------------------- start command dispatch
+    // Every surface enters here: app, tile, notification,
+    // system always-on, sticky restart. Foreground is ensured
+    // before any branch returns, then the action claims,
+    // records pending, retries the hold, or stops, atomically.
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // PattNG's ensureForeground, copied: every start command
         // enters or re-enters foreground before any branch can
@@ -672,6 +695,11 @@ class WayOutVpnService : VpnService() {
         return START_STICKY
     }
 
+    // ---------------------------------------------------------- session begin and setup
+    // Snapshot first (VPN mode, kill switch, system start),
+    // then prepare, TUN and engine in the order the kill
+    // switch dictates. Settings changed mid-session apply to
+    // the next connection, never move a standing session.
     /**
      * Runs a claimed session. Every shared publish is checked
      * under the lifecycle lock, so a stop claimed during setup
@@ -1611,6 +1639,12 @@ class WayOutVpnService : VpnService() {
         }
     }
 
+    // ---------------------------------------------------------- TUN raise and bridge
+    // Builder routes, DNS, per-app rules and our own package
+    // exclusion land before establish; the descriptor then
+    // publishes under the generation check. Zeptun first, Hev
+    // on the same fd if Zeptun refuses or carries nothing:
+    // one-way per session, never a bridge flap loop.
     /**
      * Raises the TUN and its bridge for session [gen], generation
      * checked before the Builder is established, after establish,
@@ -1959,6 +1993,11 @@ class WayOutVpnService : VpnService() {
         return "general" to applied
     }
 
+    // ---------------------------------------------------------- upstream network watching
+    // Carrier and Wi-Fi handovers on Iran's networks must move
+    // the entry road without dropping the session. Callbacks,
+    // polling and wake handling are generation-scoped and
+    // unregistered in teardown; the tunnel outranks them.
     /**
      * PattNG NetworkMonitor copied: registerDefaultNetworkCallback
      * returns the VPN interface itself once the TUN is up, so the
@@ -2532,6 +2571,12 @@ class WayOutVpnService : VpnService() {
         runCatching { manager.unregisterNetworkCallback(callback) }
     }
 
+    // ---------------------------------------------------------- notification and tile
+    // The persistent notification is the session's public face:
+    // phase, exit, speeds, and truthful actions per state
+    // (Stop, or Retry plus Disconnect in the blocking hold,
+    // or VPN settings under always-on). Refresh dedupes by
+    // display key so stats polls never spam the shade.
     /** ZedSecure's channel discipline: low importance, no badge, no vibration, no sound. */
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -3026,6 +3071,12 @@ class WayOutVpnService : VpnService() {
         ).build()
     }
 
+    // ---------------------------------------------------------- stop and teardown
+    // Claim first, work second: generation moves, descriptor
+    // and threads are claimed, then teardown releases wake
+    // lock, listeners, callbacks, engine and bridge in guarded
+    // stages. A pending start runs only after teardown and
+    // the old engine thread both finish.
     /**
      * Claims and tears down exactly session [gen]. The claim
      * is atomic under the lifecycle lock and the teardown

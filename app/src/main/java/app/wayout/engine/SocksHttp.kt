@@ -17,14 +17,30 @@ import javax.net.ssl.SSLSocketFactory
 /**
  * Minimal HTTPS through a local SOCKS5 proxy. The target is always sent
  * to the proxy as a domain name (SOCKS ATYP 3), so no name is ever resolved by
- * the phone's own DNS on this path: resolution happens inside the tunnel, at
- * the exit. Used for the list fetch through Aether and for the exit proof
+ * the phone's own DNS on this path: resolution happens beyond the
+ * local SOCKS, on whichever road the caller chose, the Aether
+ * entry or the serving chain. This file cannot prove which road
+ * a port belongs to; the caller owns that choice and must never
+ * hand it a port that dials direct beside a live tunnel. Used
+ * for the list fetch through Aether and for the exit proof
  * fetch through the serving core. Username/password auth (RFC 1929) is
  * supported for a future authenticated internal inbound; it is cleartext
  * on the wire, so it is only ever for the loopback road, never a LAN
  * credential worth protecting. The download sibling streams a response
  * body straight to a file, for bodies far too large to hold as text (the
  * geo data files), following redirects through the same proxy.
+ *
+ * Contracts: the SOCKS endpoint is always loopback, only the
+ * port is the caller's. [get] throws on failure and returns any
+ * final status with its body; [download] returns false on any
+ * failure and true only for a whole 200 body in a non-empty
+ * file, with the caller owning the temp file either way.
+ * Redirects stay https, stay on this proxy, and share the one
+ * total deadline. Credentials, paths and queries can carry
+ * tokens: none of them may be logged by callers, and this
+ * file's exception messages never include them. Sections:
+ * caps and deadline, [get], [download], SOCKS plus TLS socket
+ * opening, then response head and body framing readers.
  */
 object SocksHttp {
     data class Response(val status: Int, val body: String)

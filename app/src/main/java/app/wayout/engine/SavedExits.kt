@@ -38,6 +38,17 @@ import java.io.File
  * that cannot grandfather here: ProxyLink.parse refuses a
  * longer link at every use, so storing one would keep a star
  * that can never serve.
+ *
+ * Credential rule: [Saved.raw], the pinned raw and the exact
+ * pick raw are whole config links, credentials included. They
+ * are stored and compared, never logged, never shown, and never
+ * interpolated into a message; the data class toString would
+ * print the raw, so a Saved value itself must never reach a
+ * log line either. Sections: load and recovery, stored-file
+ * parsing, corrupt backup, atomic persist, name cleaning, then
+ * the star, pin and exact-pick operations. Every mutating
+ * operation rolls memory back when persist refuses, so memory
+ * and disk never silently diverge.
  */
 object SavedExits {
 

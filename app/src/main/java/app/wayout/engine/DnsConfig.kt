@@ -88,6 +88,11 @@ import kotlinx.serialization.json.put
  *   has no IPv6 road at all. Whether an AAAA answer is usable
  *   depends on the TUN capture and the exit, outside this file.
  */
+// File map: buildDnsSection (servers and hosts), dnsOutbound,
+// buildRules (hijack and resolver roads), hosts map. Pure JSON
+// construction, built once and reused; CoreManager decides where
+// these pieces ride in the serving config and whether routing is
+// active. Nothing here dials, resolves, or reads preferences.
 object DnsConfig {
 
     /** PattNG's remote DNS default (AppConfig DNS_PROXY). */
@@ -112,6 +117,7 @@ object DnsConfig {
     private val rulesActive: JsonArray by lazy { buildRulesUncached(true) }
     private val rulesOff: JsonArray by lazy { buildRulesUncached(false) }
 
+    /** Contract: immutable cached section for the routing state; callers must not mutate it. */
     fun buildDnsSection(routingActive: Boolean): JsonObject =
         if (routingActive) dnsSectionActive else dnsSectionOff
 
@@ -182,6 +188,7 @@ object DnsConfig {
      * resolver's queries out direct (routing active only), and the
      * resolver module's upstream queries through the serving outbound.
      */
+    /** Contract: immutable cached rules in serving order, LAN guard ahead of them in CoreManager. */
     fun buildRules(routingActive: Boolean): JsonArray =
         if (routingActive) rulesActive else rulesOff
 

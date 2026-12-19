@@ -27,6 +27,10 @@ import java.util.concurrent.locks.ReentrantLock
 // stop join that times out is not proof the bridge is down; it
 // returns false and the worker stays remembered, so the caller must
 // keep the TUN fd open and must not start another bridge on it.
+// Sections: native declarations and load guard, startSafe,
+// stopBounded and stopSafe, then counter and version reads.
+// Callers use the safe wrappers only; the raw externals bypass
+// the load guard and the singleton lock.
 object Zeptun {
     external fun nativeStart(service: Any?, fd: Int, config: String?): Int
     external fun nativeStop()
@@ -157,7 +161,17 @@ object Zeptun {
         return false
     }
 
-    /** Bounded stop that never throws, even when the library never loaded. */
+    /**
+     * Fire-and-forget bounded stop that never throws, even when
+     * the library never loaded. It discards the [stopBounded]
+     * verdict, so returning from stopSafe proves nothing about
+     * shutdown: the native stop may still be running on its
+     * remembered worker past the join bound. A caller that must
+     * know the bridge is down before closing the TUN fd or
+     * starting another bridge must call [stopBounded] and honor
+     * its false, or ask [isStopInFlight], never read stopSafe
+     * returning as proof.
+     */
     fun stopSafe() {
         runCatching { stopBounded(STOP_JOIN_MS) }
     }

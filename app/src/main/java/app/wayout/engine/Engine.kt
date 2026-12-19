@@ -17,23 +17,52 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
- * Step 1 teardown state (user-directed, 2026-12-11): every invented
- * probing, heartbeat, pool, priority, sweep, takeover, ladder, refill
- * and diagnosis mechanism is removed. What remains is the plain chain:
- * Aether entry up, list loaded through its tunnel, candidates in
- * random order checked by PattNG's real delay test behind the live
- * Aether session, first answering config serves, one exit proof for
- * display, TUN up. Four verified spares are kept ready beside
- * the serving config (five total, user order 2026-12-11),
- * filled only before serving starts, at connect, inside a
- * handover or entry recovery rebuild, and inside a switch
- * that tore serving down for want of a spare, never probed
- * beside a live serving
- * session (PattNG AetherDelayTester SKIP rule, copied: profiles
- * are left untested beside the live session). The stall watcher is copied
- * from Mullvad iOS TunnelMonitor: one counter-reading thread, its
- * state machine and timings, PattNG real delay as the ping, never
- * switching away from a pinned config.
+ * Engine: the session owner and the only place where entry, exit pool,
+ * serving core, TUN state, watcher verdicts and user intent meet.
+ *
+ * Data flow on connect: prepare claims a session generation, starts the
+ * Aether entry (AetherSupervisor), loads the config list through that
+ * entry alone (cache, seed or tunnel fetch, see loadList), checks pool
+ * candidates behind the live entry (pickChecked), fills four verified
+ * spares beside the serving config (five ready total, user order
+ * 2026-12-11), starts the Xray serving core (CoreManager) on the one
+ * checked exit, proves the exit, and only then lets the TUN raise.
+ * onTunUp starts the stall watcher. Every exit config is dialed through
+ * Aether; no exit server is ever dialed directly from the phone.
+ *
+ * Invariants other agents must not break:
+ * - Seamless connection is the purpose. Background work is subordinate
+ *   to live traffic and battery: no probing beside a live serving
+ *   session (PattNG AetherDelayTester SKIP rule, copied), spare fill
+ *   only before serving, inside a rebuild, or inside a switch that
+ *   tore serving down, and every probe road is bounded and sequential
+ *   where a pileup on a bad Iranian connection would manufacture the
+ *   failure it measures.
+ * - Ownership is generation plus epoch. Session generation, ownership
+ *   epoch, watcher token, spawn capture and network key name exactly
+ *   which actor may act; a stale actor drops its work and logs why,
+ *   it never stops, serves over, or condemns a newer owner's road.
+ * - Evidence, not greeting. Dec 2026 device logs: a MASQUE handshake,
+ *   validation, ping and Aether exitloc figure can all pass while bulk
+ *   data blackholes (ghost entry, 2026-12-19), and the upload limit
+ *   lets small checks pass while bulk dies. Proof is received bytes
+ *   past the RX gate or candidates that proved through the chain.
+ *   Unknown or busy evidence defers; it condemns nobody.
+ * - Learned memory is demoted, never deleted, and is separated by
+ *   carrier and network. Insisting on a remembered combination that
+ *   ghosts is the failure GhostEntryGuard exists to escape.
+ * - A pinned config is never switched away from by the watcher.
+ *
+ * File map, in order: public state and traffic ring; candidate caches;
+ * spares; ghost evidence and incident classification; generations and
+ * power intent; narration; selection and cleanness; preferences;
+ * connect (prepare, TUN up, proof, spare fill); pools, probe permits
+ * and checked selection; stall watcher and verdict handling; entry
+ * recovery; wake; exit switching and serving; network state and
+ * handover; TUN bridge counters; shutdown; list loading and refresh;
+ * shared constants at the end. Section banners mark the large turns.
+ * The stall watcher state machine and timings are copied from Mullvad
+ * iOS TunnelMonitor, with PattNG real delay as its ping.
  */
 enum class StepKind { ENTRY, LIST, TEST, POOL, PROOF, CHAIN, CLEAN, NET, STATE, WARN }
 
@@ -812,6 +841,15 @@ object Engine {
      */
     @Volatile
     private var activeSwitchBudget: ScanBudget? = null
+
+    // ------------------------------------------------------- ghost evidence
+    // Everything between here and narration binds evidence to the exact
+    // spawn, session, epoch and network that produced it, classifies a
+    // zero-answer shape with GhostEntryGuard, and only then condemns.
+    // The three legs: strong zero shape, entry-alone witness failing on
+    // every host, outside witness answering sequentially. Outside dead
+    // waits, unknown defers, entry alive suspects the pool. A verdict
+    // whose ground moved while witnesses ran is stale and moves nobody.
 
     /** Queue a stall verdict on the running switch's budget, coalesced. */
     private fun queueStallSwitch(gen: Int, epoch: Int) {
@@ -1835,6 +1873,13 @@ object Engine {
 
     /** Last automatic cleanness failure per identity key, for failure backoff. */
     private val cleannessFailAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    // ------------------------------------------------- generations and intent
+    // Three different counters, three different questions. sessionGen:
+    // which connect session owns the cores. ownershipEpoch: which actor
+    // inside that session may serve or switch. powerIntentGen: which
+    // user push (key, tile, notification, always-on) stands. Confusing
+    // them resurrects stale work over a newer owner.
 
     private val sessionGen = AtomicInteger(0)
 
@@ -3327,12 +3372,15 @@ object Engine {
     // ------------------------------------------------------------- connect
 
     /**
-     * The plain connect: entry, list, candidates checked in random
-     * order by PattNG's real delay test, first answering config
-     * serves, one exit proof for display, connected. No ranking,
-     * no pool. Returns false on entry, list, no answering config,
-     * or core failure; a failed display proof does not fail the
-     * connect.
+     * The connect road, blocking on the caller's thread: claim the
+     * session, entry up, list through the entry, checked selection from
+     * the selected pool, spare fill, serving core, exit proof, then
+     * PROVING until the TUN raises and onTunUp completes the session.
+     * Returns false on entry, list, no answering config, or core
+     * failure, with the phase and narration saying which. A failed
+     * display proof alone does not fail the connect; the watcher and
+     * proof retry judge it from PROVING. Stale cleanup stops only the
+     * cores this generation owns.
      */
     fun prepare(context: Context): Boolean {
         // Reconnect against a dying prepare or a shutdown still
@@ -5375,6 +5423,13 @@ object Engine {
     // the core probe, and a doze tick gap restarts monitoring
     // fresh so no verdict falls on pre-sleep time.
 
+    // ------------------------------------------- pools and checked selection
+    // Pool membership (automatic, country, saved, subscription, exact
+    // pick) decides who may be checked; probe permits decide how much
+    // checking may run at once; pickChecked decides who proved. Dead
+    // memory brands failures only when DeadMemoryGuard allows it: a
+    // whole round dying together is the road, not every config in it.
+
     private enum class WatchEvaluation {
         OK, SEND_INITIAL_PING, SEND_NEXT_PING, SEND_HEARTBEAT_PING,
         RETRY_HEARTBEAT_PING, SUSPEND_HEARTBEAT, INBOUND_TRAFFIC_TIMEOUT,
@@ -6419,6 +6474,19 @@ object Engine {
         }
     }
 
+    /**
+     * Checked selection contract. Draws distinct candidates from the
+     * selected pool in founded order, measures each behind the live
+     * Aether entry with PattNG real delay, country-proves when a
+     * country is required, and returns the first candidate that proved,
+     * or null when the scan budget (tested count and up-time, shared by
+     * the caller across one incident) is spent or the session died.
+     * Never probes beside a live serving session. Batch evidence is
+     * published for the ghost classifier exactly as gathered: distinct
+     * tested, proved (country rejections count as proved traffic),
+     * cancelled or not. A zero-proved round is suspicion about the
+     * entry road first, never by itself a verdict on the pool.
+     */
     private fun pickChecked(
         gen: Int,
         exclude: ProxyCandidate?,
@@ -7162,6 +7230,20 @@ object Engine {
         -1L to -1L
     }
 
+    /**
+     * The stall watcher loop: one thread per token, Mullvad
+     * TunnelMonitor copied. Bridge counters are the primary traffic
+     * evidence; the PattNG real delay ping runs on Mullvad timings
+     * when traffic is expected and absent. A verdict separates, in
+     * order, live traffic, a dead user network (sequential outside
+     * witness), a ghost entry (GhostEntryGuard three legs), and a dead
+     * exit, and hands each to its one road: wait, recover entry, or
+     * switch exit. It never switches a pinned config, never probes
+     * beside live traffic beyond its heartbeat ping, and a replaced
+     * watcher's verdict drops on token and epoch checks. Background
+     * cost stays one counter read and at most one ping per interval,
+     * subordinate to the live connection and the battery.
+     */
     private fun watcherLoop(gen: Int, token: Int) {
         var connecting = true
         var netRx = 0L
@@ -8408,6 +8490,12 @@ object Engine {
      * deaths; here a death during a claimed reload or entry
      * recovery is that owner's work, never a second recovery.
      */
+    // ------------------------------------------------------ entry recovery
+    // Death, ghost escape and handover all rebuild through the same
+    // serialized road: restart entry under the standing avoidance,
+    // re-serve the current exit, re-prove, refill spares inside the
+    // rebuild. One owner at a time; rivals coalesce or owe the work.
+
     private fun onEntryDied(gen: Int) {
         if (sessionAlive(gen)) entrySpawnGen.incrementAndGet()
         if (!sessionAlive(gen) || !servingPhase() || networkDown) return
@@ -9100,6 +9188,13 @@ object Engine {
             setOf("gate-busy", "outside-unknown", "condemned-peer", "stale-fill-evidence")
         SwitchGhostAction.NONE, SwitchGhostAction.POOL_SUSPECT -> false
     }
+
+    // --------------------------------------------------- switching and serving
+    // A switch spends the incident scan budget once, tries spares
+    // before fresh batches, and serves only through serveChecked under
+    // rebuildLock with ownership rechecked inside. Proof failure on a
+    // switch restores the previous exit; it never leaves the TUN
+    // pointing at an unproven or dead SOCKS while claiming connected.
 
     private fun switchChecked(
         gen: Int,
@@ -10210,6 +10305,13 @@ object Engine {
     @Volatile
     private var lastReloadCompletedMs = 0L
 
+    /**
+     * Device network lost. Probes and selection wait, the entry pauses
+     * instead of scanning into a dead road, spares go stale and dead
+     * memory clears, because evidence from the old road names nothing
+     * on the next one. This is waiting, never a failure verdict: the
+     * return road (onNetworkAvailable) resumes or hands over.
+     */
     fun onNetworkLost() {
         upstreamPresent = false
         captiveDown = false
@@ -11089,6 +11191,13 @@ object Engine {
 
     // -------------------------------------------------------------- shutdown
 
+    /**
+     * Shutdown contract: claim first (generation bumped, stopped set)
+     * so every checkpoint reads this session as dead, then tear down
+     * bounded and in lock order. Idempotent and coalescing; a stale
+     * shutdown never stops a newer session's cores. preserveFailure
+     * keeps the failure phase and narration standing for the user.
+     */
     fun shutdown(preserveFailure: Boolean = false, initiator: String = "internal") {
         // Claim first under the lifecycle lock, generation
         // bumped and stopped set, so every actor checkpoint
@@ -11253,20 +11362,23 @@ object Engine {
 
     // ------------------------------------------------------------------ list
 
-    /**
-     * List cache refresh by age (slice 3): the Collector
-     * publishes every 12 hours, so a cache older than that is
-     * re-fetched through the tunnel at connect; a fresh cache
-     * is read at once, keeping the 2 to 3 second reconnect. A
-     * failed refresh falls back to the stale cache, narrated,
-     * never to no list while a usable cache exists. PattNG's
-     * subscription update interval is 24 hours by default;
-     * 12 hours here matches the publisher's own cadence, the
-     * named adaptation.
-     */
     /** The list serving a connect and where it came from. */
     private data class LoadedList(val body: String?, val source: ListSeed.Source)
 
+    /**
+     * List loading, cache first. A usable cache serves the connect at
+     * once, fresh or stale: under the Collector 12 hour cadence with no
+     * download at all, older with a background refresh queued after TUN
+     * up, because refreshing in the connect path stalled the entry and
+     * killed the tunnel before testing started (device log
+     * 2026-12-12). No usable cache tries a bounded tunnel download,
+     * then the built-in seed list shipped in the APK, so a fresh
+     * install on a road where the download dies still connects. The
+     * seed is never written to the cache file. A zero-proved round on
+     * a stale cache recovers once in the connect path. Fetching is
+     * tunnel-only, never direct, and side effects land only for the
+     * bound generation and spawn.
+     */
     private fun loadList(context: Context, gen: Int): LoadedList {
         val cache = File(context.filesDir, "mixed_cache.txt")
         // Junk guard: an oversized cache is never read whole, and

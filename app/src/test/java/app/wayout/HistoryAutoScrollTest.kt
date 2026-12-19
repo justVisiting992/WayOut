@@ -10,6 +10,26 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * History autoscroll invariants. Near bottom: content
+ * fitting whole is pinned, the boundary is exactly one
+ * threshold of slack, and max scroll never goes negative.
+ * Follow decision: a pinned reader glides within one
+ * viewport and lands directly past it, a reader up in
+ * history is never yanked, and a finger on the list owns
+ * the position. Pending release: entries arriving while
+ * touching catch up or drop by fling direction, still
+ * respecting pin, burst, and animators-off. Glide: it
+ * continues to its target, ends and refollows when the
+ * bottom grows past it, hands over when the reader moves
+ * against it, and a superseded glide drains to its old
+ * target first. List shape: append-only drops nothing, a
+ * cap slide drops the oldest, unaligned lists rebuild.
+ * Resize and requests: width, height, or both count as a
+ * resize, same size owes no follow, and a plain request
+ * never erases a waiting release velocity while a release
+ * request sets and replaces it.
+ */
 class HistoryAutoScrollTest {
 
     @Test

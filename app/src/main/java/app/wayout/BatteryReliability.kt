@@ -89,6 +89,11 @@ object BatteryReliability {
 
     private const val XIAOMI_NO_RESTRICT_KEY = "MILLET_NO_RESTRICT_APP"
 
+    // ---------------------------------------------------------- vendor classification and exemption facts
+    // Read-only facts first: AOSP Doze whitelist and Xiaomi
+    // PowerKeeper No restrictions are separate switches, and
+    // either one standing hides the settings entry. Unknown
+    // reads exempt, so the user is never nagged on a guess.
     private fun vendorFamily(): String {
         val maker = Build.MANUFACTURER.lowercase()
         val brand = Build.BRAND.lowercase()
@@ -137,6 +142,11 @@ object BatteryReliability {
     fun isUnrestricted(context: Context): Boolean =
         isAospExempt(context) || isXiaomiNoRestrict(context) == true
 
+    // ---------------------------------------------------------- settings roads
+    // Vendor screen first where one exists, then the AOSP
+    // exemption request, then app details. Opening a screen
+    // proves nothing about the switch inside it; the entry
+    // hides only when a fact above reads unrestricted.
     /**
      * Send the user to the battery screen that sets no
      * restriction, on every vendor: the vendor road first
@@ -207,6 +217,11 @@ object BatteryReliability {
         addCategory(Intent.CATEGORY_DEFAULT)
     }
 
+    // ---------------------------------------------------------- vendor component table
+    // Copied candidate intents per family, tried in order,
+    // each falling through on failure. OEM battery managers
+    // (HyperOS above all) freeze screen-off sessions the
+    // foreground service alone cannot protect.
     private fun vendorCandidates(
         activity: Activity,
         family: String,
@@ -363,6 +378,10 @@ object BatteryReliability {
         else -> emptyList()
     }
 
+    // ---------------------------------------------------------- diagnostics
+    // Power facts and previous-exit reason for the living log:
+    // a screen-off death must name its layer (vendor freezer,
+    // Doze, crash, user stop) from evidence, not symptoms.
     /**
      * The power facts Android exposes, for the living log at
      * session start and on screen-on: which layer could pause

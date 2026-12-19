@@ -12,10 +12,25 @@ import java.io.File
  * Chrome user agent, and regex parsing of the raw HTML: the fraud score, the
  * risk level word, and the check tables walked in document order. The page's
  * own level word wins; otherwise Bettbox's buckets apply. Its home broadband
- * rule stands: checks present with zero hits keeps a score of 0; any other 0
- * is rewritten to 1. The card percent is the direct inversion, 100 minus the
- * fraud score. Cache is Bettbox's: per IP, cache-first, failures never
+ * rule stands: a datacenter check present with no check hit at
+ * all keeps a score of 0; any other 0 is rewritten to 1. The
+ * card percent is the direct inversion, 100 minus the fraud
+ * score. Cache is Bettbox's: per IP, cache-first, failures never
  * cached, 30-day TTL, 1024-entry FIFO.
+ *
+ * Contract and limits: cleanness is a third party opinion about
+ * an exit IP, display data only. It never proves the exit works,
+ * never gates serving by itself here, and a cached score can
+ * outlive the exit that earned it by up to the TTL. The caller
+ * owns the road: [resultFor] fetches through the SOCKS port it
+ * is handed, so that port must be the serving chain, never a
+ * direct socket and never the Aether entry alone, or the page
+ * would judge a different egress than the user sees. The HTML
+ * is untrusted input: size, check-count and field caps bound it,
+ * and only the named info rows are lifted out. Sections: result
+ * model and caps, IP-literal gate, cache-first fetch with
+ * per-IP coalescing, Bettbox page parser, score colors, then
+ * cache load, backup, batched save and serialization.
  */
 object Cleanness {
     enum class Level { LOW, MEDIUM, HIGH, VERY_HIGH }

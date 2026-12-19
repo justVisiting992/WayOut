@@ -6,6 +6,20 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Seed list invariants. Cache priority: a fresh cache wins
+ * and the seed is never consulted, a stale cache still
+ * serves the connect with a refresh queued after it, and
+ * exactly max age is still fresh. No cache: the fetch goes
+ * first with the seed behind it under a shorter deadline,
+ * no seed keeps the full fetch deadline, and a tiny seed
+ * is no seed. Usability: the floor boundaries hold and
+ * only distinct parseable configs count toward it. Recovery:
+ * an old tiny cache does not beat a fresh seed, and the
+ * stale-cache recovery decision table holds per state.
+ * The same floor and size cap are enforced at build time
+ * by scripts/verify-apk.sh on the shipped seed asset.
+ */
 class ListSeedTest {
 
     private val maxAge = 12L * 60 * 60 * 1000

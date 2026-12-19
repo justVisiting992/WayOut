@@ -21,7 +21,27 @@ import java.util.concurrent.atomic.AtomicInteger
  * through the library's own batch measurement with never-reused batch IDs
  * (rule R4), and a serving controller carrying the one active outbound
  * directly, PattNG's shape: no balancer, no observatory. The
- * serving config carries PattNG's DNS mechanism (see DnsConfig):
+ * Data flow: Engine hands startServing the awake set whose first
+ * member serves; candidate delay and country proof run in the native
+ * measurement instance behind the Aether SOCKS; trace fetches prove
+ * where a chain exits; traffic counters feed the watcher and the
+ * notification. This file owns native lifecycle safety: bounded
+ * workers for every native call, generation-scoped measure guards,
+ * and permits so a hung native call can never stack dials beside
+ * live traffic or burn battery behind a dead road.
+ *
+ * Evidence rule (Dec 2026): a delay answer is a small check. Under
+ * the upload limit small checks can pass while bulk dies, and a
+ * trace answer proves exit identity, not bulk carriage. Callers
+ * combine these with received bytes and proved candidates; nothing
+ * here alone declares a road healthy.
+ *
+ * File map: init and latched native failure; serving lifecycle and
+ * bounded native start/stop; core logs; traffic counters; serving
+ * and candidate delay measurement; trace and country proof; entry
+ * witness; serving config construction.
+ *
+ * The serving config carries PattNG's DNS mechanism (see DnsConfig):
  * a dns section with fakedns first while routing is active, a dns-out
  * outbound behind a port-53 hijack rule, and the resolver's upstream
  * queries through the active exit. Routing off omits the fakedns
@@ -120,6 +140,12 @@ object CoreManager {
     @Volatile
     private var appContext: Context? = null
 
+    /**
+     * Native init contract: once per process, proven by the version
+     * read answering, never assumed. Failure latches for the process
+     * and rethrows at once; only a process restart retries, because a
+     * half-initialized Go runtime must not be re-entered per connect.
+     */
     @Synchronized
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -837,6 +863,12 @@ object CoreManager {
      * restart does not collide with a core it lost track of.
      * Callers that ignore the result keep the old contract.
      */
+    // ---------------------------------------------------- serving lifecycle
+    // Starts and stops serialize on lifecycleLock; the native calls
+    // themselves run on bounded workers, so the lock is never held
+    // through an unbounded native call and a hung core cannot wedge
+    // the next connect, switch or shutdown behind it.
+
     fun stopServing(reason: String = "unspecified"): Boolean {
         val callerFn = LivingLog.callerName(1)
         lifecycleLock.lock()
@@ -1036,6 +1068,7 @@ object CoreManager {
      * non-empty answer holds no parseable entry: the caller shows zero
      * speeds rather than inventing numbers.
      */
+    // ------------------------------------------------------- traffic counters
     fun servingTrafficDelta(): Pair<Long, Long>? {
         trimErrorLogIfNeeded()
         maybeLogCoreWarningsPeriodic()
@@ -1136,6 +1169,11 @@ object CoreManager {
     // ping join up and a late worker names its own measure.
     private val servingMeasureSeq = AtomicInteger(0)
 
+    // ------------------------------------------------------------ measurement
+    // Delay measurement is PattNG real delay behind the chain. Permits
+    // cap native dials at PattNG concurrency; a caller that cannot
+    // take a permit reports no reply instead of spawning another dial
+    // on a bad connection. Late results are discarded by generation.
     fun isServingRunning(): Boolean {
         val ctrl = controller ?: return false
         return runCatching { ctrl.isRunning }.getOrDefault(false)
@@ -1882,6 +1920,11 @@ object CoreManager {
      * witness gets [timeoutMs]; witnesses run only until the
      * first answer, all inside the one total budget.
      */
+    // ---------------------------------------------------------- entry witness
+    // Small data through Aether alone, sequential hosts inside one
+    // budget. Alive clears the entry combination and suspects the
+    // pool; dead on every host is one leg of the ghost verdict, never
+    // the whole verdict. It is not bulk proof either way.
     fun entryAlive(timeoutMs: Int): Boolean = entryAliveDetail(timeoutMs).first
 
     /** Entry witness verdict plus its compact per-host legs. */
@@ -1922,6 +1965,67 @@ object CoreManager {
         return false to legs.joinToString(",")
     }
 
+    /** Shape-only config logging: tags, counts and bytes, never contents, credentials or destinations. */
+    private fun logConfigShape(kind: String, config: String) {
+        // Candidate configs are built per probe in batches:
+        // parsing each whole config back to log its shape was
+        // pure allocation beside live traffic. Their shape is
+        // fixed by construction here; the byte count is the
+        // diagnostic. Serving configs keep the full shape.
+        if (kind == "speedtest" || kind == "candidate-proof") {
+            LivingLog.log(
+                "CHAIN", "config shape",
+                mapOf("kind" to kind, "bytes" to config.length.toString()),
+            )
+            return
+        }
+        val root = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(config) as kotlinx.serialization.json.JsonObject
+        }.getOrNull() ?: run {
+            LivingLog.log("CHAIN", "config shape unparseable", mapOf("kind" to kind))
+            return
+        }
+        fun tags(key: String): String =
+            (root[key] as? kotlinx.serialization.json.JsonArray)?.joinToString(",") { el ->
+                val o = el as? kotlinx.serialization.json.JsonObject
+                val tag = (o?.get("tag") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "?"
+                val proto = (o?.get("protocol") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "?"
+                "$tag:$proto"
+            } ?: "none"
+        val rules = ((root["routing"] as? kotlinx.serialization.json.JsonObject)
+            ?.get("rules") as? kotlinx.serialization.json.JsonArray)?.size ?: 0
+        val dnsServers = ((root["dns"] as? kotlinx.serialization.json.JsonObject)
+            ?.get("servers") as? kotlinx.serialization.json.JsonArray)?.size ?: 0
+        LivingLog.log(
+            "CHAIN", "config shape",
+            mapOf(
+                "kind" to kind,
+                "topKeys" to root.keys.joinToString(","),
+                "inbounds" to tags("inbounds"),
+                "outbounds" to tags("outbounds"),
+                "rules" to rules.toString(),
+                "dnsServers" to dnsServers.toString(),
+                "bytes" to config.length.toString(),
+            ),
+        )
+    }
+
+    private data class ServingBuild(
+        val text: String,
+        val lanIncluded: Boolean,
+        val lanPort: Int = 0,
+    )
+
+    /**
+     * Builds the one serving config. Contract: first awake member is
+     * the single serving outbound, every chain hop dials through the
+     * Aether outbound, no balancer, no observatory, no target
+     * strategy, DNS and routing exactly as DnsConfig and RoutingRules
+     * define for the routing state, LAN inbound only when sharing
+     * settings allow it and never at the cost of the internal inbound.
+     * Null refuses the build honestly instead of serving a shape the
+     * core would reject or a road that leaves the phone direct.
+     */
     /**
      * The serving config: one local SOCKS inbound, the active
      * config's single outbound named directly (PattNG serves one
@@ -1978,56 +2082,6 @@ object CoreManager {
      * startServing); otherwise no direct or block outbound exists, so
      * traffic that cannot use the chain does not leave the phone.
      */
-    private fun logConfigShape(kind: String, config: String) {
-        // Candidate configs are built per probe in batches:
-        // parsing each whole config back to log its shape was
-        // pure allocation beside live traffic. Their shape is
-        // fixed by construction here; the byte count is the
-        // diagnostic. Serving configs keep the full shape.
-        if (kind == "speedtest" || kind == "candidate-proof") {
-            LivingLog.log(
-                "CHAIN", "config shape",
-                mapOf("kind" to kind, "bytes" to config.length.toString()),
-            )
-            return
-        }
-        val root = runCatching {
-            kotlinx.serialization.json.Json.parseToJsonElement(config) as kotlinx.serialization.json.JsonObject
-        }.getOrNull() ?: run {
-            LivingLog.log("CHAIN", "config shape unparseable", mapOf("kind" to kind))
-            return
-        }
-        fun tags(key: String): String =
-            (root[key] as? kotlinx.serialization.json.JsonArray)?.joinToString(",") { el ->
-                val o = el as? kotlinx.serialization.json.JsonObject
-                val tag = (o?.get("tag") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "?"
-                val proto = (o?.get("protocol") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "?"
-                "$tag:$proto"
-            } ?: "none"
-        val rules = ((root["routing"] as? kotlinx.serialization.json.JsonObject)
-            ?.get("rules") as? kotlinx.serialization.json.JsonArray)?.size ?: 0
-        val dnsServers = ((root["dns"] as? kotlinx.serialization.json.JsonObject)
-            ?.get("servers") as? kotlinx.serialization.json.JsonArray)?.size ?: 0
-        LivingLog.log(
-            "CHAIN", "config shape",
-            mapOf(
-                "kind" to kind,
-                "topKeys" to root.keys.joinToString(","),
-                "inbounds" to tags("inbounds"),
-                "outbounds" to tags("outbounds"),
-                "rules" to rules.toString(),
-                "dnsServers" to dnsServers.toString(),
-                "bytes" to config.length.toString(),
-            ),
-        )
-    }
-
-    private data class ServingBuild(
-        val text: String,
-        val lanIncluded: Boolean,
-        val lanPort: Int = 0,
-    )
-
     private fun servingConfig(
         awake: List<ProxyCandidate>, routingActive: Boolean, includeLan: Boolean,
     ): ServingBuild? {

@@ -23,6 +23,25 @@
 #
 # Usage: scripts/check-version.sh [vX.Y.Z-suffix]
 # Prints VERSION_NAME and VERSION_CODE lines for the caller.
+#
+# Section map:
+#   1. Arguments and python3 presence.
+#   2. Anchored code version: exactly one versionName and
+#      one baseVersionCode in app/build.gradle.kts, shape
+#      checked, and the optional release argument must
+#      equal v<versionName>.
+#   3. Pinned signing fingerprint shape: a whole 64-digit
+#      hex digest before it is searched for anywhere.
+#   4. Embedded Python, first half: both READMEs must agree
+#      with the code version (release tag links, version
+#      badge, download badge and alt text), print the
+#      pinned fingerprint whole, and state each bundled
+#      core at its pins.env version.
+#   5. Embedded Python, second half: the committed release
+#      notes carry exactly one English then one Persian
+#      section, coherent line endings, each nonempty and
+#      within the app cap.
+#   6. VERSION_NAME and VERSION_CODE lines for the caller.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -80,6 +99,11 @@ fi
 python3 - "$version_name" "$pinned_fingerprint" \
   "${LIBV2RAY_VERSION:-}" "${AETHER_VERSION:-}" \
   "${ZEPTUN_VERSION:-}" "${HEV_VERSION:-}" <<'PYEOF'
+# Embedded Python map: helpers (fail, read_text,
+# shield_version), then section 4, the per-README agreement
+# loop, then section 5, the release-notes shape check.
+# Arguments arrive from the shell: code version, pinned
+# fingerprint, and the four core version pins.
 import re
 import sys
 
@@ -115,6 +139,7 @@ def shield_version(raw):
     return match.group(1).replace("--", "-")
 
 
+# Section 4: README agreement, same checks for both files.
 for readme in ("README.md", "README.fa.md"):
     text = read_text(readme)
 

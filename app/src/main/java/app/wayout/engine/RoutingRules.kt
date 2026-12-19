@@ -21,6 +21,14 @@ import kotlinx.serialization.json.put
  * "ext:geoip-only-cn-private.dat:private", which the core resolves
  * beside the geo data in filesDir.
  */
+// File map: the preset table, buildRules, the always-on LAN guard,
+// blocked CIDRs, direct domain scopes for DnsConfig, and the direct
+// and block outbounds. Pure JSON construction, built once and
+// reused. CoreManager decides placement: LAN guard first, then DNS
+// rules, then this preset when routing is active, then catch-all
+// to the chained exit. Direct roads are internal-inbound only, so
+// a LAN guest can never leave the phone except through the chain
+// or be blocked.
 object RoutingRules {
     // LAN SOCKS scoping (named adaptation of PattNG's preset,
     // which has one SOCKS inbound): WayOut has two, the internal
@@ -219,6 +227,7 @@ object RoutingRules {
         PRESET.filter { it.outboundTag == "direct" }.flatMap { it.domain.orEmpty() }.distinct()
     }
 
+    /** Contract: distinct direct domain scopes, preset order; DnsConfig is the consumer. */
     fun directDomains(): List<String> = directDomainList
 
     /** The "direct" outbound the preset's direct rules name: a plain freedom outbound. */

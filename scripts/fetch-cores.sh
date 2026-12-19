@@ -14,6 +14,24 @@
 # AndroidLibXrayLite's one AAR already carries libgojni.so for
 # both; the splits pick the folder per APK.
 #   app/src/main/assets/mixed_seed.txt                 seed exit list
+#
+# Section map:
+#   1. Setup: repo root, pins.env, required tools, temp dir
+#      with cleanup trap, destination folders, and removal
+#      of any previous seed so a failed run leaves none.
+#   2. fetch(): download one pinned artifact and verify its
+#      sha256 pin before anything unpacks it.
+#   3. Cores, one block per core: AndroidLibXrayLite AAR,
+#      Aether per ABI, Zeptun both ABIs from one zip, hev
+#      per ABI. Each block fetches, unpacks, copies into
+#      the jniLibs folder of its ABI.
+#   4. Seed list: fetch the Collector list, validate it
+#      through scripts/verify-apk.sh --validate-seed (the
+#      one validator, owned there), install atomically.
+#   5. Listing of what landed, for the build log.
+# This script carries no parser of its own: python3 is
+# required only because the seed validator it calls is the
+# embedded Python in verify-apk.sh.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -42,12 +60,16 @@ mkdir -p app/libs app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7
 rm -f app/src/main/assets/mixed_seed.txt \
   app/src/main/assets/.mixed_seed.txt.*
 
+# Section 2: the one download road. Every pinned artifact
+# passes through here, so no core can land unverified.
 fetch() {
   # fetch <url> <sha256> <dest>
   curl -fsSL --retry 3 -o "$3" "$1"
   echo "$2  $3" | sha256sum -c -
 }
 
+# Section 3: cores. Version, URL and sha256 for every block
+# come from pins.env; changing a core never edits this file.
 echo "AndroidLibXrayLite $LIBV2RAY_VERSION"
 fetch "$LIBV2RAY_URL" "$LIBV2RAY_SHA256" app/libs/libv2ray.aar
 
@@ -108,5 +130,6 @@ cp "$work/mixed_seed.txt" "$seed_tmp"
 mv -f "$seed_tmp" app/src/main/assets/mixed_seed.txt
 seed_tmp=""
 
+# Section 5: report what landed.
 echo "Cores in place:"
 ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/ app/src/main/assets/

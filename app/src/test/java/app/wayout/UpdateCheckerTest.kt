@@ -7,6 +7,16 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Update checker invariants. Version order is numeric, not
+ * textual (0.2.10 over 0.2.9), a stable release orders above
+ * its own beta, and beta suffixes order among themselves.
+ * Asset choice: ABI names in a file name are masked longest
+ * first so x86_64 never also reads as x86, and the chosen
+ * asset is the exact primary ABI only, never a fallback
+ * ABI the phone merely also supports. The release-notes
+ * cap the checker applies is per language, not per body.
+ */
 class UpdateCheckerTest {
     @Test
     fun newerByNumberNotByText() {

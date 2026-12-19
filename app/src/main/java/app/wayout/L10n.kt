@@ -44,6 +44,11 @@ object L10n {
 
     val isFa: Boolean get() = language == PERSIAN
 
+    // ---------------------------------------------------------- language resolution and context
+    // Saved manual choice wins both directions; first launch
+    // follows the system locale once and persists. wrap sets
+    // locale and layout direction so Persian is RTL with
+    // Vazirmatn on every window, scanner and tile included.
     /**
      * Pure resolution, unit-tested: a saved manual choice always
      * wins; with none saved, the primary system language decides,
@@ -154,6 +159,11 @@ object L10n {
         translate("WayOut $newVersion is on GitHub. ", persian) +
             translate("You have $currentVersion.", persian)
 
+    // ---------------------------------------------------------- dynamic sentence patterns
+    // Whole-sentence patterns rebuilt in Persian word order,
+    // never word-swapped. Values inside (counts, names,
+    // ports, versions) ride through; technical digits and
+    // Latin jargon keep their script inside the RTL line.
     private val PATTERNS: MutableList<Pair<Regex, (MatchResult) -> String>> = mutableListOf(
         Regex("""(\d+) selected""") to { m -> "${faNum(m.groupValues[1])} برنامه انتخاب شده" },
         Regex("""(\d+) configs in list""") to { m -> "${faNum(m.groupValues[1])} کانفیگ در فهرست" },
@@ -241,6 +251,12 @@ object L10n {
         },
     )
 
+    // ---------------------------------------------------------- fixed string table
+    // Keyed by the English source literal the programmatic UI
+    // displays. Unmapped text is user data (remarks, names,
+    // labels) and shows as-is. New UI text lands here in the
+    // same change, natural formal Persian, or it ships English
+    // in the Persian app.
     private val FA: Map<String, String> = mapOf(
         // Main screen
         "SEAMLESS CONNECTION" to "اتصال بی‌وقفه",

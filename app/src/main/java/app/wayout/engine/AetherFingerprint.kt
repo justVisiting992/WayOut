@@ -22,6 +22,20 @@ package app.wayout.engine
  * the rotation order below puts chrome last, as the known failure on
  * at least one major network and the shape every other tool already
  * sends by default.
+ *
+ * Contract: this table is data, not policy. It does not choose,
+ * learn, or retry; the supervisor owns rotation, per-network
+ * memory, and the verdict that a shape carried data. A handshake
+ * or greeting under one fingerprint proves nothing on an Iranian
+ * road where the data plane can be dropped after connect-ip
+ * answers, so no entry here may be read as known-good. [type] is
+ * the stable persisted name, [arguments] is the exact core flag
+ * list for the entry, and a null optional field means the flag is
+ * omitted, never sent empty. Adding or reordering an entry is a
+ * network-behavior change, not a comment cleanup: the five shapes
+ * and their order are PattNG's table as transcribed. Sections:
+ * the five entries, [arguments] flag building, [ROTATION] and
+ * [fromString] lookup, then the shared Chrome constants.
  */
 enum class AetherFingerprint(
     val type: String,
@@ -141,6 +155,8 @@ enum class AetherFingerprint(
          */
         val ROTATION = listOf(FIREFOX, CHROME_120, GO, SEMI_PYTHON, CHROME)
 
+        /** Exact [type] lookup for persisted memory; unknown or null
+         *  is null, never a default shape. */
         fun fromString(type: String?) = entries.find { it.type == type }
     }
 }

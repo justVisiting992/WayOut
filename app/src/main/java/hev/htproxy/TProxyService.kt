@@ -20,7 +20,10 @@ package hev.htproxy
 // and isRunningSafe is how the service checks the native side
 // itself before it closes the TUN fd or starts another bridge on
 // it. A library that never loaded is not running, and checking
-// must not load it just to ask.
+// must not load it just to ask. Sections: flow-guard seam and
+// native declarations, load guard, then the safe running and
+// stats reads. The raw externals are HevBridge's road only;
+// other callers must not call them beside its serialization.
 object TProxyService {
     // ZedSecure's flow-guard seam, copied with the hev-r6 upgrade:
     // the patched binary looks these two static methods up by name

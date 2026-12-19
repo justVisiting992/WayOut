@@ -46,11 +46,11 @@ import kotlin.concurrent.thread
  *   kept. PattNG's custom JSON, WireGuard, SOCKS, MASQUE and Aether
  *   profile parsers are not copied; a body with none of the supported
  *   schemes is refused plainly.
- * - PattNG tries the base64-decoded body before the raw body. Here
- *   the raw lines go first and the decoded body only when raw lines
- *   yield nothing: a base64 blob carries no scheme colon, so the two
- *   orders agree on every body either can read, and plain text is
- *   never fed to the decoder first.
+ * - Body reading rides ProxyLink.parseAll, the pool's own road:
+ *   plain lines, a whole wrapped base64 body, and plain lines
+ *   beside one base64 blob line all parse the same way here as
+ *   in the Collector list. The PattNG Utils.decode copy below
+ *   serves only the Profile-Title header, never the body.
  * - PattNG reverses batch lines (its profile list prepends). Here
  *   original order stands; pool selection is random order anyway.
  * - Fetch road: PattNG updateConfigViaSub tries its local proxy
@@ -82,8 +82,30 @@ import kotlin.concurrent.thread
  *
  * Nothing here logs a raw config, a subscription URL path or query,
  * or a credential. Logs carry host, road, status and counts only.
+ * That rule binds callers too: Stored, ParsedUrl, Fetched and
+ * RawResponse carry urls, user info, bodies and raw configs, and
+ * their generated toString would print them, so none of those
+ * values may reach a log line whole.
+ *
+ * Subscriptions are untrusted input end to end. The panel, its
+ * redirects, headers, name and body can all lie or change: caps
+ * bound every road, names are cleaned before display, a public
+ * link may not redirect or resolve into the phone's own network,
+ * and every kept config still has to parse here and build in
+ * OutboundBuilder before it can serve, chained through Aether
+ * like every other exit, never dialed direct. An HTTP link, or
+ * the direct add road while the engine is off, exposes the
+ * subscription token and the returned configs to the network
+ * path in Iran; that is the ordered user road for adding, the
+ * tunnel roads always go first, and a refresh never goes
+ * direct. A stale cache keeps serving its pool when a refresh
+ * fails, so a dead panel never empties a working subscription.
  * [add] blocks on the network for a subscription URL; call it off
- * the main thread.
+ * the main thread. Sections: public add and remove, Engine-facing
+ * candidate roads, add roads, refresh, parsing and naming,
+ * storage with recovery, then the fetch roads (road choice,
+ * redirects, private-host refusal, direct and SOCKS sockets,
+ * body framing).
  */
 object Subscriptions {
 

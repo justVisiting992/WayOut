@@ -80,6 +80,11 @@ class QrScanActivity : Activity(), LifecycleOwner {
     private var cameraProvider: ProcessCameraProvider? = null
     private lateinit var previewView: PreviewView
 
+    // ---------------------------------------------------------- screen and lifecycle
+    // Preview, overlay and label only; camera permission gates
+    // the start. Rotation recreates the activity and its
+    // reader, and a late camera provider for a dead instance
+    // is dropped instead of binding a corpse.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
@@ -219,6 +224,11 @@ class QrScanActivity : Activity(), LifecycleOwner {
         }
     }
 
+    // ---------------------------------------------------------- camera and decode
+    // One analyzer thread, KEEP_ONLY_LATEST, scratch reused
+    // per frame, TRY_HARDER throttled: scanning must not burn
+    // a core beside the tunnel. First decode wins once and
+    // returns through the result contract.
     /** PattNG CameraXPreview's DisposableEffect body, PreviewView seam aside. */
     private fun startCamera() {
         if (isFinishing || isDestroyed) return
@@ -353,6 +363,9 @@ class QrScanActivity : Activity(), LifecycleOwner {
     }
 }
 
+// ---------------------------------------------------------- luminance source and overlay
+// Top-level helpers: the Y-plane source ZXing reads, then
+// the dimmed-field overlay with its clear scan box.
 /** PattNG createYPlaneLuminanceSource, verbatim. */
 internal fun createYPlaneLuminanceSource(
     buffer: ByteBuffer,

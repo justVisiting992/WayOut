@@ -3,6 +3,13 @@ package app.wayout
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
+/**
+ * First-launch language invariants: a Persian system locale
+ * in any variant form (fa, fa-IR, fa-AF, fa_IR, FA) opens
+ * Persian, every other or missing system language opens
+ * English, and a manual choice wins in both directions
+ * over the system language on later launches.
+ */
 class L10nLanguageTest {
     @Test
     fun firstLaunchPersianSystemOpensPersian() {

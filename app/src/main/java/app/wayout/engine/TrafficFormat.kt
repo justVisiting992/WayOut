@@ -13,6 +13,14 @@ import java.util.Locale
  * directly), and a composed line is wrapped in a unicode LTR isolate
  * (ZedSecure's BidiText.ltr / ltrIsolate) so the arrows and numbers
  * never reorder in an RTL notification shade.
+ *
+ * Contract: pure formatting, no state. Negative input reads as
+ * zero, units are binary while their labels say KB, MB and so
+ * on, and a value that would round to 1024 of its unit climbs
+ * to the next unit instead. [formatRate] returns the number and
+ * unit separately so the notification can style them apart;
+ * [formatBytes] returns one string. Callers wrap a composed
+ * line in [ltrIsolate] once, never each fragment.
  */
 fun formatRate(bytesPerSecond: Long): Pair<String, String> = when {
     bytesPerSecond <= 0 -> "0" to "B/s"

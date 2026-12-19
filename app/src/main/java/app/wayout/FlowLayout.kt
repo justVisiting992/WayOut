@@ -11,6 +11,10 @@ import android.view.ViewGroup
  * Bettbox's sheet wraps its check chips. Reading order follows the
  * layout direction, so an RTL locale starts each line at the right.
  */
+// Measure and layout run the same wrap walk, so the height
+// promised in onMeasure is the height onLayout fills, in
+// LTR and RTL alike. GONE children take no space; gaps sit
+// between children and lines, never at the edges.
 class FlowLayout(context: Context) : ViewGroup(context) {
     var horizontalGap: Int = 0
         set(value) {

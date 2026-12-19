@@ -116,7 +116,7 @@ import kotlin.math.roundToLong
  * shows the serving config's name as Bettbox's sheet does.
  *
  * All styling comes from DesignTokens, rebuilt on Material 3 with
- * Material You dynamic color (item 4): roles, type scale, shape scale,
+ * accents and Material You dynamic color: roles, type scale, shape scale,
  * state layers and emphasized motion. Nothing is left to theme
  * defaults: an unstyled button rendered invisible on the user's phone
  * once, and that bug does not come back.
@@ -125,7 +125,33 @@ import kotlin.math.roundToLong
  * emphasized easing while the scrim fades in, the drag handle actually
  * drags (item 5), and EVERY dismissal, drag, scrim tap, back press,
  * selection or programmatic, animates out the same way.
+ *
+ * File map, top to bottom: fields and overlay preservation,
+ * insets and sizing, onCreate building the one screen,
+ * lifecycle, rings and press, notifications, styling helpers,
+ * traffic graph and gauge, refresh (Engine state to pixels),
+ * sheet and center-panel machinery, share and about panels,
+ * updates and announcements, settings, country with saved
+ * exits and subscriptions, history, speed test, cleanness,
+ * always-on, power toggle, companion preserved state.
+ *
+ * State flow invariant: Engine owns connection truth; this
+ * activity only paints it (refresh, apparentPhase) and sends
+ * power intent to WayOutVpnService. The optimistic press
+ * paint is decor, never engine state. Rotation, theme and
+ * language switches recreate the activity: the session lives
+ * in Engine and the service, open overlays and staged values
+ * ride the companion preserved store, and a real dismissal
+ * clears its preserved copy. Palette is resolved once per
+ * recreation from mode, pure black and accent (dynamic color
+ * only under the Material You accent), so every surface,
+ * sheets and panels included, reads the same palette.
+ * Persian is RTL by locale direction on every window root,
+ * with Vazirmatn; Latin jargon runs stay LTR inside it.
+ * Background work here (ticker, polls, prewarm) is light and
+ * stops with the activity: live traffic outranks decor.
  */
+
 class MainActivity : Activity() {
     private lateinit var palette: DesignTokens.Palette
     // Rajdhani, Asha's display font: headings, labels, metrics.
@@ -566,6 +592,11 @@ class MainActivity : Activity() {
     /** The hero key's laid-out size in px, set from its measured section. */
     private var keySizePx: Int = 0
 
+    // ---------------------------------------------------------- main screen build
+    // Programmatic Views, no layout XML: onCreate resolves the
+    // palette, builds header, key, status card, traffic card and
+    // country card for portrait or the two-column wide shape,
+    // then restores preserved overlays over the fresh screen.
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1507,6 +1538,11 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------- lifecycle
+    // Start and resume repaint from Engine and recheck battery
+    // exemption; stop halts ticker, polls and every animator so
+    // nothing burns battery unseen. Destroy captures overlays
+    // only on configuration change, else clears preserved state.
     override fun onResume() {
         super.onResume()
         // Audit C5: returning to the app rechecks the chain.
@@ -4063,6 +4099,12 @@ class MainActivity : Activity() {
             }
         }
     }
+    // ---------------------------------------------------------- center panel machinery
+    // Same dismissal contract as SheetSession, centered: every
+    // exit animates, callbacks fire once, landscape menus may
+    // stretch to the top. Panels stack over sheets by window
+    // order; duplicate-open guards live with each panel.
+
     /**
      * A centered panel session: the sheets' sibling that does not rise
      * from the bottom (user ruling, 2026-12-10, for Settings). Same
@@ -4858,6 +4900,13 @@ class MainActivity : Activity() {
         finishCenterPanel(session, "About", content, OverlayKind.ABOUT)
     }
 
+    // ---------------------------------------------------------- updates, announcements, first run
+    // Checks ride the tunnel when connected and never stack a
+    // dialogue over an open panel uninvited; a result landing
+    // across recreation waits in the preserved store. The update
+    // dialogue is bilingual by construction: subtitle sentences
+    // translate separately and release notes select the app
+    // language section, Persian RTL, version digits LTR.
     /** HWA checkManually adapted: always runs, always reports back in the row. */
     private fun checkForUpdates(subtitle: TextView) {
         if (updateChecking) return
@@ -7319,6 +7368,11 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------- country, saved exits, subscriptions
+    // One sheet, three pools: Automatic, a chosen country, or
+    // Saved. Selection is staged in the preserved country state
+    // across rotation; applying it is Engine's next search,
+    // never a direct dial from this screen.
     private fun showCountryDialog() {
         if (countrySheetOpen) return
         countrySheetOpen = true
@@ -8961,42 +9015,11 @@ class MainActivity : Activity() {
         StepTone.NEUTRAL -> stepAccent(step.kind)
     }
 
-    // ------------------------------------------------------- cleanness sheet
+    // ---------------------------------------------------------- speed test sheet
+    // Explicit sizes, runs only on Start: on Iran's metered,
+    // throttled roads a silent test would spend the user's data
+    // and fight the live connection it claims to measure.
 
-    /**
-     * Bettbox's IP detail sheet, copied in structure and adapted at the
-     * seams (named adaptations): its panel tiles (sheet.dart
-     * panelTileDecoration: radius 20, surfaceContainerHigh in a sheet,
-     * outlineVariant hairline), its score block (widgets/ip_risk.dart
-     * IpRiskScore: label over a bold number with a muted / 100, the
-     * risk level as a tinted pill at the right, the gradient bar, the
-     * level words at both ends), its checks (IpRiskChecks: one card,
-     * group labels, a wrap of tinted chips, hit bold on a tint, clear
-     * quiet on a 5% wash, the home broadband chip green), its info
-     * cells (_buildRiskInfo: muted label over a semibold value, country
-     * and province/city as two columns, organization and ASN joined,
-     * ISP hidden when it repeats the organization), its stat tile for
-     * the IP (icon in a 12% tinted circle beside label and value), its
-     * right aligned source line (IpRiskSource), and its 300ms fade
-     * switcher, here a staggered fade and rise per card.
-     *
-     * Adaptations: the number is WayOut's safety score (100 minus the
-     * fraud score, the gauge-unity ruling) so the gradient runs red to
-     * green and the fraud score rides small under the risk pill; type
-     * is Rajdhani for headings and metrics; spacing and padding are
-     * screen fractions; chips are full pills with unicolor icon signs
-     * (the app's own check and warning glyphs) instead of Flutter
-     * icons; unknown-check text stays onSurfaceVariant for contrast
-     * where Bettbox uses outline; the score card carries a subtle
-     * radial wash in the score color, theme aware (a whisper on pure
-     * black, so AMOLED stays black); the hero number counts up and
-     * the bar sweeps with it on the M3 emphasized-decelerate curve,
-     * both instant when animators are off.
-     *
-     * Not connected: the sheet says so plainly. Connected but
-     * unscored: it says so and offers Check now, Bettbox's
-     * force-refresh through the chain.
-     */
     /**
      * Bettbox speed test sheet (user order, 2026-12-12): traffic
      * graph tap opens it from the bottom at the shared sheet
@@ -9976,6 +9999,45 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------- cleanness sheet
+    // The proven exit's IP detail and safety score, live in
+    // place while open; checking rides the tunnel, never a
+    // side road around it.
+
+    /**
+     * Bettbox's IP detail sheet, copied in structure and adapted at the
+     * seams (named adaptations): its panel tiles (sheet.dart
+     * panelTileDecoration: radius 20, surfaceContainerHigh in a sheet,
+     * outlineVariant hairline), its score block (widgets/ip_risk.dart
+     * IpRiskScore: label over a bold number with a muted / 100, the
+     * risk level as a tinted pill at the right, the gradient bar, the
+     * level words at both ends), its checks (IpRiskChecks: one card,
+     * group labels, a wrap of tinted chips, hit bold on a tint, clear
+     * quiet on a 5% wash, the home broadband chip green), its info
+     * cells (_buildRiskInfo: muted label over a semibold value, country
+     * and province/city as two columns, organization and ASN joined,
+     * ISP hidden when it repeats the organization), its stat tile for
+     * the IP (icon in a 12% tinted circle beside label and value), its
+     * right aligned source line (IpRiskSource), and its 300ms fade
+     * switcher, here a staggered fade and rise per card.
+     *
+     * Adaptations: the number is WayOut's safety score (100 minus the
+     * fraud score, the gauge-unity ruling) so the gradient runs red to
+     * green and the fraud score rides small under the risk pill; type
+     * is Rajdhani for headings and metrics; spacing and padding are
+     * screen fractions; chips are full pills with unicolor icon signs
+     * (the app's own check and warning glyphs) instead of Flutter
+     * icons; unknown-check text stays onSurfaceVariant for contrast
+     * where Bettbox uses outline; the score card carries a subtle
+     * radial wash in the score color, theme aware (a whisper on pure
+     * black, so AMOLED stays black); the hero number counts up and
+     * the bar sweeps with it on the M3 emphasized-decelerate curve,
+     * both instant when animators are off.
+     *
+     * Not connected: the sheet says so plainly. Connected but
+     * unscored: it says so and offers Check now, Bettbox's
+     * force-refresh through the chain.
+     */
     private fun showCleannessSheet() {
         if (cleannessSheetOpen) return
         cleannessSheetOpen = true
@@ -10957,6 +11019,11 @@ class MainActivity : Activity() {
         session.show()
     }
 
+    // ---------------------------------------------------------- power toggle and log share
+    // One stop source among equals: this key, the notification
+    // and the tile all send the same service actions, and the
+    // newest power generation wins. Always-on refuses here and
+    // explains instead of painting a disconnect Android undoes.
     private fun toggle() {
         // Apparent state first, job behind it (user order
         // 2026-12-16): the whole screen takes the pressed

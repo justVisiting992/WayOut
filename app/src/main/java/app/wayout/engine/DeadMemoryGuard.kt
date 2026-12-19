@@ -25,6 +25,13 @@ package app.wayout.engine
  * and branded as before. Rounds under the cluster minimum
  * behave exactly as before. Cancelled rounds brand
  * nobody, as before.
+ *
+ * Place in the chain: this guard protects dead-candidate memory
+ * only. It does not classify a ghost, restart an entry, or switch
+ * an exit; GhostEntryGuard and Engine own those verdicts with more
+ * legs. Its one question is whether failures may be remembered
+ * against the configs themselves. Pure and stateless, so connect,
+ * spare fill and switch batches all apply the identical rule.
  */
 internal object DeadMemoryGuard {
 
@@ -32,10 +39,13 @@ internal object DeadMemoryGuard {
     const val CLUSTER_MIN_DISTINCT = 5
 
     /**
-     * True when this round's failures may enter
-     * dead-candidate memory. The caller still applies its
-     * own gates (genuine failure, entry witness, session
-     * alive); this decides only the cluster question.
+     * True when this round's failures may enter dead-candidate
+     * memory. Inputs are distinct counts from one batch round;
+     * [proved] includes country rejections, which proved traffic.
+     * The caller still applies its own gates (genuine failure, entry
+     * witness, session alive); this decides only the cluster
+     * question. False brands nobody from the round, it does not
+     * clear memory branded by earlier, honest rounds.
      */
     fun shouldBrandFailures(
         distinctTested: Int,

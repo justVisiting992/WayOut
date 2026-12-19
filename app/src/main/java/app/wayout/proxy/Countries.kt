@@ -6,11 +6,24 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /**
- * The 23 selectable exit countries (plan D9): the 16 mihomo countries plus
- * Israel, Italy, Austria, Latvia, UAE, Norway and Ireland, added by the user
- * for the app. The flag is derived from the code with the same regional
- * indicator math the parser uses to read flags out of config names, so the
- * two can never drift apart.
+ * Exit countries. [ALL] is the default 23 (plan D9): the 16
+ * mihomo countries plus Israel, Italy, Austria, Latvia, UAE,
+ * Norway and Ireland, added by the user for the app. It is a
+ * baseline, not the selectable set: [selectable] counts every
+ * country flag in the cached or seed list and unions what it
+ * finds with the default 23, so a country the Collector list
+ * carries beyond the 23 is selectable on the same road, and
+ * [visible] then omits any country under
+ * [MIN_SELECTABLE_CONFIGS] configs, the selected country
+ * excepted. A flag in a config name is the list's claim, not
+ * proof; the country proof gate in Engine decides whether a
+ * tested exit really landed there. The flag is derived from
+ * the code with the same regional indicator math the parser
+ * uses to read flags out of config names, so the two can
+ * never drift apart. Sections: country value and default
+ * list, visibility threshold and selected-country exception,
+ * code lookup, background counting and its cache or seed
+ * source, then display name and flag for any proven exit.
  */
 object Countries {
     data class Country(val code: String, val englishName: String) {
@@ -290,9 +303,10 @@ object Countries {
 
     /**
      * Display name for a proven exit country code (from the trace): the
-     * selectable 23 first, then the full ISO table in [CountryNames],
+     * default 23 first, then the full ISO table in [CountryNames],
      * and only then the bare code. A proven exit can land anywhere, so
-     * display is not limited to what can be selected.
+     * display is not limited to the default list or to what the
+     * current list makes selectable.
      */
     fun nameOf(code: String): String {
         val upper = code.uppercase()

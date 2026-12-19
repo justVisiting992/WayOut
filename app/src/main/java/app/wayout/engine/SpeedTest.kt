@@ -23,17 +23,20 @@ import kotlin.math.abs
  * core/toolbox/speedtest.go and lib/pages/speed_test.dart, read line
  * by line) and adapted at the seam, golden rule:
  *
- * Copied: providers Apple (default), Cloudflare, Speedtest by Ookla;
- * Apple mensura config fetch and endpoint country/colo parse;
- * Cloudflare trace colo and __down/__up roads; Ookla server list,
- * parallel latency pick of the fastest server, latency.txt /
- * download?size= / upload roads; 20 latency samples, median delay,
- * jitter as mean absolute successive difference; 8 streams, 10 second
- * download and upload phases, 100 ms sampling, 1 second window live
- * speed, stable speed after the 0.3 ramp-up cut, loaded latency probe
- * every 400 ms; 25,000,000 byte transfer size; 8 second request
- * timeout; state pushed every 200 ms; gauge marks 0, 5, 10, 50, 100,
- * 250, 500, 750, 1000 Mbps piecewise.
+ * Copied shape: providers Apple (default), Cloudflare, Speedtest
+ * by Ookla; Apple mensura config fetch and endpoint country/colo
+ * parse; Cloudflare trace colo and __down/__up roads; Ookla
+ * server list, parallel latency pick of the fastest server,
+ * latency.txt / download?size= / upload roads; median delay,
+ * jitter as mean absolute successive difference; 100 ms sampling,
+ * 1 second window live download speed, stable speed after the
+ * 0.3 ramp-up cut; 8 second request timeout; state pushed every
+ * 200 ms; gauge marks 0, 5, 10, 50, 100, 250, 500, 750, 1000
+ * Mbps piecewise. Bettbox's own sizes (20 latency samples, 8
+ * streams, 10 second phases, a loaded probe every 400 ms,
+ * 25,000,000 byte transfers) are the origin, not the current
+ * constants: the Iran adaptations below resized them, and the
+ * constants block is the only current truth.
  *
  * Upload counting is acknowledgement based, a named adaptation
  * after device proof: counting bytes as written measured local
@@ -44,6 +47,14 @@ import kotlin.math.abs
  * server answers 2xx, so the live gauge and final speed are
  * bytes the server actually received. Download keeps the
  * LibreSpeed grace shape: buffers fill first, counting after.
+ * This matters under the upload limit observed on Iranian
+ * roads in December 2026, where a handshake, a greeting or a
+ * ping can answer while real upload data is throttled or
+ * dropped: only acknowledged upload bytes prove the road
+ * carried upload, and written bytes prove only that local
+ * buffers accepted them. The one exception is named at the
+ * phase fallback: when no measured sample stands, claimed
+ * bytes over elapsed time is an estimate, not that proof.
  *
  * Iran data-frugal adaptation (user order, 2026-12-12): metered
  * Iranian data cannot carry Bettbox/LibreSpeed full-size tests
@@ -56,8 +67,9 @@ import kotlin.math.abs
  * grace 0.8 s, phases to 8 s max, and a phase stops early once
  * it holds enough measured samples (2 s measured with 4 MiB
  * download / 1.5 MiB upload counted, or 4 s measured with
- * 1 MiB counted). Constants otherwise stay Bettbox/LibreSpeed
- * as copied above.
+ * 1 MiB counted). Latency samples drop to 12 and the loaded
+ * probe to every 1 second beside the load, so the test stays
+ * light on the live connection it is measuring.
  *
  * Explicit size tests (user order, 2026-12-16): the user may
  * choose 20, 50, 100 or 500 MB download with half that upload,
@@ -83,7 +95,15 @@ import kotlin.math.abs
  * (its h2/h3 roads are not copied; the SOCKS seam carries TCP only).
  * Latency is request-written to first response byte on a warm
  * connection, Bettbox's httptrace measure, minus its server-timing
- * dur when present. No direct mode: disconnected means no test.
+ * dur when present. No direct mode: disconnected means no test,
+ * and a disconnect mid-test cancels instead of falling back.
+ * Provider answers are untrusted input: hosts, redirects and
+ * bodies are validated and capped, and a provider may not point
+ * the test at a private address. Sections: provider, size and
+ * state model; snapshot, listener and generation-scoped cancel;
+ * the Tester prepare roads; latency and load measurement with
+ * the phase counter; speed math; private-host refusal; then
+ * the keep-alive Conn road and its framing readers.
  */
 object SpeedTest {
     enum class Provider(val label: String) {
@@ -786,7 +806,9 @@ object SpeedTest {
                     }
                 }
             }
-            // Loaded latency probe beside the load, Bettbox 400 ms.
+            // Loaded latency probe beside the load. Bettbox probes
+            // every 400 ms; the Iran shape probes every
+            // LOADED_INTERVAL_MS so the probe stays light.
             val probe = thread(name = "wayout-speedtest-probe", isDaemon = true) {
                 var conn: Conn? = null
                 try {
@@ -887,9 +909,13 @@ object SpeedTest {
             val stable = stableSpeed(samples)
             if (stable > 0) return stable
             // No measured samples (cap inside download grace,
-            // or no upload acknowledgement landed): actual
-            // bytes over elapsed phase time is a true
-            // lower-bound rate, never a blank tile.
+            // or no upload acknowledgement landed): claimed
+            // bytes over elapsed phase time stands as an
+            // estimate instead of a blank tile. For upload
+            // this is not acknowledgement proof: claimed
+            // bytes may have sat in local buffers, so this
+            // fallback rate must never be read as the road
+            // having carried that upload.
             val elapsedSec =
                 ((System.nanoTime() - phaseStart) / 1_000_000L).coerceAtLeast(1L) / 1000.0
             return counter.actualBytes() * 8.0 / elapsedSec

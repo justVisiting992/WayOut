@@ -9,6 +9,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Country menu invariants. Visibility: fewer than 10 configs
+ * omits a country, 10 shows it, zero never shows. Selection
+ * exception: the selected country stays visible below the
+ * threshold, an absent selected dynamic country resurrects
+ * even at zero (from its code alone when needed) without
+ * duplicating a present one, a non-country selection grants
+ * no exception, and EU never resurrects. Count source: a
+ * tiny cache yields to seed counts, a usable cache never
+ * touches the seed, and tiny counts on both sides count as
+ * neither.
+ */
 class CountriesTest {
 
     private fun country(code: String, count: Int) =

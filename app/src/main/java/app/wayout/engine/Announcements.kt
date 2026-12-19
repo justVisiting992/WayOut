@@ -38,6 +38,20 @@ import java.time.ZoneOffset
  *   honored before anything shows. Several eligible entries
  *   queue one at a time, newest (last in the file) first,
  *   never stacked dialogues.
+ *
+ * Sections: the Announcement value and its language fallback,
+ * Announcements.check and eligibility, the pure parse and
+ * bodyLinks roads, then AnnouncementPrefs dismissal and
+ * throttle storage. Invariants: check is blocking and
+ * single-flight on its lock and returns at most one entry. A
+ * throttled check, or a fetch the server refused, still offers
+ * the in-memory queue so dismissing one entry can surface the
+ * next without a refetch; a fetch that throws returns null
+ * and queues nothing new.
+ * The cache is process memory only; a restart refetches after
+ * connecting. MAX_BODY_BYTES is compared against the decoded
+ * body length in characters, with SocksHttp's byte cap as the
+ * outer bound, so it is a junk guard, not an exact byte budget.
  */
 data class Announcement(
     val id: String,

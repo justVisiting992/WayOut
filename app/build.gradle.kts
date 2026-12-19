@@ -21,6 +21,18 @@ android {
 
     defaultConfig {
         applicationId = "app.wayout"
+        // Android 10 floor, set by the bundled cores, not by
+        // the Kotlin code: the Aether, AndroidLibXrayLite
+        // (libgojni.so) and Zeptun native libraries carry
+        // Android API 29 in their ELF notes, so they do not
+        // load below it, and VpnService.Builder.setMetered
+        // plus isAlwaysOn and isLockdownEnabled are API 29
+        // calls the service makes. Lowering this number
+        // alone would claim an Android the cores cannot run
+        // on; a lower floor needs cores rebuilt for that API
+        // and proven on such a device. Recorded in
+        // BatteryReliability, which guards its own later-API
+        // diagnostics by exact level instead.
         minSdk = 29
         targetSdk = 35
         versionCode = baseVersionCode
@@ -103,6 +115,18 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    // Native libraries ship extracted, not loaded in place
+    // from the APK: Aether is not a JNI library but a
+    // standalone binary the app executes, and
+    // AetherSupervisor spawns it by path from
+    // applicationInfo.nativeLibraryDir (libaether.so). That
+    // path is a real file only when the libraries are
+    // extracted at install, which legacy packaging plus
+    // android:extractNativeLibs in the manifest together
+    // guarantee. The JNI cores (libgojni, Zeptun, hev) ride
+    // the same extracted folder. Do not switch to
+    // in-APK loading without another founded road for
+    // executing Aether.
     packaging {
         jniLibs {
             useLegacyPackaging = true

@@ -17,8 +17,9 @@ import javax.net.ssl.HttpsURLConnection
  * points the core at. The library does not extract its bundled copies
  * there, and the core's geodata loader stats the files before reading,
  * so routing cannot start until these files exist on disk. A settings
- * update replaces the set directly; the connect-time ensure downloads
- * only the missing files, through the Aether entry, tunnel only, no
+ * update downloads the whole set and applies it as one journalled
+ * generation; the connect-time ensure downloads only the missing
+ * or corrupt files, through the Aether entry, tunnel only, no
  * direct fallback at connect. Every download lands in a temp file
  * first, is fsynced, and is renamed into place only when it arrived
  * whole and passes validation, so a failed download never removes or
@@ -41,6 +42,19 @@ import javax.net.ssl.HttpsURLConnection
  * or a serving build; only recovery and the apply itself, both
  * short, hold the lock. Manual updates are single-flight with
  * coalesced callbacks.
+ *
+ * Sections: sources and caps, validity judgement (framing,
+ * required categories, sampled inner shape), download roads
+ * ([ensure] at connect, [update] from settings), then journal,
+ * recovery, set apply and the direct-download road. Invariant:
+ * an apply moves its staged set together under the journal,
+ * and an interrupted apply is completed forward or rolled
+ * back whole at the next geo touch, never left half-moved;
+ * ensure may replace only the missing or corrupt subset, so
+ * valid files from an earlier generation can stand beside
+ * freshly fetched ones. The required categories are the routing
+ * preset's own names, Iran categories included, so a source
+ * whose files lack them is invalid here even when well framed.
  */
 object GeoAssets {
 

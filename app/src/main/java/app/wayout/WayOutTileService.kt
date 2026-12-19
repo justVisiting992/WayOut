@@ -112,6 +112,12 @@ class WayOutTileService : TileService() {
         super.onStopListening()
     }
 
+    // ---------------------------------------------------------- tap handling
+    // Direction follows standing power intent, so a second tap
+    // during startup or teardown reverses it, last tap wins.
+    // Stop sends the same ACTION_STOP as app and notification,
+    // source logged as tile. Consent, lock and always-on open
+    // the app, which owns those dialogues and explanations.
     override fun onClick() {
         super.onClick()
         // A tap must never crash: prepare, startService and
@@ -209,6 +215,11 @@ class WayOutTileService : TileService() {
         }
     }
 
+    // ---------------------------------------------------------- tile painting
+    // Apparent state, deduped by display key: an unchanged
+    // repaint builds no icon and makes no binder call. No
+    // exit country on a locked panel. Repaint windows are
+    // bounded; phase changes re-listen through the service.
     /** Paints the tile if its display changed; returns the phase judged, for the repaint loop. */
     private fun updateTile(): Engine.Phase {
         val phase = Engine.phase

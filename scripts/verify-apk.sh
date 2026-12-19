@@ -20,6 +20,25 @@
 # Needs aapt2 and apksigner from the Android SDK build-tools,
 # found on PATH or under $ANDROID_HOME / $ANDROID_SDK_ROOT,
 # plus unzip and python3 for the seed validation.
+#
+# Section map:
+#   1. validate_seed(): the embedded-Python seed validator,
+#      a rule-for-rule mirror of the app parser (mapped in
+#      detail at the function). Defined first because both
+#      entry roads use it.
+#   2. --validate-seed road: validate one file and exit.
+#      This is the road scripts/fetch-cores.sh runs before
+#      packaging.
+#   3. APK road setup: arguments, pins.env, required tools,
+#      pinned fingerprint shape, aapt2 and apksigner lookup.
+#   4. Badging: versionName, exactly one ABI, and that
+#      ABI split versionCode against the code base.
+#   5. Contents: seed asset and every core for that ABI
+#      present exactly once, no foreign ABI folder.
+#   6. Seed bytes: extract the asset and re-run section 1
+#      on what actually shipped.
+#   7. --release only: signing certificate fingerprint
+#      against the pin.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -46,6 +65,8 @@ import re
 import sys
 import unicodedata
 
+# Mirror map. Constants and the size cap mirror ListSeed
+# (16 MiB, floor 1000) and ProxyLink (8192 char lines).
 MAX_BYTES = 16 * 1024 * 1024
 MIN_CONFIGS = 1000
 MAX_LINE_CHARS = 8192
@@ -68,6 +89,9 @@ if len(data) > MAX_BYTES:
 body = data.decode("utf-8", errors="replace")
 
 
+# Character and encoding helpers, mirroring ProxyLink's
+# length counting (Kotlin chars are UTF-16 units), digit
+# and letter classes, base64 and strict UTF-8 decoding.
 def utf16_len(text):
     return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
@@ -97,6 +121,9 @@ def decode_utf8_strict(raw):
         return None
 
 
+# Host and port validators, mirroring ProxyLink
+# isValidIpv4, isValidIpv6, isValidHost and parseHostPort,
+# including bracketed IPv6 and per-protocol default ports.
 def is_valid_ipv4(host):
     parts = host.split(".")
     return len(parts) == 4 and all(
@@ -204,6 +231,10 @@ def parse_host_port(text, default_port):
     return host, port
 
 
+# Authority and vmess JSON field extraction, mirroring
+# ProxyLink authorityOf and jsonField. The JSON reader is
+# deliberately the app one, not a real JSON parser, so a
+# field shape the app misreads is misread here the same.
 def authority_of(before_fragment):
     head = before_fragment.split("?", 1)[0]
     at = head.rfind("@")
@@ -275,6 +306,9 @@ def json_field(json, key):
         return json[start:i]
 
 
+# Per-protocol forms, mirroring ProxyLink parseVmess and
+# parseShadowsocks: vmess needs add, port, net and id;
+# shadowsocks takes both the userinfo and legacy forms.
 def parse_vmess(rest):
     payload = rest.split("#", 1)[0]
     raw = decode_base64(payload.strip())
@@ -329,6 +363,9 @@ def parse_shadowsocks(before_fragment):
     return parse_host_port(tail, 8388) is not None
 
 
+# One link, mirroring ProxyLink.parse verdicts only: the
+# counter needs parseable or not, never the candidate
+# fields, so names, regions and credentials are not built.
 def parse_link(raw_link):
     link = raw_link.strip()
     if utf16_len(link) > MAX_LINE_CHARS:
@@ -352,6 +389,12 @@ def parse_link(raw_link):
     return parse_host_port(authority[at + 1:], 443) is not None
 
 
+# Bulk reading, mirroring ProxyLink.parseAll and its
+# collectLines: verbatim-distinct dedupe, comment and
+# overlong lines skipped, one level of base64 blob
+# expansion, then the whole-body blob fallback. The one
+# named difference from the app stands in the shell
+# comment above: no 32768 candidate cap here.
 seen = set()
 count = 0
 
@@ -385,6 +428,9 @@ if count == 0 and utf16_len(body) <= 32 * 1024 * 1024:
     if decoded is not None and "://" in decoded:
         collect(decoded, 1)
 
+# Verdict: exact distinct parseable count against the
+# floor, the same pass or fail ListSeed.isUsableListBody
+# gives the app on the same bytes.
 if count < MIN_CONFIGS:
     print(
         f"::error::Seed list unusable: {count} distinct parseable "
@@ -477,6 +523,7 @@ if [ -z "$expected_name" ] || [ -z "$base_code" ]; then
   exit 1
 fi
 
+# Section 4: badging against the code version and ABI.
 badging="$("$aapt2" dump badging "$apk")"
 package_line="$(printf '%s\n' "$badging" | grep '^package:' | head -n 1)"
 apk_name="$(printf '%s' "$package_line" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
@@ -536,6 +583,7 @@ unzip -p "$apk" "assets/mixed_seed.txt" > "$seed_extract"
 validate_seed "$seed_extract"
 echo "APK contents OK: seed list validated and $abi cores present, no foreign ABI"
 
+# Section 7: release signing certificate against the pin.
 if [ "$release" = "--release" ]; then
   certs="$("$apksigner" verify --print-certs "$apk")"
   digest="$(printf '%s\n' "$certs" | sed -n 's/.*certificate SHA-256 digest: *\([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1 | tr 'A-F' 'a-f')"

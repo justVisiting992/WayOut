@@ -143,6 +143,11 @@ class HeroKeyView(context: Context) : View(context) {
         info.isClickable = true
     }
 
+    // ---------------------------------------------------------- visual state and motion gate
+    // MainActivity paints phase truth here; the view owns only
+    // color targets, ring mode and one animator. Paused or
+    // animators off means snap and still: decor never keeps
+    // the CPU awake behind a live tunnel.
     /**
      * Sets the key's state colors and ring mode. Color changes cross over
      * 250 ms (the token transition) when animating is allowed; the ring
@@ -322,6 +327,10 @@ class HeroKeyView(context: Context) : View(context) {
         if (mode == RingMode.CONNECTING || mode == RingMode.CONNECTED) startMotion()
     }
 
+    // ---------------------------------------------------------- draw pass
+    // One canvas, no allocation per frame, geometry scaled
+    // from the disc so rotation and split screen keep the
+    // key, glyph, label and rings in proportion.
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (!colorsReady) return

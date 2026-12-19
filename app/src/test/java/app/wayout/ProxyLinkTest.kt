@@ -8,6 +8,22 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
+/**
+ * Proxy link parsing invariants. Forms: vless, trojan and
+ * hysteria2 URIs, both shadowsocks forms, and vmess JSON
+ * parse to their protocol, server and port; broken vmess
+ * and malformed links are rejected, never guessed. Bulk
+ * reading: parseAll dedupes verbatim repeats only, a real
+ * seed-size body parses whole, and the candidate cap bounds
+ * a hostile body. Junk resistance: junk lines and junk
+ * base64 blobs, before, between, after or mixed, never
+ * starve or hide the real configs, and duplicates land
+ * once however often they repeat. Mirror warning:
+ * scripts/verify-apk.sh carries this parser translated
+ * rule for rule in embedded Python to count the shipped
+ * seed; a rule change here is incomplete until that mirror
+ * and these tests move with it.
+ */
 class ProxyLinkTest {
     private fun b64(text: String): String =
         Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))

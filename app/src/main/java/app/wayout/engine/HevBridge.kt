@@ -44,6 +44,21 @@ import java.io.File
  * limit: a native stop that never returns can never be
  * forced from here, so the bridge stays refused until the
  * process restarts; that refusal is logged every time.
+ *
+ * Proof contract: [start] returning true means the native start
+ * reported success inside its join bound. [stop] returns Unit
+ * and proves nothing by returning: a timed-out stop join, or a
+ * hung start whose return will stop its own bridge, can leave
+ * the native side up after [stop] returns. A caller that needs
+ * proof the bridge is down before closing the TUN fd or
+ * starting another bridge must ask [isRunning] and treat a
+ * still-running or still-stopping bridge as owning the fd.
+ * The YAML is interpolated, so its inputs are trusted caller
+ * values, not untrusted text: the address check is a character
+ * shape guard for the tunnel addresses the service itself
+ * assigned, not a full IP validation. Sections: load and
+ * running state, [start], [stop], the bounded native workers,
+ * join discipline, stats and YAML building.
  */
 object HevBridge {
     @Volatile

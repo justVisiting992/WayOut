@@ -5,6 +5,23 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Release note invariants. Selection: each language gets
+ * only its own note, a missing or blank wanted language
+ * falls back to the other, both blank selects blank, an
+ * old one-language body reads whole, and a section ends at
+ * any language heading. Rendering: dashes become bullets,
+ * wrapped bullet continuations join, headings, bold, code
+ * and links parse, and unsafe links render as label only.
+ * Cap: 12000 characters per language, not per body, holds
+ * with or without headings, never splits a surrogate pair,
+ * keeps only the first section of each language, and
+ * truncation cannot mint a language heading. Subtitles:
+ * the English subtitle reads whole and the Persian one
+ * translates both sentences. scripts/check-version.sh
+ * enforces the same cap and heading shape on the committed
+ * note file before a release can ship.
+ */
 class ReleaseNotesTest {
 
     private val bilingual = """

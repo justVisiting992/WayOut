@@ -17,6 +17,9 @@ import android.view.View
  * key's own size (diameter plus halo on both sides), and the ring's
  * center line sits just outside the key's disc, in the halo band.
  */
+// Decor only: MainActivity's animator moves scale and alpha
+// while connected and stops with the activity, so the ring
+// costs the compositor, not the tunnel's CPU or battery.
 class PulseRingView(context: Context) : View(context) {
 
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

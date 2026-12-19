@@ -56,6 +56,16 @@ import java.net.Socket
  * live traffic, never as routine probing. A dead verdict
  * is temporary waiting with backoff, never a refusal; any
  * real traffic or network change clears it.
+ *
+ * Place in the evidence chain (Dec 2026): this is the outside leg
+ * that separates three roads a zero-answer round cannot tell apart
+ * alone. Outside answering plus entry witness dead plus strong zero
+ * shape names a ghost entry combination. Outside dead names the
+ * user network or its international gateway and means wait, never
+ * condemn learned memory. No upstream to bind to is UNKNOWN and
+ * defers. The witness itself is small TCP connects, sequential,
+ * stop at first success, so it adds the lightest possible load to
+ * an already bad connection and never piles parallel tests onto it.
  */
 object NetworkWitness {
 
@@ -201,6 +211,9 @@ object NetworkWitness {
      * Engine so the constant lives in one place), then the
      * domestic split. A live road pays one connect.
      */
+    // Contract: blocking, sequential, bounded by the witness timeouts
+    // plus one round delay. Callers run it off the live path, only
+    // after repeated tunnel failure, and treat UNKNOWN as defer.
     fun judge(context: Context, roundDelayMs: Long): Verdict {
         val network = upstream(context)
             ?: return Verdict(State.UNKNOWN, "", -1L, "no-upstream")

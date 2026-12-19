@@ -44,6 +44,28 @@ package app.wayout.engine
  * removed from the proven list, and one RX-proven success
  * clears only the matching record. One transient ghost
  * changes nothing persistent.
+ *
+ * This file is pure decision logic: no IO, no threads, no clock of
+ * its own (callers pass nowMs), so every verdict table is testable
+ * without a device. Engine gathers and binds the evidence,
+ * AetherSupervisor owns the persistent learned store and applies
+ * demotion to its plan, and this guard decides. Keeping the three
+ * apart is what stops a phase-local round from condemning on stale
+ * or partial evidence.
+ *
+ * File map: combination and avoidance shapes; the three-leg
+ * classify verdict; strong zero shapes; carrier flip and watcher
+ * action tables; condemned-peer greeting rejection; bound evidence
+ * and the shared incident; condemnation and plan filtering; road
+ * classification and jam; bulk RX proof gate; persistent memory
+ * evidence, demotion and RX clearing.
+ *
+ * Evidence rules, Dec 2026: handshake, greeting, validation, ping
+ * and exitloc figures prove nothing about bulk carriage. Small
+ * checks can pass under the upload limit while bulk dies. Proof is
+ * received bytes past RX_PROOF_BYTES or candidates proved through
+ * the chain. Unknown outside evidence defers, outside dead waits,
+ * and neither condemns memory. Memory demotes, never deletes.
  */
 object GhostEntryGuard {
 
@@ -95,6 +117,15 @@ object GhostEntryGuard {
     /** Which carrier leads the escape start. */
     enum class Lead { SAME_CARRIER, OTHER_CARRIER }
 
+    /**
+     * The three-leg verdict, pure. Order matters: cancelled, network
+     * down, live serving, any proved candidate, or a weak shape decide
+     * before witnesses are read, so a caller can never condemn from a
+     * round that already proved traffic. Entry witness null (busy
+     * gate) and outside unknown defer. Only strong zero shape plus
+     * entry witness dead on every host plus outside witness answering
+     * is GHOST.
+     */
     fun classify(
         strongZeroShape: Boolean,
         proved: Int,
@@ -353,6 +384,11 @@ object GhostEntryGuard {
      * proof, a network ground change or a new session clears
      * it, through [EMPTY].
      */
+    // ------------------------------------------------------------- incident
+    // One incident is shared by every phase of a session. Its budget
+    // and recorded set are the bound that keeps list, selection,
+    // watcher, recovery and handover from stacking separate escapes
+    // into an unbounded restart cycle on a jammed road.
     data class Incident(
         val avoidance: Avoidance = Avoidance.EMPTY,
         val recorded: Set<Combination> = emptySet(),
@@ -590,6 +626,12 @@ object GhostEntryGuard {
      * matching record, because only that road just
      * carried bulk.
      */
+    // ---------------------------------------------------- persistent memory
+    // Records live in AetherSupervisor's per-network, per-carrier
+    // learned store; the shapes and demotion rules live here. Carrier
+    // separation is structural: a ghost on h2 teaches nothing about
+    // h3 memory, and the reverse. Demotion removes a lead, never a
+    // proven peer, and decay plus RX proof restore standing.
     data class MemoryEvidence(
         val sni: String,
         val fingerprint: String,

@@ -6,6 +6,30 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Ghost entry guard invariants, the largest family here.
+ * Verdict: a ghost needs all three legs together, a strong
+ * zero cluster, the entry witness failing, and the outside
+ * witness alive; unknown or dead outside defers or waits and
+ * never condemns, and evidence must still stand after the
+ * witnesses run. Escape: a pinned peer ghost escapes the
+ * peer first on the same carrier, a scan ghost condemns the
+ * name and flips carrier, and escape never oscillates back
+ * to a condemned combination. Budget and memory: the
+ * condemnation budget is shared across phases, duplicate
+ * condemnation is idempotent and burns no budget, records
+ * are bounded with the stalest evicted, demotion needs two
+ * separate incidents, decay restores the lead, and an RX
+ * proof clears only its matching record. Replay: a
+ * remembered ghost condemns exactly, recurrence demotes,
+ * dead or unknown outside waits with no record, an entry
+ * that crosses blames the exit pool, and every carrier
+ * ghosting with the outside alive reads as a Cloudflare
+ * jam. Guards around selection: a condemned peer or name is
+ * rejected at scan, core move, and flip, the watcher action
+ * table holds per state, and a whole exhausted pool still
+ * needs the strong shape before any verdict.
+ */
 class GhostEntryGuardTest {
 
     private fun combo(
