@@ -233,6 +233,19 @@ class MainActivity : Activity() {
     private var historyList: LinearLayout? = null
     private var historyScroll: ScrollView? = null
     private var historyRendered: List<NarrationStep> = emptyList()
+    // Auto-scroll state for the open sheet (user order
+    // 2026-12-19): pinned means the reader sits at or near the
+    // newest entry and new entries keep it in view; scrolling
+    // up into history unpins and nothing yanks the reader back
+    // until they return near the bottom themselves. Tracked
+    // from the reader's own scrolling, never recomputed after
+    // an append, so a burst of entries landing at once cannot
+    // unpin a reader who never moved. Touching holds the
+    // position under the finger; autoScrolling marks our own
+    // glide so its intermediate positions do not unpin.
+    private var historyPinned: Boolean = true
+    private var historyTouching: Boolean = false
+    private var historyAutoScrolling: Boolean = false
     private val historyTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private lateinit var countryValueView: TextView
     private lateinit var mainKeySection: FrameLayout
@@ -1500,6 +1513,7 @@ class MainActivity : Activity() {
             preservedCountry = null
             preservedAddSubscription = null
             preservedHistoryScrollY = null
+            preservedHistoryPinned = null
             preservedCleanness = null
             preservedUpdateInfo = null
             preservedAnnouncement = null
@@ -8053,6 +8067,7 @@ class MainActivity : Activity() {
         historySheetOpen = true
         registerOverlay(OverlayKind.HISTORY) {
             preservedHistoryScrollY = historyScroll?.scrollY
+            preservedHistoryPinned = historyPinned
         }
         // Opens at the default fraction; the handle drags
         // up to grow it to fullscreen, down to shrink
@@ -8066,8 +8081,8 @@ class MainActivity : Activity() {
             // padding plus its corner radius, so the newest entry and
             // its icon can sit fully above the sheet's bottom edge.
             // The list is inside the scroll view's child, so the
-            // auto-scroll to the bottom (fullScroll) lands on this
-            // padded end and the last row ends fully in view.
+            // auto-scroll to the bottom lands on this padded end
+            // and the last row ends fully in view.
             setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
         }
         content.addView(list)
@@ -8084,20 +8099,119 @@ class MainActivity : Activity() {
                 historyList = null
                 historyScroll = null
                 historyRendered = emptyList()
+                historyTouching = false
+                historyAutoScrolling = false
             }
         }
         session.addOnDismissed {
             historySheetOpen = false
             unregisterOverlay(OverlayKind.HISTORY)
         }
-        historyScroll = finishSheet(session, content, OverlayKind.HISTORY)
+        // No generic scroll restore for this sheet: the generic
+        // road reopens at the previous open's position, and this
+        // sheet's whole point is the newest entry. A fresh open
+        // lands on the latest; a rotation restore returns to
+        // where the reader was, pinned state included.
+        val scroll = finishSheet(session, content)
+        historyScroll = scroll
         if (session.isDismissed) return
-        updateOpenHistorySheet()
         val restoredY = preservedHistoryScrollY
-        if (restoredY != null) {
-            historyScroll?.post { historyScroll?.scrollTo(0, restoredY) }
-        } else {
-            historyScroll?.post { historyScroll?.fullScroll(View.FOCUS_DOWN) }
+        historyPinned = preservedHistoryPinned ?: true
+        historyTouching = false
+        historyAutoScrolling = false
+        scroll.setOnScrollChangeListener { _, _, _, _, _ ->
+            val child = scroll.getChildAt(0)
+            if (child == null || scroll.height == 0 || child.height == 0) {
+                return@setOnScrollChangeListener
+            }
+            val distance = HistoryAutoScroll.maxScroll(scroll.height, child.height) -
+                scroll.scrollY
+            if (historyAutoScrolling) {
+                // Our own glide: intermediate positions say
+                // nothing about the reader. Landing clears it.
+                if (distance <= 1) historyAutoScrolling = false
+            } else {
+                // The reader's own scrolling, touch or fling,
+                // is the pin: near the bottom follows, up in
+                // history does not, returning re-pins.
+                historyPinned = HistoryAutoScroll.isNearBottom(
+                    scroll.scrollY, scroll.height, child.height, dp(96),
+                )
+            }
+        }
+        scroll.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // The finger takes the list over, including
+                    // from our own glide mid-flight.
+                    historyTouching = true
+                    historyAutoScrolling = false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    historyTouching = false
+                    // Released at the bottom after holding it:
+                    // catch up to whatever landed meanwhile.
+                    scroll.post { scrollHistoryToLatest() }
+                }
+            }
+            false
+        }
+        // The sheet growing (drag to fullscreen, window resize)
+        // changes the viewport under a pinned reader: stay on
+        // the newest entry through it. An unpinned reader
+        // keeps their place.
+        scroll.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop &&
+                historyPinned && !historyTouching &&
+                historySession?.isDismissed == false
+            ) {
+                val child = scroll.getChildAt(0)
+                if (child != null) {
+                    scroll.scrollTo(
+                        0,
+                        HistoryAutoScroll.maxScroll(scroll.height, child.height),
+                    )
+                }
+            }
+        }
+        updateOpenHistorySheet()
+        if (historyPinned) {
+            // Opening lands on the latest entry directly;
+            // gliding there under the sheet's own opening
+            // animation would read as the list running away.
+            scroll.post { scrollHistoryToLatest(instant = true) }
+        } else if (restoredY != null) {
+            scroll.post { scroll.scrollTo(0, restoredY) }
+        }
+    }
+
+    /**
+     * Brings the newest Session steps entry into view when the
+     * reader is pinned to it. The decision itself is
+     * HistoryAutoScroll.followAction: glide within one
+     * viewport, land directly beyond it, nothing at all for a
+     * reader in history or a finger on the list.
+     */
+    private fun scrollHistoryToLatest(instant: Boolean = false) {
+        val scroll = historyScroll ?: return
+        if (historySession?.isDismissed != false) return
+        val child = scroll.getChildAt(0) ?: return
+        val max = HistoryAutoScroll.maxScroll(scroll.height, child.height)
+        when (
+            HistoryAutoScroll.followAction(
+                pinned = historyPinned,
+                touching = historyTouching,
+                distancePx = max - scroll.scrollY,
+                viewportPx = scroll.height,
+                animatorsEnabled = !instant && ValueAnimator.areAnimatorsEnabled(),
+            )
+        ) {
+            HistoryAutoScroll.Follow.NONE -> Unit
+            HistoryAutoScroll.Follow.JUMP -> scroll.scrollTo(0, max)
+            HistoryAutoScroll.Follow.SMOOTH -> {
+                historyAutoScrolling = true
+                scroll.smoothScrollTo(0, max)
+            }
         }
     }
 
@@ -8137,29 +8251,15 @@ class MainActivity : Activity() {
             }
         }
         historyRendered = steps
-        // Pin to the newest only when the reader is already near
-        // the bottom (or on first render). A user reading older
-        // steps is never yanked down by a new one landing.
-        val scroll = historyScroll
-        if (scroll != null) {
-            val child = scroll.getChildAt(0)
-            val nearBottom = child == null ||
-                scroll.scrollY + scroll.height >= child.height - pctH(0.15f)
-            if (nearBottom) {
-                scroll.post {
-                    // Recheck at land time: a reader who scrolled
-                    // up between the check and this post is never
-                    // yanked back down.
-                    val childNow = scroll.getChildAt(0)
-                    val stillNear = childNow == null ||
-                        scroll.scrollY + scroll.height >=
-                        childNow.height - pctH(0.15f)
-                    if (stillNear && historySession?.isDismissed == false) {
-                        scroll.fullScroll(View.FOCUS_DOWN)
-                    }
-                }
-            }
-        }
+        // Follow the newest entry only while the reader is
+        // pinned to it. The pin is tracked from the reader's
+        // own scrolling (see showHistorySheet), so a burst of
+        // entries landing between refreshes cannot unpin a
+        // reader who never moved, and a reader up in history
+        // is never yanked down. Posted so the new rows are
+        // measured before the distance is judged, and the pin
+        // is rechecked at land time inside the helper.
+        historyScroll?.post { scrollHistoryToLatest() }
     }
 
     private fun stepRow(step: NarrationStep, timeFormat: SimpleDateFormat): View {
@@ -10476,6 +10576,7 @@ class MainActivity : Activity() {
         private var preservedCountry: PreservedCountry? = null
         private var preservedAddSubscription: PreservedAddSubscription? = null
         private var preservedHistoryScrollY: Int? = null
+        private var preservedHistoryPinned: Boolean? = null
         private var preservedCleanness: PreservedCleanness? = null
         private var preservedUpdateInfo: UpdateInfo? = null
         private var preservedAnnouncement: Announcement? = null
@@ -10489,7 +10590,10 @@ class MainActivity : Activity() {
                 OverlayKind.SETTINGS -> preservedSettings = null
                 OverlayKind.COUNTRY -> preservedCountry = null
                 OverlayKind.ADD_SUBSCRIPTION -> preservedAddSubscription = null
-                OverlayKind.HISTORY -> preservedHistoryScrollY = null
+                OverlayKind.HISTORY -> {
+                    preservedHistoryScrollY = null
+                    preservedHistoryPinned = null
+                }
                 OverlayKind.CLEANNESS -> preservedCleanness = null
                 OverlayKind.UPDATE -> preservedUpdateInfo = null
                 OverlayKind.ANNOUNCEMENT -> preservedAnnouncement = null
