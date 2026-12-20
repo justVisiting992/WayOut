@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Artwork inset 19.5% so it spans the central 66dp safe
-     zone (21..87 of the 108dp canvas) and aligns with the
-     ring there; background fills around it. A smaller inset
-     pushed the artwork corners under launcher masks. -->
+<!-- Artwork plate inset 18.9% of the 108dp canvas, so it spans
+     20.4..87.6dp: inside the 72dp masked viewport (18..90)
+     with about 2.4dp of gradient frame showing at each side,
+     and larger than the 66dp safe-zone shrink it replaces, so
+     the bird does not get smaller on launchers that never
+     clipped it. The plate PNG carries rounded alpha corners
+     (radius about 14.4dp at this size) so its square corners
+     never poke into the gradient frame; a mask with a bigger
+     corner radius than the plate simply trims the plate
+     corner and the frame thins there, which reads as the
+     launcher's own shape, never as clipping damage. -->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
     android:drawable="@mipmap/ic_launcher_foreground"
-    android:inset="19.5%" />
+    android:inset="18.9%" />

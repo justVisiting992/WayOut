@@ -1,12 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adaptive icon background: the artwork's own navy, so the slivers
-     visible through the foreground's rounded corners blend in. -->
+<!-- Adaptive icon background: the colorful frame itself, bleeding
+     to every edge of the 108dp canvas. The launcher mask cuts
+     this gradient to the phone's own icon shape, so the frame
+     follows Samsung's rounded square, Xiaomi's squircle and a
+     circle alike instead of sitting at one hardcoded inset that
+     only fits one launcher (user report 2026-12-20: a ring
+     shrunk inside the safe zone left a navy gap on Xiaomi,
+     while flush with the mask border Samsung shaved its
+     corners). The navy artwork plate floats inside, and the
+     visible frame is whatever gradient the mask leaves around
+     it: about 2.4dp at the sides on every launcher, thinner
+     or thicker at the corners as that mask dictates. Gradient
+     in the bird's own teal and orange, bottom-left to top-right,
+     the same colors the old ring vector carried. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
     <gradient
         android:type="linear"
         android:angle="45"
-        android:startColor="#071224"
-        android:centerColor="#0B1E3A"
-        android:endColor="#12294D" />
+        android:startColor="#12C2C8"
+        android:endColor="#FF8A3D" />
 </shape>

@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Foreground is the navy artwork plate alone. The colorful
+     frame is the background gradient bleeding to the canvas
+     edge (ic_launcher_background), cut by each launcher's
+     mask, so there is no ring vector at a fixed inset anymore:
+     a fixed ring is exactly what clipped on Samsung and
+     stranded inside a navy gap on Xiaomi. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@drawable/ic_launcher_foreground_inset" />
-    <item android:drawable="@drawable/ic_launcher_ring" />
 </layer-list>
