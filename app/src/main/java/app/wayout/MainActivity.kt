@@ -1421,7 +1421,7 @@ class MainActivity : Activity() {
         // clear of the navigation bar. On a narrow window or at
         // a large font scale the sentence shrinks a little
         // instead of wrapping or pushing the flag off the row.
-        val footerText = L10n.t("Made by love ♥️ in IRAN")
+        val footerText = L10n.t("Made with love ♥️ in Iran")
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
