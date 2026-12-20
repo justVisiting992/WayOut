@@ -273,51 +273,166 @@ jobs:
           dotnet-version: "10.0.100"
 
       # Inno Setup: the windows-latest runner image preinstalls it
-      # (6.7.1 on the 2026-12-20 image), and choco refuses to
-      # downgrade to our 6.3.3 pin, which failed debug run 212.
-      # Founded road: use the preinstalled ISCC when present and
-      # at least the pinned floor, never downgrade. The choco pin
-      # stays as the install road only when ISCC is truly missing,
-      # so a runner image without Inno still builds the same way.
+      # through Chocolatey (6.7.1 on the 2026-12-20 image; the
+      # runner-images software report reads its version from
+      # "choco list innosetup"), and choco refuses to downgrade to
+      # our 6.3.3 pin, which failed debug run 212. Run 215 found
+      # only the Chocolatey shim (FileVersion 0.0.0.0). Run 218
+      # found no real ISCC under either Program Files root, so a
+      # fixed-path guess is not enough: the install location is
+      # whatever the image's Chocolatey install chose, and newer
+      # Inno installers can land per-user under LOCALAPPDATA.
+      # Founded probe, in order: registry uninstall entries (the
+      # installer's own record of InstallLocation), App Paths,
+      # the documented candidate roots (both Program Files roots
+      # and LOCALAPPDATA\Programs, the same set established
+      # installer scripts probe), then a bounded ISCC.exe search
+      # under those roots and the Chocolatey package folder.
+      # Shim paths and zero versions are never candidates. Every
+      # probe result is printed, so a failure names exactly where
+      # ISCC was not. The choco pin installs only when Inno is
+      # truly absent (no ISCC found and choco lists no package);
+      # if choco says it is installed but no ISCC can be located,
+      # fail with the diagnostics instead of attempting a
+      # downgrade. Never downgrade; floor stays 6.3.3.
       - name: Ensure Inno Setup
         if: steps.gate.outputs.build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $floor = [version]'6.3.3'
-          # Real installs first. Get-Command can resolve the
-          # Chocolatey shim, whose FileVersion is 0.0.0.0 and
-          # which failed run 215 before the real ISCC was seen,
-          # so shim paths and zero versions are never candidates.
-          function Get-RealIscc {
-            $paths = @(
-              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-              (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
-            )
-            foreach ($path in $paths) {
-              if (-not $path -or -not (Test-Path $path)) { continue }
-              if ($path -match 'chocolatey') { continue }
-              $fileVersion = (Get-Item $path).VersionInfo.FileVersion
-              if (-not $fileVersion) { continue }
-              if ([version]$fileVersion -eq [version]'0.0.0.0') { continue }
-              return $path
+          function Get-IsccVersion([string]$path) {
+            $info = (Get-Item $path).VersionInfo
+            foreach ($raw in @($info.FileVersion, $info.ProductVersion)) {
+              if ($raw -match '(\d+)\.(\d+)\.(\d+)') {
+                $v = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+                if ($v -ne [version]'0.0.0') { return $v }
+              }
             }
             return $null
           }
-          $iscc = Get-RealIscc
+          function Test-IsccCandidate([string]$path, [string]$source) {
+            if (-not $path) { return $null }
+            $path = $path.Trim().Trim('"')
+            if (-not (Test-Path $path -PathType Leaf)) {
+              Write-Host "probe [$source] missing: $path"
+              return $null
+            }
+            if ($path -match '\\chocolatey\\bin\\') {
+              Write-Host "probe [$source] shim, skipped: $path"
+              return $null
+            }
+            $v = Get-IsccVersion $path
+            if (-not $v) {
+              Write-Host "probe [$source] no real version, skipped: $path"
+              return $null
+            }
+            Write-Host "probe [$source] found: $path (version $v)"
+            return $path
+          }
+          function Find-RealIscc {
+            # 1. Registry uninstall entries: InstallLocation first,
+            #    then the folder holding the uninstaller.
+            $uninstallRoots = @(
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+              'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+            )
+            foreach ($root in $uninstallRoots) {
+              $entries = Get-ChildItem $root -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
+                Where-Object { $_.DisplayName -match '^Inno Setup' }
+              foreach ($entry in $entries) {
+                Write-Host "registry: $($entry.DisplayName) $($entry.DisplayVersion) at $($entry.InstallLocation)"
+                if ($entry.InstallLocation) {
+                  $hit = Test-IsccCandidate (Join-Path $entry.InstallLocation 'ISCC.exe') 'registry InstallLocation'
+                  if ($hit) { return $hit }
+                }
+                if ($entry.UninstallString -match '"?([^"]+\\unins\d+\.exe)"?') {
+                  $hit = Test-IsccCandidate (Join-Path (Split-Path $Matches[1]) 'ISCC.exe') 'registry UninstallString'
+                  if ($hit) { return $hit }
+                }
+              }
+            }
+            # 2. App Paths registration, if the installer made one.
+            foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\ISCC.exe',
+                                'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\ISCC.exe')) {
+              $registered = (Get-ItemProperty $root -ErrorAction SilentlyContinue).'(default)'
+              $hit = Test-IsccCandidate $registered 'App Paths'
+              if ($hit) { return $hit }
+            }
+            # 3. Documented candidate roots, machine and per-user.
+            $roots = @(
+              ${env:ProgramFiles(x86)}, $env:ProgramFiles,
+              (Join-Path $env:LOCALAPPDATA 'Programs')
+            ) | Where-Object { $_ }
+            foreach ($root in $roots) {
+              foreach ($dir in @('Inno Setup 6', 'Inno Setup 7', 'Inno Setup')) {
+                $hit = Test-IsccCandidate (Join-Path $root "$dir\ISCC.exe") 'candidate root'
+                if ($hit) { return $hit }
+              }
+            }
+            # 4. PATH, all matches, shim filtered by the tester.
+            foreach ($cmd in @(Get-Command ISCC.exe -All -ErrorAction SilentlyContinue)) {
+              $hit = Test-IsccCandidate $cmd.Source 'PATH'
+              if ($hit) { return $hit }
+            }
+            # 5. Bounded search: Inno folders under the candidate
+            #    roots and the Chocolatey package folder only,
+            #    never a whole-drive scan.
+            $searchRoots = @($roots) + @(
+              (Join-Path $env:ProgramData 'chocolatey\lib\innosetup'),
+              (Join-Path $env:ProgramData 'chocolatey\lib\InnoSetup')
+            )
+            foreach ($root in $searchRoots) {
+              if (-not (Test-Path $root)) { continue }
+              $found = Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^Inno Setup' } |
+                ForEach-Object { Join-Path $_.FullName 'ISCC.exe' }
+              if ($root -match 'chocolatey') {
+                $found = @($found) + @(Get-ChildItem $root -Recurse -Depth 3 -Filter 'ISCC.exe' -ErrorAction SilentlyContinue |
+                  ForEach-Object { $_.FullName })
+              }
+              foreach ($path in @($found)) {
+                $hit = Test-IsccCandidate $path 'bounded search'
+                if ($hit) { return $hit }
+              }
+            }
+            return $null
+          }
+          $iscc = Find-RealIscc
           if (-not $iscc) {
+            $chocoList = @(choco list innosetup --exact --limit-output 2>$null)
+            Write-Host "choco list innosetup: $($chocoList -join '; ')"
+            if ($chocoList -match '^innosetup\|') {
+              throw "Chocolatey lists InnoSetup as installed but no real ISCC.exe was located by any probe above; refusing to attempt a downgrade. See probe lines."
+            }
             choco install innosetup --version=6.3.3 -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
-            $iscc = Get-RealIscc
+            $iscc = Find-RealIscc
           }
-          if (-not $iscc) { throw "Real ISCC.exe not found after install attempt." }
-          $version = [version](Get-Item $iscc).VersionInfo.FileVersion
+          if (-not $iscc) { throw "Real ISCC.exe not found after install attempt. See probe lines." }
+          $version = Get-IsccVersion $iscc
           Write-Host "ISCC: $iscc (version $version, floor $floor)"
           if ($version -lt $floor) {
             throw "ISCC $version is below the pinned floor $floor; refusing to build the installer with it."
           }
           Split-Path $iscc | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # Icon binaries are not in git, only their base64 text under
+      # windows/assets/icon/, and WayOut.App.csproj names
+      # Assets\WayOut.ico as ApplicationIcon and Assets\WayOut.png
+      # as a Resource. Package-windows.ps1 decodes them, but it
+      # runs after the tests, and the App test project builds
+      # WayOut.App, so without this step the first run to reach
+      # the tests fails on the missing icon instead of testing
+      # anything. Same decode script, same hash pins, earlier.
+      - name: Decode Windows icon
+        if: steps.gate.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          python windows/scripts/decode-icon.py
+          if ($LASTEXITCODE -ne 0) { throw "decode-icon.py failed: $LASTEXITCODE" }
 
       # One step per test project: in a single pwsh block only the
       # last native exit code decides the step, so a failing Core
