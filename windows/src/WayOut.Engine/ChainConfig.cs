@@ -40,7 +40,7 @@ public static class ChainConfig
     private static readonly string[] RefusedProtocols = ["freedom", "blackhole", "dns", "loopback"];
     private static readonly string[] ReservedTags =
         [EngineConstants.SecondarySocksTag, EngineConstants.ExitNodeTag,
-         EngineConstants.AetherEntryTag, EngineConstants.ExitOutTag, EngineConstants.LocalInboundTag];
+         EngineConstants.AetherEntryTag, EngineConstants.ExitOutTag, EngineConstants.LocalInboundTag, TunInbound.TunTag];
 
     /// <summary>
     /// Serving config for SOCKS mode: local mixed inbound to the serving
@@ -72,6 +72,47 @@ public static class ChainConfig
                 {
                     SecondaryRule(),
                     Rule(EngineConstants.LocalInboundTag, EngineConstants.ExitOutTag),
+                },
+            },
+        };
+        return config.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    /// <summary>
+    /// TUN serving config (M3): same chain as Serving, plus the Xray
+    /// native TUN inbound routed to the serving exit. The local mixed
+    /// inbound stays up so verification and terminal road keep working
+    /// beside TUN. Rule position 0 is still secondary to exit-node;
+    /// TUN traffic can never reach exit-node direct.
+    /// </summary>
+    public static string ServingTun(
+        ExitCandidate serving, int localSocksPort,
+        bool enableIPv6Address, bool ipv6DisabledByOs, bool hasGlobalIPv6Address)
+    {
+        var exit = ChainedExit(serving, EngineConstants.ExitOutTag);
+        var config = new JsonObject
+        {
+            ["log"] = new JsonObject { ["loglevel"] = "warning" },
+            ["inbounds"] = new JsonArray
+            {
+                MixedInbound(EngineConstants.LocalInboundTag, localSocksPort),
+                SecondaryInbound(),
+                TunInbound.Build(enableIPv6Address, ipv6DisabledByOs, hasGlobalIPv6Address),
+            },
+            ["outbounds"] = new JsonArray
+            {
+                exit,
+                AetherEntryOutbound(),
+                ExitNodeOutbound(),
+            },
+            ["routing"] = new JsonObject
+            {
+                ["domainStrategy"] = "AsIs",
+                ["rules"] = new JsonArray
+                {
+                    SecondaryRule(),
+                    Rule(EngineConstants.LocalInboundTag, EngineConstants.ExitOutTag),
+                    Rule(TunInbound.TunTag, EngineConstants.ExitOutTag),
                 },
             },
         };

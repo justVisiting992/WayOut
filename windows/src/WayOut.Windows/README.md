@@ -1,7 +1,9 @@
-# WayOut.Windows, M2 system proxy and terminal
+# WayOut.Windows, system proxy, terminal, TUN, WFP, helper client
 
-Plan sections 3, 6, 12. TUN, WFP and the elevated helper are M3 and
-are not in this folder.
+Plan sections 3, 5, 6, 12. M2 landed system proxy and terminal;
+M3 added TUN plan and verification, WFP kill switch, helper
+protocol and client. The elevated helper itself is
+src/WayOut.Helper.
 
 ## Files
 
@@ -17,6 +19,12 @@ are not in this folder.
   rollback; exact restore; launch recovery before anything else.
 - `TerminalProxy.cs`: per-shell copy text from the live port,
   optional user-environment toggle with snapshot and restore.
+- `TunPlan.cs`: pure M3 tables, verification legs, elevation road,
+  kill-switch spec, blocking hold.
+- `TunVerification.cs`: post-start legs gathered from the OS.
+- `WfpKillSwitch.cs`: persistent WFP filters, OpenVPN wfp_block road.
+- `HelperProtocol.cs`: named-pipe whitelist, plain paths only.
+- `HelperClient.cs`: runas launch of the helper only, decline road.
 
 ## Copied from PattN (my-releases, read line by line 2026-12-20)
 
