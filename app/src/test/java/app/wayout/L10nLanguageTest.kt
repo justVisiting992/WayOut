@@ -58,14 +58,12 @@ class L10nLanguageTest {
 
     @Test
     fun footerReadsNaturallyInEveryLanguage() {
-        assertEquals("Made by love♥️", L10n.translate("Made by love♥️", L10n.ENGLISH))
-        assertEquals("in IRAN", L10n.translate("in IRAN", L10n.ENGLISH))
-        assertEquals("با عشق ساخته‌شده♥️", L10n.translate("Made by love♥️", L10n.PERSIAN))
-        assertEquals("در ایران", L10n.translate("in IRAN", L10n.PERSIAN))
-        assertEquals("用爱制作♥️", L10n.translate("Made by love♥️", L10n.CHINESE))
-        assertEquals("在伊朗", L10n.translate("in IRAN", L10n.CHINESE))
-        assertEquals("Сделано с любовью♥️", L10n.translate("Made by love♥️", L10n.RUSSIAN))
-        assertEquals("в Иране", L10n.translate("in IRAN", L10n.RUSSIAN))
+        val footer = "Made by love ♥️ in IRAN"
+        assertEquals(footer, L10n.translate(footer, L10n.ENGLISH))
+        // The user's exact Persian wording and order.
+        assertEquals("ساخته شده با عشق ♥️ در ایران", L10n.translate(footer, L10n.PERSIAN))
+        assertEquals("在伊朗用爱制作 ♥️", L10n.translate(footer, L10n.CHINESE))
+        assertEquals("Сделано с любовью ♥️ в Иране", L10n.translate(footer, L10n.RUSSIAN))
     }
 
     @Test

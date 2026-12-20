@@ -65,6 +65,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.OverScroller
 import android.text.TextUtils
+import android.util.TypedValue
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -1411,41 +1412,39 @@ class MainActivity : Activity() {
         addPressScale(countryCard)
 
         // Footer at the very bottom, under the country card
-        // (user order 2026-12-20): two small centered lines,
-        // the lion-and-sun flag right after the Iran line in
-        // reading order, so Persian mirrors it to the left of
-        // the words. It is a fixed row in the stack, never an
-        // overlay: short windows scroll to it, and the root
-        // insets keep it clear of the navigation bar.
+        // (user order 2026-12-20): one small centered line in
+        // every language, the whole sentence first and the
+        // lion-and-sun flag right after it in reading order, so
+        // Persian mirrors the flag to the left of the words. It
+        // is a fixed row in the stack, never an overlay: short
+        // windows scroll to it, and the root insets keep it
+        // clear of the navigation bar. On a narrow window or at
+        // a large font scale the sentence shrinks a little
+        // instead of wrapping or pushing the flag off the row.
+        val footerText = L10n.t("Made by love ♥️ in IRAN")
         val footer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            contentDescription =
-                L10n.t("Made by love♥️") + " " + L10n.t("in IRAN")
-        }
-        footer.addView(TextView(this).apply {
-            text = L10n.t("Made by love♥️")
-            textSize = ts(DesignTokens.Type.Small)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            typeface = bodyFont
-            setTextColor(palette.onSurfaceVariant)
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        })
-        val footerIranRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            contentDescription = footerText
         }
-        footerIranRow.addView(TextView(this).apply {
-            text = L10n.t("in IRAN")
+        val footerLabel = TextView(this).apply {
+            text = footerText
             textSize = ts(DesignTokens.Type.Small)
             gravity = Gravity.CENTER
             maxLines = 1
+            ellipsize = null
             typeface = bodyFont
             setTextColor(palette.onSurfaceVariant)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        })
-        footerIranRow.addView(
+        }
+        footer.addView(
+            footerLabel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        footer.addView(
             ImageView(this).apply {
                 setImageResource(R.drawable.ic_flag_lion_sun)
                 scaleType = ImageView.ScaleType.FIT_XY
@@ -1457,14 +1456,31 @@ class MainActivity : Activity() {
                 marginStart = layoutDp(6)
             },
         )
-        footer.addView(
-            footerIranRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { gravity = Gravity.CENTER_HORIZONTAL },
-        )
-
+        // One line, always: measure the sentence at its full
+        // size against the row the window actually gave it
+        // (portrait, landscape right column and split windows
+        // all land here) and step the size down only as far
+        // as the fit needs, never below a readable floor.
+        footer.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val available = right - left - layoutDp(21) - layoutDp(6)
+            if (available > 0) {
+                val base = ts(DesignTokens.Type.Small)
+                val paint = TextPaint(footerLabel.paint).apply {
+                    textSize = base * resources.displayMetrics.scaledDensity
+                }
+                val desired = paint.measureText(footerText)
+                val fitted = if (desired > available) {
+                    (base * available / desired).coerceAtLeast(7f)
+                } else {
+                    base
+                }
+                if (kotlin.math.abs(footerLabel.textSize /
+                        resources.displayMetrics.scaledDensity - fitted) > 0.05f
+                ) {
+                    footerLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, fitted)
+                }
+            }
+        }
         // Assembly by window size class. Weights distribute only
         // the height left after logical minimums, gaps and insets;
         // nothing is sized from the full window and nothing shrinks
