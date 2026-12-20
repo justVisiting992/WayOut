@@ -139,8 +139,9 @@ class AnnouncementsTest {
         assertEquals("正文", parsed[0].body("zh"))
         assertEquals("标题", parsed[0].title("zh"))
         assertEquals("Текст", parsed[0].body("ru"))
-        // No Russian title: English stands in, never blank.
-        assertEquals("", parsed[0].title("ru"))
+        // No Russian, English or Persian title: the Chinese
+        // title stands in, never blank while any title exists.
+        assertEquals("标题", parsed[0].title("ru"))
         assertEquals("Body", parsed[0].body("fa"))
     }
 
