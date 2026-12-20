@@ -294,7 +294,13 @@ jobs:
       # truly absent (no ISCC found and choco lists no package);
       # if choco says it is installed but no ISCC can be located,
       # fail with the diagnostics instead of attempting a
-      # downgrade. Never downgrade; floor stays 6.3.3.
+      # downgrade. Never downgrade; floor stays 6.3.3. Run 221
+      # found Inno 6.7.1 registered at Program Files (x86) with
+      # ISCC.exe present there, but its FileVersion and
+      # ProductVersion blank, so the version check rejected the
+      # real compiler. When a candidate sits under a registry
+      # InstallLocation, that entry's DisplayVersion is the
+      # version evidence instead, printed with its source.
       - name: Ensure Inno Setup
         if: steps.gate.outputs.build == 'true'
         shell: pwsh
@@ -311,7 +317,14 @@ jobs:
             }
             return $null
           }
-          function Test-IsccCandidate([string]$path, [string]$source) {
+          function ConvertTo-IsccVersion([string]$raw) {
+            if ($raw -match '(\d+)\.(\d+)\.(\d+)') {
+              $v = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+              if ($v -ne [version]'0.0.0') { return $v }
+            }
+            return $null
+          }
+          function Test-IsccCandidate([string]$path, [string]$source, [string]$registryVersion) {
             if (-not $path) { return $null }
             $path = $path.Trim().Trim('"')
             if (-not (Test-Path $path -PathType Leaf)) {
@@ -323,12 +336,20 @@ jobs:
               return $null
             }
             $v = Get-IsccVersion $path
+            $versionSource = 'ISCC.exe FileVersion/ProductVersion'
+            if (-not $v -and $registryVersion) {
+              # Run 221: real ISCC.exe with blank version fields.
+              # The registry entry whose InstallLocation holds
+              # this candidate is the version evidence.
+              $v = ConvertTo-IsccVersion $registryVersion
+              $versionSource = "registry DisplayVersion '$registryVersion'"
+            }
             if (-not $v) {
               Write-Host "probe [$source] no real version, skipped: $path"
               return $null
             }
-            Write-Host "probe [$source] found: $path (version $v)"
-            return $path
+            Write-Host "probe [$source] found: $path (version $v, source: $versionSource)"
+            return [pscustomobject]@{ Path = $path; Version = $v; VersionSource = $versionSource }
           }
           function Find-RealIscc {
             # 1. Registry uninstall entries: InstallLocation first,
@@ -345,11 +366,21 @@ jobs:
               foreach ($entry in $entries) {
                 Write-Host "registry: $($entry.DisplayName) $($entry.DisplayVersion) at $($entry.InstallLocation)"
                 if ($entry.InstallLocation) {
-                  $hit = Test-IsccCandidate (Join-Path $entry.InstallLocation 'ISCC.exe') 'registry InstallLocation'
+                  $hit = Test-IsccCandidate (Join-Path $entry.InstallLocation 'ISCC.exe') 'registry InstallLocation' $entry.DisplayVersion
                   if ($hit) { return $hit }
                 }
                 if ($entry.UninstallString -match '"?([^"]+\\unins\d+\.exe)"?') {
-                  $hit = Test-IsccCandidate (Join-Path (Split-Path $Matches[1]) 'ISCC.exe') 'registry UninstallString'
+                  $candidate = Join-Path (Split-Path $Matches[1]) 'ISCC.exe'
+                  # DisplayVersion counts only when this candidate
+                  # actually sits under the entry InstallLocation.
+                  $regVersion = $null
+                  if ($entry.InstallLocation) {
+                    $loc = $entry.InstallLocation.TrimEnd('\') + '\'
+                    if ($candidate.StartsWith($loc, [StringComparison]::OrdinalIgnoreCase)) {
+                      $regVersion = $entry.DisplayVersion
+                    }
+                  }
+                  $hit = Test-IsccCandidate $candidate 'registry UninstallString' $regVersion
                   if ($hit) { return $hit }
                 }
               }
@@ -412,27 +443,31 @@ jobs:
             $iscc = Find-RealIscc
           }
           if (-not $iscc) { throw "Real ISCC.exe not found after install attempt. See probe lines." }
-          $version = Get-IsccVersion $iscc
-          Write-Host "ISCC: $iscc (version $version, floor $floor)"
+          $version = $iscc.Version
+          Write-Host "ISCC: $($iscc.Path) (version $version, source: $($iscc.VersionSource), floor $floor)"
           if ($version -lt $floor) {
             throw "ISCC $version is below the pinned floor $floor; refusing to build the installer with it."
           }
-          Split-Path $iscc | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Split-Path $iscc.Path | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      # Icon binaries are not in git, only their base64 text under
-      # windows/assets/icon/, and WayOut.App.csproj names
-      # Assets\WayOut.ico as ApplicationIcon and Assets\WayOut.png
-      # as a Resource. Package-windows.ps1 decodes them, but it
-      # runs after the tests, and the App test project builds
-      # WayOut.App, so without this step the first run to reach
-      # the tests fails on the missing icon instead of testing
-      # anything. Same decode script, same hash pins, earlier.
-      - name: Decode Windows icon
+      # Icon and font binaries are not in git, only base64 text:
+      # icon under windows/assets/icon/, Vazirmatn chunks under
+      # app/font/ at the repository root. WayOut.App.csproj names
+      # Assets\WayOut.ico as ApplicationIcon, Assets\WayOut.png
+      # and both Vazirmatn TTFs as Resources. Package-windows.ps1
+      # decodes all of them, but it runs after the tests, and the
+      # App test project builds WayOut.App, so without this step
+      # the first run to reach the tests fails on a missing
+      # binary instead of testing anything. Same decode scripts,
+      # same hash pins, earlier.
+      - name: Decode Windows icon and fonts
         if: steps.gate.outputs.build == 'true'
         shell: pwsh
         run: |
           python windows/scripts/decode-icon.py
           if ($LASTEXITCODE -ne 0) { throw "decode-icon.py failed: $LASTEXITCODE" }
+          python windows/scripts/decode-fonts.py
+          if ($LASTEXITCODE -ne 0) { throw "decode-fonts.py failed: $LASTEXITCODE" }
 
       # One step per test project: in a single pwsh block only the
       # last native exit code decides the step, so a failing Core
