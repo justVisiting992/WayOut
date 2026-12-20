@@ -4,6 +4,7 @@
 // Iran-road note: first launch must connect from the seed list even when
 // the list download dies on a filtered road, so nothing here blocks on
 // the network before the window and controller exist.
+using System.IO;
 using System.Windows;
 using WayOut.Windows;
 

@@ -5,6 +5,7 @@
 // inbound through the chain, never direct. Handshake and ping
 // prove nothing under the upload limit; the upload leg is the
 // real check, at least 12 MB near no-VPN speed on the big sizes.
+using System.IO;
 using System.Net;
 using System.Net.Http;
 

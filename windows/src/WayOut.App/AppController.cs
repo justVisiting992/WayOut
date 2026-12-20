@@ -43,6 +43,7 @@
 // Nothing here is device-proven yet. Compile plus reading is not
 // proof; the M6 gate is a real Windows machine on a real road.
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;

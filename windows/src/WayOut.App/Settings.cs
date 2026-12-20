@@ -9,6 +9,7 @@
 // hand-edited or torn settings file cannot strand the window off
 // screen, point the inbound at a nonsense port, or resurrect a
 // mode and country the app no longer understands.
+using System.IO;
 using System.Text.Json;
 
 namespace WayOut.App;
