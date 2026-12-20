@@ -46,26 +46,63 @@ public static class Autostart
             """;
     }
 
-    public static bool Set(bool enabled, string exePath, bool connectOnStart)
+    /// <summary>System32 schtasks by full path, never PATH lookup:
+    /// a schtasks.exe planted beside the app or earlier on PATH
+    /// must not be what runs.</summary>
+    internal static string SchtasksPath(string systemDirectory) =>
+        Path.Combine(systemDirectory, "schtasks.exe");
+
+    private static string SchtasksExe()
     {
-        RunSchtasks("/Delete", "/TN", TaskName, "/F");
-        if (!enabled) return true;
+        var system = Environment.GetFolderPath(
+            Environment.SpecialFolder.System);
+        return SchtasksPath(string.IsNullOrEmpty(system)
+            ? @"C:\Windows\System32"
+            : system);
+    }
+
+    public static bool Set(bool enabled, string exePath, bool connectOnStart) =>
+        SetWith(enabled, exePath, connectOnStart,
+            args => RunSchtasks(args));
+
+    /// <summary>Create-then-delete ordering, pure over the runner:
+    /// enabling creates with /F over any existing task, so a failed
+    /// create leaves the old working task standing. The old road
+    /// deleted first and a failed create left no autostart at all.
+    /// Disabling deletes, and an already-absent task is success.</summary>
+    internal static bool SetWith(
+        bool enabled, string exePath, bool connectOnStart,
+        Func<string[], bool> runSchtasks)
+    {
+        if (!enabled)
+        {
+            return runSchtasks(["/Delete", "/TN", TaskName, "/F"]) ||
+                !runSchtasks(["/Query", "/TN", TaskName]);
+        }
+        if (!Path.IsPathFullyQualified(exePath) ||
+            !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+            exePath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return false;
+        }
         var xmlPath = Path.Combine(Path.GetTempPath(), $"wayout-task-{Guid.NewGuid():N}.xml");
         try
         {
             File.WriteAllText(xmlPath, BuildTaskXml(exePath, connectOnStart),
                 System.Text.Encoding.Unicode);
-            return RunSchtasks("/Create", "/TN", TaskName, "/XML", xmlPath, "/F");
+            return runSchtasks(
+                ["/Create", "/TN", TaskName, "/XML", xmlPath, "/F"]);
         }
         finally { try { File.Delete(xmlPath); } catch { /* temp litter only */ } }
     }
 
-    // PattN CreateSchtasksStartInfo shape, copied.
-    private static bool RunSchtasks(params string[] arguments)
+    // PattN CreateSchtasksStartInfo shape, copied, with a bounded
+    // wait: schtasks hanging must not hang the settings toggle.
+    private static bool RunSchtasks(string[] arguments)
     {
         var psi = new ProcessStartInfo
         {
-            FileName = "schtasks.exe",
+            FileName = SchtasksExe(),
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardOutput = true,
@@ -74,9 +111,23 @@ public static class Autostart
         foreach (var argument in arguments) psi.ArgumentList.Add(argument);
         using var process = Process.Start(psi);
         if (process is null) return false;
-        process.StandardOutput.ReadToEndAsync();
-        process.StandardError.ReadToEndAsync();
-        process.WaitForExit();
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(15000))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+            }
+            catch (InvalidOperationException)
+            {
+                // Already gone; the timeout verdict stands.
+            }
+            return false;
+        }
+        // Drain to completion so no pipe writer is left blocked.
+        Task.WaitAll([stdout, stderr], 5000);
         return process.ExitCode == 0;
     }
 }
@@ -87,6 +138,8 @@ public sealed class SingleInstance : IDisposable
 {
     private readonly Mutex _mutex;
     private readonly EventWaitHandle _focusSignal;
+    private Thread? _thread;
+    private volatile bool _stopping;
     public bool IsFirst { get; }
 
     public SingleInstance(string name, Action onFocusRequested)
@@ -97,14 +150,35 @@ public sealed class SingleInstance : IDisposable
             $@"Local\{name}-focus");
         if (IsFirst)
         {
-            var thread = new Thread(() =>
+            _thread = new Thread(() =>
             {
-                while (_focusSignal.WaitOne()) onFocusRequested();
+                while (!_stopping && _focusSignal.WaitOne())
+                {
+                    if (!_stopping)
+                    {
+                        onFocusRequested();
+                    }
+                }
             }) { IsBackground = true };
-            thread.Start();
+            _thread.Start();
         }
         else _focusSignal.Set();
     }
 
-    public void Dispose() { _focusSignal.Dispose(); _mutex.Dispose(); }
+    public void Dispose()
+    {
+        // Wake the focus thread and give it a bounded moment to
+        // leave before the handles go; disposing under a blocked
+        // WaitOne is the crash shape this avoids.
+        _stopping = true;
+        try { _focusSignal.Set(); } catch (ObjectDisposedException) { }
+        _thread?.Join(2000);
+        _focusSignal.Dispose();
+        if (IsFirst)
+        {
+            try { _mutex.ReleaseMutex(); }
+            catch (ApplicationException) { /* not owned on this thread */ }
+        }
+        _mutex.Dispose();
+    }
 }

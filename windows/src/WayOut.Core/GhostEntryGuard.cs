@@ -59,10 +59,12 @@ public static class GhostEntryGuard
         public bool IsEmpty =>
             Exact.Count == 0 && CondemnedPeers.Count == 0 && CondemnedNames.Count == 0;
 
+        // Frozen, never a castable HashSet: Empty is shared process
+        // wide, and one caller mutating it would poison every incident.
         public static readonly Avoidance Empty = new(
-            new HashSet<Combination>(),
-            new HashSet<(string, string)>(),
-            new HashSet<(string, string, string)>());
+            System.Collections.Frozen.FrozenSet<Combination>.Empty,
+            System.Collections.Frozen.FrozenSet<(string, string)>.Empty,
+            System.Collections.Frozen.FrozenSet<(string, string, string)>.Empty);
     }
 
     public enum Outside { Online, OnlineSlow, Dead, Unknown }
@@ -119,12 +121,18 @@ public static class GhostEntryGuard
     public static bool ServeStrongShape(int refillTested, int added, int countryRejected) =>
         ClusterShape(refillTested, ServeProved(added, countryRejected));
 
+    // Strong shape needs at least GhostMinZeroProved distinct failed
+    // candidates, whole small pool or not: fewer failures than that
+    // cannot separate a ghost entry from a small dead pool, so a
+    // 3-of-3 round never condemns (M6).
     public static bool WholePoolExhaustedShape(int distinctTested, int proved, int poolSize) =>
-        proved == 0 && poolSize > 0 && distinctTested >= poolSize;
+        proved == 0 && poolSize >= BrainConstants.GhostMinZeroProved &&
+        distinctTested >= poolSize;
 
     public static bool StrongZeroShape(int distinctTested, int proved, int poolSize) =>
-        ClusterShape(distinctTested, proved) ||
-        WholePoolExhaustedShape(distinctTested, proved, poolSize);
+        proved == 0 && distinctTested >= BrainConstants.GhostMinZeroProved &&
+        (ClusterShape(distinctTested, proved) ||
+         WholePoolExhaustedShape(distinctTested, proved, poolSize));
 
     public static bool FlipAllowed(
         Verdict verdict,
@@ -204,7 +212,8 @@ public static class GhostEntryGuard
         int JamWaits)
     {
         public Incident() : this(
-            Avoidance.Empty, new HashSet<Combination>(), 0, 0)
+            Avoidance.Empty,
+            System.Collections.Frozen.FrozenSet<Combination>.Empty, 0, 0)
         {
         }
 
@@ -237,7 +246,7 @@ public static class GhostEntryGuard
                 this with
                 {
                     Avoidance = next,
-                    Recorded = recorded,
+                    Recorded = System.Collections.Frozen.FrozenSet.ToFrozenSet(recorded),
                     Condemnations = Condemnations + 1,
                 },
                 lead,
@@ -275,10 +284,20 @@ public static class GhostEntryGuard
             {
                 combo.NameKey,
             };
-            return (new Avoidance(exact, peers, names), Lead.OtherCarrier);
+            return (FrozenAvoidance(exact, peers, names), Lead.OtherCarrier);
         }
-        return (new Avoidance(exact, peers, avoidance.CondemnedNames), Lead.SameCarrier);
+        return (FrozenAvoidance(exact, peers, avoidance.CondemnedNames), Lead.SameCarrier);
     }
+
+    private static Avoidance FrozenAvoidance(
+        HashSet<Combination> exact,
+        HashSet<(string, string)> peers,
+        IReadOnlySet<(string, string, string)> names) => new(
+        System.Collections.Frozen.FrozenSet.ToFrozenSet(exact),
+        System.Collections.Frozen.FrozenSet.ToFrozenSet(peers),
+        names is System.Collections.Frozen.FrozenSet<(string, string, string)> frozen
+            ? frozen
+            : System.Collections.Frozen.FrozenSet.ToFrozenSet(names));
 
     public static bool PlanAllowed(
         Avoidance avoidance, string carrier, string sni, string fingerprint) =>

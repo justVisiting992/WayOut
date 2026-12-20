@@ -16,7 +16,7 @@ public static class Countries
 {
     public sealed record Country(string Code, string EnglishName);
 
-    public static readonly Country[] All =
+    public static IReadOnlyList<Country> All { get; } = Array.AsReadOnly(new[]
     {
         new("US", "United States"),
         new("NL", "Netherlands"),
@@ -41,7 +41,7 @@ public static class Countries
         new("AE", "UAE"),
         new("NO", "Norway"),
         new("IE", "Ireland"),
-    };
+    });
 
     public const int MinSelectableConfigs = BrainConstants.CountryMinConfigs;
 

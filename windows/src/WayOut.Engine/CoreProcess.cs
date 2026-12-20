@@ -47,6 +47,66 @@ public sealed record EngineFolders(string StateDir, string BinDir)
 
     private static string ExeName(string name) => OperatingSystem.IsWindows() ? name + ".exe" : name;
 
+    /// <summary>
+    /// M6 preflight verification, stricter than existence: the file
+    /// must be runnable, non-trivially sized, and carry the executable
+    /// magic of its platform (MZ plus PE signature and an x64 or arm64
+    /// machine word on Windows, ELF off it). A truncated download, a
+    /// text error page saved as the core, or a wrong-architecture
+    /// binary fails preflight before anything running is touched.
+    /// The pins.env hashes cover the release archives, not the
+    /// extracted executables, so no hash is invented here.
+    /// </summary>
+    public static bool VerifyCore(string file)
+    {
+        if (!IsRunnable(file))
+        {
+            return false;
+        }
+        try
+        {
+            using var stream = File.OpenRead(file);
+            if (stream.Length < 4096)
+            {
+                return false;
+            }
+            Span<byte> head = stackalloc byte[64];
+            var read = stream.Read(head);
+            if (read < 64)
+            {
+                return false;
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                if (head[0] != (byte)'M' || head[1] != (byte)'Z')
+                {
+                    return false;
+                }
+                var peOffset = BitConverter.ToInt32(head.Slice(0x3C, 4));
+                if (peOffset < 64 || peOffset > stream.Length - 24)
+                {
+                    return false;
+                }
+                stream.Seek(peOffset, SeekOrigin.Begin);
+                Span<byte> pe = stackalloc byte[24];
+                if (stream.Read(pe) < 24
+                    || pe[0] != (byte)'P' || pe[1] != (byte)'E' || pe[2] != 0 || pe[3] != 0)
+                {
+                    return false;
+                }
+                var machine = BitConverter.ToUInt16(pe.Slice(4, 2));
+                // IMAGE_FILE_MACHINE_AMD64 or IMAGE_FILE_MACHINE_ARM64.
+                return machine is 0x8664 or 0xAA64;
+            }
+            return head[0] == 0x7F && head[1] == (byte)'E'
+                && head[2] == (byte)'L' && head[3] == (byte)'F';
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Copied from PattN AetherBinaries.IsRunnable: exists, and off Windows an execute bit.</summary>
     public static bool IsRunnable(string file)
     {
@@ -92,6 +152,7 @@ public sealed partial class CoreProcess : ICoreProcess
     private static readonly TimeSpan OutputDrainWait = TimeSpan.FromSeconds(1);
 
     private readonly Process _process;
+    private int _disposed;
     private readonly Action<string> _onLine;
     private readonly Task _stdout;
     private readonly Task _stderr;
@@ -106,9 +167,35 @@ public sealed partial class CoreProcess : ICoreProcess
         Exited = WaitForExitAsync();
     }
 
-    public int Id => _process.Id;
+    public int Id
+    {
+        get
+        {
+            try
+            {
+                return _process.Id;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                return -1;
+            }
+        }
+    }
     public DateTime StartedAt { get; }
-    public bool HasExited => _process.HasExited;
+    public bool HasExited
+    {
+        get
+        {
+            try
+            {
+                return _process.HasExited;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                return true;
+            }
+        }
+    }
     public Task<int> Exited { get; }
 
     /// <summary>The process itself, for the Job Object assignment.</summary>
@@ -200,11 +287,16 @@ public sealed partial class CoreProcess : ICoreProcess
 
     public async Task<bool> KillAsync(TimeSpan wait)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return HasExited;
+        }
         try
         {
             _process.Kill(entireProcessTree: true);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException or AggregateException)
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception
+            or NotSupportedException or AggregateException or ObjectDisposedException)
         {
             // Exited already, or gone while its tree was walked.
         }
@@ -217,13 +309,20 @@ public sealed partial class CoreProcess : ICoreProcess
         {
             return false;
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
             return true;
         }
     }
 
-    public void Dispose() => _process.Dispose();
+    /// <summary>Idempotent and race-safe against KillAsync and the exit watcher.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _process.Dispose();
+        }
+    }
 
     /// <summary>Copied from PattN: a variable the core reads settings or its log filter from.</summary>
     public static bool IsCoreSetting(string name)
@@ -338,7 +437,14 @@ public static class CoreLeftovers
         }
     }
 
-    /// <summary>Kills the leftover the pid file names when it still runs and matches; removes the file either way.</summary>
+    /// <summary>
+    /// Kills the leftover the pid file names when it still runs and
+    /// matches. The record is deleted only once the process is gone
+    /// or proven not ours. M6: a kill that times out, or a live
+    /// process this user cannot inspect, keeps its record so the
+    /// next start reaps again instead of orphaning a core holding
+    /// its listener with nobody remembering it.
+    /// </summary>
     public static void Reap(string pidFile, string coreFile, DecisiveLog log, Func<int, bool>? isLive = null)
     {
         string text;
@@ -355,29 +461,63 @@ public static class CoreLeftovers
             return;
         }
         var entry = Parse(text);
-        if (entry is { } found && isLive?.Invoke(found.Pid) != true)
+        if (entry is not { } found)
         {
-            try
+            Delete(pidFile);
+            return;
+        }
+        if (isLive?.Invoke(found.Pid) == true)
+        {
+            return; // Our own running core; its record stays.
+        }
+        try
+        {
+            using var process = Process.GetProcessById(found.Pid);
+            if (process.HasExited)
             {
-                using var process = Process.GetProcessById(found.Pid);
-                var started = process.StartTime.ToUniversalTime().Ticks;
-                var path = process.MainModule?.FileName;
-                var sameStart = Math.Abs(started - found.StartTicks) < TimeSpan.TicksPerSecond;
-                var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-                if (sameStart && path != null
-                    && string.Equals(Path.GetFullPath(path), Path.GetFullPath(coreFile), comparison))
-                {
-                    log.Info("engine", $"killing leftover core pid={found.Pid}");
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(2000);
-                }
+                Delete(pidFile);
+                return;
             }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
+            var started = process.StartTime.ToUniversalTime().Ticks;
+            var path = process.MainModule?.FileName;
+            var sameStart = Math.Abs(started - found.StartTicks) < TimeSpan.TicksPerSecond;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!sameStart || path == null
+                || !string.Equals(Path.GetFullPath(path), Path.GetFullPath(coreFile), comparison))
             {
-                // No such process any more, or none this user may read.
+                // Proven not ours: a reused pid belonging to another
+                // program is never killed and its stale record goes.
+                Delete(pidFile);
+                return;
+            }
+            log.Info("engine", $"killing leftover core pid={found.Pid}");
+            process.Kill(entireProcessTree: true);
+            if (process.WaitForExit(2000))
+            {
+                Delete(pidFile);
+            }
+            else
+            {
+                log.Incident("engine",
+                    ("problem", "leftover-kill-timeout"),
+                    ("pid", found.Pid.ToString(CultureInfo.InvariantCulture)));
+                // Record kept: the orphan is still named for next start.
             }
         }
-        Delete(pidFile);
+        catch (ArgumentException)
+        {
+            Delete(pidFile); // No such process any more.
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            // A live process this user may not inspect could still be
+            // our core. Keep the record; start-time and path checks
+            // guard the next reap against pid reuse.
+            log.Incident("engine",
+                ("problem", "leftover-unverifiable"),
+                ("pid", found.Pid.ToString(CultureInfo.InvariantCulture)),
+                ("error", ex.GetType().Name));
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# WayOut.App, M4 interface
+# WayOut.App, M4 interface and M6 app head
 
 Native WPF landscape interface, copied from the Android interface
 language: two-column layout (hero power key, status, Next exit,
@@ -34,3 +34,25 @@ app language section of the bilingual notes, styled, bullets real.
 Gate owed on a real Windows device: Persian and English at 100,
 125, 150 and 200 percent DPI, heartbeat approved by eye beside
 Android, tray states, narrow collapse, autoscroll bursts.
+
+AppController (M6) wires the head to the engine: Connect,
+Disconnect, Next exit, mode and country intents drive
+ChainSupervisor, CheckedFirstSelection, ListBootstrap,
+SystemProxySession and the helper TUN; steps, log, status and
+traffic render from AppState. Country selection persists and
+reselects live. LAN settings restore at launch and apply to the
+live inbound, credentials generated once and persisted. The
+update check reads GitHub releases, rides the tunnel while
+connected, and shows the bilingual notes, never an empty
+dialogue. Settings controls cover close-to-tray, autostart,
+connect-on-start, automatic update check, pure black and accent.
+Tray Quit bypasses close-to-tray; a second launch restores the
+window and forwards a connect request. Missing Engine surface is
+named in AppController.cs: no parser, no LAN or stats config
+surface, no Xray-only stop, no log line event, no single-instance
+payload. Each is filled in the app head or named as a limit.
+
+Gate owed on a real Windows device: the whole connect road in all
+three modes, TUN verification legs, kill-switch hold across exit
+switch, LAN auth from a second device, traffic counters from
+xray api statsquery, update dialogue against a real release.

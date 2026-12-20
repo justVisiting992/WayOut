@@ -57,13 +57,18 @@ public sealed class ListBootstrap
         if (cache != null)
         {
             var age = DateTimeOffset.UtcNow - File.GetLastWriteTimeUtc(_cacheFile);
-            if (age < TimeSpan.FromHours(EngineConstants.CacheFreshHours))
+            // Parity with Core ListSeed.DecidePlan, M6: fresh is
+            // 0 <= age <= max. A future-dated cache (clock moved,
+            // restored file) is stale, never fresh forever, and
+            // exactly max age is still fresh.
+            if (age >= TimeSpan.Zero
+                && age <= TimeSpan.FromHours(EngineConstants.CacheFreshHours))
             {
                 _log.Info("list", $"fresh cache lines={cache.Count} ageHours={age.TotalHours:0.0}");
-                return new ListResult(ListSource.FreshCache, cache, false, "fresh cache");
+                return new ListResult(ListSource.FreshCache, Array.AsReadOnly(cache.ToArray()), false, "fresh cache");
             }
             _log.Info("list", $"stale cache lines={cache.Count} ageHours={age.TotalHours:0.0}, refresh in background");
-            return new ListResult(ListSource.StaleCache, cache, true, "stale cache, background refresh");
+            return new ListResult(ListSource.StaleCache, Array.AsReadOnly(cache.ToArray()), true, "stale cache, background refresh");
         }
 
         // No usable cache: torn, missing, or under the floor. Bounded
@@ -82,7 +87,7 @@ public sealed class ListBootstrap
         {
             WriteCache(downloaded!);
             _log.Info("list", $"download accepted lines={downloadLines.Count}");
-            return new ListResult(ListSource.Download, downloadLines, false, "download");
+            return new ListResult(ListSource.Download, Array.AsReadOnly(downloadLines.ToArray()), false, "download");
         }
         if (downloaded != null)
         {
@@ -98,11 +103,11 @@ public sealed class ListBootstrap
             // Seed serves the connect and is never written to the cache
             // file, so the next launch still tries the real list first.
             _log.Info("list", $"seed bootstrap lines={seed.Count}");
-            return new ListResult(ListSource.Seed, seed, true, "seed, refresh in background");
+            return new ListResult(ListSource.Seed, Array.AsReadOnly(seed.ToArray()), true, "seed, refresh in background");
         }
 
         _log.Incident("list", ("problem", "no-usable-list"), ("cache", "unusable"), ("seed", "unusable"));
-        return new ListResult(ListSource.None, [], false, "no usable cache, download or seed");
+        return new ListResult(ListSource.None, Array.AsReadOnly(Array.Empty<string>()), false, "no usable cache, download or seed");
     }
 
     /// <summary>

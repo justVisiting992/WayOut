@@ -86,11 +86,64 @@ public static class TerminalProxy
 /// case-insensitive, so the lowercase set is the whole set; PattN's
 /// uppercase duplicates are clipboard-only and not written here.
 /// </summary>
+/// <summary>Ordering gate for the environment toggle, pure: apply
+/// once, restore once, and a recovery restore in a fresh process is
+/// its own explicit road. Without it, a second Apply overwrites
+/// the snapshot road with already-applied values and Restore then
+/// faithfully restores the WayOut proxy forever.</summary>
+public sealed class EnvironmentToggleGate
+{
+    private readonly object _lock = new();
+    private bool _applied;
+
+    public bool IsApplied
+    {
+        get { lock (_lock) { return _applied; } }
+    }
+
+    public bool TryBeginApply()
+    {
+        lock (_lock)
+        {
+            if (_applied)
+            {
+                return false;
+            }
+            _applied = true;
+            return true;
+        }
+    }
+
+    public bool TryBeginRestore(bool recovery)
+    {
+        lock (_lock)
+        {
+            if (!_applied && !recovery)
+            {
+                return false;
+            }
+            _applied = false;
+            return true;
+        }
+    }
+
+    /// <summary>An apply that failed mid-write may have written
+    /// some variables; the gate stays applied so Restore is the
+    /// road out, not a fresh Apply over the partial state.</summary>
+    public void NoteApplyFailed()
+    {
+    }
+}
+
 [SupportedOSPlatform("windows")]
 public static class EnvironmentToggle
 {
     public static readonly string[] VariableNames =
         ["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
+
+    private static readonly EnvironmentToggleGate Gate = new();
+
+    public static bool IsApplied => Gate.IsApplied;
 
     public static EnvironmentSnapshot Snapshot() =>
         new(VariableNames
@@ -102,19 +155,69 @@ public static class EnvironmentToggle
             })
             .ToList());
 
+    /// <summary>Apply only from the not-applied state, and only
+    /// after the caller has snapshotted and recorded the prior
+    /// values (SystemProxySession.ApplyEnvironmentToggle owns that
+    /// order). Direct callers get the same refusal.</summary>
     public static void Apply(int livePort)
     {
-        var http = $"http://{EngineConstants.Loopback}:{livePort}";
-        var socks = $"socks5://{EngineConstants.Loopback}:{livePort}";
-        Set("http_proxy", http);
-        Set("https_proxy", http);
-        Set("all_proxy", socks);
-        Set("no_proxy", TerminalProxy.NoProxy);
-        BroadcastSettingChange();
+        if (livePort is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(livePort));
+        }
+        if (!Gate.TryBeginApply())
+        {
+            throw new InvalidOperationException(
+                "environment proxy already applied; restore before applying again");
+        }
+        try
+        {
+            var http = $"http://{EngineConstants.Loopback}:{livePort}";
+            var socks = $"socks5://{EngineConstants.Loopback}:{livePort}";
+            Set("http_proxy", http);
+            Set("https_proxy", http);
+            Set("all_proxy", socks);
+            Set("no_proxy", TerminalProxy.NoProxy);
+            BroadcastSettingChange();
+        }
+        catch
+        {
+            Gate.NoteApplyFailed();
+            throw;
+        }
     }
 
-    public static void Restore(EnvironmentSnapshot snapshot)
+    public static void Restore(EnvironmentSnapshot snapshot) =>
+        RestoreCore(snapshot, recovery: false);
+
+    /// <summary>Launch-recovery road: this process never applied,
+    /// the crashed one did. Explicit so a stray Restore call in a
+    /// live session cannot wipe variables it does not own.</summary>
+    public static void RestoreFromRecovery(EnvironmentSnapshot snapshot) =>
+        RestoreCore(snapshot, recovery: true);
+
+    private static void RestoreCore(EnvironmentSnapshot snapshot, bool recovery)
     {
+        // Whitelist first: a snapshot naming anything outside the
+        // four variables is refused whole, never partially written
+        // into the user environment.
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var variable in snapshot.Variables)
+        {
+            if (!VariableNames.Contains(
+                    variable.Name, StringComparer.OrdinalIgnoreCase) ||
+                !names.Add(variable.Name) ||
+                (variable.Value?.Any(char.IsControl) ?? false))
+            {
+                throw new InvalidOperationException(
+                    $"environment snapshot refused at {variable.Name}");
+            }
+        }
+        if (!Gate.TryBeginRestore(recovery))
+        {
+            throw new InvalidOperationException(
+                "environment proxy is not applied in this process");
+        }
         foreach (var variable in snapshot.Variables)
         {
             Set(variable.Name, variable.Present ? variable.Value : null);

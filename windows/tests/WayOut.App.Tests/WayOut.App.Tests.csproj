@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\WayOut.App\WayOut.App.csproj" />
+    <ProjectReference Include="..\..\src\WayOut.Engine\WayOut.Engine.csproj" />
     <ProjectReference Include="..\..\src\WayOut.Windows\WayOut.Windows.csproj" />
   </ItemGroup>
 </Project>

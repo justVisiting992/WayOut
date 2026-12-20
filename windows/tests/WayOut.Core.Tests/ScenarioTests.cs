@@ -62,11 +62,15 @@ public class ScenarioTests
             GhostEntryGuard.Verdict.NoVerdict,
             GhostEntryGuard.Classify(
                 true, 0, false, GhostEntryGuard.Outside.Online, servingLive: true));
-        // Whole small pool exhausted is strong even under the cluster
-        // minimum; part of a larger pool under it is not.
-        Assert.True(GhostEntryGuard.StrongZeroShape(3, 0, 3));
+        // Strong shape requires at least 5 distinct failed (M6): a
+        // whole small pool exhausted under that minimum is not
+        // strong, a whole pool at the minimum is.
+        Assert.False(GhostEntryGuard.StrongZeroShape(3, 0, 3));
+        Assert.False(GhostEntryGuard.StrongZeroShape(4, 0, 4));
+        Assert.True(GhostEntryGuard.StrongZeroShape(5, 0, 5));
         Assert.False(GhostEntryGuard.StrongZeroShape(4, 0, 40));
         Assert.False(GhostEntryGuard.StrongZeroShape(0, 0, 0));
+        Assert.False(GhostEntryGuard.WholePoolExhaustedShape(3, 0, 3));
     }
 
     [Fact]
@@ -642,5 +646,36 @@ public class ScenarioTests
         Assert.False(Watcher.ReceivedFresh(100_000, false, 90_000, null));
         Assert.True(Watcher.PingUnanswered(100_000, false, 96_000, 95_000));
         Assert.False(Watcher.PingUnanswered(100_000, false, 99_000, 99_500));
+    }
+
+    [Fact]
+    public void SharedConstantsAreReadOnly()
+    {
+        // No caller can mutate the shared tables through a cast.
+        Assert.IsNotType<string[]>(BrainConstants.SniOrder);
+        Assert.IsNotType<string[]>(BrainConstants.Fingerprints);
+        Assert.IsNotType<string[]>(BrainConstants.OutsideWitnessHosts);
+        Assert.IsNotType<Countries.Country[]>(Countries.All);
+        Assert.True(((System.Collections.IList)BrainConstants.SniOrder).IsReadOnly);
+        Assert.True(((System.Collections.IList)Countries.All).IsReadOnly);
+        // The shared empty avoidance is frozen, not a castable set.
+        Assert.IsNotType<HashSet<GhostEntryGuard.Combination>>(
+            GhostEntryGuard.Avoidance.Empty.Exact);
+        Assert.IsNotType<HashSet<GhostEntryGuard.Combination>>(
+            GhostEntryGuard.Incident.Empty.Recorded);
+    }
+
+    [Fact]
+    public void FutureCacheIsStaleNeverFresh()
+    {
+        long maxAge = 12L * 60 * 60 * 1000;
+        // Negative age (future-dated cache) serves with refresh.
+        var future = ListSeed.DecidePlan(true, -1, maxAge, seedUsable: true);
+        Assert.True(future.UseCache);
+        Assert.True(future.QueueRefreshAfterConnect);
+        // Exactly max age is still fresh, parity with the engine.
+        var boundary = ListSeed.DecidePlan(true, maxAge, maxAge, seedUsable: true);
+        Assert.True(boundary.UseCache);
+        Assert.False(boundary.QueueRefreshAfterConnect);
     }
 }

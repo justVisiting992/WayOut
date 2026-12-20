@@ -22,7 +22,7 @@ public static class BrainConstants
     public const bool NeverFragmentOnIrMci = true;
 
     /// <summary>Non-MCI SNI rotation order. Must not be re-sorted by taste.</summary>
-    public static readonly string[] SniOrder =
+    public static IReadOnlyList<string> SniOrder { get; } = Array.AsReadOnly(new[]
     {
         "chatgpt.com",
         "grok.com",
@@ -32,7 +32,7 @@ public static class BrainConstants
         "ws.chatgpt.com",
         "android.chat.openai.com",
         "chess.com",
-    };
+    });
 
     // Known MCI leads, learned second. Guidance is per firewall base
     // (MCI or Irancell), not per provider name.
@@ -41,14 +41,14 @@ public static class BrainConstants
     public const bool LearnedSecondOnKnownMci = true;
 
     /// <summary>Patt's five fingerprints, rotation order, chrome last.</summary>
-    public static readonly string[] Fingerprints =
+    public static IReadOnlyList<string> Fingerprints { get; } = Array.AsReadOnly(new[]
     {
         "firefox",
         "chrome-120",
         "go",
         "semi-python",
         "chrome",
-    };
+    });
 
     /// <summary>IR-MCI never chrome: that hello's data plane is dropped there.</summary>
     public const string IrMciNeverFingerprint = "chrome";
@@ -76,7 +76,8 @@ public static class BrainConstants
 
     // Ghost escape. Outside witness is sequential, stop at first success.
     public const int GhostMinZeroProved = 5;
-    public static readonly string[] OutsideWitnessHosts = { "1.1.1.1", "8.8.8.8", "9.9.9.9" };
+    public static IReadOnlyList<string> OutsideWitnessHosts { get; } =
+        Array.AsReadOnly(new[] { "1.1.1.1", "8.8.8.8", "9.9.9.9" });
     public const int GhostSelectionMaxRounds = 6;
     public const int GhostSelectionBudgetSeconds = 240;
     public const int GhostHandoverMaxRounds = 3;

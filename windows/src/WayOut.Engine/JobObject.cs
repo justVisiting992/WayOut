@@ -64,7 +64,7 @@ public sealed class CoreJobObject : IDisposable
     /// <summary>Assigns a core to the job. Failure is a start failure: the caller stops the core and names it.</summary>
     public void Assign(CoreProcess core)
     {
-        if (_job == IntPtr.Zero)
+        if (Volatile.Read(ref _job) == IntPtr.Zero)
         {
             throw new InvalidOperationException("job object already closed");
         }
@@ -77,11 +77,12 @@ public sealed class CoreJobObject : IDisposable
 
     public void Dispose()
     {
-        if (_job != IntPtr.Zero)
+        // Atomic take: a racing second Dispose closes nothing twice.
+        var job = Interlocked.Exchange(ref _job, IntPtr.Zero);
+        if (job != IntPtr.Zero)
         {
             // Closing the last job handle kills every assigned core.
-            CloseHandle(_job);
-            _job = IntPtr.Zero;
+            CloseHandle(job);
         }
     }
 

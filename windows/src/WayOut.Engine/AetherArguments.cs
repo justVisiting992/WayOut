@@ -76,24 +76,114 @@ public static class AetherArguments
         }
         arguments.Add("--quick-reconnect");
         arguments.AddRange(["--log-level", "info"]);
-        return arguments;
+        return Array.AsReadOnly(arguments.ToArray());
     }
 
     /// <summary>
-    /// Copied from PattN AetherCore.Through: appends
-    /// --upstream socks5://127.0.0.1:10822 so what the core sends leaves
-    /// through Xray's secondary inbound. A command that already names an
-    /// upstream keeps it; WayOut's own Build never names one, so the
-    /// append always happens on the serving road.
+    /// The supervisor spawn contract for Aether arguments (M6): only
+    /// the exact built shape may run. Build is the only road in; this
+    /// re-derives the shape from the attempt and compares, so a
+    /// caller-supplied list carrying its own upstream, bind,
+    /// fragment, gool or any other flag is refused, never repaired.
     /// </summary>
-    public static IReadOnlyList<string> ThroughSecondary(IReadOnlyList<string> arguments)
+    public static void RequireBuiltShape(
+        IReadOnlyList<string> arguments, EntryAttempt attempt)
     {
-        if (arguments.Contains(Upstream))
+        var built = Build(attempt);
+        if (!arguments.SequenceEqual(built, StringComparer.Ordinal))
         {
-            return arguments;
+            throw new ArgumentException(
+                "Aether arguments are not the built WayOut shape; refusing to spawn",
+                nameof(arguments));
+        }
+    }
+
+    /// <summary>
+    /// Reverse of Build for callers holding a built list: the list
+    /// is accepted only if it equals Build(attempt) for exactly the
+    /// attempt recovered from it, fingerprint included. Anything
+    /// else, a caller upstream above all, parses to nothing.
+    /// </summary>
+    public static bool TryParseBuiltShape(
+        IReadOnlyList<string> arguments, out EntryAttempt attempt)
+    {
+        attempt = null!;
+        string? ValueAfter(string flag)
+        {
+            for (var i = 0; i + 1 < arguments.Count; i++)
+            {
+                if (arguments[i] == flag)
+                {
+                    return arguments[i + 1];
+                }
+            }
+            return null;
+        }
+        var sni = ValueAfter("--masque-sni");
+        if (sni == null)
+        {
+            return false;
+        }
+        var carrier = arguments.Contains("--h2") ? AetherCarrier.H2 : AetherCarrier.H3;
+        var peer = ValueAfter("--peer");
+        foreach (var fingerprint in AetherFingerprint.All)
+        {
+            foreach (var knownMci in new[] { false, true })
+            {
+                var candidate = new EntryAttempt(
+                    carrier, sni, fingerprint.Type, peer, knownMci);
+                try
+                {
+                    if (arguments.SequenceEqual(Build(candidate), StringComparer.Ordinal))
+                    {
+                        attempt = candidate;
+                        return true;
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    // Chrome on known MCI and the blocked SNI build nothing.
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Copied from PattN AetherCore.Through in shape, stricter in
+    /// contract (M6): appends the upstream through Xray's secondary
+    /// inbound, proving the per-start secondary credentials in the
+    /// URL userinfo. A caller-named upstream is stripped and replaced,
+    /// never kept: keeping it let a caller send Aether egress direct
+    /// or through a stranger, around the chain. The bind in the built
+    /// shape is loopback only; Aether itself has no SOCKS auth, so
+    /// the entry stays loopback-bound and the authenticated
+    /// secondary is what protects the direct freedom road.
+    /// </summary>
+    public static IReadOnlyList<string> ThroughSecondary(
+        IReadOnlyList<string> arguments, SecondaryCredentials credentials)
+    {
+        credentials.RequireUsable();
+        var stripped = new List<string>();
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            if (arguments[i] == Upstream)
+            {
+                i++; // Skip its value too; the supervisor names the only upstream.
+                continue;
+            }
+            if (arguments[i].StartsWith(Upstream + "=", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            stripped.Add(arguments[i]);
         }
         var upstream = string.Create(CultureInfo.InvariantCulture,
-            $"socks5://{EngineConstants.Loopback}:{EngineConstants.SecondaryPort}");
-        return [.. arguments, Upstream, upstream];
+            $"socks5://{Uri.EscapeDataString(credentials.User)}:" +
+            $"{Uri.EscapeDataString(credentials.Password)}@" +
+            $"{EngineConstants.Loopback}:{EngineConstants.SecondaryPort}");
+        stripped.Add(Upstream);
+        stripped.Add(upstream);
+        return Array.AsReadOnly(stripped.ToArray());
     }
 }

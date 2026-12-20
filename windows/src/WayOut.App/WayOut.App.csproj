@@ -14,6 +14,24 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- The exe is WayOut.exe, not WayOut.App.exe: package script,
+         installer, autostart task and update asset names all say
+         WayOut. AssemblyName is the one place that decides it. -->
+    <AssemblyName>WayOut</AssemblyName>
+    <RootNamespace>WayOut.App</RootNamespace>
+    <ApplicationIcon>Assets\WayOut.ico</ApplicationIcon>
+    <!-- Explorer and SmartScreen metadata: one publisher identity,
+         kept forever so reputation accrues (plan section 9).
+         Version and InformationalVersion are stamped by
+         scripts/package-windows.ps1 from the release version. -->
+    <Title>WayOut</Title>
+    <Product>WayOut</Product>
+    <Company>justVisiting992</Company>
+    <Authors>justVisiting992</Authors>
+    <Copyright>Copyright justVisiting992, AGPL-3.0</Copyright>
+    <Description>WayOut for Windows: Aether chained by checked-first exit configs, seamless connection first.</Description>
+    <Version>0.0.0</Version>
+    <InformationalVersion>0.0.0-dev</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WayOut.Core\WayOut.Core.csproj" />
@@ -25,5 +43,6 @@
          scripts/decode-fonts.py, SHA-256 verified, never duplicated. -->
     <Resource Include="..\..\assets\fonts\Vazirmatn-Regular.ttf" Link="Assets\Vazirmatn-Regular.ttf" />
     <Resource Include="..\..\assets\fonts\Vazirmatn-Bold.ttf" Link="Assets\Vazirmatn-Bold.ttf" />
+    <Resource Include="Assets\WayOut.png" />
   </ItemGroup>
 </Project>

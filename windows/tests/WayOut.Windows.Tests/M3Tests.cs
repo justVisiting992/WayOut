@@ -119,14 +119,17 @@ public class KillSwitchAndHoldTests
 
 public class HelperProtocolTests
 {
+    private static readonly HelperPathRoots Roots = new(
+        @"C:\WayOut", @"C:\Users\u\AppData\Local\WayOut");
+
     [Fact]
     public void WhitelistRoundTrip()
     {
         var line = HelperProtocol.Encode(new HelperRequest(
             HelperOp.InstallKillSwitch,
-            XrayPath: "C:\\WayOut\\xray.exe",
-            AetherPath: "C:\\WayOut\\aether.exe"));
-        Assert.True(HelperProtocol.TryParse(line, out var parsed, out _));
+            XrayPath: @"C:\WayOut\xray.exe",
+            AetherPath: @"C:\WayOut\aether.exe"));
+        Assert.True(HelperProtocol.TryParse(line, Roots, out var parsed, out _));
         Assert.Equal(HelperOp.InstallKillSwitch, parsed.Op);
     }
 
@@ -134,17 +137,18 @@ public class HelperProtocolTests
     public void RefusalsAreNamed()
     {
         Assert.False(HelperProtocol.TryParse(
-            "{\"Op\":\"RunShell\"}", out _, out var refusal));
+            "{\"Op\":\"RunShell\"}", Roots, out _, out var refusal));
         Assert.Contains("whitelist", refusal);
         Assert.False(HelperProtocol.TryParse(
             HelperProtocol.Encode(new HelperRequest(
                 HelperOp.StartTunCore, XrayPath: "xray.exe",
-                ConfigPath: "C:\\WayOut\\tun.json")), out _, out refusal));
+                ConfigPath: @"C:\Users\u\AppData\Local\WayOut\tun.json")),
+            Roots, out _, out refusal));
         Assert.Contains("absolute", refusal);
         Assert.False(HelperProtocol.TryParse(
             HelperProtocol.Encode(new HelperRequest(
                 HelperOp.InstallKillSwitch,
-                XrayPath: "C:\\WayOut\\xray.exe")), out _, out refusal));
+                XrayPath: @"C:\WayOut\xray.exe")), Roots, out _, out refusal));
         Assert.Contains("both core paths", refusal);
     }
 }

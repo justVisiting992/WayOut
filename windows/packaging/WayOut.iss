@@ -12,14 +12,24 @@
   #define Version "v0.0.0-dev"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\win-x64"
+  #define SourceDir "..\dist\installer-x64"
+#endif
+#ifndef NumericVersion
+  #define NumericVersion "0.0.0.0"
 #endif
 
 [Setup]
-AppId={{8F2C1A44-7B3E-4D2A-9E51-WAYOUTWIN001}
+AppId={{8F2C1A44-7B3E-4D2A-9E51-7A90C41D2B03}
 AppName=WayOut
 AppVersion={#Version}
 AppPublisher=justVisiting992
+AppPublisherURL=https://github.com/justVisiting992/WayOut
+AppSupportURL=https://github.com/justVisiting992/WayOut/issues
+VersionInfoVersion={#NumericVersion}
+VersionInfoCompany=justVisiting992
+VersionInfoDescription=WayOut for Windows
+SetupIconFile=..\src\WayOut.App\Assets\WayOut.ico
+UninstallDisplayIcon={app}\WayOut.exe
 DefaultDirName={localappdata}\Programs\WayOut
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -39,7 +49,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "portable.txt,data\*"; Flags: recursesubdirs ignoreversion
+; portable.txt belongs only to the portable zip. The package script
+; stages the installer without it and this Excludes is the second
+; lock: an installed copy must keep state in %LOCALAPPDATA%\WayOut.
 ; State is never an installer file: no settings, memory, cache or
 ; identity path appears here, on install, upgrade or uninstall.
 

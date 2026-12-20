@@ -12,5 +12,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\WayOut.Core\WayOut.Core.csproj" />
+    <ProjectReference Include="..\..\src\WayOut.Engine\WayOut.Engine.csproj" />
   </ItemGroup>
 </Project>

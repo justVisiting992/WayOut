@@ -8,8 +8,17 @@
 // half-extracted folder. State lives outside the install folder
 // (%LOCALAPPDATA%\WayOut or portable .\data), so a swap can never
 // touch config, learned memory, cache or the WARP identity.
+//
+// M6 swap hardening: a journal beside the install records the
+// phase before each directory move, flushed, so a crash or power
+// loss mid-swap is recovered by rule at next launch instead of
+// leaving no install folder at all. All three directories must be
+// siblings on one volume (a cross-volume move is a copy, not a
+// rename, and can tear), plain paths with no UNC, traversal or
+// reparse points, and none may contain another.
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace WayOut.Windows;
 
@@ -20,8 +29,32 @@ public enum UpdateStage
 
 public sealed record UpdateAsset(string Version, string Arch, string FileName, string Sha256);
 
+public enum SwapPhase
+{
+    Prepared,
+    InstallMoved,
+    Swapped,
+    RollingBack,
+}
+
+public sealed record SwapJournal(
+    SwapPhase Phase, string InstallDir, string StagedDir,
+    string PreviousDir, DateTimeOffset WrittenAtUtc);
+
+public enum SwapRecovery
+{
+    None,
+    FinishSwap,
+    RollBack,
+    AlreadySwapped,
+    DiscardJournal,
+    NeedsUser,
+}
+
 public static class VerifiedUpdate
 {
+    public const string JournalFileName = "wayout-update-journal.json";
+
     // The arch in the asset name is what the checker matches on.
     // A foreign-arch exe is never offered (plan section 8).
     public static string CurrentArch() => RuntimeInformation.ProcessArchitecture switch
@@ -37,7 +70,8 @@ public static class VerifiedUpdate
 
     public static bool IsOurAsset(string fileName, string arch) =>
         fileName.StartsWith("WayOut-v", StringComparison.Ordinal)
-        && fileName.EndsWith($"-{arch}.zip", StringComparison.Ordinal);
+        && fileName.EndsWith($"-{arch}.zip", StringComparison.Ordinal)
+        && !fileName.Contains('/') && !fileName.Contains('\\');
 
     public static string Sha256Hex(string path)
     {
@@ -46,17 +80,36 @@ public static class VerifiedUpdate
     }
 
     // Parse the release SHA256SUMS file: "<hex>  <name>" per line.
+    // Names must be plain file names; a name with a path in it is
+    // not a release asset. A duplicated name with a different sum
+    // is ambiguous and drops out rather than picking a winner.
     public static Dictionary<string, string> ParseSums(string text)
     {
         var sums = new Dictionary<string, string>(StringComparer.Ordinal);
+        var ambiguous = new HashSet<string>(StringComparer.Ordinal);
         foreach (var raw in text.Split('\n'))
         {
             var line = raw.Trim();
             if (line.Length < 66) continue;
             var hex = line[..64];
             var name = line[64..].Trim().TrimStart('*');
-            if (hex.All(Uri.IsHexDigit) && name.Length > 0)
-                sums[name] = hex.ToLowerInvariant();
+            if (!hex.All(Uri.IsHexDigit) || name.Length == 0 ||
+                name.Contains('/') || name.Contains('\\') ||
+                name.Contains(".."))
+            {
+                continue;
+            }
+            var value = hex.ToLowerInvariant();
+            if (sums.TryGetValue(name, out var existing) &&
+                existing != value)
+            {
+                ambiguous.Add(name);
+                sums.Remove(name);
+            }
+            else if (!ambiguous.Contains(name))
+            {
+                sums[name] = value;
+            }
         }
         return sums;
     }
@@ -76,9 +129,16 @@ public static class VerifiedUpdate
     };
 
     // Verify before staging. Mismatch deletes the download and
-    // refuses; nothing beside the install is touched.
+    // refuses; nothing beside the install is touched. A malformed
+    // expected sum refuses without deleting, since the fault is in
+    // the sums file, not proven to be in the download.
     public static bool VerifyDownload(string path, string expectedSha256)
     {
+        if (expectedSha256.Length != 64 ||
+            !expectedSha256.All(Uri.IsHexDigit))
+        {
+            return false;
+        }
         if (!File.Exists(path)) return false;
         var ok = string.Equals(Sha256Hex(path), expectedSha256,
             StringComparison.OrdinalIgnoreCase);
@@ -86,31 +146,330 @@ public static class VerifiedUpdate
         return ok;
     }
 
+    /// <summary>Path guards for the swap trio, pure over the path
+    /// text plus existence checks by the caller. Siblings on one
+    /// volume, distinct, no containment, no root, no UNC or device
+    /// path, no traversal segment, no alternate data stream.</summary>
+    public static bool ValidateSwapPaths(
+        string installDir, string stagedDir, string previousDir,
+        out string refusal)
+    {
+        refusal = "";
+        var dirs = new[] { installDir, stagedDir, previousDir };
+        foreach (var dir in dirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || dir.Length > 1024 ||
+                dir.Any(char.IsControl) ||
+                dir.IndexOfAny(['*', '?', '"', '|', '<', '>', '&', ';']) >= 0)
+            {
+                refusal = "swap path refused: not a plain path";
+                return false;
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                if (!HelperProtocol.TryNormalizeWindowsPath(dir, out _, out refusal))
+                {
+                    refusal = $"swap path refused: {refusal}";
+                    return false;
+                }
+            }
+            else if (!Path.IsPathFullyQualified(dir))
+            {
+                refusal = "swap path refused: not absolute";
+                return false;
+            }
+            if (Path.GetPathRoot(dir) == dir)
+            {
+                refusal = "swap path refused: volume root";
+                return false;
+            }
+        }
+        var full = dirs.Select(d => Path.GetFullPath(d)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            .ToArray();
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (full.Distinct(StringComparer.OrdinalIgnoreCase).Count() != 3)
+        {
+            refusal = "swap paths refused: not distinct";
+            return false;
+        }
+        // One volume: a cross-volume Directory.Move is a recursive
+        // copy that can tear halfway, not a rename.
+        var roots = full.Select(Path.GetPathRoot).Distinct(
+            StringComparer.OrdinalIgnoreCase).Count();
+        if (roots != 1)
+        {
+            refusal = "swap paths refused: not on one volume";
+            return false;
+        }
+        // Siblings: same parent, so the journal beside them covers
+        // all three and no move crosses a folder boundary.
+        var parents = full.Select(Path.GetDirectoryName).Distinct(
+            StringComparer.OrdinalIgnoreCase).Count();
+        if (parents != 1)
+        {
+            refusal = "swap paths refused: not siblings";
+            return false;
+        }
+        foreach (var a in full)
+        {
+            foreach (var b in full)
+            {
+                if (!string.Equals(a, b, comparison) &&
+                    b.StartsWith(a + Path.DirectorySeparatorChar, comparison))
+                {
+                    refusal = "swap paths refused: one contains another";
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static string JournalPathFor(string installDir) =>
+        Path.Combine(
+            Path.GetDirectoryName(Path.GetFullPath(installDir))!,
+            JournalFileName);
+
+    private static void WriteJournal(SwapJournal journal)
+    {
+        var path = JournalPathFor(journal.InstallDir);
+        var temp = path + ".tmp";
+        var json = JsonSerializer.Serialize(journal);
+        using (var stream = new FileStream(
+                   temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            using var writer = new StreamWriter(stream);
+            writer.Write(json);
+            writer.Flush();
+            stream.Flush(flushToDisk: true);
+        }
+        File.Move(temp, path, overwrite: true);
+    }
+
+    public static SwapJournal? ReadJournal(string installDir)
+    {
+        var path = JournalPathFor(installDir);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            if (new FileInfo(path).Length > 64 * 1024)
+            {
+                return null;
+            }
+            var journal = JsonSerializer.Deserialize<SwapJournal>(
+                File.ReadAllText(path));
+            return journal is not null &&
+                   ValidateSwapPaths(journal.InstallDir, journal.StagedDir,
+                       journal.PreviousDir, out _) &&
+                   string.Equals(
+                       Path.GetFullPath(journal.InstallDir),
+                       Path.GetFullPath(installDir),
+                       StringComparison.OrdinalIgnoreCase)
+                ? journal
+                : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException)
+        {
+            return null;
+        }
+    }
+
+    private static void DeleteJournal(string installDir)
+    {
+        var path = JournalPathFor(installDir);
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>Recovery decision, pure: phase plus which folders
+    /// exist decides the road. Anything the table cannot explain
+    /// is NeedsUser, never a guessed delete.</summary>
+    public static SwapRecovery DecideRecovery(
+        SwapPhase phase, bool installExists, bool stagedExists,
+        bool previousExists) => phase switch
+    {
+        // Journal written, nothing moved yet.
+        SwapPhase.Prepared when installExists => SwapRecovery.DiscardJournal,
+        // Crash between the install move and the phase write: the
+        // folder shape still names the road.
+        SwapPhase.Prepared when !installExists && stagedExists =>
+            SwapRecovery.FinishSwap,
+        SwapPhase.Prepared when !installExists && previousExists =>
+            SwapRecovery.RollBack,
+        // Install became previous; staged has not landed. Finish
+        // the swap if staged is there, else put previous back.
+        SwapPhase.InstallMoved when !installExists && stagedExists =>
+            SwapRecovery.FinishSwap,
+        SwapPhase.InstallMoved when !installExists && previousExists =>
+            SwapRecovery.RollBack,
+        SwapPhase.InstallMoved when installExists => SwapRecovery.AlreadySwapped,
+        // Both moves done; previous kept until Proven.
+        SwapPhase.Swapped when installExists => SwapRecovery.AlreadySwapped,
+        SwapPhase.Swapped when !installExists && previousExists =>
+            SwapRecovery.RollBack,
+        // Rollback interrupted: previous must land as install.
+        SwapPhase.RollingBack when !installExists && previousExists =>
+            SwapRecovery.RollBack,
+        SwapPhase.RollingBack when installExists => SwapRecovery.DiscardJournal,
+        _ => SwapRecovery.NeedsUser,
+    };
+
+    /// <summary>Run at launch before anything else: finish or undo
+    /// an interrupted swap by the journal's rule. Returns the
+    /// decision taken; NeedsUser touches nothing.</summary>
+    public static SwapRecovery RecoverInterruptedSwap(string installDir)
+    {
+        var journal = ReadJournal(installDir);
+        if (journal is null)
+        {
+            return File.Exists(JournalPathFor(installDir))
+                ? SwapRecovery.NeedsUser
+                : SwapRecovery.None;
+        }
+        var decision = DecideRecovery(
+            journal.Phase,
+            Directory.Exists(journal.InstallDir),
+            Directory.Exists(journal.StagedDir),
+            Directory.Exists(journal.PreviousDir));
+        switch (decision)
+        {
+            case SwapRecovery.DiscardJournal:
+                DeleteJournal(installDir);
+                break;
+            case SwapRecovery.FinishSwap:
+                Directory.Move(journal.StagedDir, journal.InstallDir);
+                WriteJournal(journal with
+                {
+                    Phase = SwapPhase.Swapped,
+                    WrittenAtUtc = DateTimeOffset.UtcNow,
+                });
+                break;
+            case SwapRecovery.RollBack:
+                if (Directory.Exists(journal.InstallDir))
+                {
+                    Directory.Delete(journal.InstallDir, recursive: true);
+                }
+                Directory.Move(journal.PreviousDir, journal.InstallDir);
+                DeleteJournal(installDir);
+                break;
+            case SwapRecovery.AlreadySwapped:
+                // Keep journal and previous until Proven or rollback
+                // is ruled; the new build has not proven itself yet.
+                break;
+        }
+        return decision;
+    }
+
+    private static void RefuseReparse(string dir)
+    {
+        if (Directory.Exists(dir) &&
+            (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidOperationException(
+                $"swap path refused: reparse point at {dir}");
+        }
+    }
+
     // Swap directories on the same volume: current becomes
     // previous, staged becomes current. Previous is kept until
     // Proven; Rollback restores it exactly. Identity and state
-    // are never inside these folders.
+    // are never inside these folders. The journal phase is
+    // written and flushed before each move.
     public static void Swap(string installDir, string stagedDir, string previousDir)
     {
-        if (Directory.Exists(previousDir)) Directory.Delete(previousDir, recursive: true);
+        if (!ValidateSwapPaths(installDir, stagedDir, previousDir, out var refusal))
+        {
+            throw new InvalidOperationException(refusal);
+        }
+        if (!Directory.Exists(installDir))
+        {
+            throw new DirectoryNotFoundException(
+                $"install folder missing: {installDir}");
+        }
+        if (!Directory.Exists(stagedDir) ||
+            !Directory.EnumerateFileSystemEntries(stagedDir).Any())
+        {
+            throw new InvalidOperationException(
+                "staged folder missing or empty, refusing to swap");
+        }
+        RefuseReparse(installDir);
+        RefuseReparse(stagedDir);
+        RefuseReparse(previousDir);
+        if (ReadJournal(installDir) is not null)
+        {
+            throw new InvalidOperationException(
+                "an earlier swap journal is unresolved; recover it first");
+        }
+        var journal = new SwapJournal(
+            SwapPhase.Prepared, installDir, stagedDir, previousDir,
+            DateTimeOffset.UtcNow);
+        WriteJournal(journal);
+        if (Directory.Exists(previousDir))
+        {
+            Directory.Delete(previousDir, recursive: true);
+        }
         Directory.Move(installDir, previousDir);
-        try { Directory.Move(stagedDir, installDir); }
+        WriteJournal(journal with
+        {
+            Phase = SwapPhase.InstallMoved,
+            WrittenAtUtc = DateTimeOffset.UtcNow,
+        });
+        try
+        {
+            Directory.Move(stagedDir, installDir);
+        }
         catch
         {
             Directory.Move(previousDir, installDir);
+            DeleteJournal(installDir);
             throw;
         }
+        WriteJournal(journal with
+        {
+            Phase = SwapPhase.Swapped,
+            WrittenAtUtc = DateTimeOffset.UtcNow,
+        });
     }
 
     public static void Rollback(string installDir, string previousDir)
     {
-        if (!Directory.Exists(previousDir)) return;
-        if (Directory.Exists(installDir)) Directory.Delete(installDir, recursive: true);
+        if (!Directory.Exists(previousDir))
+        {
+            return;
+        }
+        var journal = ReadJournal(installDir);
+        if (journal is not null)
+        {
+            WriteJournal(journal with
+            {
+                Phase = SwapPhase.RollingBack,
+                WrittenAtUtc = DateTimeOffset.UtcNow,
+            });
+        }
+        if (Directory.Exists(installDir))
+        {
+            Directory.Delete(installDir, recursive: true);
+        }
         Directory.Move(previousDir, installDir);
+        DeleteJournal(installDir);
     }
 
-    public static void CleanPrevious(string previousDir)
+    /// <summary>Proven road: previous and journal go together, so
+    /// a leftover journal never resurrects a cleaned swap.</summary>
+    public static void CleanPrevious(string installDir, string previousDir)
     {
-        if (Directory.Exists(previousDir)) Directory.Delete(previousDir, recursive: true);
+        if (Directory.Exists(previousDir))
+        {
+            Directory.Delete(previousDir, recursive: true);
+        }
+        DeleteJournal(installDir);
     }
 }

@@ -16,6 +16,11 @@
 //    false, so the decisive log can name the failing leg.
 // 5. No PAC mode and no advanced-protocol template: WayOut writes one
 //    mixed-port proxy string, plan section 6.
+// 6. M6 exactness: null strings are written as null, never omitted
+//    (omitting leaves the applied value standing), every connection
+//    is attempted before failure is reported, RAS enumeration
+//    failure surfaces instead of silently shrinking the write set,
+//    and registry restore attempts every value with its exact kind.
 
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -49,7 +54,12 @@ public static class WinInetProxy
             return (null, lan.Result);
         }
         connections.Add(lan.State);
-        foreach (var name in EnumerateRasEntries())
+        var (rasNames, rasResult) = EnumerateRasEntries();
+        if (!rasResult.Ok)
+        {
+            return (null, rasResult);
+        }
+        foreach (var name in rasNames)
         {
             var entry = QueryConnection(name);
             if (entry.State is null)
@@ -77,44 +87,102 @@ public static class WinInetProxy
         return WriteAll(state);
     }
 
-    /// <summary>Restore every connection in the snapshot verbatim.</summary>
-    public static Result Restore(ProxySnapshot snapshot)
+    /// <summary>Restore every connection in the snapshot verbatim.
+    /// Every connection is attempted: stopping at the first failure
+    /// would leave later connections on the WayOut proxy while the
+    /// caller believes restore was tried. The registry road then
+    /// enforces the LAN key exactly (presence and kind), which
+    /// WinINET alone normalizes away.</summary>
+    public static Result Restore(ProxySnapshot snapshot) =>
+        RestoreWith(snapshot, WriteConnection, RestoreRegistry);
+
+    internal static Result RestoreWith(
+        ProxySnapshot snapshot,
+        Func<ConnectionProxyState, Result> writeConnection,
+        Func<IReadOnlyList<RegistryValueState>, Result> restoreRegistry)
     {
+        var failures = new List<Result>();
+        var lanFailed = false;
         foreach (var connection in snapshot.Connections)
         {
-            var result = WriteConnection(connection);
+            var result = writeConnection(connection);
             if (!result.Ok)
             {
-                // WinINET refused: the registry road covers the LAN key
-                // exactly; RAS entries have no registry road, so the
-                // failure is named, never silently swallowed.
-                var fallback = RestoreRegistry(snapshot.RegistryValues);
-                return fallback.Ok && connection.ConnectionName is null
-                    ? Result.Success("restore-registry-fallback")
-                    : Result.Failure(
-                        $"restore:{connection.ConnectionName ?? "lan"}", result.Win32Error);
+                failures.Add(Result.Failure(
+                    $"restore:{connection.ConnectionName ?? "lan"}",
+                    result.Win32Error));
+                lanFailed |= connection.ConnectionName is null;
             }
         }
-        return Result.Success("restore");
+        var registry = restoreRegistry(snapshot.RegistryValues);
+        if (!registry.Ok)
+        {
+            failures.Add(registry);
+        }
+        else if (lanFailed)
+        {
+            // The registry road covers the LAN key exactly, so a
+            // LAN WinINET refusal is healed; RAS refusals are not.
+            failures.RemoveAll(f => f.Leg == "restore:lan");
+        }
+        return failures.Count == 0
+            ? Result.Success("restore")
+            : Result.Failure(
+                string.Join(";", failures.Select(f => f.Leg)),
+                failures[0].Win32Error);
     }
 
     private static Result WriteAll(ConnectionProxyState template)
     {
-        var lan = WriteConnection(template);
+        var (rasNames, rasResult) = EnumerateRasEntries();
+        if (!rasResult.Ok)
+        {
+            return rasResult;
+        }
+        return WriteAllWith(template, rasNames, WriteConnection);
+    }
+
+    internal static Result WriteAllWith(
+        ConnectionProxyState template,
+        IReadOnlyList<string> rasNames,
+        Func<ConnectionProxyState, Result> writeConnection)
+    {
+        var failures = new List<Result>();
+        var lan = writeConnection(template);
         if (!lan.Ok)
         {
-            return lan;
+            failures.Add(lan);
         }
-        foreach (var name in EnumerateRasEntries())
+        foreach (var name in rasNames)
         {
-            var result = WriteConnection(template with { ConnectionName = name });
+            var result = writeConnection(
+                template with { ConnectionName = name });
             if (!result.Ok)
             {
-                return result;
+                failures.Add(Result.Failure(
+                    $"apply:{name}", result.Win32Error));
             }
         }
-        return Result.Success("apply");
+        return failures.Count == 0
+            ? Result.Success("apply")
+            : Result.Failure(
+                string.Join(";", failures.Select(f => f.Leg)),
+                failures[0].Win32Error);
     }
+
+    /// <summary>The exact write plan for one connection, pure for
+    /// tests: flags plus all three strings, nulls included as
+    /// null. Omitting a null string leaves whatever value is
+    /// currently set standing, which is how a restored proxy used
+    /// to keep the WayOut server.</summary>
+    internal static IReadOnlyList<(PerConnOption Option, string? Value)>
+        WritePlan(ConnectionProxyState state) =>
+    [
+        (PerConnOption.INTERNET_PER_CONN_FLAGS, state.Flags.ToString()),
+        (PerConnOption.INTERNET_PER_CONN_PROXY_SERVER, state.ProxyServer),
+        (PerConnOption.INTERNET_PER_CONN_PROXY_BYPASS, state.ProxyBypass),
+        (PerConnOption.INTERNET_PER_CONN_AUTOCONFIG_URL, state.AutoConfigUrl),
+    ];
 
     private static (ConnectionProxyState? State, Result Result) QueryConnection(string? connectionName)
     {
@@ -169,15 +237,17 @@ public static class WinInetProxy
         }
         finally
         {
-            FreeMarshaled(listPtr, optionsPtr, namePtr, options);
+            FreeMarshaled(listPtr, optionsPtr, namePtr, []);
         }
     }
 
     private static Result WriteConnection(ConnectionProxyState state)
     {
         // PattN option construction, extended to carry the snapshot
-        // flags and autoconfig string on restore. Option count grows
-        // only for values that are present.
+        // flags and autoconfig string on restore, and to write null
+        // strings as null pointers. An omitted option leaves the
+        // current value standing, so omission is not exact restore.
+        var owned = new List<nint>();
         var options = new List<InternetConnectionOption>
         {
             new()
@@ -191,19 +261,21 @@ public static class WinInetProxy
         };
         void AddString(PerConnOption option, string? value)
         {
-            if (value is not null)
+            var ptr = value is null
+                ? nint.Zero
+                : Marshal.StringToHGlobalAuto(value);
+            if (ptr != nint.Zero)
             {
-                var ptr = Marshal.StringToHGlobalAuto(value);
-                _ownedStrings.Add(ptr);
-                options.Add(new InternetConnectionOption
-                {
-                    m_Option = option,
-                    m_Value = new InternetConnectionOption.InternetConnectionOptionValue
-                    {
-                        m_StringPtr = ptr,
-                    },
-                });
+                owned.Add(ptr);
             }
+            options.Add(new InternetConnectionOption
+            {
+                m_Option = option,
+                m_Value = new InternetConnectionOption.InternetConnectionOptionValue
+                {
+                    m_StringPtr = ptr,
+                },
+            });
         }
         AddString(PerConnOption.INTERNET_PER_CONN_PROXY_SERVER, state.ProxyServer);
         AddString(PerConnOption.INTERNET_PER_CONN_PROXY_BYPASS, state.ProxyBypass);
@@ -213,6 +285,10 @@ public static class WinInetProxy
         var (ok, error, listPtr, optionsPtr, namePtr) = MarshalOptions(state.ConnectionName, array);
         if (!ok)
         {
+            foreach (var ptr in owned)
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
             return Result.Failure($"write:{state.ConnectionName ?? "lan"}", error);
         }
         try
@@ -233,7 +309,7 @@ public static class WinInetProxy
         }
         finally
         {
-            FreeMarshaled(listPtr, optionsPtr, namePtr, array);
+            FreeMarshaled(listPtr, optionsPtr, namePtr, owned);
         }
     }
 
@@ -266,89 +342,119 @@ public static class WinInetProxy
     }
 
     private static void FreeMarshaled(
-        nint listPtr, nint optionsPtr, nint namePtr, InternetConnectionOption[] options)
+        nint listPtr, nint optionsPtr, nint namePtr,
+        IReadOnlyList<nint> ownedStrings)
     {
         if (namePtr != nint.Zero)
         {
             Marshal.FreeHGlobal(namePtr);
         }
-        foreach (var option in options)
+        // Only write-side strings allocated by us, tracked in a
+        // per-call list: a shared static set was neither thread
+        // safe nor able to tell our pointers from WinINET-owned
+        // query results.
+        foreach (var ptr in ownedStrings)
         {
-            // Only write-side strings were allocated by us with
-            // StringToHGlobalAuto. Query-side option structs passed
-            // here still hold zero pointers; WinINET-filled pointers
-            // were freed with GlobalFree before this runs.
-            if (option.m_Option != PerConnOption.INTERNET_PER_CONN_FLAGS &&
-                option.m_Value.m_StringPtr != nint.Zero &&
-                _ownedStrings.Remove(option.m_Value.m_StringPtr))
-            {
-                Marshal.FreeHGlobal(option.m_Value.m_StringPtr);
-            }
+            Marshal.FreeHGlobal(ptr);
         }
         Marshal.FreeCoTaskMem(optionsPtr);
         Marshal.FreeCoTaskMem(listPtr);
     }
 
-    // Write-side string allocations, tracked so FreeMarshaled never
-    // frees a WinINET-owned pointer by mistake.
-    private static readonly HashSet<nint> _ownedStrings = [];
-
-    private static IReadOnlyList<RegistryValueState> SnapshotRegistry()
+    internal static IReadOnlyList<RegistryValueState> SnapshotRegistry()
     {
         using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: false);
         var values = new List<RegistryValueState>();
         foreach (var name in RegistryValueNames)
         {
             var value = key?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-            values.Add(value is null
-                ? new RegistryValueState(name, false, null, 0)
-                : new RegistryValueState(
-                    name, true, value.ToString(), (int)key!.GetValueKind(name)));
+            if (value is null)
+            {
+                values.Add(new RegistryValueState(name, false, null, 0));
+                continue;
+            }
+            var kind = key!.GetValueKind(name);
+            // Exact value text per kind: multi-string joins on NUL,
+            // binary is base64, everything else its plain text.
+            // ToString on an array or byte[] would record a type
+            // name and restore garbage.
+            var text = value switch
+            {
+                string[] multi => string.Join("\0", multi),
+                byte[] binary => Convert.ToBase64String(binary),
+                _ => value.ToString(),
+            };
+            values.Add(new RegistryValueState(name, true, text, (int)kind));
         }
         return values;
     }
 
     private static Result RestoreRegistry(IReadOnlyList<RegistryValueState> values)
     {
+        // Every value attempted; one refusal does not strand the
+        // rest. Kinds restore exactly, absent values delete.
+        var failures = new List<string>();
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(RegPath, writable: true);
             foreach (var value in values)
             {
-                if (!value.Present)
+                try
                 {
-                    key.DeleteValue(value.Name, throwOnMissingValue: false);
+                    if (!value.Present)
+                    {
+                        key.DeleteValue(value.Name, throwOnMissingValue: false);
+                        continue;
+                    }
+                    var kind = (RegistryValueKind)value.Kind;
+                    object data = kind switch
+                    {
+                        RegistryValueKind.DWord when
+                            int.TryParse(value.Value, out var dword) => dword,
+                        RegistryValueKind.QWord when
+                            long.TryParse(value.Value, out var qword) => qword,
+                        RegistryValueKind.MultiString =>
+                            (value.Value ?? "").Split('\0'),
+                        RegistryValueKind.Binary =>
+                            Convert.FromBase64String(value.Value ?? ""),
+                        RegistryValueKind.ExpandString => value.Value ?? "",
+                        RegistryValueKind.String => value.Value ?? "",
+                        _ => throw new InvalidOperationException(
+                            $"registry kind {value.Kind} for {value.Name} refused"),
+                    };
+                    key.SetValue(value.Name, data, kind);
                 }
-                else if ((RegistryValueKind)value.Kind == RegistryValueKind.DWord &&
-                         int.TryParse(value.Value, out var dword))
+                catch (Exception ex) when (ex is UnauthorizedAccessException
+                    or IOException or InvalidOperationException
+                    or FormatException or ArgumentException)
                 {
-                    key.SetValue(value.Name, dword, RegistryValueKind.DWord);
-                }
-                else
-                {
-                    key.SetValue(value.Name, value.Value ?? string.Empty, RegistryValueKind.String);
+                    failures.Add($"restore-registry:{value.Name}");
                 }
             }
-            _ = NativeMethods.InternetSetOption(
-                nint.Zero, InternetOption.INTERNET_OPTION_SETTINGS_CHANGED, nint.Zero, 0);
-            _ = NativeMethods.InternetSetOption(
-                nint.Zero, InternetOption.INTERNET_OPTION_REFRESH, nint.Zero, 0);
-            return Result.Success("restore-registry");
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
             return Result.Failure("restore-registry", Marshal.GetHRForException(ex));
         }
+        _ = NativeMethods.InternetSetOption(
+            nint.Zero, InternetOption.INTERNET_OPTION_SETTINGS_CHANGED, nint.Zero, 0);
+        _ = NativeMethods.InternetSetOption(
+            nint.Zero, InternetOption.INTERNET_OPTION_REFRESH, nint.Zero, 0);
+        return failures.Count == 0
+            ? Result.Success("restore-registry")
+            : Result.Failure(string.Join(";", failures), 0);
     }
 
     /// <summary>
     /// RAS entry names, copied from PattN EnumerateRasEntries: one-entry
     /// buffer first, grow on ERROR_BUFFER_TOO_SMALL, PPPoE included.
-    /// Adaptation: failure returns empty with the error named by the
-    /// caller through the snapshot leg, instead of PattN's throw that
-    /// its catch-all then hides.
+    /// Adaptation: failure surfaces as a named result. Returning
+    /// empty on error would silently shrink snapshot, apply and
+    /// restore to LAN only while RAS entries kept the old or the
+    /// WayOut proxy, which is worse than failing the leg.
     /// </summary>
-    public static IReadOnlyList<string> EnumerateRasEntries()
+    public static (IReadOnlyList<string> Names, Result Result)
+        EnumerateRasEntries()
     {
         var entries = 0;
         var names = new InternetConnectionOption.RASENTRYNAME[1];
@@ -367,14 +473,21 @@ public static class WinInetProxy
         }
         if (result != 0)
         {
-            return [];
+            return ([], Result.Failure("ras-enumerate", (int)result));
+        }
+        if (entries < 0 || entries > names.Length)
+        {
+            return ([], Result.Failure("ras-enumerate-count", entries));
         }
         var entryNames = new List<string>();
         for (var i = 0; i < entries; i++)
         {
-            entryNames.Add(names[i].szEntryName);
+            if (!string.IsNullOrEmpty(names[i].szEntryName))
+            {
+                entryNames.Add(names[i].szEntryName);
+            }
         }
-        return entryNames;
+        return (entryNames, Result.Success("ras-enumerate"));
     }
 
     #region WinInet structures, copied from PattN

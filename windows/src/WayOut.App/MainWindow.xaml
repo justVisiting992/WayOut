@@ -2,97 +2,150 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="clr-namespace:WayOut.App"
-    Title="WayOut" Width="960" Height="640" MinWidth="760" MinHeight="560">
+    Title="WayOut" Width="960" Height="640" MinWidth="760" MinHeight="560"
+    Icon="Assets/WayOut.png">
   <!-- Landscape two-column layout, the permanent Windows shape
-       (plan section 7): hero power key, status, Next exit and
-       country in one column; traffic, session steps with
-       autoscroll and living log in the other. FlowDirection flips
-       the columns in Persian. Narrow widths collapse by the
-       MinWidth floor and scroll, gate-checked at four DPI scales. -->
-  <Grid Margin="20">
-    <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="2*" />
-      <ColumnDefinition Width="3*" />
-    </Grid.ColumnDefinitions>
+       (plan section 7): hero power key, status, Next exit, country
+       and connection mode in one column; traffic, LAN sharing,
+       session steps with autoscroll and living log in the other.
+       FlowDirection flips the columns in Persian. Horizontal
+       margins are symmetric on purpose: asymmetric left/right
+       margins are an RTL hole, symmetric ones mirror cleanly. -->
+  <Grid>
+    <Grid Margin="20">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="2*" />
+        <ColumnDefinition Width="3*" />
+      </Grid.ColumnDefinitions>
 
-    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,20,0">
-      <TextBlock x:Name="Kicker" HorizontalAlignment="Center" FontSize="12"
-                 Foreground="{DynamicResource OnSurfaceVariant}" />
-      <local:HeroKey x:Name="Hero" Height="260" MouseLeftButtonUp="OnHeroTap" />
-      <TextBlock x:Name="StatusText" HorizontalAlignment="Center" FontSize="18"
-                 FontFamily="{StaticResource VazirBold}" Margin="0,8,0,0" />
-      <TextBlock x:Name="ExitText" HorizontalAlignment="Center" FontSize="13"
-                 Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,4,0,16" />
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-        <Button x:Name="NextExitButton" Click="OnNextExit" Margin="0,0,8,0" />
-        <Button x:Name="CountryButton" Click="OnCountry" />
+      <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="10,0,10,0">
+        <TextBlock x:Name="Kicker" HorizontalAlignment="Center" FontSize="12"
+                   Foreground="{DynamicResource OnSurfaceVariant}" />
+        <local:HeroKey x:Name="Hero" Height="240" MouseLeftButtonUp="OnHeroTap" />
+        <TextBlock x:Name="StatusText" HorizontalAlignment="Center" FontSize="18"
+                   FontFamily="{StaticResource VazirBold}" Margin="0,8,0,0" />
+        <TextBlock x:Name="ExitText" HorizontalAlignment="Center" FontSize="13"
+                   Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,4,0,16" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+          <Button x:Name="NextExitButton" Click="OnNextExit" Margin="4,0,4,0" />
+          <Button x:Name="CountryButton" Click="OnCountry" Margin="4,0,4,0" />
+        </StackPanel>
+        <TextBlock x:Name="ModeTitle" HorizontalAlignment="Center" FontSize="12"
+                   Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,16,0,6" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+          <Button x:Name="ModeTunButton" Click="OnModeTun" Margin="4,0,4,0" />
+          <Button x:Name="ModeProxyButton" Click="OnModeProxy" Margin="4,0,4,0" />
+          <Button x:Name="ModeSocksButton" Click="OnModeSocks" Margin="4,0,4,0" />
+        </StackPanel>
+        <TextBlock x:Name="KillSwitchText" HorizontalAlignment="Center" FontSize="12"
+                   Foreground="{DynamicResource Error}" Margin="0,12,0,0" />
       </StackPanel>
-      <TextBlock x:Name="KillSwitchText" HorizontalAlignment="Center" FontSize="12"
-                 Foreground="{DynamicResource Error}" Margin="0,12,0,0" />
-    </StackPanel>
 
-    <Grid Grid.Column="1">
-      <Grid.RowDefinitions>
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="*" />
-        <RowDefinition Height="Auto" />
-      </Grid.RowDefinitions>
+      <Grid Grid.Column="1" Margin="10,0,10,0">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
 
-      <Border Grid.Row="0" CornerRadius="16" Padding="16" Margin="0,0,0,12"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
-        <StackPanel>
-          <TextBlock x:Name="TrafficTitle" FontSize="12"
-                     Foreground="{DynamicResource OnSurfaceVariant}" />
-          <TextBlock x:Name="TrafficText" FontSize="16" Margin="0,4,0,0" />
-          <Canvas x:Name="TrafficGraph" Height="64" Margin="0,8,0,0" />
-          <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-            <Button x:Name="SpeedButton" Click="OnSpeedTest" Margin="0,0,8,0" />
-            <TextBlock x:Name="SpeedText" VerticalAlignment="Center" />
+        <Border Grid.Row="0" CornerRadius="16" Padding="16" Margin="0,0,0,12"
+                Background="{DynamicResource SurfaceContainer}"
+                BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+          <StackPanel>
+            <TextBlock x:Name="TrafficTitle" FontSize="12"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <TextBlock x:Name="TrafficText" FontSize="16" Margin="0,4,0,0" />
+            <TextBlock x:Name="SessionText" FontSize="12" Margin="0,2,0,0"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <Canvas x:Name="TrafficGraph" Height="56" Margin="0,8,0,0" />
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+              <Button x:Name="SpeedButton" Click="OnSpeedTest" Margin="4,0,4,0" />
+              <ComboBox x:Name="SpeedSizeBox" Margin="4,0,4,0" MinWidth="90"
+                        VerticalAlignment="Center" />
+              <TextBlock x:Name="SpeedText" VerticalAlignment="Center" Margin="4,0,4,0" />
+            </StackPanel>
           </StackPanel>
-        </StackPanel>
-      </Border>
+        </Border>
 
-      <Border Grid.Row="1" CornerRadius="16" Padding="16" Margin="0,0,0,12"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
-        <StackPanel>
-          <TextBlock x:Name="LanTitle" FontSize="12"
-                     Foreground="{DynamicResource OnSurfaceVariant}" />
-          <TextBlock x:Name="LanText" Margin="0,4,0,0" TextWrapping="Wrap" />
-          <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-            <CheckBox x:Name="LanToggle" Checked="OnLanChanged" Unchecked="OnLanChanged"
-                      Foreground="{DynamicResource OnSurface}" Margin="0,0,16,0" />
-            <CheckBox x:Name="LanAuthToggle" Checked="OnLanChanged" Unchecked="OnLanChanged"
-                      Foreground="{DynamicResource OnSurface}" />
-          </StackPanel>
-        </StackPanel>
-      </Border>
-
-      <Border Grid.Row="2" CornerRadius="16" Padding="16"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
-        <Grid>
-          <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-          </Grid.RowDefinitions>
-          <TextBlock x:Name="StepsTitle" Grid.Row="0" FontSize="12"
-                     Foreground="{DynamicResource OnSurfaceVariant}" />
-          <ScrollViewer x:Name="LogScroll" Grid.Row="1" Margin="0,8,0,0"
-                        VerticalScrollBarVisibility="Auto">
-            <TextBlock x:Name="LogText" FontSize="12" TextWrapping="Wrap"
+        <Border Grid.Row="1" CornerRadius="16" Padding="16" Margin="0,0,0,12"
+                Background="{DynamicResource SurfaceContainer}"
+                BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+          <StackPanel>
+            <TextBlock x:Name="LanTitle" FontSize="12"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <TextBlock x:Name="LanText" Margin="0,4,0,0" TextWrapping="Wrap"
                        FlowDirection="LeftToRight" />
-          </ScrollViewer>
-        </Grid>
-      </Border>
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+              <CheckBox x:Name="LanToggle" Checked="OnLanChanged" Unchecked="OnLanChanged"
+                        Margin="8,0,8,0" />
+              <CheckBox x:Name="LanAuthToggle" Checked="OnLanChanged" Unchecked="OnLanChanged"
+                        Margin="8,0,8,0" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
 
-      <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0">
-        <Button x:Name="LanguageButton" Click="OnLanguage" Margin="0,0,8,0" />
-        <Button x:Name="ThemeButton" Click="OnTheme" Margin="0,0,8,0" />
-        <Button x:Name="UpdateButton" Click="OnUpdate" />
-      </StackPanel>
+        <Border Grid.Row="2" CornerRadius="16" Padding="16"
+                Background="{DynamicResource SurfaceContainer}"
+                BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock x:Name="StepsTitle" Grid.Row="0" FontSize="12"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <ScrollViewer x:Name="LogScroll" Grid.Row="1" Margin="0,8,0,0"
+                          VerticalScrollBarVisibility="Auto">
+              <TextBlock x:Name="LogText" FontSize="12" TextWrapping="Wrap" />
+            </ScrollViewer>
+          </Grid>
+        </Border>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0">
+          <Button x:Name="LanguageButton" Click="OnLanguage" Margin="4,0,4,0" />
+          <Button x:Name="ThemeButton" Click="OnTheme" Margin="4,0,4,0" />
+          <Button x:Name="SettingsButton" Click="OnSettings" Margin="4,0,4,0" />
+          <Button x:Name="UpdateButton" Click="OnUpdate" Margin="4,0,4,0" />
+        </StackPanel>
+      </Grid>
     </Grid>
+
+    <!-- Settings panel: every persisted setting has a control here,
+         wired in MainWindow.xaml.cs. Overlay card, themed, RTL
+         mirrors with the window. -->
+    <Border x:Name="SettingsPanel" Visibility="Collapsed"
+            HorizontalAlignment="Center" VerticalAlignment="Center"
+            CornerRadius="16" Padding="20" MinWidth="380" MaxWidth="520"
+            Background="{DynamicResource SurfaceContainer}"
+            BorderBrush="{DynamicResource Outline}" BorderThickness="1">
+      <StackPanel>
+        <TextBlock x:Name="SettingsTitle" FontSize="16"
+                   FontFamily="{StaticResource VazirBold}" Margin="0,0,0,12" />
+        <CheckBox x:Name="CloseToTrayToggle" Margin="0,4,0,4"
+                  Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
+        <CheckBox x:Name="AutostartToggle" Margin="0,4,0,4"
+                  Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
+        <CheckBox x:Name="ConnectOnStartToggle" Margin="0,4,0,4"
+                  Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
+        <CheckBox x:Name="AutoUpdateToggle" Margin="0,4,0,4"
+                  Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
+        <CheckBox x:Name="PureBlackToggle" Margin="0,4,0,4"
+                  Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
+        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+          <TextBlock x:Name="AccentTitle" VerticalAlignment="Center" Margin="4,0,4,0" />
+          <ComboBox x:Name="AccentBox" MinWidth="160" Margin="4,0,4,0"
+                    SelectionChanged="OnAccentChanged" />
+        </StackPanel>
+        <Button x:Name="TerminalCopyButton" Click="OnTerminalCopy"
+                Margin="0,12,0,0" HorizontalAlignment="Left" />
+        <Button x:Name="RestoreProxyButton" Click="OnRestoreProxy"
+                Margin="0,8,0,0" HorizontalAlignment="Left" />
+        <TextBlock x:Name="SettingsNote" Margin="0,10,0,0" TextWrapping="Wrap"
+                   Foreground="{DynamicResource OnSurfaceVariant}" FontSize="12" />
+        <Button x:Name="SettingsCloseButton" Click="OnSettingsClose"
+                Margin="0,14,0,0" HorizontalAlignment="Right" />
+      </StackPanel>
+    </Border>
   </Grid>
 </Window>

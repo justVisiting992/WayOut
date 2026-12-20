@@ -19,9 +19,12 @@
 // added whenever a global IPv6 address exists so it cannot bypass.
 // Adaptations, named: no user settings surface (WayOut is one button);
 // StrictRoute is always on in TUN mode, never a toggle a user can
-// leak through; no route-exclude list; no bind-interface setting yet
-// (physical uplink binding is engine work when the helper lands the
-// core, named in M3-STATUS).
+// leak through; no route-exclude list. M6: the TUN default route
+// would swallow the freedom exit-node sockets that carry Aether
+// egress, looping them back into the TUN. ChainConfig.ServingTun
+// therefore refuses to build without the physical uplink interface
+// name and binds exit-node to it; naming that adapter is caller and
+// helper work, and until a caller can, TUN serving does not build.
 // Not yet proven: no config here has run in Xray on Windows.
 
 using System.Text.Json.Nodes;

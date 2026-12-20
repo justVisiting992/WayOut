@@ -38,3 +38,77 @@ public sealed record ProxySnapshot(
 /// recreated empty.
 /// </summary>
 public sealed record EnvironmentSnapshot(IReadOnlyList<RegistryValueState> Variables);
+
+/// <summary>Full snapshot comparison, pure: every connection by
+/// name with flags and all three strings, registry presence, value
+/// and kind exact. Two readback normalizations, named: WinINET sets
+/// the DIRECT flag bit on readback regardless of what was written,
+/// and a cleared string can read back empty instead of null, so
+/// those two shapes compare equal here while the write road still
+/// writes the recorded null exactly. LAN-server-only
+/// comparison is how a half-applied or half-restored proxy used to
+/// pass verification.</summary>
+public static class ProxySnapshotEquality
+{
+    public static bool ConnectionsEqual(
+        IReadOnlyList<ConnectionProxyState> a,
+        IReadOnlyList<ConnectionProxyState> b)
+    {
+        if (a.Count != b.Count)
+        {
+            return false;
+        }
+        var byName = new Dictionary<string, ConnectionProxyState>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var connection in b)
+        {
+            if (!byName.TryAdd(connection.ConnectionName ?? "", connection))
+            {
+                return false;
+            }
+        }
+        foreach (var connection in a)
+        {
+            if (!byName.TryGetValue(connection.ConnectionName ?? "", out var other) ||
+                (connection.Flags & ~1) != (other.Flags & ~1) ||
+                !StringEqual(connection.ProxyServer, other.ProxyServer) ||
+                !StringEqual(connection.ProxyBypass, other.ProxyBypass) ||
+                !StringEqual(connection.AutoConfigUrl, other.AutoConfigUrl))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool StringEqual(string? a, string? b) =>
+        string.Equals(a, b, StringComparison.Ordinal) ||
+        (string.IsNullOrEmpty(a) && string.IsNullOrEmpty(b));
+
+    public static bool RegistryEqual(
+        IReadOnlyList<RegistryValueState> a,
+        IReadOnlyList<RegistryValueState> b)
+    {
+        if (a.Count != b.Count)
+        {
+            return false;
+        }
+        var byName = b.ToDictionary(v => v.Name, StringComparer.OrdinalIgnoreCase);
+        return a.All(v => byName.TryGetValue(v.Name, out var other) &&
+            v.Present == other.Present && v.Kind == other.Kind &&
+            string.Equals(v.Value, other.Value, StringComparison.Ordinal));
+    }
+
+    public static bool FullEqual(ProxySnapshot a, ProxySnapshot b) =>
+        ConnectionsEqual(a.Connections, b.Connections) &&
+        RegistryEqual(a.RegistryValues, b.RegistryValues);
+
+    /// <summary>The applied shape every connection should read back
+    /// as after Apply: DIRECT|PROXY flags (3), our server and
+    /// bypass, autoconfig cleared to null.</summary>
+    public static IReadOnlyList<ConnectionProxyState> ExpectedApplied(
+        IReadOnlyList<ConnectionProxyState> prior,
+        string appliedServer, string appliedBypass) =>
+        prior.Select(c => new ConnectionProxyState(
+            c.ConnectionName, 3, appliedServer, appliedBypass, null)).ToList();
+}

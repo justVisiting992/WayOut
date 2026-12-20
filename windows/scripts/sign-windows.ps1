@@ -9,10 +9,16 @@
 # release rather than shipping them unsigned.
 param([Parameter(Mandatory = $true)][string[]]$Path)
 $ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
 if (-not $env:WINDOWS_CERT_BASE64 -or -not $env:WINDOWS_CERT_PASSWORD) {
   throw "WINDOWS_CERT_BASE64 / WINDOWS_CERT_PASSWORD secrets are not set. Refusing to ship unsigned."
 }
-$pfx = Join-Path $env:TEMP "wayout-signing.pfx"
+foreach ($file in $Path) {
+  if (-not (Test-Path $file)) { throw "cannot sign missing file: $file" }
+}
+# Unique temp name: a fixed path could collide with a parallel run
+# or leave a predictable certificate file behind.
+$pfx = Join-Path $env:TEMP "wayout-signing-$([guid]::NewGuid().ToString('N')).pfx"
 [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
 try {
   $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
@@ -21,7 +27,9 @@ try {
   foreach ($file in $Path) {
     & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD `
       /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $file
-    if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file" }
+    if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $file" }
+    & $signtool.FullName verify /pa $file
+    if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $file" }
     $sig = Get-AuthenticodeSignature $file
     if ($sig.Status -ne "Valid") { throw "Signature not valid for $file : $($sig.Status)" }
   }

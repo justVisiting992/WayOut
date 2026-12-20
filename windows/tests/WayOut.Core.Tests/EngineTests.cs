@@ -1,0 +1,234 @@
+// M6 engine hardening tests: pure shapes and loopback only, no cores.
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json.Nodes;
+using WayOut.Engine;
+using Xunit;
+
+namespace WayOut.Core.Tests;
+
+public class EngineTests
+{
+    private static ExitCandidate Candidate(string id = "cand-1") => new(
+        id,
+        JsonNode.Parse(
+            """{"protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443}]}}""")
+            as JsonObject ?? throw new InvalidOperationException());
+
+    [Fact]
+    public void SecondaryIsAuthenticatedAndShapeValidates()
+    {
+        var credentials = SecondaryCredentials.New();
+        var config = ChainConfig.Serving(Candidate(), 10808, credentials);
+        Assert.Contains("\"auth\": \"password\"", config);
+        Assert.DoesNotContain("\"auth\": \"noauth\",\n            \"udp\": true,\n            \"accounts\"", config);
+        var parsed = ChainConfig.ValidateBuiltShape(config);
+        Assert.Equal(credentials, parsed);
+        // A noauth secondary is the old fail-open road: refused.
+        var open = config.Replace("\"auth\": \"password\"", "\"auth\": \"noauth\"");
+        Assert.Throws<ChainConfigException>(() => ChainConfig.ValidateBuiltShape(open));
+        // A direct rule from the local inbound to freedom is refused.
+        var direct = config.Replace(
+            "\"outboundTag\": \"exit-out\"", "\"outboundTag\": \"exit-node\"");
+        Assert.Throws<ChainConfigException>(() => ChainConfig.ValidateBuiltShape(direct));
+    }
+
+    [Fact]
+    public void TunRefusesWithoutPhysicalInterface()
+    {
+        var credentials = SecondaryCredentials.New();
+        Assert.Throws<ChainConfigException>(() => ChainConfig.ServingTun(
+            Candidate(), 10808, credentials, physicalInterface: null,
+            enableIPv6Address: false, ipv6DisabledByOs: false, hasGlobalIPv6Address: false));
+        Assert.Throws<ChainConfigException>(() => ChainConfig.ServingTun(
+            Candidate(), 10808, credentials, physicalInterface: TunInbound.AdapterName,
+            enableIPv6Address: false, ipv6DisabledByOs: false, hasGlobalIPv6Address: false));
+        var bound = ChainConfig.ServingTun(
+            Candidate(), 10808, credentials, physicalInterface: "Ethernet",
+            enableIPv6Address: false, ipv6DisabledByOs: false, hasGlobalIPv6Address: false);
+        Assert.Contains("\"interface\": \"Ethernet\"", bound);
+        Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(bound));
+        // Stripping the bind makes the TUN shape unbuildable again.
+        var unbound = bound.Replace("\"interface\": \"Ethernet\"", "\"interface\": \"xray_tun\"");
+        Assert.Throws<ChainConfigException>(() => ChainConfig.ValidateBuiltShape(unbound));
+    }
+
+    [Fact]
+    public void CallerUpstreamIsStrippedAndBuiltShapeRequired()
+    {
+        var attempt = new EntryAttempt(AetherCarrier.H3, "www.chess.com", "firefox");
+        var built = AetherArguments.Build(attempt);
+        AetherArguments.RequireBuiltShape(built, attempt);
+        var credentials = SecondaryCredentials.New();
+        var poisoned = built.Concat(["--upstream", "socks5://203.0.113.9:1080"]).ToList();
+        var through = AetherArguments.ThroughSecondary(poisoned, credentials);
+        Assert.DoesNotContain(through, arg => arg.Contains("203.0.113.9"));
+        Assert.Equal(1, through.Count(arg => arg == AetherArguments.Upstream));
+        Assert.Contains(through, arg =>
+            arg.StartsWith("socks5://wayout-secondary:", StringComparison.Ordinal)
+            && arg.EndsWith("@127.0.0.1:10822", StringComparison.Ordinal));
+        // Raw caller arguments are not the built shape.
+        Assert.Throws<ArgumentException>(
+            () => AetherArguments.RequireBuiltShape(poisoned, attempt));
+        Assert.Throws<ArgumentException>(() => AetherArguments.RequireBuiltShape(
+            ["--bind", "0.0.0.0:10819"], attempt));
+        Assert.IsNotType<string[]>(built);
+        Assert.IsNotType<string[]>(AetherFingerprint.All);
+    }
+
+    [Fact]
+    public void RedactionCoversHy2BareCredentialsTokensAndControls()
+    {
+        var cases = new[]
+        {
+            "dial hy2://secretpass@example.com:443?insecure=1 failed",
+            "core said password=hunter2secret shortId: ab12cd34 token: toksecret99",
+            "Authorization: Bearer abcdefgh12345678",
+            """{"shortId":"sidsecret","password":"jsonsecret","access_token":"toksecret"}""",
+            "https://example.com/sub?token=querysecret&x=1",
+            "line one\r\nforged [incident] layer=fake\u0007bell",
+        };
+        foreach (var text in cases)
+        {
+            var redacted = DecisiveLog.Redact(text);
+            Assert.DoesNotContain("secret", redacted);
+            Assert.DoesNotContain("hunter2", redacted);
+            Assert.DoesNotContain("ab12cd34", redacted);
+            Assert.DoesNotContain("\r", redacted);
+            Assert.DoesNotContain("\n", redacted);
+            Assert.DoesNotContain("\u0007", redacted);
+        }
+    }
+
+    [Fact]
+    public void LogHardCapHoldsForHugeLinesAndOversizedFiles()
+    {
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+        try
+        {
+            var path = Path.Combine(dir.FullName, "wayout.log");
+            using var log = new DecisiveLog(path);
+            log.Info("test", new string('a', 600 * 1024));
+            Assert.True(new FileInfo(path).Length <= EngineConstants.LogCapBytes);
+            // Pre-existing oversized file rotates down on next write.
+            File.WriteAllText(path, string.Concat(
+                Enumerable.Repeat("old line of text here\n", 60_000)));
+            log.Info("test", "fresh incident line");
+            Assert.True(new FileInfo(path).Length <= EngineConstants.LogCapBytes);
+            Assert.Contains("fresh incident line", File.ReadAllText(path));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task FutureCacheIsStaleInBootstrapToo()
+    {
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            File.WriteAllLines(cache,
+                Enumerable.Range(0, 1000).Select(i => $"vless://host{i}.example.com:443"));
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            var bootstrap = new ListBootstrap(
+                cache, seed, log, _ => Task.FromResult<string?>(null));
+            File.SetLastWriteTimeUtc(cache, DateTime.UtcNow.AddHours(1));
+            var future = await bootstrap.LoadAsync();
+            Assert.Equal(ListSource.StaleCache, future.Source);
+            Assert.True(future.RefreshInBackground);
+            File.SetLastWriteTimeUtc(cache, DateTime.UtcNow.AddHours(-1));
+            var fresh = await bootstrap.LoadAsync();
+            Assert.Equal(ListSource.FreshCache, fresh.Source);
+            Assert.IsNotType<string[]>(fresh.Lines);
+            Assert.IsNotType<List<string>>(fresh.Lines);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void VerifyCoreRejectsTextAndTruncatedFiles()
+    {
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+        try
+        {
+            var fake = Path.Combine(dir.FullName, "aether.exe");
+            File.WriteAllText(fake, new string('x', 8192));
+            Assert.False(EngineFolders.VerifyCore(fake));
+            Assert.False(EngineFolders.VerifyCore(Path.Combine(dir.FullName, "missing.exe")));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Socks204SurvivesPartialStatusLine()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            var greeting = await ReadExact(stream, 3);
+            Assert.Equal(new byte[] { 5, 1, 0 }, greeting);
+            await stream.WriteAsync(new byte[] { 5, 0 });
+            var head = await ReadExact(stream, 5);
+            await ReadExact(stream, head[4] + 2);
+            await stream.WriteAsync(new byte[] { 5, 0, 0, 1, 127, 0, 0, 1, 0, 80 });
+            var request = new List<byte>();
+            var buffer = new byte[256];
+            while (!Encoding.ASCII.GetString(request.ToArray())
+                       .Contains("\r\n\r\n", StringComparison.Ordinal))
+            {
+                var read = await stream.ReadAsync(buffer);
+                if (read == 0)
+                {
+                    break;
+                }
+                request.AddRange(buffer.AsSpan(0, read).ToArray());
+            }
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 20"));
+            await stream.FlushAsync();
+            await Task.Delay(50);
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("4 No Content\r\n\r\n"));
+        });
+        try
+        {
+            var ok = await CheckedFirstSelection.Socks204ProbeAsync(
+                port, TimeSpan.FromSeconds(5));
+            Assert.True(ok);
+            await server;
+        }
+        finally
+        {
+            listener.Stop();
+        }
+
+        static async Task<byte[]> ReadExact(NetworkStream stream, int count)
+        {
+            var buffer = new byte[count];
+            var offset = 0;
+            while (offset < count)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(offset, count - offset));
+                Assert.True(read > 0);
+                offset += read;
+            }
+            return buffer;
+        }
+    }
+}

@@ -1,8 +1,16 @@
+// Main window: landscape two-column WayOut shape copied from Android.
+// Renders AppState only; every action raises an intent the controller
+// owns, so the window never drives cores or proxy state directly.
+// Persian RTL mirrors through FlowDirection; English jargon stays in
+// English script inside Persian sentences, per the Android string table.
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using WayOut.Core;
+using WayOut.Windows;
 
 namespace WayOut.App;
 
@@ -10,18 +18,41 @@ public partial class MainWindow : Window
 {
     private readonly App _app;
     private bool _logPinnedToBottom = true;
+    private bool _rendering;
+    private CancellationTokenSource? _speedCts;
+    private readonly List<double> _downHistory = new();
+    private readonly List<double> _upHistory = new();
 
     public MainWindow(App app)
     {
         _app = app;
         InitializeComponent();
-        Width = app.Settings.WindowWidth;
-        Height = app.Settings.WindowHeight;
-        if (app.Settings.WindowLeft is double left && app.Settings.WindowTop is double top)
+        // Restore with validation: size clamped to the virtual
+        // screen, position kept grabbable on a live monitor.
+        var s = app.Settings;
+        var (left, top, width, height) = WindowPlacement.Clamp(
+            s.WindowLeft ?? 0, s.WindowTop ?? 0,
+            s.WindowWidth, s.WindowHeight,
+            SystemParameters.VirtualScreenLeft,
+            SystemParameters.VirtualScreenTop,
+            SystemParameters.VirtualScreenWidth,
+            SystemParameters.VirtualScreenHeight);
+        Width = width;
+        Height = height;
+        if (s.WindowLeft is not null && s.WindowTop is not null)
         {
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = left; Top = top;
+            Left = left;
+            Top = top;
         }
+        Hero.FontFamily = (FontFamily)FindResource("VazirBold");
+        Hero.Palette = app.Palette;
+        foreach (var size in SpeedSize.All)
+            SpeedSizeBox.Items.Add(size.Name == "Light"
+                ? L10n.T("Light") : size.Name);
+        SpeedSizeBox.SelectedIndex = 0;
+        foreach (var accent in Enum.GetValues<Accent>())
+            AccentBox.Items.Add(accent.ToString());
         LogScroll.ScrollChanged += (_, e) =>
         {
             // Autoscroll follows the newest entry; scroll-up is
@@ -32,66 +63,150 @@ public partial class MainWindow : Window
         Render();
     }
 
-    public void Render()
+    public void ApplyPalette(Palette palette)
     {
-        FlowDirection = L10n.IsFa ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
-        var state = _app.State;
-        Kicker.Text = L10n.T("SEAMLESS CONNECTION");
-        Hero.State = state.State;
-        Hero.Label = L10n.T(state.State switch
-        {
-            ConnectionState.Connected => "Connected",
-            ConnectionState.Connecting => "Connecting",
-            ConnectionState.Jammed => "Traffic blocked",
-            ConnectionState.Error => "Failed",
-            _ => "Connect",
-        });
+        Hero.Palette = palette;
         Hero.Refresh();
-        StatusText.Text = Hero.Label;
-        ExitText.Text = L10n.T("EXIT COUNTRY") + ": " +
-            (state.ExitCountryCode.Length > 0
-                ? L10n.CountryName(state.ExitCountryCode, state.ExitCountryName)
-                : L10n.T("Automatic"));
-        NextExitButton.Content = L10n.T("Next exit");
-        CountryButton.Content = L10n.T("Exit country");
-        KillSwitchText.Text = state.KillSwitchUp ? L10n.T("Kill switch") : "";
-        TrafficTitle.Text = L10n.T("SPEED") + " / " + L10n.T("TOTAL");
-        TrafficText.Text =
-            $"{L10n.T("Download")} {L10n.Counter(FormatBps(state.DownloadBps))}   " +
-            $"{L10n.T("Upload")} {L10n.Counter(FormatBps(state.UploadBps))}";
-        SpeedButton.Content = L10n.T("Speed");
-        LanTitle.Text = L10n.T("Share proxy");
-        RenderLan();
-        StepsTitle.Text = L10n.T("Status. Tap for this session's steps.");
-        LogText.Text = string.Join("\n", state.Steps.Concat(state.LogLines));
-        if (_logPinnedToBottom) LogScroll.ScrollToBottom();
-        LanguageButton.Content = L10n.T("Language") + ": " + (L10n.IsFa ? "پارسی" : "English");
-        ThemeButton.Content = L10n.T("Appearance");
-        UpdateButton.Content = L10n.T("Download");
-        _app.Tray?.SetState(state.State, causedByUser: false);
     }
 
-    // LAN auth surface: bind address and auth state always visible.
-    // Authenticated by default; unauthenticated needs the explicit
-    // toggle and carries a plain warning (plan sections 3 and 5).
+    public void Render()
+    {
+        _rendering = true;
+        try
+        {
+            FlowDirection = L10n.IsFa
+                ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+            var state = _app.State;
+            Kicker.Text = L10n.T("SEAMLESS CONNECTION");
+            Hero.State = state.State;
+            Hero.Palette = _app.Palette;
+            Hero.Label = L10n.T(state.State switch
+            {
+                ConnectionState.Connected => "Connected",
+                ConnectionState.Connecting => "Connecting",
+                ConnectionState.Jammed => "Traffic blocked",
+                ConnectionState.Error => "Failed",
+                _ => "Connect",
+            });
+            Hero.Refresh();
+            StatusText.Text = Hero.Label;
+            ExitText.Text = L10n.T("EXIT COUNTRY") + ": " +
+                (state.ExitCountryCode.Length > 0
+                    ? L10n.CountryName(state.ExitCountryCode, state.ExitCountryName)
+                    : state.SelectedCountryCode.Length > 0
+                        ? L10n.CountryName(state.SelectedCountryCode,
+                            Countries.Of(state.SelectedCountryCode)?.EnglishName
+                            ?? state.SelectedCountryCode)
+                        : L10n.T("Automatic"));
+            NextExitButton.Content = L10n.T("Next exit");
+            NextExitButton.IsEnabled = state.IsConnected;
+            CountryButton.Content = L10n.T("Exit country");
+            ModeTitle.Text = L10n.T("Connection mode");
+            ModeTunButton.Content = "VPN";
+            ModeProxyButton.Content = L10n.T("Proxy only");
+            ModeSocksButton.Content = L10n.T("SOCKS only");
+            MarkMode(ModeTunButton, state.Mode == ConnectionMode.Tun);
+            MarkMode(ModeProxyButton, state.Mode == ConnectionMode.SystemProxy);
+            MarkMode(ModeSocksButton, state.Mode == ConnectionMode.SocksOnly);
+            KillSwitchText.Text = state.KillSwitchUp ? L10n.T("Kill switch") : "";
+            TrafficTitle.Text = L10n.T("SPEED") + " / " + L10n.T("TOTAL");
+            TrafficText.Text =
+                $"{L10n.T("Download")} {L10n.Counter(FormatBps(state.DownloadBps))}   " +
+                $"{L10n.T("Upload")} {L10n.Counter(FormatBps(state.UploadBps))}";
+            SessionText.Text =
+                $"{L10n.T("Total")} {L10n.Counter(FormatBytes(state.SessionDownBytes))} / " +
+                $"{L10n.Counter(FormatBytes(state.SessionUpBytes))}";
+            if (state.IsConnected)
+            {
+                _downHistory.Add(state.DownloadBps);
+                _upHistory.Add(state.UploadBps);
+                if (_downHistory.Count > 60) _downHistory.RemoveAt(0);
+                if (_upHistory.Count > 60) _upHistory.RemoveAt(0);
+                DrawTraffic(_downHistory, _upHistory);
+            }
+            SpeedButton.Content = _speedCts is not null
+                ? L10n.T("Stop") : L10n.T("Speed");
+            LanTitle.Text = L10n.T("Share proxy");
+            RenderLan();
+            StepsTitle.Text = L10n.T("Status. Tap for this session's steps.");
+            LogText.Text = string.Join("\n",
+                state.Steps.Select(step => L10n.T(step))
+                    .Concat(state.LogLines));
+            if (_logPinnedToBottom) LogScroll.ScrollToBottom();
+            LanguageButton.Content = L10n.T("Language") + ": " +
+                (L10n.IsFa ? "پارسی" : "English");
+            ThemeButton.Content = L10n.T("Appearance") + ": " +
+                L10n.T(_app.Settings.ThemeMode switch
+                {
+                    "light" => "Light",
+                    "dark" => "Dark",
+                    _ => "System",
+                });
+            SettingsButton.Content = L10n.T("Settings");
+            UpdateButton.Content = L10n.T("Check for updates");
+            RenderSettings();
+        }
+        finally { _rendering = false; }
+    }
+
+    private void MarkMode(Button button, bool active)
+    {
+        button.Background = (Brush)FindResource(
+            active ? "PrimaryContainer" : "SurfaceContainerHigh");
+        button.Foreground = (Brush)FindResource(
+            active ? "OnPrimaryContainer" : "OnSurface");
+        button.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
+    }
+
+    // LAN auth surface: bind address, auth state and the actual
+    // credentials always visible. Authenticated by default;
+    // unauthenticated needs the explicit toggle and carries a
+    // plain warning (plan sections 3 and 5). The credentials shown
+    // are the ones InboundConfig writes into the serving config.
     private void RenderLan()
     {
         var state = _app.State;
         LanToggle.Content = L10n.T("Share proxy");
         LanToggle.IsChecked = state.LanOn;
-        LanAuthToggle.Content = "SOCKS5 " + L10n.T("Settings");
+        LanAuthToggle.Content = L10n.T("Require password");
         LanAuthToggle.IsChecked = state.LanAuthenticated;
         LanText.Text = !state.LanOn
             ? $"SOCKS5 127.0.0.1:{state.SocksPort}"
             : state.LanAuthenticated
-                ? $"SOCKS5 {state.LanBind}:{state.SocksPort} · auth"
+                ? $"SOCKS5 {state.LanBind}:{state.SocksPort}\n" +
+                  $"{L10n.T("Username")}: {state.LanUser}   " +
+                  $"{L10n.T("Password")}: {state.LanPassword}"
                 : $"SOCKS5 {state.LanBind}:{state.SocksPort} · " +
-                  (L10n.IsFa
-                      ? "بدون رمز، هر کسی در شبکهٔ محلی می‌تواند وصل شود."
-                      : "No password. Anyone on the local network can connect.");
+                  L10n.T("No password. Anyone on the local network can connect.");
         LanText.Foreground = state.LanOn && !state.LanAuthenticated
             ? (Brush)FindResource("Error")
             : (Brush)FindResource("OnSurface");
+    }
+
+    private void RenderSettings()
+    {
+        var s = _app.Settings;
+        SettingsTitle.Text = L10n.T("Settings");
+        CloseToTrayToggle.Content = L10n.T("Close to tray");
+        CloseToTrayToggle.IsChecked = s.CloseToTray;
+        AutostartToggle.Content = L10n.T("Start on login");
+        AutostartToggle.IsChecked = s.Autostart;
+        ConnectOnStartToggle.Content = L10n.T("Connect on start");
+        ConnectOnStartToggle.IsChecked = s.ConnectOnStart;
+        AutoUpdateToggle.Content = L10n.T("Automatic update check");
+        AutoUpdateToggle.IsChecked = s.AutoUpdateCheck;
+        PureBlackToggle.Content = L10n.T("Pure black");
+        PureBlackToggle.IsChecked = s.PureBlack;
+        AccentTitle.Text = L10n.T("Accent");
+        var accentIndex = Enum.TryParse<Accent>(s.Accent, true, out var accent)
+            ? (int)accent : 0;
+        if (AccentBox.SelectedIndex != accentIndex)
+            AccentBox.SelectedIndex = accentIndex;
+        TerminalCopyButton.Content = L10n.T("Copy terminal proxy");
+        RestoreProxyButton.Content = L10n.T("Restore previous proxy");
+        RestoreProxyButton.Visibility = _app.State.ProxyRecoveryPending
+            ? Visibility.Visible : Visibility.Collapsed;
+        SettingsCloseButton.Content = L10n.T("Close");
     }
 
     private static string FormatBps(double bps) => bps switch
@@ -100,6 +215,14 @@ public partial class MainWindow : Window
         >= 1e6 => $"{bps / 1e6:0.0} Mbps",
         >= 1e3 => $"{bps / 1e3:0.0} Kbps",
         _ => $"{bps:0} bps",
+    };
+
+    private static string FormatBytes(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.00} GB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
+        >= 1L << 10 => $"{bytes / (double)(1L << 10):0.0} KB",
+        _ => $"{bytes} B",
     };
 
     public void DrawTraffic(IReadOnlyList<double> down, IReadOnlyList<double> up)
@@ -127,23 +250,80 @@ public partial class MainWindow : Window
 
     private void OnHeroTap(object sender, MouseButtonEventArgs e)
     {
-        if (_app.State.State is ConnectionState.Connected or ConnectionState.Connecting)
+        if (_app.State.State is ConnectionState.Connected
+            or ConnectionState.Connecting or ConnectionState.Jammed)
             _app.Intents.Disconnect();
         else _app.Intents.Connect();
     }
 
-    private void OnNextExit(object sender, RoutedEventArgs e) => _app.Intents.NextExit();
-    private void OnCountry(object sender, RoutedEventArgs e) => Render();
+    private void OnNextExit(object sender, RoutedEventArgs e) =>
+        _app.Intents.NextExit();
+
+    private void OnModeTun(object sender, RoutedEventArgs e) =>
+        _app.Intents.SetMode(ConnectionMode.Tun);
+    private void OnModeProxy(object sender, RoutedEventArgs e) =>
+        _app.Intents.SetMode(ConnectionMode.SystemProxy);
+    private void OnModeSocks(object sender, RoutedEventArgs e) =>
+        _app.Intents.SetMode(ConnectionMode.SocksOnly);
+
+    // Country picker: Automatic plus visible countries with counts,
+    // under-10 omitted with the selected-country exception, the
+    // Countries.Visible rule from the brain. Picking persists and,
+    // while connected, reselects through the controller.
+    private void OnCountry(object sender, RoutedEventArgs e)
+    {
+        var state = _app.State;
+        var counted = state.CountryCounts
+            .Select(pair => (Country: Countries.Of(pair.Key) ??
+                             new Countries.Country(pair.Key, pair.Key),
+                             Count: pair.Value))
+            .OrderBy(item => item.Country.EnglishName)
+            .ToList();
+        var visible = Countries.Visible(counted, state.SelectedCountryCode);
+        var list = new ListBox { MinWidth = 340, MinHeight = 320 };
+        list.Items.Add(new ListBoxItem
+        {
+            Content = L10n.T("Automatic"),
+            Tag = "",
+            IsSelected = state.SelectedCountryCode.Length == 0,
+        });
+        foreach (var (country, count) in visible)
+        {
+            list.Items.Add(new ListBoxItem
+            {
+                Content = $"{L10n.CountryName(country.Code, country.EnglishName)}" +
+                          $"  ({L10n.Counter(count.ToString())})",
+                Tag = country.Code,
+                IsSelected = country.Code == state.SelectedCountryCode,
+            });
+        }
+        var dialogue = new Window
+        {
+            Title = L10n.T("Exit country"),
+            Content = list,
+            Width = 400, Height = 480,
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            FlowDirection = FlowDirection,
+            Background = (Brush)FindResource("Surface"),
+        };
+        list.MouseDoubleClick += (_, _) =>
+        {
+            if (list.SelectedItem is ListBoxItem item)
+            {
+                _app.Intents.SetCountry(item.Tag as string ?? "");
+                dialogue.Close();
+            }
+        };
+        dialogue.ShowDialog();
+    }
 
     private void OnLanChanged(object sender, RoutedEventArgs e)
     {
-        _app.State.LanOn = LanToggle.IsChecked == true;
-        _app.State.LanAuthenticated = LanAuthToggle.IsChecked == true;
-        _app.State.LanBind = _app.State.LanOn ? "0.0.0.0" : "127.0.0.1";
-        _app.Settings.LanOn = _app.State.LanOn;
-        _app.Settings.LanAuthenticated = _app.State.LanAuthenticated;
-        _app.Settings.Save();
-        RenderLan();
+        if (_rendering || _app.Controller is null) return;
+        _ = _app.Controller.SetLanAsync(
+            LanToggle.IsChecked == true,
+            LanAuthToggle.IsChecked == true);
     }
 
     private void OnLanguage(object sender, RoutedEventArgs e)
@@ -151,9 +331,18 @@ public partial class MainWindow : Window
         L10n.Save(L10n.IsFa ? L10n.English : L10n.Persian, lang =>
         {
             _app.Settings.Language = lang;
-            _app.Settings.Save();
+            _app.SaveSettings();
         });
+        // Speed size labels carry the language too.
+        var selected = SpeedSizeBox.SelectedIndex;
+        SpeedSizeBox.Items.Clear();
+        foreach (var size in SpeedSize.All)
+            SpeedSizeBox.Items.Add(size.Name == "Light"
+                ? L10n.T("Light") : size.Name);
+        SpeedSizeBox.SelectedIndex = Math.Max(0, selected);
         Render();
+        _app.Tray?.SetState(_app.State.State, _app.State.Mode,
+            causedByUser: true, _app.Palette);
     }
 
     private void OnTheme(object sender, RoutedEventArgs e)
@@ -164,54 +353,250 @@ public partial class MainWindow : Window
             "light" => "dark",
             _ => "system",
         };
-        _app.Settings.Save();
+        _app.SaveSettings();
         _app.ApplyTheme();
         Render();
     }
 
+    private void OnSettings(object sender, RoutedEventArgs e)
+    {
+        _rendering = true;
+        try { RenderSettings(); }
+        finally { _rendering = false; }
+        SettingsPanel.Visibility = Visibility.Visible;
+    }
+
+    private void OnSettingsClose(object sender, RoutedEventArgs e) =>
+        SettingsPanel.Visibility = Visibility.Collapsed;
+
+    private void OnSettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (_rendering) return;
+        var s = _app.Settings;
+        var autostartChanged =
+            s.Autostart != (AutostartToggle.IsChecked == true) ||
+            s.ConnectOnStart != (ConnectOnStartToggle.IsChecked == true);
+        s.CloseToTray = CloseToTrayToggle.IsChecked == true;
+        s.Autostart = AutostartToggle.IsChecked == true;
+        s.ConnectOnStart = ConnectOnStartToggle.IsChecked == true;
+        s.AutoUpdateCheck = AutoUpdateToggle.IsChecked == true;
+        var pureBlackChanged = s.PureBlack != (PureBlackToggle.IsChecked == true);
+        s.PureBlack = PureBlackToggle.IsChecked == true;
+        _app.SaveSettings();
+        if (autostartChanged)
+        {
+            var exe = Environment.ProcessPath ??
+                      System.IO.Path.Combine(AppContext.BaseDirectory, "WayOut.exe");
+            var ok = Autostart.Set(s.Autostart, exe, s.ConnectOnStart);
+            SettingsNote.Text = ok ? "" : L10n.T("Settings could not be saved");
+            if (!ok)
+            {
+                s.Autostart = false;
+                _app.SaveSettings();
+                RenderSettings();
+            }
+        }
+        if (pureBlackChanged)
+        {
+            _app.ApplyTheme();
+            Render();
+        }
+    }
+
+    private void OnAccentChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_rendering || AccentBox.SelectedItem is not string name) return;
+        _app.Settings.Accent = name;
+        _app.SaveSettings();
+        _app.ApplyTheme();
+        Render();
+    }
+
+    private void OnTerminalCopy(object sender, RoutedEventArgs e)
+    {
+        // Live port, never hardcoded. PowerShell text is the
+        // Windows-native default; the note names the warning.
+        Clipboard.SetText(TerminalProxy.CopyText(
+            TerminalShell.PowerShell, _app.State.SocksPort));
+        SettingsNote.Text = L10n.T("Copied") + ". " +
+            TerminalProxy.AlreadyOpenWarning;
+    }
+
+    private void OnRestoreProxy(object sender, RoutedEventArgs e)
+    {
+        if (_app.Controller is not null)
+            _ = _app.Controller.RestoreProxyOnRulingAsync();
+    }
+
     private async void OnSpeedTest(object sender, RoutedEventArgs e)
     {
-        SpeedButton.IsEnabled = false;
+        if (_speedCts is not null)
+        {
+            _speedCts.Cancel();
+            return;
+        }
+        if (!_app.State.IsConnected)
+        {
+            SpeedText.Text = L10n.T(
+                "Connect first. The test runs through the chained exit.");
+            return;
+        }
+        var size = SpeedSize.All[Math.Clamp(
+            SpeedSizeBox.SelectedIndex, 0, SpeedSize.All.Length - 1)];
+        _speedCts = new CancellationTokenSource();
+        SpeedButton.Content = L10n.T("Stop");
         try
         {
+            // Live port from state, size from the selector, and the
+            // download URL asks for exactly the size being measured.
             var runner = new SpeedTestRunner(_app.State.SocksPort);
             var progress = new Progress<SpeedProgress>(p =>
-                SpeedText.Text = $"{p.Phase} {L10n.Counter(FormatBps(p.Bps))}");
-            var (down, up) = await runner.RunAsync(SpeedSize.Light,
-                "https://speed.cloudflare.com/__down?bytes=12582912",
-                "https://speed.cloudflare.com/__up", progress);
-            SpeedText.Text = L10n.T("Download") + " " + L10n.Counter(FormatBps(down)) +
-                " · " + L10n.T("Upload") + " " + L10n.Counter(FormatBps(up));
+                SpeedText.Text = $"{L10n.T(p.Phase.ToString())} " +
+                                 $"{L10n.Counter(FormatBps(p.Bps))}");
+            var (down, up) = await runner.RunAsync(size,
+                $"https://speed.cloudflare.com/__down?bytes={size.DownBytes}",
+                "https://speed.cloudflare.com/__up", progress, _speedCts.Token);
+            SpeedText.Text = L10n.T("Download") + " " +
+                L10n.Counter(FormatBps(down)) + " · " +
+                L10n.T("Upload") + " " + L10n.Counter(FormatBps(up));
+        }
+        catch (OperationCanceledException)
+        {
+            SpeedText.Text = L10n.T("Stop");
         }
         catch
         {
             SpeedText.Text = L10n.T("Failed");
         }
-        finally { SpeedButton.IsEnabled = true; }
+        finally
+        {
+            _speedCts.Dispose();
+            _speedCts = null;
+            SpeedButton.Content = L10n.T("Speed");
+        }
     }
 
-    // Bilingual update dialogue: only the app language section,
-    // styled, bullets real, no raw markdown.
-    public void ShowUpdateDialogue(string version, string releaseBody)
+    private async void OnUpdate(object sender, RoutedEventArgs e)
     {
-        var section = ReleaseNotes.Select(releaseBody, L10n.IsFa);
+        if (_app.Controller is null) return;
+        UpdateButton.IsEnabled = false;
+        UpdateButton.Content = L10n.T("Checking...");
+        try
+        {
+            var result = await _app.Controller.CheckUpdateAsync();
+            switch (result.Verdict)
+            {
+                case UpdateVerdict.Newer when result.Release is not null:
+                    ShowUpdateDialogue(result.Release);
+                    break;
+                case UpdateVerdict.Latest:
+                    ShowMessage(L10n.T("You have the latest version"),
+                        result.CurrentVersion);
+                    break;
+                default:
+                    ShowMessage(L10n.T("Update check failed."),
+                        L10n.T("GitHub could not be reached."));
+                    break;
+            }
+        }
+        finally
+        {
+            UpdateButton.IsEnabled = true;
+            Render();
+        }
+    }
+
+    private void ShowMessage(string title, string body)
+    {
         var panel = new StackPanel { Margin = new Thickness(20) };
         panel.Children.Add(new TextBlock
         {
-            Text = L10n.IsFa ? $"نسخهٔ {version} آمده است" : $"Version {version} is available",
+            Text = title, FontSize = 16, TextWrapping = TextWrapping.Wrap,
+            FontFamily = (FontFamily)FindResource("VazirBold"),
+        });
+        if (body.Length > 0)
+            panel.Children.Add(new TextBlock
+            {
+                Text = body, TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 0),
+            });
+        var close = new Button
+        {
+            Content = L10n.T("Close"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 16, 0, 0),
+        };
+        panel.Children.Add(close);
+        var dialogue = new Window
+        {
+            Title = "WayOut",
+            Content = panel,
+            Width = 420, Height = 240,
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            FlowDirection = FlowDirection,
+            Background = (Brush)FindResource("Surface"),
+        };
+        close.Click += (_, _) => dialogue.Close();
+        dialogue.ShowDialog();
+    }
+
+    // Bilingual update dialogue: only the app language section,
+    // styled, bullets real, no raw markdown. Never empty: a release
+    // without a notes section still shows the version, a plain line
+    // and the release page button.
+    public void ShowUpdateDialogue(ReleaseInfo release)
+    {
+        var section = ReleaseNotes.Select(release.Body, L10n.IsFa);
+        var blocks = ReleaseNotes.Parse(section);
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(new TextBlock
+        {
+            Text = L10n.IsFa
+                ? $"نسخهٔ {release.Version} آمده است"
+                : $"Version {release.Version} is available",
             FontSize = 18,
             FontFamily = (FontFamily)FindResource("VazirBold"),
         });
-        foreach (var block in ReleaseNotes.Parse(section))
+        if (blocks.Count == 0)
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = L10n.T("Update available"),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 12, 0, 0),
+            });
+        }
+        foreach (var block in blocks)
         {
             panel.Children.Add(new TextBlock
             {
                 Text = block.Kind == "bullet" ? "• " + block.Text : block.Text,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, block.Kind == "heading" ? 14 : 4, 0, 0),
-                FontWeight = block.Kind == "heading" ? FontWeights.Bold : FontWeights.Normal,
+                FontWeight = block.Kind == "heading"
+                    ? FontWeights.Bold : FontWeights.Normal,
             });
         }
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 16, 0, 0),
+        };
+        var open = new Button
+        {
+            Content = L10n.T("Open release page"),
+            Margin = new Thickness(4, 0, 4, 0),
+        };
+        var close = new Button
+        {
+            Content = L10n.T("Close"),
+            Margin = new Thickness(4, 0, 4, 0),
+        };
+        buttons.Children.Add(open);
+        buttons.Children.Add(close);
+        panel.Children.Add(buttons);
         var dialogue = new Window
         {
             Title = "WayOut",
@@ -222,24 +607,43 @@ public partial class MainWindow : Window
             FlowDirection = FlowDirection,
             Background = (Brush)FindResource("Surface"),
         };
+        open.Click += (_, _) =>
+        {
+            var url = ReleaseNotes.IsSafeLink(release.HtmlUrl)
+                ? release.HtmlUrl : UpdateCheck.ReleasesPage;
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        };
+        close.Click += (_, _) => dialogue.Close();
         dialogue.ShowDialog();
     }
-
-    private void OnUpdate(object sender, RoutedEventArgs e) =>
-        ShowUpdateDialogue("", "");
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
         _app.Settings.WindowWidth = Width;
         _app.Settings.WindowHeight = Height;
-        _app.Settings.WindowLeft = Left;
-        _app.Settings.WindowTop = Top;
-        _app.Settings.Save();
+        if (WindowState == WindowState.Normal)
+        {
+            _app.Settings.WindowLeft = Left;
+            _app.Settings.WindowTop = Top;
+        }
+        _app.SaveSettings();
+        if (_app.IsQuitting)
+        {
+            base.OnClosing(e);
+            return;
+        }
         if (_app.Settings.CloseToTray)
         {
             e.Cancel = true;
             Hide();
+            base.OnClosing(e);
+            return;
         }
+        // Plain close quits cleanly through the same road as tray
+        // Quit, so cores, TUN, kill switch and system proxy are
+        // torn down in order instead of dying with the process.
+        e.Cancel = true;
+        _app.RequestQuit();
         base.OnClosing(e);
     }
 }

@@ -77,7 +77,39 @@ public sealed partial class DecisiveLog : IDisposable
     public void Write(string source, string message)
     {
         var line = string.Create(CultureInfo.InvariantCulture,
-            $"{DateTimeOffset.Now:yyyy-MM-ddTHH:mm:ss.fffzzz} [{source}] {Redact(message)}\n");
+            $"{DateTimeOffset.Now:yyyy-MM-ddTHH:mm:ss.fffzzz} [{Redact(source)}] {Redact(message)}\n");
+        // Hard cap, M6: one line longer than the whole cap is cut to
+        // fit with a marker, never written whole past the cap.
+        // Room leaves space for the rotation marker too, so marker
+        // plus truncated line still fit the hard cap together.
+        if (Encoding.UTF8.GetByteCount(line) > EngineConstants.LogCapBytes - 128)
+        {
+            var marker = " <line truncated at log cap>\n";
+            var room = EngineConstants.LogCapBytes - 128
+                - Encoding.UTF8.GetByteCount(marker);
+            var cut = line;
+            while (Encoding.UTF8.GetByteCount(cut) > room)
+            {
+                cut = cut[..(cut.Length / 2)];
+            }
+            // Grow back to the largest fitting prefix, char by char
+            // is too slow on a huge line; binary search the length.
+            var lo = cut.Length;
+            var hi = line.Length;
+            while (lo < hi)
+            {
+                var mid = lo + (hi - lo + 1) / 2;
+                if (Encoding.UTF8.GetByteCount(line.AsSpan(0, mid)) <= room)
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+            line = line[..lo] + marker;
+        }
         lock (_gate)
         {
             if (_disposed)
@@ -96,9 +128,13 @@ public sealed partial class DecisiveLog : IDisposable
         }
     }
 
-    // Cap 512 KB total, one file. When the next line would pass the cap,
-    // the oldest half is dropped at a line boundary and a marker says so,
-    // so a shared log never silently pretends to be complete.
+    // Cap 512 KB total, one file, hard. When the next line would
+    // pass the cap, only enough tail is kept that marker plus tail
+    // plus the incoming line fit the cap, dropped at a line boundary
+    // with a marker saying so. M6: keepFrom is clamped at zero (a
+    // small file plus a huge line made it negative and threw), and
+    // only the tail is read, so a pre-existing oversized file is
+    // rotated down without loading it whole.
     private void RotateIfNeeded(int incomingBytes)
     {
         var info = new FileInfo(_path);
@@ -106,18 +142,46 @@ public sealed partial class DecisiveLog : IDisposable
         {
             return;
         }
-        var bytes = File.ReadAllBytes(_path);
-        var keepFrom = bytes.Length - EngineConstants.LogCapBytes / 2;
-        while (keepFrom < bytes.Length && bytes[keepFrom] != (byte)'\n')
-        {
-            keepFrom++;
-        }
-        keepFrom = Math.Min(keepFrom + 1, bytes.Length);
         var marker = Encoding.UTF8.GetBytes(
             $"{DateTimeOffset.Now:yyyy-MM-ddTHH:mm:ss.fffzzz} [log] older lines dropped at 512 KB cap\n");
+        var keepBytes = Math.Max(0,
+            EngineConstants.LogCapBytes - incomingBytes - marker.Length);
+        keepBytes = Math.Min(keepBytes, EngineConstants.LogCapBytes / 2);
+        var tail = Array.Empty<byte>();
+        if (keepBytes > 0 && info.Length > 0)
+        {
+            var take = (int)Math.Min(info.Length, keepBytes + 1L);
+            tail = new byte[take];
+            using var read = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            read.Seek(info.Length - take, SeekOrigin.Begin);
+            var offset = 0;
+            while (offset < take)
+            {
+                var readNow = read.Read(tail, offset, take - offset);
+                if (readNow == 0)
+                {
+                    break;
+                }
+                offset += readNow;
+            }
+            if (offset < take)
+            {
+                Array.Resize(ref tail, offset);
+            }
+            // Drop the partial first line of the tail.
+            var firstNewline = Array.IndexOf(tail, (byte)'\n');
+            if (info.Length > take && firstNewline >= 0)
+            {
+                tail = tail[(firstNewline + 1)..];
+            }
+            else if (info.Length > take)
+            {
+                tail = Array.Empty<byte>();
+            }
+        }
         using var stream = new FileStream(_path, FileMode.Create, FileAccess.Write, FileShare.Read);
         stream.Write(marker, 0, marker.Length);
-        stream.Write(bytes, keepFrom, bytes.Length - keepFrom);
+        stream.Write(tail, 0, tail.Length);
     }
 
     /// <summary>
@@ -127,18 +191,33 @@ public sealed partial class DecisiveLog : IDisposable
     /// </summary>
     public static string Redact(string text)
     {
-        var result = ConfigLinkRegex().Replace(text, "<config-link>");
+        // Control characters first, M6: a core line carrying escape
+        // or carriage-return bytes must not forge log lines or hide
+        // text in a shared export. Tab survives, the rest become
+        // spaces, and ANSI colour sequences go whole.
+        var result = AnsiRegex().Replace(text ?? string.Empty, string.Empty);
+        result = ControlCharRegex().Replace(result, " ");
+        result = ConfigLinkRegex().Replace(result, "<config-link>");
         result = UuidRegex().Replace(result, "<uuid>");
         result = UrlUserinfoRegex().Replace(result, "$1<userinfo>@");
+        result = BearerRegex().Replace(result, "$1<redacted>");
         result = CredentialQueryRegex().Replace(result, "$1<redacted>");
         result = CredentialJsonRegex().Replace(result, "$1<redacted>$2");
+        result = CredentialBareRegex().Replace(result, "$1<redacted>");
         result = LongSecretRegex().Replace(result, "<secret>");
         return result;
     }
 
+    [GeneratedRegex("\x1b\\[[0-9;]*[A-Za-z]", RegexOptions.CultureInvariant)]
+    private static partial Regex AnsiRegex();
+
+    [GeneratedRegex("[\\x00-\\x08\\x0a-\\x1f\\x7f]", RegexOptions.CultureInvariant)]
+    private static partial Regex ControlCharRegex();
+
     // A subscription config link carries its credential in the link
-    // itself; the whole link goes, remark included.
-    [GeneratedRegex(@"(?i)\b(?:vless|vmess|trojan|ss|ssr|hysteria2?|tuic|wireguard|socks5?)://\S+",
+    // itself; the whole link goes, remark included. hy2 is the
+    // hysteria2 alias configs actually ship with (M6).
+    [GeneratedRegex(@"(?i)\b(?:vless|vmess|trojan|ss|ssr|hy2|hysteria2?|tuic|anytls|wireguard|socks5h?|http)://\S+",
         RegexOptions.CultureInvariant)]
     private static partial Regex ConfigLinkRegex();
 
@@ -150,13 +229,24 @@ public sealed partial class DecisiveLog : IDisposable
         RegexOptions.CultureInvariant)]
     private static partial Regex UrlUserinfoRegex();
 
-    [GeneratedRegex(@"(?i)([?&](?:password|passwd|pwd|token|key|secret|auth|uuid|id|psk|private[_-]?key)=)[^&\s""']+",
+    // Authorization bearer tokens and their kin, M6.
+    [GeneratedRegex(@"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex BearerRegex();
+
+    [GeneratedRegex(@"(?i)([?&](?:password|passwd|pwd|pass|token|access[_-]?token|refresh[_-]?token|key|secret|auth|uuid|id|psk|private[_-]?key|public[_-]?key|short[_-]?id|sid)=)[^&\s""']+",
         RegexOptions.CultureInvariant)]
     private static partial Regex CredentialQueryRegex();
 
-    [GeneratedRegex(@"(?i)(""?(?:password|passwd|pwd|token|secret|auth|uuid|psk|private[_-]?key|public[_-]?key)""?\s*[:=]\s*"")[^""]*("")",
+    [GeneratedRegex(@"(?i)(""?(?:password|passwd|pwd|pass|token|access[_-]?token|refresh[_-]?token|secret|auth|uuid|psk|private[_-]?key|public[_-]?key|short[_-]?id|sid)""?\s*[:=]\s*"")[^""]*("")",
         RegexOptions.CultureInvariant)]
     private static partial Regex CredentialJsonRegex();
+
+    // Bare assignments outside JSON and query strings, M6:
+    // password=hunter2, shortId: ab12, token: xyz in a core line.
+    [GeneratedRegex(@"(?i)\b((?:password|passwd|pwd|pass|token|access[_-]?token|refresh[_-]?token|secret|auth|psk|private[_-]?key|public[_-]?key|short[_-]?id|sid)\s*[:=]\s*)[^\s"",}\]]+",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex CredentialBareRegex();
 
     // Long base64 or hex runs are key material until proven otherwise.
     // Short hashes and version strings survive; 40 plus chars do not.

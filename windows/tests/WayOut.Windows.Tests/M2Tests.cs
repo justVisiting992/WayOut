@@ -101,7 +101,10 @@ public class RecoveryRecordTests
                 new ProxySnapshot(
                     [new ConnectionProxyState(null, 1, null, null, null)],
                     [new RegistryValueState("ProxyEnable", true, "0", 4),
-                     new RegistryValueState("ProxyServer", false, null, 0)]),
+                     new RegistryValueState("ProxyServer", false, null, 0),
+                     new RegistryValueState("ProxyOverride", false, null, 0),
+                     new RegistryValueState("AutoConfigURL", false, null, 0),
+                     new RegistryValueState("AutoDetect", false, null, 0)]),
                 null);
             RecoveryRecordStore.Write(dir, record);
             var (read, corrupt) = RecoveryRecordStore.Read(dir);

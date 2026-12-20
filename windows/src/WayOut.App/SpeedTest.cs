@@ -84,15 +84,51 @@ public sealed class SpeedTestRunner
     private static async Task<double> MeasureUpload(HttpClient client, SpeedSize size,
         string url, IProgress<SpeedProgress> progress, CancellationToken ct)
     {
-        var payload = new byte[size.UpBytes];
+        // Streamed zeros, never a 250 MB array for the big size.
+        // Progress reports as bytes leave, so the gauge moves and
+        // Stop cancels mid-upload instead of after it.
         var started = DateTime.UtcNow;
-        using var content = new ByteArrayContent(payload);
+        using var content = new ZeroContent(size.UpBytes, sent =>
+        {
+            var seconds = (DateTime.UtcNow - started).TotalSeconds;
+            if (seconds > 0)
+                progress.Report(new SpeedProgress(SpeedPhase.Upload,
+                    sent * 8.0 / seconds, (double)sent / size.UpBytes));
+        });
         using var response = await client.PostAsync(url, content, ct);
         response.EnsureSuccessStatusCode();
         var elapsed = (DateTime.UtcNow - started).TotalSeconds;
         progress.Report(new SpeedProgress(SpeedPhase.Upload,
             elapsed > 0 ? size.UpBytes * 8.0 / elapsed : 0, 1));
         return elapsed > 0 ? size.UpBytes * 8.0 / elapsed : 0;
+    }
+
+    private sealed class ZeroContent(long length, Action<long> onSent)
+        : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(
+            Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(
+            Stream stream, TransportContext? context, CancellationToken ct)
+        {
+            var buffer = new byte[64 * 1024];
+            long sent = 0;
+            while (sent < length)
+            {
+                var count = (int)Math.Min(buffer.Length, length - sent);
+                await stream.WriteAsync(buffer.AsMemory(0, count), ct);
+                sent += count;
+                onSent(sent);
+            }
+        }
+
+        protected override bool TryComputeLength(out long computed)
+        {
+            computed = length;
+            return true;
+        }
     }
 
     // Gauge marks copied from Android: 0, 5, 10, 50, 100, 250,

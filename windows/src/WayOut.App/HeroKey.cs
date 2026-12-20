@@ -17,6 +17,10 @@ public sealed class HeroKey : FrameworkElement
     public ConnectionState State { get; set; } = ConnectionState.Disconnected;
     public Palette Palette { get; set; } = Theme.Resolve(ThemeMode.System, false, Accent.Default);
     public string Label { get; set; } = "";
+    // Embedded Vazirmatn, assigned by the window from the app
+    // resource. A bare family name would fall back to a system
+    // font on machines without Vazirmatn installed.
+    public FontFamily FontFamily { get; set; } = new("Segoe UI");
     private double _pulse;
     private double _orbitDegrees;
     private DateTime _started = DateTime.UtcNow;
@@ -130,7 +134,7 @@ public sealed class HeroKey : FrameworkElement
         if (Label.Length > 0)
         {
             var text = new FormattedText(Label, System.Globalization.CultureInfo.CurrentUICulture,
-                FlowDirection, new Typeface("Vazirmatn"), 15,
+                FlowDirection, new Typeface(FontFamily, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal), 15,
                 new SolidColorBrush(Palette.OnSurface), VisualTreeHelper.GetDpi(this).PixelsPerDip);
             dc.DrawText(text, new Point(center.X - text.Width / 2, center.Y + discR + 14));
         }

@@ -4,6 +4,9 @@
   <Application.Resources>
     <FontFamily x:Key="Vazir">pack://application:,,,/Assets/Vazirmatn-Regular.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="VazirBold">pack://application:,,,/Assets/Vazirmatn-Bold.ttf#Vazirmatn</FontFamily>
+    <!-- Every surface themed from semantic roles, including the
+         controls whose default templates stay white in dark mode:
+         check boxes, combo boxes and list boxes were theme holes. -->
     <Style TargetType="Window">
       <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
       <Setter Property="Background" Value="{DynamicResource Surface}" />
@@ -17,7 +20,44 @@
       <Setter Property="Padding" Value="14,7" />
     </Style>
     <Style TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
       <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Outline}" />
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
+      <Setter Property="Padding" Value="8,4" />
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainer}" />
+    </Style>
+    <Style TargetType="ListBox">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainer}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Padding" Value="10,6" />
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
+      <Setter Property="CaretBrush" Value="{DynamicResource OnSurface}" />
     </Style>
   </Application.Resources>
 </Application>

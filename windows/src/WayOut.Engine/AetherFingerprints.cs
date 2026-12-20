@@ -170,7 +170,8 @@ public sealed record AetherFingerprint
         sessionTicket: false,
         permuteExtensions: false);
 
-    public static IReadOnlyList<AetherFingerprint> All { get; } = [Firefox, Chrome120, Go, SemiPython, Chrome];
+    public static IReadOnlyList<AetherFingerprint> All { get; } =
+        Array.AsReadOnly(new[] { Firefox, Chrome120, Go, SemiPython, Chrome });
 
     private AetherFingerprint(
         string type,
