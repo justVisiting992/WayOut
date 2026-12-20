@@ -1,0 +1,54 @@
+[
+  {
+    "name": "ghostNeedsClusterEntryDeadAndOutsideAlive",
+    "rule": "condemn only on three legs together"
+  },
+  {
+    "name": "unknownOutsideDefersNeverGhosts",
+    "rule": "outside dead or unknown means wait, never condemn"
+  },
+  {
+    "name": "escapeNeverOscillatesBack",
+    "rule": "escape monotonic peer, scan, carrier, SNI, fingerprint"
+  },
+  {
+    "name": "clusterGuardBoundary4",
+    "rule": "4 distinct all failing brands failures as before"
+  },
+  {
+    "name": "clusterGuardBoundary5",
+    "rule": "5 distinct zero proved brands nobody dead"
+  },
+  {
+    "name": "clusterGuardOneSuccess",
+    "rule": "one success brands failures as before"
+  },
+  {
+    "name": "memoryCommitOnlyPast4096",
+    "rule": "winner commits only after 4096 received bytes"
+  },
+  {
+    "name": "demotionAfterTwoIncidentsClearsOnRx",
+    "rule": "two separate ghost incidents demote, RX proof clears"
+  },
+  {
+    "name": "sniRotationKnownMci",
+    "rule": "MCI h2 leads grok.com, h3 leads www.chess.com, learned second"
+  },
+  {
+    "name": "fingerprintNeverChromeOnIrMci",
+    "rule": "IR-MCI fingerprint rotation excludes chrome"
+  },
+  {
+    "name": "seedPrecedence",
+    "rule": "seed never overwrites fresher cache, never written to cache file"
+  },
+  {
+    "name": "countryUnder10SelectedStays",
+    "rule": "country list omits under 10, selected below 10 stays visible"
+  },
+  {
+    "name": "watcherClassification",
+    "rule": "stall, recovery, handover verdicts match Android table"
+  }
+]

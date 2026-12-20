@@ -1,0 +1,86 @@
+{
+  "source": "WayOut Android v0.9.18-beta, diffed by scripts/check-constants.py",
+  "entry": {
+    "bind": "127.0.0.1:10819",
+    "protocol": "masque",
+    "scan": "balanced",
+    "ip": "both",
+    "sniExplicit": true,
+    "blockedSni": [
+      "www.cloudflare.com"
+    ],
+    "h2Flag": "--h2",
+    "h3Opener": "stun",
+    "quickReconnect": true,
+    "logLevel": "info",
+    "neverFragmentOnIrMci": true
+  },
+  "sniOrder": [
+    "chatgpt.com",
+    "grok.com",
+    "www.chess.com",
+    "www.chatgpt.com",
+    "chat.openai.com",
+    "ws.chatgpt.com",
+    "android.chat.openai.com",
+    "chess.com"
+  ],
+  "knownMciLead": {
+    "h2": "grok.com",
+    "h3": "www.chess.com",
+    "learnedSecond": true
+  },
+  "fingerprints": [
+    "firefox",
+    "chrome-120",
+    "go",
+    "semi-python",
+    "chrome"
+  ],
+  "irMciNeverFingerprint": "chrome",
+  "budgetsSeconds": {
+    "provenPeerPerCarrier": 20,
+    "silentScanCut": 12,
+    "noEvidence": 45,
+    "positiveEvidenceLeadCap": 60,
+    "deepPass": 120,
+    "wholeStartCeiling": 600
+  },
+  "selection": {
+    "batchWidth": 15,
+    "spares": 4,
+    "countryMinConfigs": 10,
+    "selectedCountryBelowMinStaysVisible": true
+  },
+  "memory": {
+    "rxProofBytes": 4096,
+    "maxRememberedNetworks": 32,
+    "maxProvenPeers": 4
+  },
+  "clusterGuard": {
+    "minDistinct": 5
+  },
+  "ghost": {
+    "minZeroProved": 5,
+    "outsideWitness": [
+      "1.1.1.1",
+      "8.8.8.8",
+      "9.9.9.9"
+    ],
+    "selectionMaxRounds": 6,
+    "selectionBudgetSeconds": 240,
+    "handoverMaxRounds": 3,
+    "demoteAfterIncidents": 2
+  },
+  "list": {
+    "cacheFreshHours": 12,
+    "usableFloor": 1000,
+    "sizeCapBytes": 16777216
+  },
+  "heartbeatSeconds": 2.6,
+  "speedTest": {
+    "lightDownMiB": 12,
+    "lightUpMiB": 6
+  },
+  "logCapKb": 512
+}

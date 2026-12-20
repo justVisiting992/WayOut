@@ -1,0 +1,9 @@
+bin/
+obj/
+cores/*
+!cores/.gitkeep
+assets/mixed_seed.txt
+*.user
+
+# Fonts materialize at build time from app/font chunks
+assets/fonts/*.ttf

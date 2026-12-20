@@ -1,0 +1,28 @@
+<Window x:Class="WayOut.Spike.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="WayOut spike" Width="960" Height="640" MinWidth="760" MinHeight="560">
+  <!-- M0 spike: prove Persian shaping, RTL mirror, Vazirmatn, and the
+       2.6s gentler heartbeat at refresh rate on a real Windows device.
+       Toggle button flips FlowDirection and language; screenshot both. -->
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <StackPanel Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Center">
+      <Grid Width="220" Height="220">
+        <Ellipse x:Name="Ring" Stroke="#3E7CB1" StrokeThickness="3" Opacity="0.7">
+          <Ellipse.RenderTransform><ScaleTransform x:Name="RingScale" CenterX="110" CenterY="110"/></Ellipse.RenderTransform>
+        </Ellipse>
+        <Ellipse Width="120" Height="120" Fill="#3E7CB1" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+      <TextBlock x:Name="Status" FontFamily="{StaticResource Vazir}" FontSize="20"
+                 HorizontalAlignment="Center" Margin="0,16,0,0" Text="متصل"/>
+      <Button x:Name="Toggle" Content="English / پارسی" Margin="0,16,0,0" Padding="16,6"
+              Click="OnToggle"/>
+    </StackPanel>
+    <StackPanel Grid.Column="1" Margin="24">
+      <TextBlock x:Name="Body" FontFamily="{StaticResource Vazir}" FontSize="16"
+                 TextWrapping="Wrap"
+                 Text="این نمونه برای اثبات شکل‌دهی پارسی، راست‌چین شدن کامل و فونت وزیرمتن است. Aether و Xray در متن پارسی با خط انگلیسی می‌مانند."/>
+    </StackPanel>
+  </Grid>
+</Window>
