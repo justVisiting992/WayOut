@@ -216,10 +216,10 @@ jobs:
   # only when windows/ changed, so Android pushes stay light; a
   # release run always builds both. Signing gate: a release
   # without the WINDOWS_CERT secrets fails in package-windows.ps1
-  # on purpose, no unsigned Windows asset ever ships. That means
-  # pasting this workflow blocks version runs until the signing
-  # certificate decision is made and the secrets are added; the
-  # timing of that paste is the user's call.
+  # on purpose, no unsigned Windows asset ever ships. Signing is
+  # self-signed like the APK (user ruling 2026-12-20): our own
+  # WayOut certificate in those secrets, public fingerprint pinned
+  # in windows/scripts/pins.env and verified after signing.
   build-windows:
     runs-on: windows-latest
     permissions:
@@ -244,44 +244,64 @@ jobs:
             echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           # Path filter by hand: no third-party paths-filter action.
-          git fetch --depth=2 origin "${{ github.ref }}" || true
-          if git diff --name-only HEAD^ HEAD -- windows/ | grep -q .; then
+          # Diff the whole push, not just the last commit: a
+          # multi-commit push whose windows/ change is not in HEAD
+          # must still build. event.before is the pre-push tip; if
+          # it is missing, zero, or unreachable at this depth, build
+          # anyway. Failing open to a build is the safe side.
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git fetch --depth=100 origin "${{ github.ref }}" || true
+          if ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if git diff --name-only "$BEFORE" HEAD -- windows/ .github/workflows/build.yml | grep -q .; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "No windows/ change, skipping Windows build."
+            echo "No windows/ change in this push, skipping Windows build."
           fi
 
       - name: Set up .NET
         if: steps.gate.outputs.build == 'true'
-        uses: actions/setup-dotnet@v4
+        # Pinned by action version and exact SDK, never floating:
+        # a silent SDK drift must not change a release build.
+        uses: actions/setup-dotnet@v4.3.0
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "10.0.100"
 
       - name: Install Inno Setup
         if: steps.gate.outputs.build == 'true'
-        run: choco install innosetup -y --no-progress
+        run: choco install innosetup --version=6.3.3 -y --no-progress
 
-      - name: Test Windows brain and machinery
+      # One step per test project: in a single pwsh block only the
+      # last native exit code decides the step, so a failing Core
+      # suite would be masked by a passing App suite.
+      - name: Test Windows brain
         if: steps.gate.outputs.build == 'true'
-        run: |
-          dotnet test windows/tests/WayOut.Core.Tests -c Release
-          dotnet test windows/tests/WayOut.Windows.Tests -c Release
-          dotnet test windows/tests/WayOut.App.Tests -c Release
+        run: dotnet test windows/tests/WayOut.Core.Tests -c Release
+      - name: Test Windows machinery
+        if: steps.gate.outputs.build == 'true'
+        run: dotnet test windows/tests/WayOut.Windows.Tests -c Release
+      - name: Test Windows app head
+        if: steps.gate.outputs.build == 'true'
+        run: dotnet test windows/tests/WayOut.App.Tests -c Release
 
-      - name: Package Windows assets
-        if: steps.gate.outputs.build == 'true'
+      # Signing secrets exist only on the release step. A debug
+      # package run never holds the certificate in its environment.
+      - name: Package Windows assets (release, signed)
+        if: steps.gate.outputs.build == 'true' && needs.build.outputs.release == 'true'
         env:
           WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
-        run: |
-          $version = "${{ needs.build.outputs.version }}"
-          if ("${{ needs.build.outputs.release }}" -eq "true") {
-            ./windows/scripts/package-windows.ps1 -Version $version -Release
-          } else {
-            ./windows/scripts/package-windows.ps1 -Version "v0.0.0-dev"
-          }
+        run: ./windows/scripts/package-windows.ps1 -Version "${{ needs.build.outputs.version }}" -Release
+      - name: Package Windows assets (debug, unsigned)
+        if: steps.gate.outputs.build == 'true' && needs.build.outputs.release != 'true'
+        shell: pwsh
+        run: ./windows/scripts/package-windows.ps1 -Version "v0.0.0-dev"
 
       - name: Upload Windows assets
         if: steps.gate.outputs.build == 'true'
