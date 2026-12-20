@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Engine has no WPF and no Windows-only managed API. Job Object
+         P/Invoke is declared here but only called on Windows, so the
+         project stays buildable and testable off Windows. The app head
+         targets net10.0-windows (see spike/WayOut.Spike). -->
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+</Project>
