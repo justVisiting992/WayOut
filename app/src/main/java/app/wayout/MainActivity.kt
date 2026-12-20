@@ -526,12 +526,17 @@ class MainActivity : Activity() {
     // padding, sections sized by wrap_content, match_parent and
     // LinearLayout weights inside the safe area, and logical
     // minimum heights that never shrink to fit. Extra height is
-    // distributed by weight; missing height scrolls. Compact width
-    // is one column. Medium width and up (the official 600dp
-    // breakpoint, landscape phones and tablets) is two columns:
-    // power on the left, status, traffic and country in a
-    // scrollable right column. Window bounds only choose the size
-    // class; they never size a section directly.
+    // distributed by weight; missing height scrolls. Portrait is
+    // always the default one column, tablet included (user order
+    // 2026-12-20): width alone never promotes a portrait window
+    // into the landscape shape. A landscape window at medium
+    // width and up (the official 600dp breakpoint, landscape
+    // phones and tablets) is two columns: power on the left,
+    // status, traffic and country in a scrollable right column.
+    // The width floor stays so a narrow landscape split or
+    // freeform window keeps the readable single column instead
+    // of squeezing two. Window bounds only choose the shape;
+    // they never size a section directly.
     private fun windowHeightPx(): Int =
         if (Build.VERSION.SDK_INT >= 30) windowManager.currentWindowMetrics.bounds.height()
         else resources.displayMetrics.heightPixels
@@ -554,9 +559,20 @@ class MainActivity : Activity() {
     private val windowHeightDp: Float
         get() = windowHeightPx() / resources.displayMetrics.density
 
-    /** Official medium-width breakpoint: landscape phones and tablets. */
+    /**
+     * The landscape shape, by window orientation first (user
+     * order 2026-12-20): a portrait window is always the
+     * default one column, however wide the tablet, and only a
+     * landscape window (wider than tall, the same test the
+     * menus use) at the official 600dp medium-width breakpoint
+     * and up, landscape phones and tablets, takes two columns.
+     * Square counts as portrait, matching the menu test.
+     * Rotation recreates the activity, so the shape is chosen
+     * fresh in onCreate and preserved state rides over as
+     * before.
+     */
     private val mainLayoutTwoColumn: Boolean
-        get() = windowWidthDp >= 600f
+        get() = windowWidthPx() > windowHeightPx() && windowWidthDp >= 600f
 
     /** Official compact-height breakpoint: most landscape phones. */
     private val mainLayoutCompactHeight: Boolean
@@ -651,7 +667,8 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        // Compact width: the whole stack scrolls only when its
+        // Default one column (every portrait window, tablet
+        // included): the whole stack scrolls only when its
         // logical heights exceed the safe area. Two columns: the
         // root never scrolls, the power stays put on the left and
         // only the right column scrolls.

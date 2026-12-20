@@ -16,7 +16,7 @@ public static class Countries
 {
     public sealed record Country(string Code, string EnglishName);
 
-    public static IReadOnlyList<Country> All { get; } = Array.AsReadOnly(new[]
+    public static IReadOnlyList<Country> All { get; } = Array.AsReadOnly(new Country[]
     {
         new("US", "United States"),
         new("NL", "Netherlands"),
