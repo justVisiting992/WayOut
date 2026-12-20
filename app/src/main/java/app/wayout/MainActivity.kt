@@ -1366,7 +1366,7 @@ class MainActivity : Activity() {
                 .apply { topMargin = layoutDp(8) },
         )
 
-        // Country card at the very bottom: an M3 outlined card.
+        // Country card above the footer: an M3 outlined card.
         val countryCard = outlinedCard().apply {
             minimumHeight = layoutDp(64)
             setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
@@ -1404,6 +1404,61 @@ class MainActivity : Activity() {
         })
         countryCard.setOnClickListener { showCountryDialog() }
         addPressScale(countryCard)
+
+        // Footer at the very bottom, under the country card
+        // (user order 2026-12-20): two small centered lines,
+        // the lion-and-sun flag right after the Iran line in
+        // reading order, so Persian mirrors it to the left of
+        // the words. It is a fixed row in the stack, never an
+        // overlay: short windows scroll to it, and the root
+        // insets keep it clear of the navigation bar.
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            contentDescription =
+                L10n.t("Made by love♥️") + " " + L10n.t("in IRAN")
+        }
+        footer.addView(TextView(this).apply {
+            text = L10n.t("Made by love♥️")
+            textSize = ts(DesignTokens.Type.Small)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            typeface = bodyFont
+            setTextColor(palette.onSurfaceVariant)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        val footerIranRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        footerIranRow.addView(TextView(this).apply {
+            text = L10n.t("in IRAN")
+            textSize = ts(DesignTokens.Type.Small)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            typeface = bodyFont
+            setTextColor(palette.onSurfaceVariant)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        footerIranRow.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_flag_lion_sun)
+                scaleType = ImageView.ScaleType.FIT_XY
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            // The flag asset is 1050 by 600, so 21 by 12
+            // keeps its exact proportions at footer size.
+            LinearLayout.LayoutParams(layoutDp(21), layoutDp(12)).apply {
+                marginStart = layoutDp(6)
+            },
+        )
+        footer.addView(
+            footerIranRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { gravity = Gravity.CENTER_HORIZONTAL },
+        )
 
         // Assembly by window size class. Weights distribute only
         // the height left after logical minimums, gaps and insets;
@@ -1450,6 +1505,13 @@ class MainActivity : Activity() {
             )
             rightColumn.addView(
                 countryCard,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
+            rightColumn.addView(
+                footer,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1531,6 +1593,13 @@ class MainActivity : Activity() {
             )
             body.addView(
                 countryCard,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
+            body.addView(
+                footer,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,

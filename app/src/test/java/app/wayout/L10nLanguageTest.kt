@@ -57,6 +57,18 @@ class L10nLanguageTest {
     }
 
     @Test
+    fun footerReadsNaturallyInEveryLanguage() {
+        assertEquals("Made by love♥️", L10n.translate("Made by love♥️", L10n.ENGLISH))
+        assertEquals("in IRAN", L10n.translate("in IRAN", L10n.ENGLISH))
+        assertEquals("با عشق ساخته‌شده♥️", L10n.translate("Made by love♥️", L10n.PERSIAN))
+        assertEquals("در ایران", L10n.translate("in IRAN", L10n.PERSIAN))
+        assertEquals("用爱制作♥️", L10n.translate("Made by love♥️", L10n.CHINESE))
+        assertEquals("在伊朗", L10n.translate("in IRAN", L10n.CHINESE))
+        assertEquals("Сделано с любовью♥️", L10n.translate("Made by love♥️", L10n.RUSSIAN))
+        assertEquals("в Иране", L10n.translate("in IRAN", L10n.RUSSIAN))
+    }
+
+    @Test
     fun dynamicSentencesReadNaturally() {
         assertEquals("12 个配置", L10n.translate("12 configs", L10n.CHINESE))
         assertEquals("1 конфиг", L10n.translate("1 configs", L10n.RUSSIAN))
