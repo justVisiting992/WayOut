@@ -341,9 +341,14 @@ public static class TunVerificationRunner
             using (client)
             {
                 var stream = client.GetStream();
-                var request = "GET /generate_204 HTTP/1.1\r\n" +
+                // ASCII bytes, same shape as CheckedFirstSelection:
+                // a u8 suffix binds only to the last literal, so
+                // string concatenation would hand WriteAsync a
+                // string, not bytes (CI 226 CS1503).
+                var request = Encoding.ASCII.GetBytes(
+                    "GET /generate_204 HTTP/1.1\r\n" +
                     "Host: connectivitycheck.gstatic.com\r\n" +
-                    "Connection: close\r\n\r\n"u8.ToArray();
+                    "Connection: close\r\n\r\n");
                 await stream.WriteAsync(request, ct);
                 var statusLine = await ReadStatusLineAsync(stream, ct);
                 return statusLine is not null &&
