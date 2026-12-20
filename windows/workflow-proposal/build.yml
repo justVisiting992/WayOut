@@ -285,19 +285,33 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $floor = [version]'6.3.3'
-          $candidates = @(
-            (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
-          if (-not $candidates) {
+          # Real installs first. Get-Command can resolve the
+          # Chocolatey shim, whose FileVersion is 0.0.0.0 and
+          # which failed run 215 before the real ISCC was seen,
+          # so shim paths and zero versions are never candidates.
+          function Get-RealIscc {
+            $paths = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+            )
+            foreach ($path in $paths) {
+              if (-not $path -or -not (Test-Path $path)) { continue }
+              if ($path -match 'chocolatey') { continue }
+              $fileVersion = (Get-Item $path).VersionInfo.FileVersion
+              if (-not $fileVersion) { continue }
+              if ([version]$fileVersion -eq [version]'0.0.0.0') { continue }
+              return $path
+            }
+            return $null
+          }
+          $iscc = Get-RealIscc
+          if (-not $iscc) {
             choco install innosetup --version=6.3.3 -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
-            $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
-              Where-Object { Test-Path $_ }
+            $iscc = Get-RealIscc
           }
-          if (-not $candidates) { throw "ISCC.exe not found after install attempt." }
-          $iscc = $candidates[0]
+          if (-not $iscc) { throw "Real ISCC.exe not found after install attempt." }
           $version = [version](Get-Item $iscc).VersionInfo.FileVersion
           Write-Host "ISCC: $iscc (version $version, floor $floor)"
           if ($version -lt $floor) {
