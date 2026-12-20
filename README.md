@@ -21,7 +21,7 @@ the entry first.
 ![Checked first](https://img.shields.io/badge/CHECKED--FIRST-THEN_SERVED-7B1FA2?style=for-the-badge&labelColor=404040)
 
 ![Android](https://img.shields.io/badge/Android-arm64--v8a_%2B_armeabi--v7a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
-![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI-1E88E5?style=for-the-badge&labelColor=404040)
+![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI_%C2%B7_ZH_%C2%B7_RU-1E88E5?style=for-the-badge&labelColor=404040)
 ![Updates](https://img.shields.io/badge/UPDATES-VIA_GITHUB-FF9800?style=for-the-badge&labelColor=404040)
 
 **[⬇️ Download](#download) · [📸 Screenshots](#screenshots) · [✨ Features](#features) · [🔗 How it works](#how-it-works) · [⚠️ Good to know](#good-to-know) · [🙏 Built on](#built-on)**
@@ -97,7 +97,7 @@ release.
 | 🚀 | **Speed test** | Delay, jitter, download and upload through the chain. Light by default, about 18 MB in total, or pick 20, 50, 100 or 500 MB download with half that upload, exact caps, cost stated before Start. The animated gauge draws download and upload as two glowing curves in their legend colors and finishes on DONE with both results on the scale. Closing and reopening the menu keeps a running or finished test. Changing the exit or disconnecting resets it, so old numbers never stand under a new exit. |
 | 📈 | **Live traffic** | Speed and total counters with a graph, right on the main screen. |
 | 🪜 | **Session steps and log** | Every stage of the connection in plain words, and a full log to share when something goes wrong. |
-| 🦁 | **English and پارسی** | Full Persian translation with Vazirmatn, proper RTL layout, lion and sun flag in the language picker. |
+| 🦁 | **English, پارسی, 简体中文, Русский** | Full Persian translation with Vazirmatn and proper RTL layout, plus Simplified Chinese and Russian written naturally, not word-swapped. First launch follows the phone language. |
 | 🎨 | **Themes** | Dark, light, AMOLED true black, system, seven color accents and Material You. |
 | 📐 | **Responsive layout** | One column on phones. On landscape and tablets the power key sits left, with status, traffic and country in a scrollable right column. Logical heights never shrink to fit; short windows scroll instead of clipping. Rotating keeps open menus, unsaved settings, pasted links, scroll and expansion where they were. |
 | 📣 | **Announcements** | The maintainer can push a one-time message to installed apps from a public file in this repository. It appears once, in your language, after connecting. No new release needed to announce. |

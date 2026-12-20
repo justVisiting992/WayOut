@@ -316,8 +316,19 @@ class L10nUpdateSubtitleTest {
     fun englishSubtitleReadsWhole() {
         assertEquals(
             "WayOut 0.9.18-beta is on GitHub. You have 0.9.17-beta.",
-            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", persian = false),
+            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", L10n.ENGLISH),
         )
+    }
+
+    @Test
+    fun chineseAndRussianSectionsSelectAndFallBack() {
+        val body = "## English\n\nEnglish note.\n\n" +
+            "## 简体中文\n\n中文说明。\n\n## Русский\n\nРусская заметка."
+        assertEquals("中文说明。", ReleaseNotes.select(body, "zh"))
+        assertEquals("Русская заметка.", ReleaseNotes.select(body, "ru"))
+        val enFa = "## English\n\nEnglish note.\n\n## پارسی\n\nیادداشت."
+        assertEquals("English note.", ReleaseNotes.select(enFa, "zh"))
+        assertEquals("English note.", ReleaseNotes.select(enFa, "ru"))
     }
 
     @Test
@@ -325,7 +336,19 @@ class L10nUpdateSubtitleTest {
         assertEquals(
             "WayOut 0.9.18-beta روی GitHub منتشر شده است. " +
                 "نسخهٔ شما 0.9.17-beta است.",
-            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", persian = true),
+            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", L10n.PERSIAN),
+        )
+    }
+
+    @Test
+    fun chineseAndRussianSubtitlesTranslateBothSentences() {
+        assertEquals(
+            "WayOut 0.9.18-beta 已发布到 GitHub。你当前是 0.9.17-beta 版。",
+            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", L10n.CHINESE),
+        )
+        assertEquals(
+            "WayOut 0.9.18-beta уже на GitHub. У вас 0.9.17-beta.",
+            L10n.updateSubtitle("0.9.18-beta", "0.9.17-beta", L10n.RUSSIAN),
         )
     }
 }

@@ -1,16 +1,19 @@
 package app.wayout.engine
 
 /**
- * Bilingual release notes (user order, 2026-12-19): every
- * release carries two notes, English and Persian, in the one
- * file the publish workflow reads verbatim as the GitHub
- * release body (docs/releases/<version>.md). The English note
- * sits under a "## English" heading, the Persian note under
- * "## پارسی". GitHub readers see both; the app shows only the
- * note in the app language, styled by the app, never raw
- * markdown. scripts/check-version.sh refuses a release whose
- * notes file lacks either heading, so a one-language release
- * cannot ship by accident.
+ * Release notes (user order, 2026-12-19): every release
+ * carries English and Persian notes in the one file the
+ * publish workflow reads verbatim as the GitHub release body
+ * (docs/releases/<version>.md), under "## English" and
+ * "## پارسی" headings. The app also understands "## 简体中文"
+ * and "## Русский" sections when a future release carries
+ * them; until then a Chinese or Russian app reads the
+ * English note, never a blank card. GitHub readers see every
+ * section; the app shows only the note in the app language,
+ * styled by the app, never raw markdown.
+ * scripts/check-version.sh refuses a release whose notes
+ * file lacks the English or Persian heading, so the two
+ * standing notes cannot ship missing by accident.
  *
  * The parser is markdown-lite and safe by construction: it
  * understands headings, dash, star or plus bullets, numbered items,
@@ -35,6 +38,19 @@ object ReleaseNotes {
 
     const val ENGLISH_HEADING = "## English"
     const val PERSIAN_HEADING = "## پارسی"
+    const val CHINESE_HEADING = "## 简体中文"
+    const val RUSSIAN_HEADING = "## Русский"
+
+    private val HEADINGS = setOf(
+        ENGLISH_HEADING, PERSIAN_HEADING, CHINESE_HEADING, RUSSIAN_HEADING,
+    )
+
+    private fun headingFor(lang: String): String = when (lang) {
+        "fa" -> PERSIAN_HEADING
+        "zh" -> CHINESE_HEADING
+        "ru" -> RUSSIAN_HEADING
+        else -> ENGLISH_HEADING
+    }
 
     sealed interface Segment {
         data class Text(val text: String) : Segment
@@ -71,7 +87,7 @@ object ReleaseNotes {
         }
         for (line in body.replace("\r\n", "\n").replace('\r', '\n').lines()) {
             val trimmed = line.trim()
-            if (trimmed == ENGLISH_HEADING || trimmed == PERSIAN_HEADING) {
+            if (trimmed in HEADINGS) {
                 flush()
                 heading = trimmed
                 text = StringBuilder()
@@ -93,16 +109,29 @@ object ReleaseNotes {
      * (older releases): the whole body, so pre-bilingual
      * releases still read whole.
      */
-    fun select(body: String, persian: Boolean): String {
+    fun select(body: String, persian: Boolean): String =
+        select(body, if (persian) "fa" else "en")
+
+    /**
+     * The note in a named language: that section when present
+     * and nonempty, else English, else Persian, else the
+     * first nonempty section. Chinese and Russian sections
+     * are honored the day a release carries them; before
+     * that, those apps read English.
+     */
+    fun select(body: String, lang: String): String {
         val headed = sections(body)
         if (headed.isEmpty()) return body.trim()
-        val wantedHeading = if (persian) PERSIAN_HEADING else ENGLISH_HEADING
-        val otherHeading = if (persian) ENGLISH_HEADING else PERSIAN_HEADING
-        val wanted = headed.firstOrNull { it.heading == wantedHeading }
-            ?.text?.trim().orEmpty()
-        if (wanted.isNotEmpty()) return wanted
-        return headed.firstOrNull { it.heading == otherHeading }
-            ?.text?.trim().orEmpty()
+        val order = listOf(
+            headingFor(lang), ENGLISH_HEADING, PERSIAN_HEADING,
+            CHINESE_HEADING, RUSSIAN_HEADING,
+        ).distinct()
+        for (heading in order) {
+            val text = headed.firstOrNull { it.heading == heading }
+                ?.text?.trim().orEmpty()
+            if (text.isNotEmpty()) return text
+        }
+        return ""
     }
 
     /** The per-language cap [capPerLanguage] applies by default. */
@@ -152,7 +181,7 @@ object ReleaseNotes {
         // heading would end the section early on the next
         // select; the line was not a heading, so it goes.
         val lastLine = capped.substringAfterLast('\n').trim()
-        if (lastLine == ENGLISH_HEADING || lastLine == PERSIAN_HEADING) {
+        if (lastLine in HEADINGS) {
             capped = capped.substringBeforeLast('\n', "").trimEnd()
         }
         return capped

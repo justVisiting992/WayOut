@@ -27,7 +27,7 @@
 ![Checked first](https://img.shields.io/badge/CHECKED--FIRST-THEN_SERVED-7B1FA2?style=for-the-badge&labelColor=404040)
 
 ![Android](https://img.shields.io/badge/Android-arm64--v8a_%2B_armeabi--v7a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
-![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI-1E88E5?style=for-the-badge&labelColor=404040)
+![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI_%C2%B7_ZH_%C2%B7_RU-1E88E5?style=for-the-badge&labelColor=404040)
 ![Updates](https://img.shields.io/badge/UPDATES-VIA_GITHUB-FF9800?style=for-the-badge&labelColor=404040)
 
 </div>
@@ -191,8 +191,8 @@ b18406d4cdbc2b867b85dbdcbcc92dbd7b06c5254342b87b16f77bc8f4754df6
 </tr>
 <tr>
 <td align="center">🦁</td>
-<td align="right"><b>پارسی و English</b></td>
-<td align="right">ترجمهٔ کامل پارسی با فونت Vazirmatn، چیدمان درست راست‌به‌چپ و پرچم شیر و خورشید در انتخاب زبان.</td>
+<td align="right"><b>پارسی، English، 简体中文، Русский</b></td>
+<td align="right">ترجمهٔ کامل پارسی با فونت Vazirmatn و چیدمان درست راست‌به‌چپ، و چینی ساده و روسی با جمله‌بندی طبیعی، نه ترجمهٔ کلمه‌به‌کلمه. در اولین اجرا، زبان گوشی انتخاب می‌شود.</td>
 </tr>
 <tr>
 <td align="center">🎨</td>

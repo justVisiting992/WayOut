@@ -129,6 +129,22 @@ class AnnouncementsTest {
     }
 
     @Test
+    fun chineseAndRussianFieldsParseAndFallBack() {
+        val parsed = Announcements.parse(
+            "{\"announcements\":[{\"id\":\"note\"," +
+                "\"title_zh\":\"标题\",\"body_zh\":\"正文\"," +
+                "\"body_ru\":\"Текст\",\"body_en\":\"Body\"}]}",
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("正文", parsed[0].body("zh"))
+        assertEquals("标题", parsed[0].title("zh"))
+        assertEquals("Текст", parsed[0].body("ru"))
+        // No Russian title: English stands in, never blank.
+        assertEquals("", parsed[0].title("ru"))
+        assertEquals("Body", parsed[0].body("fa"))
+    }
+
+    @Test
     fun expiryDateShowsThroughThatDateUtc() {
         val expiry = Announcements.parseExpiry("2026-12-31")!!
         val through = Announcements.parseExpiry("2027-01-01T00:00:00Z")!!

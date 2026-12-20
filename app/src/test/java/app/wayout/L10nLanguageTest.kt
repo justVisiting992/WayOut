@@ -4,11 +4,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * First-launch language invariants: a Persian system locale
- * in any variant form (fa, fa-IR, fa-AF, fa_IR, FA) opens
- * Persian, every other or missing system language opens
- * English, and a manual choice wins in both directions
- * over the system language on later launches.
+ * First-launch language invariants: Persian in any variant
+ * opens Persian, Russian opens Russian, Simplified Chinese
+ * opens Chinese, Traditional Chinese and every other or
+ * missing system language open English, and a manual choice
+ * wins in every direction over the system language. The
+ * fixed tables are complete: Chinese and Russian carry
+ * exactly the Persian table's keys.
  */
 class L10nLanguageTest {
     @Test
@@ -34,6 +36,36 @@ class L10nLanguageTest {
     }
 
     @Test
+    fun firstLaunchRussianAndSimplifiedChinese() {
+        assertEquals(L10n.RUSSIAN, L10n.resolveLanguage(null, "ru"))
+        assertEquals(L10n.RUSSIAN, L10n.resolveLanguage(null, "ru-RU"))
+        assertEquals(L10n.CHINESE, L10n.resolveLanguage(null, "zh"))
+        assertEquals(L10n.CHINESE, L10n.resolveLanguage(null, "zh-Hans"))
+        assertEquals(L10n.CHINESE, L10n.resolveLanguage(null, "zh-Hans-CN"))
+        assertEquals(L10n.CHINESE, L10n.resolveLanguage(null, "zh-CN"))
+        assertEquals(L10n.CHINESE, L10n.resolveLanguage(null, "zh-SG"))
+        // Traditional Chinese is not claimed: English, honestly.
+        assertEquals(L10n.ENGLISH, L10n.resolveLanguage(null, "zh-Hant"))
+        assertEquals(L10n.ENGLISH, L10n.resolveLanguage(null, "zh-TW"))
+        assertEquals(L10n.ENGLISH, L10n.resolveLanguage(null, "zh-HK"))
+    }
+
+    @Test
+    fun tablesAreComplete() {
+        assertEquals(L10n.tableKeys(L10n.PERSIAN), L10n.tableKeys(L10n.CHINESE))
+        assertEquals(L10n.tableKeys(L10n.PERSIAN), L10n.tableKeys(L10n.RUSSIAN))
+    }
+
+    @Test
+    fun dynamicSentencesReadNaturally() {
+        assertEquals("12 个配置", L10n.translate("12 configs", L10n.CHINESE))
+        assertEquals("1 конфиг", L10n.translate("1 configs", L10n.RUSSIAN))
+        assertEquals("3 конфига", L10n.translate("3 configs", L10n.RUSSIAN))
+        assertEquals("12 конфигов", L10n.translate("12 configs", L10n.RUSSIAN))
+        assertEquals("21 конфиг", L10n.translate("21 configs", L10n.RUSSIAN))
+    }
+
+    @Test
     fun manualChoiceWinsBothDirections() {
         // English chosen by hand on a Persian phone stays English.
         assertEquals(L10n.ENGLISH, L10n.resolveLanguage(L10n.ENGLISH, "fa"))
@@ -41,5 +73,8 @@ class L10nLanguageTest {
         // Persian chosen by hand on an English phone stays Persian.
         assertEquals(L10n.PERSIAN, L10n.resolveLanguage(L10n.PERSIAN, "en"))
         assertEquals(L10n.PERSIAN, L10n.resolveLanguage(L10n.PERSIAN, null))
+        assertEquals(L10n.CHINESE, L10n.resolveLanguage(L10n.CHINESE, "ru"))
+        assertEquals(L10n.RUSSIAN, L10n.resolveLanguage(L10n.RUSSIAN, "zh-Hans"))
+        assertEquals(L10n.ENGLISH, L10n.resolveLanguage("de", "ru"))
     }
 }

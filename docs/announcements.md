@@ -43,10 +43,10 @@ announced. Never put anything private in it.
 | Field | Needed | Meaning |
 |---|---|---|
 | `id` | yes | Unique name for this announcement, letters, digits, dot, dash and underscore. A phone that dismissed this id never sees it again, so a new message needs a new id. |
-| `body_en` / `body_fa` | one of them | The message. Plain text only. An `https` address written in the body is shown as a clickable link in the dialogue. If one language is missing, the other shows in both. |
-| `title_en` / `title_fa` | no | Dialogue title. Without one, the app shows its own Announcement title. |
+| `body_en` / `body_fa` / `body_zh` / `body_ru` | one of them | The message in English, Persian, Simplified Chinese or Russian. Plain text only. An `https` address written in the body is shown as a clickable link in the dialogue. A missing language falls back to English, then Persian, then the first language present. |
+| `title_en` / `title_fa` / `title_zh` / `title_ru` | no | Dialogue title. Without one, the app shows its own Announcement title. |
 | `link_url` | no | An `https` link. It opens only when the user taps the link button. |
-| `link_label_en` / `link_label_fa` | no | Link button text. Without one, the app shows its own Open link text. |
+| `link_label_en` / `link_label_fa` / `link_label_zh` / `link_label_ru` | no | Link button text. Without one, the app shows its own Open link text. |
 | `expires_at` | no | A date like `2026-12-31`. The announcement shows through that date in UTC, then stops by itself. |
 | `min_version` | no | Only versions at or above this one see it, for example `0.9.17-beta`. |
 | `max_version` | no | Only versions at or below this one see it. To reach everyone older than a fix, set this to the last affected version. |

@@ -62,19 +62,40 @@ data class Announcement(
     val linkUrl: String,
     val linkLabelFa: String,
     val linkLabelEn: String,
+    val titleZh: String = "",
+    val bodyZh: String = "",
+    val linkLabelZh: String = "",
+    val titleRu: String = "",
+    val bodyRu: String = "",
+    val linkLabelRu: String = "",
     val expiresAtMs: Long?,
     val minVersion: String,
     val maxVersion: String,
 ) {
-    fun title(isFa: Boolean): String =
-        (if (isFa) titleFa.ifEmpty { titleEn } else titleEn.ifEmpty { titleFa })
+    // Language fallback, one road for title, body and label:
+    // the asked language first, then English, then Persian,
+    // then Chinese, then Russian, first nonempty wins. An
+    // announcement written in one language still shows in
+    // every app language instead of vanishing.
+    private fun pick(lang: String, fa: String, en: String, zh: String, ru: String): String {
+        val ordered = when (lang) {
+            "fa" -> listOf(fa, en, zh, ru)
+            "zh" -> listOf(zh, en, fa, ru)
+            "ru" -> listOf(ru, en, fa, zh)
+            else -> listOf(en, fa, zh, ru)
+        }
+        return ordered.firstOrNull { it.isNotEmpty() }.orEmpty()
+    }
 
-    fun body(isFa: Boolean): String =
-        (if (isFa) bodyFa.ifEmpty { bodyEn } else bodyEn.ifEmpty { bodyFa })
+    fun title(lang: String): String = pick(lang, titleFa, titleEn, titleZh, titleRu)
+    fun body(lang: String): String = pick(lang, bodyFa, bodyEn, bodyZh, bodyRu)
+    fun linkLabel(lang: String): String =
+        pick(lang, linkLabelFa, linkLabelEn, linkLabelZh, linkLabelRu)
 
-    fun linkLabel(isFa: Boolean): String =
-        (if (isFa) linkLabelFa.ifEmpty { linkLabelEn }
-        else linkLabelEn.ifEmpty { linkLabelFa })
+    // Boolean roads kept for older callers and tests.
+    fun title(isFa: Boolean): String = title(if (isFa) "fa" else "en")
+    fun body(isFa: Boolean): String = body(if (isFa) "fa" else "en")
+    fun linkLabel(isFa: Boolean): String = linkLabel(if (isFa) "fa" else "en")
 }
 
 /** One https link found in an announcement body, by character range. */
@@ -206,7 +227,11 @@ object Announcements {
         if (!ID_SHAPE.matches(id)) return null
         val bodyFa = clean(entry.optString("body_fa"), MAX_TEXT)
         val bodyEn = clean(entry.optString("body_en"), MAX_TEXT)
-        if (bodyFa.isEmpty() && bodyEn.isEmpty()) return null
+        val bodyZh = clean(entry.optString("body_zh"), MAX_TEXT)
+        val bodyRu = clean(entry.optString("body_ru"), MAX_TEXT)
+        if (bodyFa.isEmpty() && bodyEn.isEmpty() &&
+            bodyZh.isEmpty() && bodyRu.isEmpty()
+        ) return null
         val link = entry.optString("link_url").trim()
             .takeIf { isHttps(it) }.orEmpty()
         return Announcement(
@@ -220,6 +245,14 @@ object Announcements {
             else clean(entry.optString("link_label_fa"), MAX_LABEL),
             linkLabelEn = if (link.isEmpty()) ""
             else clean(entry.optString("link_label_en"), MAX_LABEL),
+            titleZh = clean(entry.optString("title_zh"), MAX_TITLE),
+            bodyZh = bodyZh,
+            linkLabelZh = if (link.isEmpty()) ""
+            else clean(entry.optString("link_label_zh"), MAX_LABEL),
+            titleRu = clean(entry.optString("title_ru"), MAX_TITLE),
+            bodyRu = bodyRu,
+            linkLabelRu = if (link.isEmpty()) ""
+            else clean(entry.optString("link_label_ru"), MAX_LABEL),
             expiresAtMs = parseExpiry(entry.optString("expires_at").trim()),
             minVersion = clean(entry.optString("min_version"), 32),
             maxVersion = clean(entry.optString("max_version"), 32),

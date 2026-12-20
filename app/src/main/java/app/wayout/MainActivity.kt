@@ -160,11 +160,23 @@ class MainActivity : Activity() {
     // 2026-12-13): Rajdhani has no Persian glyphs, and mixing
     // fallback Persian into Rajdhani Latin reads broken. The
     // wordmark keeps Rajdhani through wordmarkFont below.
+    // Display face per language: Persian Vazirmatn, Chinese
+    // and Russian the platform sans bold (Rajdhani carries no
+    // CJK or Cyrillic glyphs, fallback mixing reads broken),
+    // English Rajdhani.
     private val rajdhaniBold: Typeface by lazy {
-        resources.getFont(if (L10n.isFa) R.font.vazirmatn_bold else R.font.rajdhani_bold)
+        when {
+            L10n.isFa -> resources.getFont(R.font.vazirmatn_bold)
+            L10n.usesPlatformSans -> Typeface.DEFAULT_BOLD
+            else -> resources.getFont(R.font.rajdhani_bold)
+        }
     }
     private val rajdhaniSemiBold: Typeface by lazy {
-        resources.getFont(if (L10n.isFa) R.font.vazirmatn_medium else R.font.rajdhani_semibold)
+        when {
+            L10n.isFa -> resources.getFont(R.font.vazirmatn_medium)
+            L10n.usesPlatformSans -> Typeface.DEFAULT_BOLD
+            else -> resources.getFont(R.font.rajdhani_semibold)
+        }
     }
     private val wordmarkFont: Typeface by lazy { resources.getFont(R.font.rajdhani_bold) }
     // Text fields wear the body font of the app language. The
@@ -740,7 +752,7 @@ class MainActivity : Activity() {
             textSize = ts(DesignTokens.Type.Label)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            letterSpacing = if (L10n.isFa) 0f else 0.18f
+            letterSpacing = if (L10n.language == L10n.ENGLISH) 0.18f else 0f
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, layoutDp(2), 0, 0)
         })
@@ -1254,7 +1266,7 @@ class MainActivity : Activity() {
                 maxLines = 1
                 gravity = Gravity.CENTER
                 typeface = rajdhaniBold
-                letterSpacing = if (L10n.isFa) 0f else 0.22f
+                letterSpacing = if (L10n.language == L10n.ENGLISH) 0.22f else 0f
                 setTextColor(wordColor)
                 setShadowLayer(dp(5).toFloat(), 0f, 0f, glowOf(wordColor, if (darkMode) 140 else 65))
                 // Persian vertical words flip 180 degrees
@@ -2087,7 +2099,7 @@ class MainActivity : Activity() {
         private val peakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = peakColor
             typeface = rajdhaniBold
-            letterSpacing = if (L10n.isFa) 0f else 0.04f
+            letterSpacing = if (L10n.language == L10n.ENGLISH) 0.04f else 0f
             setShadowLayer(
                 dp(6).toFloat(), 0f, 0f,
                 Color.argb(
@@ -4815,7 +4827,7 @@ class MainActivity : Activity() {
             gravity = Gravity.START
             textSize = DesignTokens.Type.Label
             typeface = rajdhaniBold
-            letterSpacing = if (L10n.isFa) 0f else 0.12f
+            letterSpacing = if (L10n.language == L10n.ENGLISH) 0.12f else 0f
             setTextColor(palette.primary)
             setPaddingRelative(dp(2), 0, 0, dp(8))
         }
@@ -5111,7 +5123,7 @@ class MainActivity : Activity() {
             }
         }
         val panel = session.panel
-        val title = entry.title(L10n.isFa).ifEmpty { L10n.t("Announcement") }
+        val title = entry.title(L10n.language).ifEmpty { L10n.t("Announcement") }
         panel.addView(TextView(this).apply {
             text = title
             textSize = DesignTokens.Type.SheetTitle
@@ -5119,7 +5131,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
         })
         panel.addView(TextView(this).apply {
-            text = announcementBodyText(entry.body(L10n.isFa))
+            text = announcementBodyText(entry.body(L10n.language))
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
             setLinkTextColor(palette.primary)
@@ -5164,7 +5176,7 @@ class MainActivity : Activity() {
         buttons.addView(gotItButton)
         if (entry.linkUrl.isNotEmpty()) {
             val linkButton = Button(this).apply {
-                text = entry.linkLabel(L10n.isFa)
+                text = entry.linkLabel(L10n.language)
                     .ifEmpty { L10n.t("Open link") }
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniBold
@@ -5328,7 +5340,7 @@ class MainActivity : Activity() {
         // alone, blank sections or a lone rule parse to no
         // blocks, and an empty padded card is not a note.
         val noteBlocks = ReleaseNotes.parse(
-            ReleaseNotes.select(info.notes, L10n.isFa),
+            ReleaseNotes.select(info.notes, L10n.language),
         )
         if (noteBlocks.isNotEmpty()) {
             content.addView(releaseNotesCard(noteBlocks), topMarginParams())
@@ -6445,19 +6457,26 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(DesignTokens.Space.S1) })
         batteryEntry = batteryCard
-        // Language at the very top (user order 2026-12-13):
-        // Persian with the lion and sun flag, English beside it.
-        // Staged like every other setting; the tick saves and the
-        // activity recreates in the new language, RTL and
-        // Vazirmatn included.
+        // Language at the very top: Persian with the lion and
+        // sun flag, English, Simplified Chinese and Russian,
+        // each named in its own language. Staged like every
+        // other setting; the tick saves and the activity
+        // recreates in the new language, direction and font
+        // included.
         val languageBody = section(
             "Language",
             "Language of the app. Applies when you save.",
         )
         val languageMarks = ArrayList<TextView>()
         val languageRows = ArrayList<LinearLayout>()
+        val languageChoices = listOf(
+            L10n.PERSIAN to "پارسی",
+            L10n.ENGLISH to "English",
+            L10n.CHINESE to "简体中文",
+            L10n.RUSSIAN to "Русский",
+        )
         fun markLanguages() {
-            val langs = listOf(L10n.PERSIAN, L10n.ENGLISH)
+            val langs = languageChoices.map { it.first }
             for ((index, lang) in langs.withIndex()) {
                 val mark = languageMarks[index]
                 if (lang == stagedLanguage) {
@@ -6469,12 +6488,12 @@ class MainActivity : Activity() {
                 }
                 if (index < languageRows.size) {
                     languageRows[index].contentDescription =
-                        (if (lang == L10n.PERSIAN) "پارسی" else "English") +
+                        languageChoices[index].second +
                             if (lang == stagedLanguage) L10n.t(", selected") else ""
                 }
             }
         }
-        for ((lang, label) in listOf(L10n.PERSIAN to "پارسی", L10n.ENGLISH to "English")) {
+        for ((lang, label) in languageChoices) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -6504,7 +6523,11 @@ class MainActivity : Activity() {
             } else {
                 row.addView(
                     TextView(this).apply {
-                        text = "🇬🇧"
+                        text = when (lang) {
+                            L10n.CHINESE -> "🇨🇳"
+                            L10n.RUSSIAN -> "🇷🇺"
+                            else -> "🇬🇧"
+                        }
                         textSize = DesignTokens.Type.Body
                         gravity = Gravity.CENTER
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -6517,11 +6540,10 @@ class MainActivity : Activity() {
             row.addView(
                 TextView(this).apply {
                     text = label
-                    // Same start alignment both rows: Persian
-                    // and English labels sit at the same edge
-                    // (right in Persian) under the locale
-                    // paragraph direction, flag leading and
-                    // radio trailing in both.
+                    // Same start alignment every row: labels
+                    // sit at the same edge (right in Persian)
+                    // under the locale paragraph direction,
+                    // flag leading and radio trailing.
                     gravity = Gravity.START
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurface)
@@ -6637,7 +6659,7 @@ class MainActivity : Activity() {
             text = L10n.t("Color theme")
             textSize = DesignTokens.Type.Detail
             typeface = rajdhaniBold
-            letterSpacing = if (L10n.isFa) 0f else 0.08f
+            letterSpacing = if (L10n.language == L10n.ENGLISH) 0.08f else 0f
             setTextColor(palette.onSurfaceVariant)
             setPadding(dp(DesignTokens.Space.S1), dp(16), dp(DesignTokens.Space.S1), dp(4))
         })
@@ -7371,7 +7393,7 @@ class MainActivity : Activity() {
      */
     private fun geoStatusLine(failed: Boolean): String {
         val updatedAt = Engine.geoUpdatedAt(this)
-        val date = SimpleDateFormat("d MMM yyyy", if (L10n.isFa) Locale("fa") else Locale.US).format(Date(updatedAt))
+        val date = SimpleDateFormat("d MMM yyyy", L10n.localeFor(L10n.language)).format(Date(updatedAt))
         val source = GeoAssets.SOURCES.firstOrNull { it.id == Engine.geoSource(this) }?.displayName?.let { L10n.t(it) }
             ?: Engine.geoSource(this)
         return when {
@@ -10453,7 +10475,7 @@ class MainActivity : Activity() {
         this.text = L10n.t(text)
         textSize = DesignTokens.Type.Label
         typeface = rajdhaniBold
-        letterSpacing = if (L10n.isFa) 0f else 0.14f
+        letterSpacing = if (L10n.language == L10n.ENGLISH) 0.14f else 0f
         setTextColor(color)
     }
 
@@ -10755,7 +10777,7 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             headRow.addView(
-                eyebrow(if (L10n.isFa) L10n.t(title) else title.uppercase(Locale.US)),
+                eyebrow(if (L10n.language == L10n.ENGLISH) title.uppercase(Locale.US) else L10n.t(title)),
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
             val hits = checks.count { it.hit == true }
@@ -10875,7 +10897,7 @@ class MainActivity : Activity() {
     private fun infoCard(risk: Cleanness.Result): View {
         fun cell(label: String, value: String): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(eyebrow(if (L10n.isFa) L10n.t(label) else label.uppercase(Locale.US)))
+            addView(eyebrow(if (L10n.language == L10n.ENGLISH) label.uppercase(Locale.US) else L10n.t(label)))
             addView(TextView(this@MainActivity).apply {
                 text = value
                 textSize = DesignTokens.Type.Detail
