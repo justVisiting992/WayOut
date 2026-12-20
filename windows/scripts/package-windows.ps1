@@ -1,8 +1,12 @@
 # Package WayOut Windows, plan sections 8 and 9. One script CI and
 # a human run alike: fetch pinned cores and seed, decode fonts,
-# publish self-contained single-file per arch, lay out cores beside
-# the exe, portable zip with the portable.txt marker, per-user
-# installer for x64, SHA256SUMS beside every asset, verify-exe gate.
+# publish self-contained per arch the PattN way (user ruling
+# 2026-12-20): the runtime rides inside the package so no runtime
+# download stands between user and app, but ONE copy per arch,
+# shared by app and helper in a single folder, never two
+# single-file exes each embedding their own runtime, and never
+# both arches in one download. Portable zip and per-user
+# installer per arch, SHA256SUMS beside every asset, verify gate.
 # Usage: package-windows.ps1 -Version v0.9.19-beta [-Release]
 #
 # Every native command goes through Invoke-Native: PowerShell does
@@ -43,7 +47,8 @@ $numeric = ($Version -replace '^v', '' -replace '-.*$', '')
 
 # Clean staging and this version's old assets: nothing stale can
 # ride into a zip, an installer or the sums file.
-foreach ($stale in @("win-x64", "win-arm64", "installer-x64")) {
+foreach ($stale in @("win-x64", "win-arm64",
+    "installer-win-x64", "installer-win-arm64")) {
   $path = Join-Path $dist $stale
   if (Test-Path $path) { Remove-Item $path -Recurse -Force }
 }
@@ -53,16 +58,25 @@ Get-ChildItem $dist -File -ErrorAction SilentlyContinue |
 
 foreach ($arch in @("win-x64", "win-arm64")) {
   $out = Join-Path $dist $arch
-  Invoke-Native dotnet @(
-    "publish", "src/WayOut.App/WayOut.App.csproj", "-c", "Release",
-    "-r", $arch, "--self-contained", "true",
-    "-p:PublishSingleFile=true", "-p:PublishTrimmed=false",
-    "-p:Version=$numeric", "-p:FileVersion=$numeric.0",
-    "-p:InformationalVersion=$Version", "-o", $out)
+  # Shared-folder self-contained publish: helper first, app
+  # second into the SAME folder. The app publish is the superset
+  # (WPF plus WinForms runtime), so it overwrites shared runtime
+  # files with identical copies and adds its own; the helper exe,
+  # dll, deps and runtimeconfig from the first publish stay. One
+  # runtime copy serves both exes. No PublishSingleFile: that was
+  # the four-runtimes shape (app and helper, x64 and arm64).
   Invoke-Native dotnet @(
     "publish", "src/WayOut.Helper/WayOut.Helper.csproj", "-c", "Release",
     "-r", $arch, "--self-contained", "true",
-    "-p:PublishSingleFile=true",
+    "-p:PublishSingleFile=false", "-p:PublishTrimmed=false",
+    "-p:DebugType=none", "-p:DebugSymbols=false",
+    "-p:Version=$numeric", "-p:FileVersion=$numeric.0",
+    "-p:InformationalVersion=$Version", "-o", $out)
+  Invoke-Native dotnet @(
+    "publish", "src/WayOut.App/WayOut.App.csproj", "-c", "Release",
+    "-r", $arch, "--self-contained", "true",
+    "-p:PublishSingleFile=false", "-p:PublishTrimmed=false",
+    "-p:DebugType=none", "-p:DebugSymbols=false",
     "-p:Version=$numeric", "-p:FileVersion=$numeric.0",
     "-p:InformationalVersion=$Version", "-o", $out)
   if (-not (Test-Path "$out/WayOut.exe")) {
@@ -70,6 +84,19 @@ foreach ($arch in @("win-x64", "win-arm64")) {
   }
   if (-not (Test-Path "$out/WayOut.Helper.exe")) {
     throw "publish produced no WayOut.Helper.exe for $arch"
+  }
+  # The shared runtime must actually be in the folder: a silent
+  # framework-dependent fallback would strand users at a runtime
+  # download prompt, the exact road the ruling rejected.
+  foreach ($runtimeFile in @("coreclr.dll", "hostfxr.dll",
+      "hostpolicy.dll", "System.Private.CoreLib.dll",
+      "PresentationFramework.dll", "WayOut.dll",
+      "WayOut.Helper.dll", "WayOut.runtimeconfig.json",
+      "WayOut.Helper.runtimeconfig.json", "WayOut.deps.json",
+      "WayOut.Helper.deps.json")) {
+    if (-not (Test-Path "$out/$runtimeFile")) {
+      throw "self-contained publish missing $runtimeFile for $arch"
+    }
   }
   # Cores beside the exe, PattN layout. arm64 ships the x64 Aether
   # core on PattN's founded road (Windows 11 on ARM runs it);
@@ -83,6 +110,14 @@ foreach ($arch in @("win-x64", "win-arm64")) {
   if (-not (Test-Path "$out/bin/xray/p-xray-p.exe")) {
     throw "p-xray-p.exe missing from $arch staging (fetch-cores rename road)"
   }
+  # Slim staging: xray.exe is the byte-identical source of
+  # p-xray-p.exe, shipping both doubles the core for nothing.
+  # Geo data files serve geo routing rules; our generated chain
+  # config uses AsIs field rules only, never geo, so they stay
+  # out. Symbols never ship.
+  Remove-Item "$out/bin/xray/xray.exe" -Force -ErrorAction SilentlyContinue
+  Remove-Item "$out/bin/xray/geoip.dat", "$out/bin/xray/geosite.dat" -Force -ErrorAction SilentlyContinue
+  Get-ChildItem $out -Recurse -Filter *.pdb | Remove-Item -Force
   Copy-Item assets/mixed_seed.txt "$out/mixed_seed.txt" -Force
   if ($Release) { & scripts/sign-windows.ps1 -Path "$out/WayOut.exe", "$out/WayOut.Helper.exe" }
   # Portable: marker switches state to .\data beside the exe. It
@@ -93,23 +128,27 @@ foreach ($arch in @("win-x64", "win-arm64")) {
   Invoke-Native python @("scripts/verify-exe.py", $zip, "--arch", $arch, "--version", $Version)
 }
 
-# Per-user installer, x64, from its own staging without
+# Per-user installer per arch, each from its own staging without
 # portable.txt. State and identity live outside the install
-# folder, so upgrades preserve them by construction.
-$installerStage = Join-Path $dist "installer-x64"
-Copy-Item (Join-Path $dist "win-x64") $installerStage -Recurse -Force
-Remove-Item (Join-Path $installerStage "portable.txt") -Force
-if (Test-Path (Join-Path $installerStage "portable.txt")) {
-  throw "portable.txt leaked into installer staging"
-}
+# folder, so upgrades preserve them by construction. The user
+# downloads only their arch, setup and zip alike.
 $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
 if (-not $iscc) { throw "Inno Setup ISCC.exe not found. Install innosetup first." }
-Invoke-Native $iscc.Source @(
-  "/DVersion=$Version", "/DNumericVersion=$numeric.0",
-  "/DSourceDir=$installerStage", "/O$dist", "packaging/WayOut.iss")
-$setup = Join-Path $dist "WayOut-$Version-win-x64-setup.exe"
-if (-not (Test-Path $setup)) { throw "installer produced no $setup" }
-if ($Release) { & scripts/sign-windows.ps1 -Path $setup }
+foreach ($arch in @("win-x64", "win-arm64")) {
+  $installerStage = Join-Path $dist "installer-$arch"
+  Copy-Item (Join-Path $dist $arch) $installerStage -Recurse -Force
+  Remove-Item (Join-Path $installerStage "portable.txt") -Force
+  if (Test-Path (Join-Path $installerStage "portable.txt")) {
+    throw "portable.txt leaked into $arch installer staging"
+  }
+  Invoke-Native $iscc.Source @(
+    "/DVersion=$Version", "/DNumericVersion=$numeric.0",
+    "/DArch=$arch",
+    "/DSourceDir=$installerStage", "/O$dist", "packaging/WayOut.iss")
+  $setup = Join-Path $dist "WayOut-$Version-$arch-setup.exe"
+  if (-not (Test-Path $setup)) { throw "installer produced no $setup" }
+  if ($Release) { & scripts/sign-windows.ps1 -Path $setup }
+}
 
 # SHA-256 sums beside every asset of this version, sorted: the
 # update checker verifies the download against these before

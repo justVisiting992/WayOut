@@ -6,13 +6,27 @@
 ; default keep. The installer never deletes identity on its own.
 ; PattN's disabled WiX script is rejected (wrong cores, no Aether,
 ; deletes config and identity). Inno Setup is the founded road here.
-; Build: ISCC.exe /DVersion=v0.9.19-beta /DSourceDir=<publish dir> WayOut.iss
+; Self-contained like PattN: the runtime rides inside the package,
+; one copy shared by app and helper, so setup asks for nothing
+; extra and no runtime download stands between user and app.
+; Build: ISCC.exe /DVersion=v0.9.19-beta /DArch=win-x64
+;   /DSourceDir=<publish dir> WayOut.iss
 
 #ifndef Version
   #define Version "v0.0.0-dev"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\dist\installer-x64"
+  #define SourceDir "..\dist\installer-win-x64"
+#endif
+#ifndef Arch
+  #define Arch "win-x64"
+#endif
+; One installer per architecture, PattN road: the user downloads
+; only their arch, and setup refuses the wrong one by name.
+#if Arch == "win-arm64"
+  #define ArchAllowed "arm64"
+#else
+  #define ArchAllowed "x64compatible"
 #endif
 #ifndef NumericVersion
   #define NumericVersion "0.0.0.0"
@@ -33,9 +47,9 @@ UninstallDisplayIcon={app}\WayOut.exe
 DefaultDirName={localappdata}\Programs\WayOut
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
-OutputBaseFilename=WayOut-{#Version}-win-x64-setup
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchAllowed}
+OutputBaseFilename=WayOut-{#Version}-{#Arch}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

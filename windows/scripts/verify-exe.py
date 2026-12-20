@@ -54,10 +54,53 @@ def main() -> int:
 
         def read(name):
             return z.read(real[name])
+        # Self-contained shared folder (PattN road, ruling
+        # 2026-12-20): one runtime copy in the folder serves app
+        # and helper. The runtime files are required by name so
+        # a framework-dependent fallback, which would strand
+        # users at a runtime download, cannot pass.
         for needed in ("WayOut.exe", "WayOut.Helper.exe", "portable.txt",
-                       "mixed_seed.txt", *CORE_MACHINE):
+                       "mixed_seed.txt", "WayOut.dll",
+                       "WayOut.Helper.dll", "coreclr.dll",
+                       "hostfxr.dll", "hostpolicy.dll",
+                       "System.Private.CoreLib.dll",
+                       "PresentationFramework.dll",
+                       "WayOut.runtimeconfig.json",
+                       "WayOut.Helper.runtimeconfig.json",
+                       "WayOut.deps.json", "WayOut.Helper.deps.json",
+                       *CORE_MACHINE):
             if needed not in names:
                 print(f"verify-exe: {needed} missing")
+                return 1
+        # Slim gates: the duplicate Xray source binary, geo data
+        # our AsIs field rules never read, and symbols must not
+        # ride back into the package.
+        for banned in ("bin/xray/xray.exe", "bin/xray/geoip.dat",
+                       "bin/xray/geosite.dat", "RUNTIME.txt"):
+            if banned in names:
+                print(f"verify-exe: {banned} must not ship")
+                return 1
+        if any(n.endswith(".pdb") for n in names):
+            print("verify-exe: pdb symbols must not ship")
+            return 1
+        import json
+        # Self-contained runtimeconfig names includedFrameworks;
+        # plain frameworks would mean the runtime must already be
+        # installed, the rejected framework-dependent road.
+        # App carries WindowsDesktop, helper is a plain console
+        # head and carries NETCore; both must be included, not
+        # merely referenced, or the package is not self-contained.
+        for rc_name, framework in (
+                ("WayOut.runtimeconfig.json",
+                 "Microsoft.WindowsDesktop.App"),
+                ("WayOut.Helper.runtimeconfig.json",
+                 "Microsoft.NETCore.App")):
+            rc = json.loads(read(rc_name))
+            included = rc.get("runtimeOptions", {}).get(
+                "includedFrameworks", [])
+            if not any(f.get("name") == framework for f in included):
+                print(f"verify-exe: {rc_name} is not self-contained "
+                      f"{framework}")
                 return 1
         seed = read("mixed_seed.txt").decode("utf-8", "replace")
         distinct = {ln.strip() for ln in seed.splitlines()
@@ -65,7 +108,8 @@ def main() -> int:
         if len(distinct) < 1000:
             print(f"verify-exe: seed has {len(distinct)} configs, floor is 1000")
             return 1
-        for binary in ("WayOut.exe", "WayOut.Helper.exe"):
+        for binary in ("WayOut.exe", "WayOut.Helper.exe",
+                       "coreclr.dll", "hostfxr.dll"):
             machine = pe_machine(read(binary)[:4096])
             if machine != PE_MACHINE[args.arch]:
                 print(f"verify-exe: {binary} machine {machine:#x} is not {args.arch}")

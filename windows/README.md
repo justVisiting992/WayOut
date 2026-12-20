@@ -23,11 +23,15 @@ release after the device proof.
 When a Windows asset ships, it will be on the
 [releases page](https://github.com/justVisiting992/WayOut/releases):
 
-- `WayOut-<version>-win-x64-setup.exe`: per-user installer, no admin
+- `WayOut-<version>-win-x64-setup.exe` / `-win-arm64-setup.exe`:
+  per-user installer for your architecture, no admin
   needed for the app itself. Upgrades keep your settings, learned
   memory and saved connection identity.
 - `WayOut-<version>-win-x64.zip` / `-win-arm64.zip`: portable.
   Extract and run; state stays in a `data` folder beside the exe.
+- Nothing extra to install: each package is self-contained and
+  carries its own runtime, one copy shared by the app and its
+  helper. Download only your architecture.
 - `SHA256SUMS.txt`: SHA-256 of every asset. Compare your download
   against it before running anything.
 
