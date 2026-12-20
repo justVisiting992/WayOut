@@ -216,10 +216,10 @@ jobs:
   # only when windows/ changed, so Android pushes stay light; a
   # release run always builds both. Signing gate: a release
   # without the WINDOWS_CERT secrets fails in package-windows.ps1
-  # on purpose, no unsigned Windows asset ever ships. That means
-  # pasting this workflow blocks version runs until the signing
-  # certificate decision is made and the secrets are added; the
-  # timing of that paste is the user's call.
+  # on purpose, no unsigned Windows asset ever ships. Signing is
+  # self-signed like the APK (user ruling 2026-12-20): our own
+  # WayOut certificate in those secrets, public fingerprint pinned
+  # in windows/scripts/pins.env and verified after signing.
   build-windows:
     runs-on: windows-latest
     permissions:

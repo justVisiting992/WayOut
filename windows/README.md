@@ -13,10 +13,10 @@ releases today, and nothing here is called working until it runs
 on a real Windows machine on a real Iranian road: first connect,
 TUN with kill switch, system proxy restore, LAN sharing, tray,
 Persian layout and the 12 MB upload proof are all device gates
-still owed. The signing certificate decision (OV, EV or Azure
-Trusted Signing) is also still open, and the release road refuses
-to ship an unsigned Windows asset, so Windows joins a release only
-after that decision and the device proof.
+still owed. Signing is decided: self-signed like the Android APK,
+our own WayOut certificate, no certificate authority. The release
+road refuses to ship an unsigned Windows asset, so Windows joins a
+release after the device proof.
 
 ## Download
 
@@ -38,10 +38,15 @@ itself yet.
 
 ## First run and SmartScreen
 
-Release builds are signed with one publisher identity, kept forever
-so reputation accrues. Until that reputation builds, Windows
-SmartScreen may warn on first run because the publisher is new.
-That warning is expected, not a sign of a bad file:
+Release builds are signed with our own self-signed WayOut
+certificate, the same road as the Android APK: no certificate
+authority vouches for us, by choice. Windows SmartScreen will
+therefore warn on first run and may call the publisher unknown.
+That warning is expected, not a sign of a bad file. The signing
+certificate SHA-256 fingerprint is pinned here and in
+`scripts/pins.env`, so you can check the signer yourself:
+
+`28:47:90:BC:30:F9:97:56:F5:8A:61:E9:69:59:FE:25:F6:B5:91:E4:AA:67:19:7B:2E:EF:84:EF:8C:B9:E9:C9`
 
 1. Check the file name matches the release asset and, if you want
    certainty, compare its SHA-256 with `SHA256SUMS.txt`.
