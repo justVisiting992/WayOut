@@ -695,6 +695,11 @@ class MainActivity : Activity() {
         } else {
             ScrollView(this).apply {
                 isFillViewport = true
+                // No visible scroll bar anywhere in the app
+                // (user order 2026-12-20): the theme style
+                // already says so, this pins it at the site.
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 clipChildren = false
                 clipToPadding = false
@@ -1540,6 +1545,8 @@ class MainActivity : Activity() {
             )
             val rightScroll = ScrollView(this).apply {
                 isFillViewport = true
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 clipChildren = false
                 clipToPadding = false
@@ -4032,6 +4039,12 @@ class MainActivity : Activity() {
     private inner class SheetScrollView(
         private val session: SheetSession,
     ) : ScrollView(this@MainActivity) {
+        init {
+            // No visible scroll bar in any sheet either
+            // (user order 2026-12-20).
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+        }
         private var lastRawY = 0f
         private var totalDrag = 0f
         /** Finger-down distance swept while content sits at its top. */
@@ -5873,6 +5886,7 @@ class MainActivity : Activity() {
             isFillViewport = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
         }
         scroll.addView(
             content,
@@ -10458,6 +10472,7 @@ class MainActivity : Activity() {
             isFillViewport = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
         }
         scroll.addView(
             content,

@@ -20,5 +20,24 @@
              already apply. Menu dialog windows set the same road
              programmatically in MainActivity. -->
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:scrollViewStyle">@style/WayOut.NoScrollBars</item>
+        <item name="android:horizontalScrollViewStyle">@style/WayOut.NoScrollBars.Horizontal</item>
+        <item name="android:listViewStyle">@style/WayOut.NoScrollBars.List</item>
+    </style>
+
+    <!-- No visible scroll bars anywhere (user order
+         2026-12-20): every scroller the theme can reach
+         draws none, main screen, sheets, settings, lists.
+         Scrolling itself, touch and autoscroll are
+         untouched; only the bar drawing is off. The
+         creation sites also pin it in code. -->
+    <style name="WayOut.NoScrollBars" parent="android:Widget.ScrollView">
+        <item name="android:scrollbars">none</item>
+    </style>
+    <style name="WayOut.NoScrollBars.Horizontal" parent="android:Widget.HorizontalScrollView">
+        <item name="android:scrollbars">none</item>
+    </style>
+    <style name="WayOut.NoScrollBars.List" parent="android:Widget.ListView">
+        <item name="android:scrollbars">none</item>
     </style>
 </resources>
