@@ -19,13 +19,13 @@
          Scrolling itself, touch and autoscroll are
          untouched; only the bar drawing is off. The
          creation sites also pin it in code. -->
-    <style name="WayOut.NoScrollBars" parent="android:Widget.ScrollView">
+    <style name="WayOut.NoScrollBars" parent="android:Widget.Material.ScrollView">
         <item name="android:scrollbars">none</item>
     </style>
-    <style name="WayOut.NoScrollBars.Horizontal" parent="android:Widget.HorizontalScrollView">
+    <style name="WayOut.NoScrollBars.Horizontal" parent="android:Widget.Material.HorizontalScrollView">
         <item name="android:scrollbars">none</item>
     </style>
-    <style name="WayOut.NoScrollBars.List" parent="android:Widget.ListView">
+    <style name="WayOut.NoScrollBars.List" parent="android:Widget.Material.ListView">
         <item name="android:scrollbars">none</item>
     </style>
 </resources>
