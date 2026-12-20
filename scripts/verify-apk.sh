@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 the WayOut project
 # Built-APK guard. Reads the APK itself, not the build files:
 # badging must carry the code versionName, the split
 # versionCode for its ABI (base + 1 arm64-v8a, base + 2

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 the WayOut project
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.util.Base64

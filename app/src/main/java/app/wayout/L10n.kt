@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 the WayOut project
 package app.wayout
 
 import android.content.Context
@@ -755,6 +757,13 @@ object L10n {
         // About and updates
         "ABOUT WAYOUT" to "دربارهٔ WayOut",
         "PROJECT AND UPDATES" to "پروژه و به‌روزرسانی‌ها",
+        "PROVENANCE" to "منشأ و اصالت",
+        "Upstream" to "پروژهٔ اصلی",
+        "WayOut, AGPL-3.0-only, source on GitHub" to "WayOut، مجوز AGPL-3.0-only، سورس در GitHub",
+        "Signing identity" to "هویت امضا",
+        "Official WayOut signing key" to "کلید امضای رسمی WayOut",
+        "Different signing identity" to "هویت امضای متفاوت",
+        "Build" to "بیلد",
         "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel." to
             "WayOut کانفیگ‌های شما را از ورودی Aether WARP MASQUE زنجیر می‌کند تا ترافیک از داخل تونل به کانفیگ خروجی برسد، نه از کنار آن. یک کشور انتخاب کنید، یا خروجی ذخیره‌شده، یا اشتراک خودتان؛ یا بگذارید حالت خودکار انتخاب کند. اولین کانفیگی که جواب بدهد و خروجی‌اش ثابت شود وصل می‌شود، خروجی‌های یدک آماده می‌مانند و اگر خروجی‌ای گیر کند، بدون قطع شدن تونل عوض می‌شود.",
         "GitHub" to "GitHub",
@@ -1200,6 +1209,13 @@ object L10n {
         "Unsaved settings will be discarded. Tap Share log again to continue." to "未保存的设置将被放弃。再次点按“分享日志”继续。",
         "ABOUT WAYOUT" to "关于 WAYOUT",
         "PROJECT AND UPDATES" to "项目与更新",
+        "PROVENANCE" to "来源",
+        "Upstream" to "上游项目",
+        "WayOut, AGPL-3.0-only, source on GitHub" to "WayOut，AGPL-3.0-only 许可，源码在 GitHub",
+        "Signing identity" to "签名身份",
+        "Official WayOut signing key" to "WayOut 官方签名密钥",
+        "Different signing identity" to "不同的签名身份",
+        "Build" to "构建版本",
         "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel." to "WayOut 将你的配置经 Aether WARP MASQUE 入口串联起来，流量只能通过隧道到达出口配置，绝不绕开隧道。你可以选择国家、已保存出口或自己的订阅，也可以交给“自动”。第一个有响应并验证出口无误的配置即投入使用，备用出口随时待命；出口卡住时会自动切换，隧道不会中断。",
         "GitHub" to "GitHub",
         "Source code, issues and the project page" to "源代码、问题反馈和项目主页",
@@ -1612,6 +1628,13 @@ object L10n {
         "Unsaved settings will be discarded. Tap Share log again to continue." to "Несохранённые настройки будут отброшены. Нажмите «Поделиться журналом» ещё раз, чтобы продолжить.",
         "ABOUT WAYOUT" to "О WAYOUT",
         "PROJECT AND UPDATES" to "ПРОЕКТ И ОБНОВЛЕНИЯ",
+        "PROVENANCE" to "ПРОИСХОЖДЕНИЕ",
+        "Upstream" to "Исходный проект",
+        "WayOut, AGPL-3.0-only, source on GitHub" to "WayOut, лицензия AGPL-3.0-only, исходники на GitHub",
+        "Signing identity" to "Идентичность подписи",
+        "Official WayOut signing key" to "Официальный ключ подписи WayOut",
+        "Different signing identity" to "Другая идентичность подписи",
+        "Build" to "Сборка",
         "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel." to "WayOut пропускает ваши конфиги цепочкой через вход Aether WARP MASQUE, поэтому трафик идёт к выходному конфигу через туннель и никогда мимо него. Выберите страну, сохранённый выход, свою подписку или доверьтесь автоматическому выбору. Первый конфиг, который ответит и подтвердит свой выход, начинает работать, запасные остаются наготове, а зависший выход переключается без разрыва туннеля.",
         "GitHub" to "GitHub",
         "Source code, issues and the project page" to "Исходный код, вопросы и страница проекта",

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2022 hev (hev-socks5-tunnel), ZedSecure interface, copied whole
 package hev.htproxy
 
 // ZedSecure's FlowCheck interface, copied whole. The hev-r6 binary's

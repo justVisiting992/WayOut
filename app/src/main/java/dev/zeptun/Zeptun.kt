@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Noisemux (Zeptun), adaptation notes below
 package dev.zeptun
 
 import java.util.concurrent.locks.ReentrantLock

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 the WayOut project
 # Version guard. The code is the truth: versionName and
 # baseVersionCode come from app/build.gradle.kts, anchored to
 # their one assignment each. This script fails when a release

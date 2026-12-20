@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 the WayOut project
 package app.wayout
 
 import android.Manifest
@@ -5051,6 +5053,52 @@ class MainActivity : Activity() {
             ),
         )
         content.addView(links, topMarginParams())
+
+        // Fork passport (user order 2026-12-20): upstream,
+        // source, license, build commit and signing identity
+        // inside the app itself, so ancestry is visible where
+        // a renamed clone would have to strip it on purpose.
+        // Neutral by design: a different signing identity is
+        // stated plainly, never accused, and function is the
+        // same for official builds and honest forks alike.
+        val passport = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = sectionBackground(
+                palette.primaryContainer, palette.surfaceContainerHigh,
+            )
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        passport.addView(sectionLabel("PROVENANCE").apply {
+            setPaddingRelative(dp(18), 0, 0, dp(4))
+        })
+        passport.addView(
+            aboutRow(
+                R.drawable.ic_code, "Upstream",
+                "WayOut, AGPL-3.0-only, source on GitHub",
+                aboutExternalIcon(),
+            ) { openExternal(Provenance.SOURCE_URL) },
+        )
+        val official = Provenance.isOfficialCert(
+            Provenance.installedCertSha256(this),
+        )
+        passport.addView(
+            aboutRow(
+                R.drawable.ic_system_update, "Signing identity",
+                if (official) {
+                    "Official WayOut signing key"
+                } else {
+                    "Different signing identity"
+                },
+            ) { },
+        )
+        passport.addView(
+            aboutRow(
+                R.drawable.ic_download, "Build",
+                BuildConfig.VERSION_NAME + " (" +
+                    BuildConfig.BUILD_COMMIT.take(12) + ")",
+            ) { },
+        )
+        content.addView(passport, topMarginParams())
         content.addView(TextView(this).apply {
             text = L10n.t("Update checks talk only to GitHub. While connected " +
                 "they ride the tunnel, never beside it.")

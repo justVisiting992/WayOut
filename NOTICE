@@ -1,0 +1,20 @@
+WayOut
+Copyright (C) 2026 the WayOut project
+
+WayOut is free software under the GNU Affero General Public
+License version 3 (AGPL-3.0-only). The full text is in LICENSE.
+
+Official source: https://github.com/justVisiting992/WayOut
+Official channel: https://t.me/WayOut_Proxy
+Official releases: https://github.com/justVisiting992/WayOut/releases
+
+Bundled engines keep their own licenses. Their texts live in
+licenses/: Aether, AndroidLibXrayLite and Xray-core, Zeptun,
+hev-socks5-tunnel, CameraX, ZXing, and the Vazirmatn and
+Rajdhani fonts. Nothing in this file relicenses them.
+
+Forks are welcome under the AGPL. FORKING.md is the honest
+road: keep this notice, publish your corresponding source,
+and give your build its own name, icon, package, signing key
+and update endpoint. TRADEMARKS.md says what the WayOut name
+and artwork are not.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2022 hev (hev-socks5-tunnel), ZedSecure shim, adaptation notes below
 package hev.htproxy
 
 // ZedSecure's vendored Kotlin shim for hev-socks5-tunnel, copied: the JNI
