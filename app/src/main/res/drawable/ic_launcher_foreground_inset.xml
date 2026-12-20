@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Same treatment as HWA Converter: artwork inset 19% into the
-     adaptive safe zone, background fills around it. -->
+<!-- Artwork inset 19.5% so it spans the central 66dp safe
+     zone (21..87 of the 108dp canvas) and aligns with the
+     ring there; background fills around it. A smaller inset
+     pushed the artwork corners under launcher masks. -->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
     android:drawable="@mipmap/ic_launcher_foreground"
-    android:inset="19%" />
+    android:inset="19.5%" />

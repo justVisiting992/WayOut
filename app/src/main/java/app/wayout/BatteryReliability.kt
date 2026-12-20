@@ -41,13 +41,19 @@ import app.wayout.engine.LivingLog
  * AutoStartPermissionHelper.kt (read 2026-12-16), adapted:
  * manufacturer and brand both classify (realme rides the
  * ColorOS road, iQOO the vivo road), every candidate is
- * tried in order and falls through on failure, and the
- * standard AOSP roads remain after the vendor road. A
- * vendor road that opened once is remembered per family so
- * the next tap leads with the AOSP exemption instead of
- * looping the user through the same vendor screen while
- * Android still optimizes WayOut; that memory claims only
- * that the screen opened, never that the switch was set.
+ * tried in order and falls through on failure. Road order
+ * is BatteryRoadPolicy: the standard AOSP dialog leads,
+ * because it flips the fact the banner reads; vendor
+ * autostart and sleeping-app screens are a separate,
+ * unreadable protection and stay fallbacks. Vendor-first
+ * made users approve a vendor switch while the banner
+ * stayed (user report 2026-12-20), and Samsung's copied
+ * vendor BatteryActivity can open an empty screen before
+ * the working standard dialog. Xiaomi alone leads with
+ * its vendor page on the first visit, because that page
+ * sets the readable MILLET_NO_RESTRICT_APP fact; if the
+ * banner still stands after it, the next tap alternates
+ * to the standard dialog instead of looping one screen.
  * The Xiaomi per-app battery page is qhsailing/vigil
  * HyperOsSettings.openBatterySettings (read 2026-12-16):
  * com.miui.securitycenter PowerDetailActivity with
@@ -140,23 +146,29 @@ object BatteryReliability {
 
     /** True when either exemption road stands, so the settings entry hides. */
     fun isUnrestricted(context: Context): Boolean =
-        isAospExempt(context) || isXiaomiNoRestrict(context) == true
+        !BatteryRoadPolicy.bannerVisible(
+            isAospExempt(context),
+            isXiaomiNoRestrict(context),
+        )
 
     // ---------------------------------------------------------- settings roads
-    // Vendor screen first where one exists, then the AOSP
-    // exemption request, then app details. Opening a screen
-    // proves nothing about the switch inside it; the entry
-    // hides only when a fact above reads unrestricted.
+    // Standard AOSP exemption first (BatteryRoadPolicy),
+    // vendor screens as fallbacks, Xiaomi first visit the
+    // one vendor-led exception. Opening a screen proves
+    // nothing about the switch inside it; the entry hides
+    // only when a fact above reads unrestricted.
     /**
      * Send the user to the battery screen that sets no
-     * restriction, on every vendor: the vendor road first
-     * (AutoStarter component table, Xiaomi page from
-     * vigil), then the direct exemption dialog (Hiddify),
-     * the optimization list, app details and system
-     * settings (ZedSecure). Each candidate that throws or
-     * resolves to nothing falls through; the road that
-     * opened is logged so a vendor quirk is a fact in the
-     * next diagnosis, not a guess.
+     * restriction, on every vendor: the direct exemption
+     * dialog first (Hiddify), then the optimization list,
+     * app details and system settings (ZedSecure), with
+     * the AutoStarter vendor table as fallback. Xiaomi's
+     * first visit leads with its PowerKeeper page (vigil)
+     * because that switch is readable back. Each candidate
+     * that throws, resolves to nothing, or names a
+     * non-exported vendor activity falls through; the road
+     * that opened is logged so a vendor quirk is a fact in
+     * the next diagnosis, not a guess.
      */
     fun openBatterySettings(activity: Activity) {
         val family = vendorFamily()
@@ -178,21 +190,38 @@ object BatteryReliability {
             ),
             "system-settings" to Intent(Settings.ACTION_SETTINGS),
         )
-        // Xiaomi detection can prove No restrictions through
-        // MILLET_NO_RESTRICT_APP, so its page always leads.
-        // Other vendor switches cannot be read back: after
-        // that screen opened once, lead with the AOSP road
-        // so the user is never looped through one screen
-        // while Android still optimizes WayOut.
-        val candidates = if (family == "xiaomi" || !vendorRoadOpened) {
-            vendorRoads + standardRoads
-        } else {
-            standardRoads + vendorRoads
+        // BatteryRoadPolicy owns the order and its reasons:
+        // standard dialog first, Samsung never vendor-led,
+        // Xiaomi vendor-led only until that page has opened
+        // once without the banner clearing.
+        val candidates = when (
+            BatteryRoadPolicy.roadOrder(family, vendorRoadOpened)
+        ) {
+            BatteryRoadPolicy.RoadOrder.VENDOR_FIRST ->
+                vendorRoads + standardRoads
+            BatteryRoadPolicy.RoadOrder.STANDARD_FIRST ->
+                standardRoads + vendorRoads
         }
         for ((road, intent) in candidates) {
+            // Explicit vendor components are undocumented and
+            // move between ROMs: a missing or non-exported
+            // activity is skipped before launch, not opened
+            // into a dead end. Standard implicit roads keep
+            // the founded try-and-fall-through shape.
+            if (road.startsWith("vendor-") && !vendorRoadResolves(activity, intent)) {
+                continue
+            }
             val opened = runCatching { activity.startActivity(intent) }.isSuccess
             if (opened) {
-                if (road.startsWith("vendor-")) {
+                if (family == "xiaomi") {
+                    // Alternate Xiaomi taps while the banner
+                    // stands: vendor page, standard dialog,
+                    // vendor page. Either approval that the
+                    // facts can read hides the banner first.
+                    prefs.edit()
+                        .putBoolean(vendorRoadOpenedKey, road.startsWith("vendor-"))
+                        .apply()
+                } else if (road.startsWith("vendor-")) {
                     prefs.edit().putBoolean(vendorRoadOpenedKey, true).apply()
                 }
                 LivingLog.log(
@@ -207,6 +236,12 @@ object BatteryReliability {
         }
         LivingLog.log("APP", "battery settings: no road opened on this ROM")
     }
+
+    private fun vendorRoadResolves(activity: Activity, intent: Intent): Boolean =
+        runCatching {
+            val info = activity.packageManager.resolveActivity(intent, 0)
+            info?.activityInfo?.exported == true
+        }.getOrDefault(false)
 
     private fun componentIntent(
         road: String,

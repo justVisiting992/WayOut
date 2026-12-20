@@ -347,6 +347,11 @@ class MainActivity : Activity() {
     // ON_RESUME road) and hides it the moment the user set no
     // restriction in system settings. Cleared on dismiss.
     private var batteryEntry: View? = null
+    // Bounded rechecks after returning from battery settings:
+    // some OEM ROMs publish the exemption after onResume, and
+    // one immediate read left the entry standing on a fixed
+    // phone. Cancelled on stop and panel dismiss.
+    private val batteryRechecks = ArrayList<Runnable>()
     private var sharePanelOpen = false
     private var aboutPanelOpen = false
     private var countrySheetOpen = false
@@ -1647,9 +1652,38 @@ class MainActivity : Activity() {
         Engine.onWake()
         // Returning from the battery settings: the entry hides
         // itself as soon as the exemption stands, no reopening
-        // the panel, no nagging after the fix.
+        // the panel, no nagging after the fix. Rechecked on
+        // BatteryRoadPolicy's bounded schedule because some
+        // OEM ROMs publish the new fact after onResume.
+        scheduleBatteryRechecks()
+    }
+
+    private fun refreshBatteryEntry() {
         batteryEntry?.visibility =
             if (BatteryReliability.isUnrestricted(this)) View.GONE else View.VISIBLE
+    }
+
+    private fun scheduleBatteryRechecks() {
+        cancelBatteryRechecks()
+        if (batteryEntry == null) return
+        for (delayMs in BatteryRoadPolicy.recheckDelaysMs) {
+            val recheck = Runnable { refreshBatteryEntry() }
+            batteryRechecks.add(recheck)
+            if (delayMs == 0L) handler.post(recheck)
+            else handler.postDelayed(recheck, delayMs)
+        }
+    }
+
+    private fun cancelBatteryRechecks() {
+        for (recheck in batteryRechecks) handler.removeCallbacks(recheck)
+        batteryRechecks.clear()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The system dialog can hand focus back after resume;
+        // that edge is another honest moment to reread the fact.
+        if (hasFocus) refreshBatteryEntry()
     }
 
     override fun onStart() {
@@ -1725,6 +1759,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        cancelBatteryRechecks()
         activityStarted = false
         handler.removeCallbacks(ticker)
         // The share panel poll renders a QR nobody can see while
@@ -5770,6 +5805,7 @@ class MainActivity : Activity() {
         val session = CenterPanelSession()
         session.addOnDismissed {
             settingsPanelOpen = false
+            cancelBatteryRechecks()
             batteryEntry = null
             unregisterOverlay(OverlayKind.SETTINGS)
         }
