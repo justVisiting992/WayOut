@@ -77,7 +77,7 @@ public sealed class Tray : IDisposable
         _palette = palette;
         if (rebuild)
         {
-            var p = palette ?? Theme.Resolve(ThemeMode.System, false, Accent.Default);
+            var p = palette ?? Theme.Resolve(AppThemeMode.System, false, Accent.Default);
             var next = StateIcon(state switch
             {
                 ConnectionState.Connected => p.Primary,

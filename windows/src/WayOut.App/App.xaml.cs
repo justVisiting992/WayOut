@@ -22,7 +22,7 @@ public partial class App : Application
     public Tray? Tray { get; private set; }
     public AppController? Controller { get; private set; }
     public Palette Palette { get; private set; } =
-        Theme.Resolve(ThemeMode.System, false, Accent.Default);
+        Theme.Resolve(AppThemeMode.System, false, Accent.Default);
     public bool IsQuitting => _quitting;
 
     // Second-launch connect forwarding. SingleInstance carries no
@@ -153,9 +153,9 @@ public partial class App : Application
     {
         var mode = Settings.ThemeMode switch
         {
-            "light" => ThemeMode.Light,
-            "dark" => ThemeMode.Dark,
-            _ => ThemeMode.System,
+            "light" => AppThemeMode.Light,
+            "dark" => AppThemeMode.Dark,
+            _ => AppThemeMode.System,
         };
         var accent = Enum.TryParse<Accent>(Settings.Accent, ignoreCase: true, out var parsed)
             ? parsed : Accent.Default;

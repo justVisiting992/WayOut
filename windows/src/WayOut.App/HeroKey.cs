@@ -15,7 +15,7 @@ namespace WayOut.App;
 public sealed class HeroKey : FrameworkElement
 {
     public ConnectionState State { get; set; } = ConnectionState.Disconnected;
-    public Palette Palette { get; set; } = Theme.Resolve(ThemeMode.System, false, Accent.Default);
+    public Palette Palette { get; set; } = Theme.Resolve(AppThemeMode.System, false, Accent.Default);
     public string Label { get; set; } = "";
     // Embedded Vazirmatn, assigned by the window from the app
     // resource. A bare family name would fall back to a system

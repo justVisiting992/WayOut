@@ -9,7 +9,13 @@ using Microsoft.Win32;
 
 namespace WayOut.App;
 
-public enum ThemeMode { System, Light, Dark }
+// Named AppThemeMode, not ThemeMode: WPF Application and Window
+// carry a ThemeMode property (evaluation-only API, WPF0001), and
+// inside the App class the bare name binds to that property, not
+// this enum (CI 237: CS0236, CS0176, CS1503). Our palette road
+// never touches the WPF property. Settings.ThemeMode stays the
+// persisted string; only the enum carries the prefix.
+public enum AppThemeMode { System, Light, Dark }
 public enum Accent { Default, Ocean, Violet, Sunset, Forest, Rose, Arctic, Amber, WindowsAccent }
 
 public sealed record Palette(
@@ -33,10 +39,10 @@ public static class Theme
         (byte)Math.Round(baseColor.G * (1 - alpha) + over.G * alpha),
         (byte)Math.Round(baseColor.B * (1 - alpha) + over.B * alpha));
 
-    public static bool IsDark(ThemeMode mode, bool systemDark) => mode switch
+    public static bool IsDark(AppThemeMode mode, bool systemDark) => mode switch
     {
-        ThemeMode.Light => false,
-        ThemeMode.Dark => true,
+        AppThemeMode.Light => false,
+        AppThemeMode.Dark => true,
         _ => systemDark,
     };
 
@@ -52,7 +58,7 @@ public static class Theme
         catch { return true; }
     }
 
-    public static Palette Resolve(ThemeMode mode, bool pureBlack, Accent accent)
+    public static Palette Resolve(AppThemeMode mode, bool pureBlack, Accent accent)
     {
         var dark = IsDark(mode, SystemDark());
         return accent switch
