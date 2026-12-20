@@ -303,7 +303,10 @@ public static class HelperProtocol
         }
         catch (JsonException)
         {
-            refusal = "request is not valid JSON";
+            // An unknown operation name fails enum conversion here,
+            // before the whitelist check below can name it.
+            refusal = "request is not valid JSON or operation " +
+                "is not on the whitelist";
             return false;
         }
         if (parsed is null || !Enum.IsDefined(parsed.Op))

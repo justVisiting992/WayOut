@@ -49,7 +49,7 @@ public partial class MainWindow : Window
         Hero.Palette = app.Palette;
         foreach (var size in SpeedSize.All)
             SpeedSizeBox.Items.Add(size.Name == "Light"
-                ? L10n.T("Light") : size.Name);
+                ? L10n.T("Light size") : size.Name);
         SpeedSizeBox.SelectedIndex = 0;
         foreach (var accent in Enum.GetValues<Accent>())
             AccentBox.Items.Add(accent.ToString());
@@ -338,7 +338,7 @@ public partial class MainWindow : Window
         SpeedSizeBox.Items.Clear();
         foreach (var size in SpeedSize.All)
             SpeedSizeBox.Items.Add(size.Name == "Light"
-                ? L10n.T("Light") : size.Name);
+                ? L10n.T("Light size") : size.Name);
         SpeedSizeBox.SelectedIndex = Math.Max(0, selected);
         Render();
         _app.Tray?.SetState(_app.State.State, _app.State.Mode,

@@ -34,6 +34,24 @@
     <InformationalVersion>0.0.0-dev</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
+    <!-- WPF plus WinForms plus implicit usings generates global
+         usings for both stacks, making Path, Button, Color and
+         friends ambiguous (CS0104). Remove the generated WPF,
+         WinForms and Drawing globals; base usings stay, and every
+         file needing those namespaces imports it explicitly. -->
+    <Using Remove="System.Windows" />
+    <Using Remove="System.Windows.Controls" />
+    <Using Remove="System.Windows.Data" />
+    <Using Remove="System.Windows.Documents" />
+    <Using Remove="System.Windows.Input" />
+    <Using Remove="System.Windows.Media" />
+    <Using Remove="System.Windows.Media.Imaging" />
+    <Using Remove="System.Windows.Navigation" />
+    <Using Remove="System.Windows.Shapes" />
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\WayOut.Core\WayOut.Core.csproj" />
     <ProjectReference Include="..\WayOut.Engine\WayOut.Engine.csproj" />
     <ProjectReference Include="..\WayOut.Windows\WayOut.Windows.csproj" />

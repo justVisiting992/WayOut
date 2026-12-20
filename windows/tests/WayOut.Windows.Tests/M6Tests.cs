@@ -235,7 +235,7 @@ public class ProxyExactnessTests
                 return WinInetProxy.Result.Failure("write", 5);
             },
             _ => WinInetProxy.Result.Success("restore-registry"));
-        Assert.Equal(["lan", "ras1", "ras2"], attempted);
+        Assert.Equal<string>(["lan", "ras1", "ras2"], attempted);
         // LAN healed by registry, both RAS failures named.
         Assert.False(result.Ok);
         Assert.Contains("restore:ras1", result.Leg);
@@ -255,7 +255,7 @@ public class ProxyExactnessTests
                 attempted.Add(connection.ConnectionName ?? "lan");
                 return WinInetProxy.Result.Failure("write", 5);
             });
-        Assert.Equal(["lan", "ras1"], attempted);
+        Assert.Equal<string>(["lan", "ras1"], attempted);
         Assert.False(result.Ok);
     }
 }
@@ -546,7 +546,7 @@ public class AutostartOrderingTests
             return true;
         });
         Assert.True(ok);
-        Assert.Equal(["/Create"], calls);
+        Assert.Equal<string>(["/Create"], calls);
     }
 
     [Fact]
@@ -559,7 +559,7 @@ public class AutostartOrderingTests
             return false;
         });
         Assert.True(ok);
-        Assert.Equal(["/Delete", "/Query"], calls);
+        Assert.Equal<string>(["/Delete", "/Query"], calls);
     }
 
     [Fact]
