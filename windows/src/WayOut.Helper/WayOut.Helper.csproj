@@ -9,6 +9,12 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <!-- Same designed bird icon as the app exe, so the helper
+         never shows a generic icon in Explorer, Task Manager or
+         the UAC prompt. Decoded into WayOut.App/Assets by
+         scripts/decode-icon.py before publish, same road the
+         app project already depends on. -->
+    <ApplicationIcon>..\WayOut.App\Assets\WayOut.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WayOut.Windows\WayOut.Windows.csproj" />

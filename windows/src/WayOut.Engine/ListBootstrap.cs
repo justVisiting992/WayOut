@@ -1,11 +1,23 @@
 // WayOut original, plan section 4 list road and section 12 M1 seed
 // bootstrap. Cache-first: under 12 hours serves with no download; older
-// stale cache serves the connect with background refresh; no usable
-// cache tries a bounded download first, then the built-in seed list
-// shipped in the exe. Seed never overwrites a fresher cache and is
-// never written to the cache file. Usable floor 1000 distinct parseable
-// configs for cache, seed and download acceptance alike; size cap from
-// brain-constants.json.
+// stale cache serves the connect with background refresh. Named Windows
+// adaptation, seed-first: with no usable cache but a usable seed, the
+// seed serves the connect immediately and the download runs as the
+// background refresh, because a direct download on a filtered road
+// otherwise blocks a fresh connect for the whole fetch deadline and
+// then dies as a timeout. Only with no usable seed does the bounded
+// download run in the connect path. Seed never overwrites a fresher
+// cache and is never written to the cache file. Usable floor 1000
+// distinct parseable configs for cache, seed and download acceptance
+// alike; size cap from brain-constants.json.
+//
+// A download deadline is not a user cancellation: the caller bounds
+// the download with a linked token, so its timeout surfaces as
+// OperationCanceledException while the caller's own token is still
+// live. That timeout falls through to seed (or to no list) and the
+// background refresh reports false; only cancellation of the
+// caller's token propagates, so Connect never narrates a filtered
+// download as the user disconnecting.
 //
 // Parseable is injected: the real config link parser is brain and list
 // work. The default counter only recognises link schemes, which is a
@@ -36,7 +48,7 @@ public sealed class ListBootstrap
     private readonly Func<string, bool> _isParseable;
     private readonly Func<CancellationToken, Task<string?>> _download;
 
-    /// <param name="download">Bounded download supplied by the caller; null on failure. This class enforces cap and floor on what it returns.</param>
+    /// <param name="download">Bounded download supplied by the caller; null on failure, and its own deadline may throw OperationCanceledException while the caller's token is still live. This class enforces cap and floor on what it returns.</param>
     public ListBootstrap(
         string cacheFile,
         string seedFile,
@@ -53,6 +65,9 @@ public sealed class ListBootstrap
 
     public async Task<ListResult> LoadAsync(CancellationToken ct = default)
     {
+        // Seed-first returns without awaiting anything, so a user who
+        // already cancelled must be stopped here, not served a list.
+        ct.ThrowIfCancellationRequested();
         var cache = ReadUsable(_cacheFile);
         if (cache != null)
         {
@@ -71,12 +86,32 @@ public sealed class ListBootstrap
             return new ListResult(ListSource.StaleCache, Array.AsReadOnly(cache.ToArray()), true, "stale cache, background refresh");
         }
 
-        // No usable cache: torn, missing, or under the floor. Bounded
-        // download first, seed after. Neither overwrites the other road.
+        // No usable cache: torn, missing, or under the floor.
+        // Seed-first (named adaptation in the header): a usable seed
+        // serves now, the download becomes the background refresh the
+        // caller fires on RefreshInBackground. Seed is never written
+        // to the cache file, so the next launch still prefers cache,
+        // then seed, and the refresh still tries the real list.
+        var seed = ReadUsable(_seedFile);
+        if (seed != null)
+        {
+            _log.Info("list", $"seed bootstrap lines={seed.Count} seed-first, refresh in background");
+            return new ListResult(ListSource.Seed, Array.AsReadOnly(seed.ToArray()), true, "seed, refresh in background");
+        }
+
+        // No usable seed either: the bounded download is the only
+        // road left, so it runs in the connect path as before.
         string? downloaded = null;
         try
         {
             downloaded = await _download(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // The download's own deadline fired, not the user. Fall
+            // through to the seed re-check below instead of letting
+            // Connect read this as a user cancellation.
+            _log.Incident("list", ("problem", "download-timeout"));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -97,12 +132,14 @@ public sealed class ListBootstrap
                 ("floor", EngineConstants.UsableListFloor.ToString()));
         }
 
-        var seed = ReadUsable(_seedFile);
+        // Re-check the seed after a failed or timed-out download: it
+        // was unusable above, but a transient read failure there must
+        // not strand the connect when the seed is readable now. Seed
+        // is never written to the cache file.
+        seed = ReadUsable(_seedFile);
         if (seed != null)
         {
-            // Seed serves the connect and is never written to the cache
-            // file, so the next launch still tries the real list first.
-            _log.Info("list", $"seed bootstrap lines={seed.Count}");
+            _log.Info("list", $"seed bootstrap lines={seed.Count} after download failed, refresh in background");
             return new ListResult(ListSource.Seed, Array.AsReadOnly(seed.ToArray()), true, "seed, refresh in background");
         }
 
@@ -120,6 +157,14 @@ public sealed class ListBootstrap
         try
         {
             downloaded = await _download(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // Deadline, not the user: the cache stays untouched and
+            // the refresh simply reports false. Caller cancellation
+            // still propagates out of this method.
+            _log.Incident("list", ("problem", "refresh-timeout"));
+            return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

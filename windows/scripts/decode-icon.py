@@ -1,11 +1,16 @@
-# Icon road: the connector push is text-only, so the generated ring icon
-# rides as base64 text under assets/icon/, decoded before publish with
-# SHA-256 verification, same founded road as the Vazirmatn fonts.
+# Icon road: the connector push is text-only, so the designed WayOut
+# bird icon (navy plate, teal-to-orange gradient frame, same artwork
+# as the Android launcher icon in docs/icon.png) rides as base64 text
+# under assets/icon/, decoded before publish with SHA-256
+# verification, same founded road as the Vazirmatn fonts. The ICO
+# carries PNG entries at 16, 20, 24, 32, 40, 48, 64, 128 and 256 so
+# exe, setup, shortcuts, taskbar and tray each get a native size;
+# the PNG is the 256 bird for the window icon and tray base.
 import base64, hashlib, pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PINS = {
-    "WayOut.ico": "071455fb6f49050725892d8d98f263eb43f5a3e3eb885a527004e4a056bf1389",
-    "WayOut.png": "a146ba0ba32c77ad642948cc287a8ac621aaa9c38d02cb149af0ebb1edd8ba9a",
+    "WayOut.ico": "ac735dca32feb5caebe59c27d953a11b0fffb52d321e424347dd9993a6a9694b",
+    "WayOut.png": "0407c12d7de57e1381efa771fe9ab5719134830d24e09c60335d6ed7a3f7f543",
 }
 def main():
     out = ROOT / "src/WayOut.App/Assets"

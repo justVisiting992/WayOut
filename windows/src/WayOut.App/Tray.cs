@@ -27,6 +27,8 @@ public sealed class Tray : IDisposable
     private string _language = "";
     private Palette? _palette;
     private Icon? _currentIcon;
+    private Bitmap? _bird;
+    private bool _birdTried;
     private bool _disposed;
 
     public Tray(AppIntents intents, Action open)
@@ -40,15 +42,52 @@ public sealed class Tray : IDisposable
             causedByUser: true);
     }
 
-    // State dot icon drawn from the palette role color, no asset
-    // files to drift. The window and exe carry the WayOut mark.
-    private static Icon StateIcon(System.Windows.Media.Color color)
+    // The designed WayOut bird (same Assets/WayOut.png the window
+    // icon uses, decoded from assets/icon by scripts/decode-icon.py)
+    // with a small state dot overlaid at the bottom-right corner:
+    // the bird says which app, the dot color still encodes the
+    // connection state from the palette role, unchanged. Loaded
+    // once; if the resource ever fails to load the tray falls back
+    // to the plain state dot instead of crashing.
+    private Bitmap? Bird()
     {
-        using var bitmap = new Bitmap(32, 32);
+        if (_birdTried) return _bird;
+        _birdTried = true;
+        try
+        {
+            var info = System.Windows.Application.GetResourceStream(
+                new Uri("pack://application:,,,/Assets/WayOut.png"));
+            if (info is null) return null;
+            using var stream = info.Stream;
+            using var loaded = new Bitmap(stream);
+            // Copy out: a Bitmap built on a stream keeps reading
+            // from it, and the stream closes here.
+            _bird = new Bitmap(loaded);
+        }
+        catch { _bird = null; }
+        return _bird;
+    }
+
+    private Icon StateIcon(System.Windows.Media.Color color)
+    {
+        // 48px canvas so the shell has pixels to scale from at
+        // 150 and 200 percent tray sizes, not a blurry upscale.
+        using var bitmap = new Bitmap(48, 48);
         using var g = Graphics.FromImage(bitmap);
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.InterpolationMode =
+            System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
         using var brush = new SolidBrush(Color.FromArgb(color.R, color.G, color.B));
-        g.FillEllipse(brush, 4, 4, 24, 24);
+        var bird = Bird();
+        if (bird is not null)
+        {
+            g.DrawImage(bird, 0, 0, 48, 48);
+            // State dot with a white ring so it reads on the navy
+            // plate and on any taskbar color behind the corner.
+            g.FillEllipse(Brushes.White, 30f, 30f, 17f, 17f);
+            g.FillEllipse(brush, 32f, 32f, 13f, 13f);
+        }
+        else g.FillEllipse(brush, 6, 6, 36, 36);
         // FromHandle does not own the handle; clone into an owned
         // icon, then destroy the raw handle at once.
         var handle = bitmap.GetHicon();
@@ -144,5 +183,7 @@ public sealed class Tray : IDisposable
         _icon.Dispose();
         _currentIcon?.Dispose();
         _currentIcon = null;
+        _bird?.Dispose();
+        _bird = null;
     }
 }

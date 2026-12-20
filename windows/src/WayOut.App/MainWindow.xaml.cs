@@ -1,15 +1,26 @@
-// Main window: landscape two-column WayOut shape copied from Android.
-// Renders AppState only; every action raises an intent the controller
+// Main window: Android tablet landscape ported shape for shape.
+// Header with wordmark and share, info, settings icon buttons;
+// hero physically left in every language; right column status
+// pill, status card, traffic card, country card and footer.
+// Mode, language, appearance and update live in the settings
+// sheet behind the gear, LAN sharing behind the share icon, the
+// session steps and log behind the status pill tap, about
+// behind the info icon, Android placement throughout. Renders
+// AppState only; every action raises an intent the controller
 // owns, so the window never drives cores or proxy state directly.
 // Persian RTL mirrors through FlowDirection; English jargon stays in
 // English script inside Persian sentences, per the Android string table.
 using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using WayOut.Core;
+using WayOut.Engine;
 using WayOut.Windows;
 
 namespace WayOut.App;
@@ -60,6 +71,7 @@ public partial class MainWindow : Window
             _logPinnedToBottom =
                 e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 4;
         };
+        SourceInitialized += (_, _) => ApplyTitleBarTheme();
         Render();
     }
 
@@ -67,7 +79,33 @@ public partial class MainWindow : Window
     {
         Hero.Palette = palette;
         Hero.Refresh();
+        ApplyTitleBarTheme();
     }
+
+    // Dark title bar through DWM so the frame matches the surface
+    // instead of flashing stock white over a dark window. The
+    // immersive dark mode attribute is 20 on current Windows, 19
+    // on the early builds; guarded end to end, a refusal just
+    // leaves the system frame.
+    private void ApplyTitleBarTheme()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            var surface = _app.Palette.Surface;
+            var dark = surface.R * 0.299 + surface.G * 0.587
+                + surface.B * 0.114 < 128;
+            var value = dark ? 1 : 0;
+            if (DwmSetWindowAttribute(hwnd, 20, ref value, sizeof(int)) != 0)
+                DwmSetWindowAttribute(hwnd, 19, ref value, sizeof(int));
+        }
+        catch { /* frame stays system themed */ }
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(
+        IntPtr hwnd, int attribute, ref int value, int size);
 
     public void Render()
     {
@@ -76,8 +114,20 @@ public partial class MainWindow : Window
         {
             FlowDirection = L10n.IsFa
                 ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+            // The body grid stays LeftToRight so the hero is
+            // physically left in Persian too; only the right
+            // column takes the language direction.
+            RightColumn.FlowDirection = FlowDirection;
             var state = _app.State;
-            Kicker.Text = L10n.T("SEAMLESS CONNECTION");
+            // Letterspaced kicker, Android style. WPF has no
+            // tracking, so English gets hair spaces between the
+            // letters; Persian script must never be split.
+            Kicker.Text = L10n.IsFa
+                ? L10n.T("SEAMLESS CONNECTION")
+                : string.Join("\u200a", "SEAMLESS CONNECTION".ToCharArray());
+            ShareButton.ToolTip = L10n.T("Share proxy");
+            InfoButton.ToolTip = L10n.T("About");
+            SettingsButton.ToolTip = L10n.T("Settings");
             Hero.State = state.State;
             Hero.Palette = _app.Palette;
             Hero.Label = L10n.T(state.State switch
@@ -89,18 +139,51 @@ public partial class MainWindow : Window
                 _ => "Connect",
             });
             Hero.Refresh();
-            StatusText.Text = Hero.Label;
-            ExitText.Text = L10n.T("EXIT COUNTRY") + ": " +
-                (state.ExitCountryCode.Length > 0
-                    ? L10n.CountryName(state.ExitCountryCode, state.ExitCountryName)
-                    : state.SelectedCountryCode.Length > 0
-                        ? L10n.CountryName(state.SelectedCountryCode,
-                            Countries.Of(state.SelectedCountryCode)?.EnglishName
-                            ?? state.SelectedCountryCode)
-                        : L10n.T("Automatic"));
+            // Status pill: hidden while Off, narration while busy
+            // (the newest step), plain state once settled. Tapping
+            // it opens the session steps and log sheet.
+            StatusPillRow.Visibility = state.State == ConnectionState.Disconnected
+                ? Visibility.Collapsed : Visibility.Visible;
+            StatusText.Text = state.State switch
+            {
+                ConnectionState.Connecting when state.Steps.Count > 0 =>
+                    L10n.T(state.Steps[^1]),
+                ConnectionState.Connected => L10n.T("Connected"),
+                ConnectionState.Jammed => L10n.T("Traffic blocked"),
+                ConnectionState.Error => L10n.T("Failed"),
+                _ => Hero.Label,
+            };
+            StatusPill.ToolTip = L10n.T("Status. Tap for this session's steps.");
             NextExitButton.Content = L10n.T("Next exit");
             NextExitButton.IsEnabled = state.IsConnected;
-            CountryButton.Content = L10n.T("Exit country");
+            // Status card. Windows state has no exit IP, ping or
+            // cleanness percent, so the detail lines carry the
+            // real mode and local endpoint, never invented numbers.
+            ExitText.Text = state.ExitCountryCode.Length > 0
+                ? L10n.CountryName(state.ExitCountryCode, state.ExitCountryName)
+                : state.SelectedCountryCode.Length > 0
+                    ? L10n.CountryName(state.SelectedCountryCode,
+                        Countries.Of(state.SelectedCountryCode)?.EnglishName
+                        ?? state.SelectedCountryCode)
+                    : L10n.T("Automatic");
+            StatusDot.Fill = (Brush)FindResource(state.State switch
+            {
+                ConnectionState.Connected => "Primary",
+                ConnectionState.Connecting => "Secondary",
+                ConnectionState.Jammed => "Tertiary",
+                ConnectionState.Error => "Error",
+                _ => "OutlineVariant",
+            });
+            var modeLabel = state.Mode switch
+            {
+                ConnectionMode.SystemProxy => L10n.T("Proxy only"),
+                ConnectionMode.SocksOnly => L10n.T("SOCKS only"),
+                _ => "VPN",
+            };
+            ExitDetailText.Text = state.State == ConnectionState.Disconnected
+                ? L10n.T("Not connected") + " · " + modeLabel
+                : Hero.Label + " · " + modeLabel;
+            ModeSummaryText.Text = $"SOCKS5 127.0.0.1:{state.SocksPort}";
             ModeTitle.Text = L10n.T("Connection mode");
             ModeTunButton.Content = "VPN";
             ModeProxyButton.Content = L10n.T("Proxy only");
@@ -109,13 +192,16 @@ public partial class MainWindow : Window
             MarkMode(ModeProxyButton, state.Mode == ConnectionMode.SystemProxy);
             MarkMode(ModeSocksButton, state.Mode == ConnectionMode.SocksOnly);
             KillSwitchText.Text = state.KillSwitchUp ? L10n.T("Kill switch") : "";
-            TrafficTitle.Text = L10n.T("SPEED") + " / " + L10n.T("TOTAL");
+            TrafficCard.Visibility = state.IsConnected
+                ? Visibility.Visible : Visibility.Collapsed;
+            TrafficTitle.Text = L10n.T("SPEED");
+            TotalTitle.Text = L10n.T("TOTAL");
             TrafficText.Text =
-                $"{L10n.T("Download")} {L10n.Counter(FormatBps(state.DownloadBps))}   " +
-                $"{L10n.T("Upload")} {L10n.Counter(FormatBps(state.UploadBps))}";
+                $"{L10n.T("↓ Download")} {L10n.Counter(FormatBps(state.DownloadBps))}\n" +
+                $"{L10n.T("↑ Upload")} {L10n.Counter(FormatBps(state.UploadBps))}";
             SessionText.Text =
-                $"{L10n.T("Total")} {L10n.Counter(FormatBytes(state.SessionDownBytes))} / " +
-                $"{L10n.Counter(FormatBytes(state.SessionUpBytes))}";
+                $"{L10n.T("↓ Download")} {L10n.Counter(FormatBytes(state.SessionDownBytes))}\n" +
+                $"{L10n.T("↑ Upload")} {L10n.Counter(FormatBytes(state.SessionUpBytes))}";
             if (state.IsConnected)
             {
                 _downHistory.Add(state.DownloadBps);
@@ -127,12 +213,30 @@ public partial class MainWindow : Window
             SpeedButton.Content = _speedCts is not null
                 ? L10n.T("Stop") : L10n.T("Speed");
             LanTitle.Text = L10n.T("Share proxy");
+            ShareCloseButton.Content = L10n.T("Close");
             RenderLan();
-            StepsTitle.Text = L10n.T("Status. Tap for this session's steps.");
-            LogText.Text = string.Join("\n",
-                state.Steps.Select(step => L10n.T(step))
-                    .Concat(state.LogLines));
+            StepsTitle.Text = L10n.T("Session steps");
+            LogText.Text = state.Steps.Count == 0 && state.LogLines.Count == 0
+                ? L10n.T("Nothing yet this session.")
+                : string.Join("\n",
+                    state.Steps.Select(step => L10n.T(step))
+                        .Concat(state.LogLines));
             if (_logPinnedToBottom) LogScroll.ScrollToBottom();
+            // No Android keys for these two Windows export roads;
+            // written in both languages directly, like the footer.
+            LogCopyButton.Content = L10n.IsFa ? "کپی گزارش" : "Copy log";
+            LogSaveButton.Content = L10n.IsFa ? "ذخیرهٔ گزارش" : "Save log";
+            LogCloseButton.Content = L10n.T("Close");
+            CountryLabelText.Text = L10n.T("EXIT COUNTRY");
+            CountryValueText.Text = state.SelectedCountryCode.Length > 0
+                ? L10n.CountryName(state.SelectedCountryCode,
+                    Countries.Of(state.SelectedCountryCode)?.EnglishName
+                    ?? state.SelectedCountryCode)
+                : L10n.T("Automatic");
+            CountryChevron.Text = L10n.IsFa ? "‹" : "›";
+            FooterText.Text = L10n.IsFa
+                ? "ساخته شده با عشق ♥️ در ایران"
+                : "Made with love ♥️ in Iran";
             LanguageButton.Content = L10n.T("Language") + ": " +
                 (L10n.IsFa ? "پارسی" : "English");
             ThemeButton.Content = L10n.T("Appearance") + ": " +
@@ -142,8 +246,13 @@ public partial class MainWindow : Window
                     "dark" => "Dark",
                     _ => "System",
                 });
-            SettingsButton.Content = L10n.T("Settings");
             UpdateButton.Content = L10n.T("Check for updates");
+            LogButton.Content = L10n.T("Session steps");
+            LogExportButton.Content = L10n.T("Share log");
+            AboutTitle.Text = L10n.T("ABOUT WAYOUT");
+            AboutText.Text = L10n.T(
+                "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel.");
+            AboutCloseButton.Content = L10n.T("Close");
             RenderSettings();
         }
         finally { _rendering = false; }
@@ -306,6 +415,8 @@ public partial class MainWindow : Window
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             FlowDirection = FlowDirection,
             Background = (Brush)FindResource("Surface"),
+            Foreground = (Brush)FindResource("OnSurface"),
+            FontFamily = (FontFamily)FindResource("Vazir"),
         };
         list.MouseDoubleClick += (_, _) =>
         {
@@ -368,6 +479,114 @@ public partial class MainWindow : Window
 
     private void OnSettingsClose(object sender, RoutedEventArgs e) =>
         SettingsPanel.Visibility = Visibility.Collapsed;
+
+    private void OnShare(object sender, RoutedEventArgs e)
+    {
+        _rendering = true;
+        try { RenderLan(); }
+        finally { _rendering = false; }
+        SharePanel.Visibility = Visibility.Visible;
+    }
+
+    private void OnShareClose(object sender, RoutedEventArgs e) =>
+        SharePanel.Visibility = Visibility.Collapsed;
+
+    private void OnInfo(object sender, RoutedEventArgs e) =>
+        AboutPanel.Visibility = Visibility.Visible;
+
+    private void OnAboutClose(object sender, RoutedEventArgs e) =>
+        AboutPanel.Visibility = Visibility.Collapsed;
+
+    // Status pill tap, Android behavior: the session steps and
+    // living log sheet opens, pinned to the newest line. The
+    // settings sheet carries the same entry for the Off state,
+    // where the pill row is hidden.
+    private void OnStatusPill(object sender, RoutedEventArgs e)
+    {
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        LogNoteText.Text = L10n.T(
+            "Share log. Addresses and destinations redacted.");
+        LogPanel.Visibility = Visibility.Visible;
+        _logPinnedToBottom = true;
+        // Layout lands after the sheet shows; scroll once it has.
+        Dispatcher.BeginInvoke(() => LogScroll.ScrollToBottom(),
+            System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void OnLogClose(object sender, RoutedEventArgs e) =>
+        LogPanel.Visibility = Visibility.Collapsed;
+
+    // The export text is the DecisiveLog file itself, the same
+    // redacted road the controller writes (StateDir/wayout.log),
+    // read shared so the live writer is never blocked. Before the
+    // file exists, the session steps and log lines stand in. Every
+    // line passes DecisiveLog.Redact again on the way out, line by
+    // line because redaction eats control characters, newlines
+    // included.
+    private string LogExportText()
+    {
+        string raw;
+        try
+        {
+            var path = Path.Combine(Settings.StateDir(), "wayout.log");
+            using var stream = new FileStream(path, FileMode.Open,
+                FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            raw = reader.ReadToEnd();
+        }
+        catch
+        {
+            raw = string.Join("\n", _app.State.Steps
+                .Concat(_app.State.LogLines));
+        }
+        return string.Join("\n", raw.Split('\n')
+            .Select(line => DecisiveLog.Redact(line.TrimEnd('\r'))));
+    }
+
+    private void OnLogCopy(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(LogExportText());
+            LogNoteText.Text = L10n.T("Copied") + ".";
+        }
+        catch
+        {
+            LogNoteText.Text = L10n.T("Failed");
+        }
+    }
+
+    private void OnLogSave(object sender, RoutedEventArgs e)
+    {
+        if (SaveLog() is { } note) LogNoteText.Text = note;
+    }
+
+    // Android keeps Share log in Settings only; the settings
+    // entry is the parity road, the sheet buttons are the extra.
+    private void OnSettingsLogExport(object sender, RoutedEventArgs e)
+    {
+        if (SaveLog() is { } note) SettingsNote.Text = note;
+    }
+
+    private string? SaveLog()
+    {
+        var dialogue = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = L10n.T("Share log"),
+            FileName = "wayout-log.txt",
+            Filter = "Text (*.txt)|*.txt|All files (*.*)|*.*",
+        };
+        if (dialogue.ShowDialog(this) != true) return null;
+        try
+        {
+            File.WriteAllText(dialogue.FileName, LogExportText());
+            return dialogue.FileName;
+        }
+        catch
+        {
+            return L10n.T("Failed");
+        }
+    }
 
     private void OnSettingChanged(object sender, RoutedEventArgs e)
     {
@@ -536,6 +755,8 @@ public partial class MainWindow : Window
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             FlowDirection = FlowDirection,
             Background = (Brush)FindResource("Surface"),
+            Foreground = (Brush)FindResource("OnSurface"),
+            FontFamily = (FontFamily)FindResource("Vazir"),
         };
         close.Click += (_, _) => dialogue.Close();
         dialogue.ShowDialog();
@@ -606,6 +827,8 @@ public partial class MainWindow : Window
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             FlowDirection = FlowDirection,
             Background = (Brush)FindResource("Surface"),
+            Foreground = (Brush)FindResource("OnSurface"),
+            FontFamily = (FontFamily)FindResource("Vazir"),
         };
         open.Click += (_, _) =>
         {

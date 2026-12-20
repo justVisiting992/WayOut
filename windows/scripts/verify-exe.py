@@ -19,12 +19,21 @@ PE_MACHINE = {"win-x64": 0x8664, "win-arm64": 0xAA64}
 # for windows-arm64, so its machine type is x64 in both. The Xray
 # core is likewise the pinned win-x64 build until an arm64 pin
 # exists; both are named here so a silent arch drift fails.
+# wintun.dll rides in the pinned Xray zip, fetch-cores extracts the
+# whole zip and packaging copies cores/xray whole (minus xray.exe
+# and the geo data), so it must be in the zip beside p-xray-p.exe:
+# the TUN inbound cannot create its adapter without it.
 CORE_MACHINE = {
     "bin/aether/aether.exe": 0x8664,
     "bin/xray/p-xray-p.exe": 0x8664,
+    "bin/xray/wintun.dll": 0x8664,
 }
+# Exactly ConfigLinkParser.IsSupportedScheme, the parser the seed
+# is actually served through: hy2, tuic and hysteria2 lines are
+# skipped there, so counting them toward the seed floor here
+# would pass a seed the app cannot use.
 SCHEMES = ("vless://", "vmess://", "trojan://", "ss://",
-           "socks5://", "socks://", "hysteria2://", "hy2://", "tuic://")
+           "socks5://", "socks://")
 
 
 def pe_machine(data: bytes) -> int:
@@ -103,8 +112,11 @@ def main() -> int:
                       f"{framework}")
                 return 1
         seed = read("mixed_seed.txt").decode("utf-8", "replace")
+        # IsSupportedScheme matches case-insensitively; the distinct
+        # set keeps the original line, as the engine's ordinal
+        # distinct does.
         distinct = {ln.strip() for ln in seed.splitlines()
-                    if ln.strip().startswith(SCHEMES)}
+                    if ln.strip().lower().startswith(SCHEMES)}
         if len(distinct) < 1000:
             print(f"verify-exe: seed has {len(distinct)} configs, floor is 1000")
             return 1

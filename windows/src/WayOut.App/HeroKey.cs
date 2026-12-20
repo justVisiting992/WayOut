@@ -72,7 +72,9 @@ public sealed class HeroKey : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
-        var size = Math.Min(ActualWidth, ActualHeight);
+        // Capped so the key keeps Android proportions in a tall
+        // full-height hero column instead of growing with it.
+        var size = Math.Min(Math.Min(ActualWidth, ActualHeight), 440);
         if (size <= 0) return;
         var center = new Point(ActualWidth / 2, ActualHeight / 2);
         var discR = size * 0.36;
@@ -134,7 +136,7 @@ public sealed class HeroKey : FrameworkElement
         if (Label.Length > 0)
         {
             var text = new FormattedText(Label, System.Globalization.CultureInfo.CurrentUICulture,
-                FlowDirection, new Typeface(FontFamily, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal), 15,
+                FlowDirection, new Typeface(FontFamily, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal), 22,
                 new SolidColorBrush(Palette.OnSurface), VisualTreeHelper.GetDpi(this).PixelsPerDip);
             dc.DrawText(text, new Point(center.X - text.Width / 2, center.Y + discR + 14));
         }

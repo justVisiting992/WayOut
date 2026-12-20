@@ -160,6 +160,152 @@ public class EngineTests
         }
     }
 
+    private static DirectoryInfo NewTempDir() => Directory.CreateDirectory(
+        Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+
+    private static void WriteUsableList(string path) => File.WriteAllLines(path,
+        Enumerable.Range(0, 1000).Select(i => $"vless://host{i}.example.com:443"));
+
+    [Fact]
+    public async Task SeedFirstServesSeedWithoutDownloading()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            WriteUsableList(seed);
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            var downloads = 0;
+            var bootstrap = new ListBootstrap(cache, seed, log, _ =>
+            {
+                downloads++;
+                // The download deadline firing on a filtered road:
+                // TaskCanceledException while no caller cancelled.
+                return Task.FromException<string?>(new TaskCanceledException());
+            });
+            var result = await bootstrap.LoadAsync();
+            Assert.Equal(ListSource.Seed, result.Source);
+            Assert.True(result.RefreshInBackground);
+            Assert.Contains("seed", result.Detail, StringComparison.Ordinal);
+            Assert.Equal(1000, result.Lines.Count);
+            // Seed-first: the download runs only as the background
+            // refresh, never before the connect is served.
+            Assert.Equal(0, downloads);
+            Assert.False(File.Exists(cache));
+            // That refresh timing out is a plain false, not a user
+            // cancellation, and seed still never lands in the cache.
+            Assert.False(await bootstrap.RefreshCacheAsync());
+            Assert.Equal(1, downloads);
+            Assert.False(File.Exists(cache));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadTimeoutWithoutSeedIsNotUserCancel()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            var bootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromException<string?>(new TaskCanceledException()));
+            // No cache, no seed, deadline throws, caller never
+            // cancelled: an honest no-list result, not an exception
+            // Connect would narrate as the user disconnecting.
+            var result = await bootstrap.LoadAsync(CancellationToken.None);
+            Assert.Equal(ListSource.None, result.Source);
+            Assert.Empty(result.Lines);
+            Assert.False(result.RefreshInBackground);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CallerCancellationStillPropagates()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            // Cancelled mid-download: the caller's token is the one
+            // that fired, so both roads must propagate it.
+            using var loadCts = new CancellationTokenSource();
+            var loadBootstrap = new ListBootstrap(cache, seed, log, token =>
+            {
+                loadCts.Cancel();
+                return Task.FromException<string?>(
+                    new OperationCanceledException(token));
+            });
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => loadBootstrap.LoadAsync(loadCts.Token));
+            using var refreshCts = new CancellationTokenSource();
+            var refreshBootstrap = new ListBootstrap(cache, seed, log, token =>
+            {
+                refreshCts.Cancel();
+                return Task.FromException<string?>(
+                    new OperationCanceledException(token));
+            });
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => refreshBootstrap.RefreshCacheAsync(refreshCts.Token));
+            // Already cancelled before a seed-first load: no list is
+            // served to a user who already disconnected.
+            WriteUsableList(seed);
+            var downloads = 0;
+            var seedBootstrap = new ListBootstrap(cache, seed, log, _ =>
+            {
+                downloads++;
+                return Task.FromResult<string?>(null);
+            });
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => seedBootstrap.LoadAsync(cancelled.Token));
+            Assert.Equal(0, downloads);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadStillServesWhenNoSeed()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            var body = string.Join('\n',
+                Enumerable.Range(0, 1000)
+                    .Select(i => $"vless://host{i}.example.com:443"));
+            var bootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(body));
+            var result = await bootstrap.LoadAsync();
+            Assert.Equal(ListSource.Download, result.Source);
+            Assert.False(result.RefreshInBackground);
+            Assert.Equal(1000, result.Lines.Count);
+            Assert.True(File.Exists(cache));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void VerifyCoreRejectsTextAndTruncatedFiles()
     {
