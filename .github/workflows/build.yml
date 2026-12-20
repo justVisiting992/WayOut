@@ -505,6 +505,7 @@ jobs:
             windows/dist/WayOut-*-win-x64.zip
             windows/dist/WayOut-*-win-arm64.zip
             windows/dist/WayOut-*-win-x64-setup.exe
+            windows/dist/WayOut-*-win-arm64-setup.exe
             windows/dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -566,12 +567,14 @@ jobs:
           cp dist-win/WayOut-${RELEASE_VERSION}-win-x64.zip dist/
           cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64.zip dist/
           cp dist-win/WayOut-${RELEASE_VERSION}-win-x64-setup.exe dist/
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe dist/
           cp dist-win/SHA256SUMS.txt dist/
           APK_ARM64="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           APK_ARMV7="dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
           WIN_X64="dist/WayOut-${RELEASE_VERSION}-win-x64.zip"
           WIN_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64.zip"
-          WIN_SETUP="dist/WayOut-${RELEASE_VERSION}-win-x64-setup.exe"
+          WIN_SETUP_X64="dist/WayOut-${RELEASE_VERSION}-win-x64-setup.exe"
+          WIN_SETUP_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe"
           SUMS="dist/SHA256SUMS.txt"
           NOTES="docs/releases/${RELEASE_VERSION}.md"
           PRE=""
@@ -582,7 +585,7 @@ jobs:
               exit 1
             fi
             echo "Bot-created release already exists, refreshing asset and notes."
-            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" "$WIN_X64" "$WIN_ARM64" "$WIN_SETUP" "$SUMS" --clobber
+            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" "$WIN_X64" "$WIN_ARM64" "$WIN_SETUP_X64" "$WIN_SETUP_ARM64" "$SUMS" --clobber
             if [ -n "$PRE" ]; then
               gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease
             else
@@ -606,7 +609,7 @@ jobs:
               "$APK_ARMV7" \
               "$WIN_X64" \
               "$WIN_ARM64" \
-              "$WIN_SETUP" \
+              "$WIN_SETUP_X64" "$WIN_SETUP_ARM64" \
               "$SUMS"
           fi
           gh release view "${RELEASE_VERSION}" --json author,tagName,isPrerelease,url
