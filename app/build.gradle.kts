@@ -192,7 +192,8 @@ run {
         mapOf(
             "ic_launcher.png" to legacySize,
             "ic_launcher_round.png" to legacySize,
-            "ic_launcher_foreground.png" to foregroundSize
+            "ic_launcher_foreground.png" to foregroundSize,
+            "ic_launcher_monochrome.png" to foregroundSize
         ).forEach { (name, expected) ->
             val encoded = iconDir.file("$density/$name.b64").asFile.readText()
             val bytes = Base64.getMimeDecoder().decode(encoded)

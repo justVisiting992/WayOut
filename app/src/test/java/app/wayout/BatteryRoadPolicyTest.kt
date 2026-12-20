@@ -94,5 +94,17 @@ class BatteryRoadPolicyTest {
         assertTrue(inset.contains("android:inset=\"18.9%\""))
         val framed = File(dir, "ic_launcher_foreground_framed.xml").readText()
         assertFalse(framed.contains("ic_launcher_ring"))
+        // Themed icons: every launcher that tints icons
+        // (Pixel, Nothing, Samsung and the rest) needs the
+        // monochrome silhouette, or the icon stays full color
+        // among themed neighbors, and newer Android auto
+        // themes the detailed artwork into mud instead.
+        val mono = File(dir, "ic_launcher_monochrome_inset.xml").readText()
+        assertTrue(mono.contains("@mipmap/ic_launcher_monochrome"))
+        assertTrue(mono.contains("android:inset=\"18.9%\""))
+        val anydpi = File(dir.parentFile, "mipmap-anydpi-v26")
+        for (name in listOf("ic_launcher.xml", "ic_launcher_round.xml")) {
+            assertTrue(File(anydpi, name).readText().contains("<monochrome"))
+        }
     }
 }

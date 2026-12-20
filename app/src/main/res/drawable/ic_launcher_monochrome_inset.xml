@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon monochrome layer (Android 13+): the bird and
+     bracket silhouette alone, same 18.9% inset as the color
+     plate so the glyph sits at the same size and place when a
+     launcher (Pixel, Nothing, Samsung themed icons and the
+     rest) tints it with the wallpaper colors. Without this
+     layer the icon stayed full color among themed neighbors
+     up to Android 16 QPR1, and from QPR2 the system auto
+     themes it by color-filtering the artwork, which turns a
+     detailed illustration muddy. The silhouette is extracted
+     from the artwork glyph itself, so it is the same bird. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@mipmap/ic_launcher_monochrome"
+    android:inset="18.9%" />
