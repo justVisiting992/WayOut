@@ -210,11 +210,97 @@ jobs:
             app/build/outputs/apk/release/app-armeabi-v7a-release.apk
           if-no-files-found: error
 
+  # Windows road, same repo same release (user ruling 2026-12-20):
+  # every version release carries the Android APKs and the Windows
+  # assets together, bot-authored. Ordinary pushes build Windows
+  # only when windows/ changed, so Android pushes stay light; a
+  # release run always builds both. Signing gate: a release
+  # without the WINDOWS_CERT secrets fails in package-windows.ps1
+  # on purpose, no unsigned Windows asset ever ships. That means
+  # pasting this workflow blocks version runs until the signing
+  # certificate decision is made and the secrets are added; the
+  # timing of that paste is the user's call.
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    needs: build
+    steps:
+      # Same hand checkout as the Android job: SHA-256 object IDs.
+      - name: Checkout
+        shell: bash
+        run: |
+          git init -b main --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Decide whether Windows builds
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.build.outputs.release }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # Path filter by hand: no third-party paths-filter action.
+          git fetch --depth=2 origin "${{ github.ref }}" || true
+          if git diff --name-only HEAD^ HEAD -- windows/ | grep -q .; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "No windows/ change, skipping Windows build."
+          fi
+
+      - name: Set up .NET
+        if: steps.gate.outputs.build == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Inno Setup
+        if: steps.gate.outputs.build == 'true'
+        run: choco install innosetup -y --no-progress
+
+      - name: Test Windows brain and machinery
+        if: steps.gate.outputs.build == 'true'
+        run: |
+          dotnet test windows/tests/WayOut.Core.Tests -c Release
+          dotnet test windows/tests/WayOut.Windows.Tests -c Release
+          dotnet test windows/tests/WayOut.App.Tests -c Release
+
+      - name: Package Windows assets
+        if: steps.gate.outputs.build == 'true'
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $version = "${{ needs.build.outputs.version }}"
+          if ("${{ needs.build.outputs.release }}" -eq "true") {
+            ./windows/scripts/package-windows.ps1 -Version $version -Release
+          } else {
+            ./windows/scripts/package-windows.ps1 -Version "v0.0.0-dev"
+          }
+
+      - name: Upload Windows assets
+        if: steps.gate.outputs.build == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wayout-windows
+          path: |
+            windows/dist/WayOut-*-win-x64.zip
+            windows/dist/WayOut-*-win-arm64.zip
+            windows/dist/WayOut-*-win-x64-setup.exe
+            windows/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+
   # Publishing is its own job so the write token exists only
   # here, only for a release. The build job above never holds
   # it, and a debug build never starts this job at all.
   publish:
-    needs: build
+    needs: [build, build-windows]
     if: needs.build.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -238,6 +324,14 @@ jobs:
           name: wayout-release
           path: dist-in
 
+      # Same release ruling: Windows assets ride the same version
+      # release as the APKs, never a separate Windows release.
+      - name: Download Windows assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wayout-windows
+          path: dist-win
+
       # The release is created here, with the built-in
       # GITHUB_TOKEN, so its author is github-actions[bot]. That
       # is the whole point: public proof the build and publish
@@ -256,8 +350,16 @@ jobs:
           mkdir -p dist
           cp dist-in/app-arm64-v8a-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           cp dist-in/app-armeabi-v7a-release.apk "dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-x64.zip dist/
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64.zip dist/
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-x64-setup.exe dist/
+          cp dist-win/SHA256SUMS.txt dist/
           APK_ARM64="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           APK_ARMV7="dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
+          WIN_X64="dist/WayOut-${RELEASE_VERSION}-win-x64.zip"
+          WIN_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64.zip"
+          WIN_SETUP="dist/WayOut-${RELEASE_VERSION}-win-x64-setup.exe"
+          SUMS="dist/SHA256SUMS.txt"
           NOTES="docs/releases/${RELEASE_VERSION}.md"
           PRE=""
           case "${RELEASE_VERSION}" in *-*) PRE="--prerelease" ;; esac
@@ -267,7 +369,7 @@ jobs:
               exit 1
             fi
             echo "Bot-created release already exists, refreshing asset and notes."
-            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" --clobber
+            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" "$WIN_X64" "$WIN_ARM64" "$WIN_SETUP" "$SUMS" --clobber
             if [ -n "$PRE" ]; then
               gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease
             else
@@ -288,6 +390,10 @@ jobs:
               $PRE \
               $TARGET \
               "$APK_ARM64" \
-              "$APK_ARMV7"
+              "$APK_ARMV7" \
+              "$WIN_X64" \
+              "$WIN_ARM64" \
+              "$WIN_SETUP" \
+              "$SUMS"
           fi
           gh release view "${RELEASE_VERSION}" --json author,tagName,isPrerelease,url
