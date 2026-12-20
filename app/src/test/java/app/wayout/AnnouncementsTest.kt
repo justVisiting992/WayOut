@@ -3,6 +3,7 @@
 package app.wayout
 
 import app.wayout.engine.Announcement
+import app.wayout.engine.AnnouncementPrefs
 import app.wayout.engine.Announcements
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -16,7 +17,10 @@ import org.junit.Test
  * caps plus link validation bound what a file can claim.
  * Showing: expiry holds through its UTC date, dismissed and
  * expired entries never show, the newest shows first one at a
- * time, and version targeting includes both bounds. Body
+ * time, version targeting includes both bounds, and an entry
+ * gated on min_successful_connections waits for the phone's
+ * proven-connection count while ungated entries behind it
+ * still show. Body
  * links: https links are found in both languages, unsafe
  * schemes and userinfo are rejected, sentence punctuation is
  * trimmed, and a missing language falls back to the other.
@@ -27,6 +31,7 @@ class AnnouncementsTest {
         expiresAtMs: Long? = null,
         minVersion: String = "",
         maxVersion: String = "",
+        minSuccessfulConnections: Int = 0,
     ) = Announcement(
         id = id,
         titleFa = "عنوان",
@@ -39,6 +44,7 @@ class AnnouncementsTest {
         expiresAtMs = expiresAtMs,
         minVersion = minVersion,
         maxVersion = maxVersion,
+        minSuccessfulConnections = minSuccessfulConnections,
     )
 
     @Test
@@ -165,12 +171,12 @@ class AnnouncementsTest {
             entry("fresh", expiresAtMs = now + 1),
         )
         val next = Announcements.eligible(
-            entries, setOf("seen"), "0.9.16-beta", now,
+            entries, setOf("seen"), "0.9.16-beta", now, 0,
         )
         assertEquals("fresh", next?.id)
         assertNull(
             Announcements.eligible(
-                entries, setOf("seen", "fresh"), "0.9.16-beta", now,
+                entries, setOf("seen", "fresh"), "0.9.16-beta", now, 0,
             ),
         )
     }
@@ -180,11 +186,11 @@ class AnnouncementsTest {
         val entries = listOf(entry("older"), entry("newer"))
         assertEquals(
             "newer",
-            Announcements.eligible(entries, emptySet(), "1.0", 0)?.id,
+            Announcements.eligible(entries, emptySet(), "1.0", 0, 0)?.id,
         )
         assertEquals(
             "older",
-            Announcements.eligible(entries, setOf("newer"), "1.0", 0)?.id,
+            Announcements.eligible(entries, setOf("newer"), "1.0", 0, 0)?.id,
         )
     }
 
@@ -235,18 +241,131 @@ class AnnouncementsTest {
         val olderThanFix = listOf(entry("a", maxVersion = "0.9.16-beta"))
         assertEquals(
             "a",
-            Announcements.eligible(olderThanFix, emptySet(), "0.9.16-beta", 0)?.id,
+            Announcements.eligible(olderThanFix, emptySet(), "0.9.16-beta", 0, 0)?.id,
         )
         assertNull(
-            Announcements.eligible(olderThanFix, emptySet(), "0.9.17-beta", 0),
+            Announcements.eligible(olderThanFix, emptySet(), "0.9.17-beta", 0, 0),
         )
         val fromVersion = listOf(entry("b", minVersion = "0.9.17-beta"))
         assertNull(
-            Announcements.eligible(fromVersion, emptySet(), "0.9.16-beta", 0),
+            Announcements.eligible(fromVersion, emptySet(), "0.9.16-beta", 0, 0),
         )
         assertEquals(
             "b",
-            Announcements.eligible(fromVersion, emptySet(), "0.9.17-beta", 0)?.id,
+            Announcements.eligible(fromVersion, emptySet(), "0.9.17-beta", 0, 0)?.id,
         )
+    }
+
+    @Test
+    fun connectionGateParsesFromTheFile() {
+        val parsed = Announcements.parse(
+            """
+            {"announcements": [
+              {"id": "ungated", "body_en": "x"},
+              {"id": "gated", "body_en": "x",
+               "min_successful_connections": 5},
+              {"id": "camel", "body_en": "x",
+               "minSuccessfulConnections": 3},
+              {"id": "integral-double", "body_en": "x",
+               "min_successful_connections": 5.0},
+              {"id": "zero", "body_en": "x",
+               "min_successful_connections": 0},
+              {"id": "explicit-null", "body_en": "x",
+               "min_successful_connections": null}
+            ]}
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf(0, 5, 3, 5, 0, 0),
+            parsed.map { it.minSuccessfulConnections },
+        )
+    }
+
+    @Test
+    fun invalidConnectionGateSkipsTheEntry() {
+        // A present but broken threshold must never read as
+        // no gate: that would show the entry at the first
+        // connection, the exact thing the field exists to stop.
+        val parsed = Announcements.parse(
+            """
+            {"announcements": [
+              {"id": "negative", "body_en": "x",
+               "min_successful_connections": -1},
+              {"id": "fraction", "body_en": "x",
+               "min_successful_connections": 2.5},
+              {"id": "text", "body_en": "x",
+               "min_successful_connections": "5"},
+              {"id": "boolean", "body_en": "x",
+               "min_successful_connections": true},
+              {"id": "over-cap", "body_en": "x",
+               "min_successful_connections": 10001},
+              {"id": "disagreeing", "body_en": "x",
+               "min_successful_connections": 5,
+               "minSuccessfulConnections": 3},
+              {"id": "good", "body_en": "kept",
+               "min_successful_connections": 5}
+            ]}
+            """.trimIndent(),
+        )
+        assertEquals(listOf("good"), parsed.map { it.id })
+    }
+
+    @Test
+    fun gatedEntryWaitsForTheThresholdConnection() {
+        val entries = listOf(
+            entry("invite", minSuccessfulConnections = 5),
+        )
+        for (count in 0..4) {
+            assertNull(
+                Announcements.eligible(
+                    entries, emptySet(), "1.0", 0, count,
+                ),
+            )
+        }
+        // The fifth successful connection itself shows it,
+        // and every later count keeps it eligible until seen.
+        assertEquals(
+            "invite",
+            Announcements.eligible(entries, emptySet(), "1.0", 0, 5)?.id,
+        )
+        assertEquals(
+            "invite",
+            Announcements.eligible(entries, emptySet(), "1.0", 0, 9)?.id,
+        )
+        // Dismissal still wins past the threshold.
+        assertNull(
+            Announcements.eligible(
+                entries, setOf("invite"), "1.0", 0, 9,
+            ),
+        )
+    }
+
+    @Test
+    fun gatedNewestDoesNotBlockUngatedOlder() {
+        val entries = listOf(
+            entry("older-note"),
+            entry("newer-invite", minSuccessfulConnections = 5),
+        )
+        assertEquals(
+            "older-note",
+            Announcements.eligible(entries, emptySet(), "1.0", 0, 2)?.id,
+        )
+        assertEquals(
+            "newer-invite",
+            Announcements.eligible(entries, emptySet(), "1.0", 0, 5)?.id,
+        )
+    }
+
+    @Test
+    fun connectionCounterSaturatesAtTheCap() {
+        assertEquals(1, AnnouncementPrefs.nextCount(0))
+        assertEquals(5, AnnouncementPrefs.nextCount(4))
+        assertEquals(
+            Announcements.MAX_MIN_SUCCESSFUL_CONNECTIONS,
+            AnnouncementPrefs.nextCount(
+                Announcements.MAX_MIN_SUCCESSFUL_CONNECTIONS,
+            ),
+        )
+        assertEquals(1, AnnouncementPrefs.nextCount(-3))
     }
 }

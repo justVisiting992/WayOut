@@ -50,6 +50,7 @@ announced. Never put anything private in it.
 | `expires_at` | no | A date like `2026-12-31`. The announcement shows through that date in UTC, then stops by itself. |
 | `min_version` | no | Only versions at or above this one see it, for example `0.9.17-beta`. |
 | `max_version` | no | Only versions at or below this one see it. To reach everyone older than a fix, set this to the last affected version. |
+| `min_successful_connections` | no | The phone must have at least this many successful proven connections before the announcement may show. The Telegram channel invite uses `5`, so a new user is not greeted with a channel pitch at the first connection; it appears on the fifth. Absent means no gate. The camelCase spelling `minSuccessfulConnections` is accepted too. |
 
 ## Rules the app enforces
 
@@ -66,3 +67,22 @@ announced. Never put anything private in it.
 - Removing an entry stops it reaching phones that have not
   seen it yet. Phones that already dismissed it stay quiet
   either way.
+- The connection counter counts one per session, only when
+  the connection is proven. Failed tries do not count, and
+  exit switches, handovers and recovery inside one session
+  do not recount. Disconnecting and reconnecting counts
+  again. The count starts at zero in the first version that
+  knows the field, since no earlier version recorded it:
+  a phone that already dismissed an entry stays quiet, and
+  a phone that has not seen a gated entry meets it after
+  that many further proven connections.
+- A gated entry does not block the queue. An older ungated
+  announcement still shows first, and the gated one
+  surfaces on the connection that reaches its threshold.
+- `min_successful_connections` must be a whole number from
+  0 to 10000. A broken value (text, fraction, negative,
+  over the cap, or both spellings disagreeing) skips the
+  entry entirely; it never silently becomes no gate.
+- Older app versions do not know the field and ignore it,
+  so they show a gated entry at once. The gate binds only
+  versions that recognize it.

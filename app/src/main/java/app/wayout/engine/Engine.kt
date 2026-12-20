@@ -2470,6 +2470,7 @@ object Engine {
         if (!sessionAlive(gen) || !tunUp || phase != Phase.PROVING) return
         if (exitIp.isEmpty()) return
         connectedSinceMs = System.currentTimeMillis()
+        countSuccessfulConnection(gen)
         setPhase(Phase.CONNECTED, "Connected")
         scoreCleanness(gen, exitIp)
         logSpareReadiness("connected on exit proof")
@@ -2483,8 +2484,27 @@ object Engine {
         appContext?.let { consumeExactPickOnProof(it, activeCandidate?.raw) }
         connectedSinceMs = System.currentTimeMillis()
         LivingLog.log("CHAIN", "connected on watcher real delay reply, exit ip proof still retrying")
+        countSuccessfulConnection(gen)
         setPhase(Phase.CONNECTED, "Connected")
         logSpareReadiness("connected on watcher reply")
+    }
+
+    /**
+     * Counts this session once in the announcement connection
+     * counter, before CONNECTED is published, so an entry
+     * gated on min_successful_connections can show on the
+     * very connection that reaches its threshold. Both roads
+     * to CONNECTED pass here and nowhere else counts: a
+     * failed try never reaches this, and exit switches,
+     * handovers and entry recovery inside the session keep
+     * the same generation, which AnnouncementPrefs refuses
+     * to count twice. Counting rides no network and never
+     * throws into the connect road.
+     */
+    private fun countSuccessfulConnection(gen: Int) {
+        appContext?.let {
+            AnnouncementPrefs.recordSuccessfulConnection(it, gen)
+        }
     }
 
     // ------------------------------------------------------------- selection

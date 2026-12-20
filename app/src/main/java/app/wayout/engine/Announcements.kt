@@ -40,6 +40,21 @@ import java.time.ZoneOffset
  *   honored before anything shows. Several eligible entries
  *   queue one at a time, newest (last in the file) first,
  *   never stacked dialogues.
+ * - An entry may carry min_successful_connections: it stays
+ *   hidden until the phone has that many successful proven
+ *   connections (the Telegram invite asks for five, so a new
+ *   user is not greeted with a channel pitch at the first
+ *   connection; the number lives in the file, never in code,
+ *   and the app recognizes the field for any entry). Absent
+ *   means no gate. The counter is the app's own persistent
+ *   count of proven connections, one per session, recorded
+ *   by Engine on the only road to CONNECTED; failed tries,
+ *   exit switches and in-session recovery never add to it.
+ *   Eligibility reads the counter at check time, so the
+ *   connection that reaches the threshold can show the entry
+ *   in that same connection, throttle or not, from cache.
+ *   Older app versions ignore the unknown field and show the
+ *   entry at once; the gate binds only versions that know it.
  *
  * Sections: the Announcement value and its language fallback,
  * Announcements.check and eligibility, the pure parse and
@@ -73,6 +88,10 @@ data class Announcement(
     val expiresAtMs: Long?,
     val minVersion: String,
     val maxVersion: String,
+    // Successful proven connections the phone must have
+    // before this entry may show. 0 is no gate, the shape
+    // every entry written before the field existed keeps.
+    val minSuccessfulConnections: Int = 0,
 ) {
     // Language fallback, one road for title, body and label:
     // the asked language first, then English, then Persian,
@@ -123,6 +142,11 @@ object Announcements {
     )
     private const val MAX_BODY_LINKS = 10
     private const val MAX_LINK_LENGTH = 512
+    // A threshold above this is a typo, not a gate: no honest
+    // announcement waits ten thousand connections. The entry
+    // is skipped as broken rather than clamped, so a typo can
+    // neither show it early nor hide it forever in silence.
+    const val MAX_MIN_SUCCESSFUL_CONNECTIONS = 10_000
 
     private val checkLock = Any()
 
@@ -183,20 +207,27 @@ object Announcements {
         nowMs: Long,
     ): Announcement? = eligible(
         cached, AnnouncementPrefs.dismissed(context), currentVersion, nowMs,
+        AnnouncementPrefs.successfulConnections(context),
     )
 
     /**
      * Pure selection, unit-tested: not dismissed, not expired,
-     * version inside the target range, newest (last in the
-     * file) first.
+     * version inside the target range, the phone's successful
+     * connection count at or past the entry's own threshold,
+     * newest (last in the file) first. A gated entry simply is
+     * not eligible yet, so an older ungated entry behind it in
+     * the queue still shows, and the gated one surfaces on the
+     * connection that reaches its threshold.
      */
     fun eligible(
         entries: List<Announcement>,
         dismissed: Set<String>,
         currentVersion: String,
         nowMs: Long,
+        successfulConnections: Int,
     ): Announcement? = entries.asReversed().firstOrNull { entry ->
         entry.id !in dismissed &&
+            successfulConnections >= entry.minSuccessfulConnections &&
             (entry.expiresAtMs == null || nowMs < entry.expiresAtMs) &&
             (entry.minVersion.isEmpty() ||
                 !UpdateChecker.isNewer(entry.minVersion, currentVersion)) &&
@@ -236,6 +267,14 @@ object Announcements {
         ) return null
         val link = entry.optString("link_url").trim()
             .takeIf { isHttps(it) }.orEmpty()
+        // The connection gate: absent is no gate. A present
+        // value must be a whole number inside the cap, in the
+        // file's snake_case or the camelCase alias; anything
+        // else (text, fraction, negative, over the cap, both
+        // spellings disagreeing) makes the entry broken and
+        // skipped, never silently ungated.
+        val minConnections = parseMinSuccessfulConnections(entry)
+            ?: return null
         return Announcement(
             id = id,
             titleFa = clean(entry.optString("title_fa"), MAX_TITLE),
@@ -258,7 +297,47 @@ object Announcements {
             expiresAtMs = parseExpiry(entry.optString("expires_at").trim()),
             minVersion = clean(entry.optString("min_version"), 32),
             maxVersion = clean(entry.optString("max_version"), 32),
+            minSuccessfulConnections = minConnections,
         )
+    }
+
+    /**
+     * Pure gate parse, unit-tested through parse. Returns 0
+     * for no gate, the threshold for a valid value, and null
+     * for a present but invalid one. JSON numbers arrive as
+     * Int, Long or Double depending on shape; an integral
+     * double like 5.0 is the same whole number a maintainer
+     * meant, a fraction is not.
+     */
+    private fun parseMinSuccessfulConnections(entry: JSONObject): Int? {
+        // An explicit JSON null is the field saying nothing,
+        // the same as absent, not a broken value.
+        val snake = entry.opt("min_successful_connections")
+            .takeIf { it != null && it != JSONObject.NULL }
+        val camel = entry.opt("minSuccessfulConnections")
+            .takeIf { it != null && it != JSONObject.NULL }
+        if (snake == null && camel == null) return 0
+        val snakeValue = snake?.let { wholeNumber(it) }
+        val camelValue = camel?.let { wholeNumber(it) }
+        if (snake != null && snakeValue == null) return null
+        if (camel != null && camelValue == null) return null
+        if (snakeValue != null && camelValue != null &&
+            snakeValue != camelValue
+        ) return null
+        val value = snakeValue ?: camelValue ?: return 0
+        return value.takeIf { it in 0..MAX_MIN_SUCCESSFUL_CONNECTIONS }
+    }
+
+    private fun wholeNumber(raw: Any): Int? = when (raw) {
+        is Int -> raw
+        is Long -> raw.takeIf {
+            it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()
+        }?.toInt()
+        is Double -> raw.takeIf {
+            it.isFinite() && it == Math.floor(it) &&
+                it in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()
+        }?.toInt()
+        else -> null
     }
 
     /**
@@ -334,12 +413,42 @@ object Announcements {
     }
 }
 
-/** Dismissed ids and the check throttle, persisted like UpdatePrefs. */
+/**
+ * Dismissed ids, the check throttle and the successful
+ * connection counter, persisted like UpdatePrefs.
+ *
+ * The counter starts at zero when this version first runs:
+ * no earlier version recorded connections, so there is no
+ * honest number to migrate from, and inventing one from
+ * side evidence (a cache file, a dismissed id) would guess
+ * at a fact. An existing user who already dismissed an
+ * entry stays dismissed whatever the counter says; one who
+ * has not seen a gated entry yet meets it after that many
+ * further proven connections, the same rule a new user gets.
+ * The count saturates at the largest threshold the parser
+ * accepts, so it never overflows and never needs resetting.
+ */
 object AnnouncementPrefs {
     private const val PREFS = "announcements"
     private const val KEY_DISMISSED = "dismissed_ids"
     private const val KEY_NEXT_CHECK = "next_check_ms"
+    private const val KEY_SUCCESSFUL_CONNECTIONS =
+        "successful_connections"
     private const val MAX_DISMISSED = 200
+
+    // The session generation last counted, process memory
+    // only: generations restart with the process, so a
+    // persisted generation could collide with a fresh one
+    // and skip a real connection. One count per session is
+    // the rule; exit switches, handovers and entry recovery
+    // inside a session re-enter CONNECTED under the same
+    // generation and must not recount, while a user
+    // disconnect and reconnect claims a new generation and
+    // counts again. A sticky restart after process death is
+    // a new proven connection and counts as one.
+    @Volatile
+    private var lastCountedSessionGen = Int.MIN_VALUE
+    private val countLock = Any()
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -357,6 +466,44 @@ object AnnouncementPrefs {
         prefs(context).edit()
             .putString(KEY_DISMISSED, kept.joinToString("\n")).commit()
     }
+
+    fun successfulConnections(context: Context): Int =
+        prefs(context).getInt(KEY_SUCCESSFUL_CONNECTIONS, 0)
+            .coerceIn(0, Announcements.MAX_MIN_SUCCESSFUL_CONNECTIONS)
+
+    /**
+     * Records one successful proven connection for a session,
+     * at most once per session generation, and returns the
+     * standing count. Called by Engine on the only road to
+     * CONNECTED, never on a failed or unproven try. commit,
+     * not apply: the connection that reaches a threshold
+     * must still be counted if the process dies right after,
+     * or the dialogue waits for one connection too many.
+     * Never throws into the connect road.
+     */
+    fun recordSuccessfulConnection(
+        context: Context,
+        sessionGen: Int,
+    ): Int = synchronized(countLock) {
+        runCatching {
+            val current = successfulConnections(context)
+            if (sessionGen == lastCountedSessionGen) return current
+            val next = nextCount(current)
+            if (next == current) {
+                lastCountedSessionGen = sessionGen
+                return current
+            }
+            val saved = prefs(context).edit()
+                .putInt(KEY_SUCCESSFUL_CONNECTIONS, next).commit()
+            if (saved) lastCountedSessionGen = sessionGen
+            if (saved) next else current
+        }.getOrElse { 0 }
+    }
+
+    /** Pure saturation step, unit-tested. */
+    fun nextCount(current: Int): Int =
+        (current.coerceAtLeast(0) + 1)
+            .coerceAtMost(Announcements.MAX_MIN_SUCCESSFUL_CONNECTIONS)
 
     fun nextCheckMs(context: Context): Long =
         prefs(context).getLong(KEY_NEXT_CHECK, 0L)
