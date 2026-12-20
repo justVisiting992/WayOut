@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- M4 interface: native WPF landscape, Persian RTL, Vazirmatn.
+         WinForms is referenced only for the founded NotifyIcon tray road
+         (PattN tray machinery); every visible surface is WPF.
+         EnableWindowsTargeting lets CI cross-compile; running and the
+         M4 gate proof still need a real Windows device. -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WayOut.Core\WayOut.Core.csproj" />
+    <ProjectReference Include="..\WayOut.Engine\WayOut.Engine.csproj" />
+    <ProjectReference Include="..\WayOut.Windows\WayOut.Windows.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Fonts decoded at build time from app/font base64 chunks by
+         scripts/decode-fonts.py, SHA-256 verified, never duplicated. -->
+    <Resource Include="..\..\assets\fonts\Vazirmatn-Regular.ttf" Link="Assets\Vazirmatn-Regular.ttf" />
+    <Resource Include="..\..\assets\fonts\Vazirmatn-Bold.ttf" Link="Assets\Vazirmatn-Bold.ttf" />
+  </ItemGroup>
+</Project>
