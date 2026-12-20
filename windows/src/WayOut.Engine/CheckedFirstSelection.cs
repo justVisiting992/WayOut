@@ -29,7 +29,11 @@ namespace WayOut.Engine;
 
 public sealed record SelectionOptions(
     TimeSpan ProbeTimeout,
-    Func<ExitCandidate, int, CancellationToken, Task<bool>>? CountryProof = null);
+    Func<ExitCandidate, int, CancellationToken, Task<bool>>? CountryProof = null,
+    // Physical uplink interface the supervisor exit-node binds to,
+    // named by the caller before TUN rises (or while TUN is up on a
+    // reselection). Null only when no TUN road is in play.
+    string? EgressInterface = null);
 
 /// <summary>
 /// One batch verdict. CountryRejectedIds proved traffic through the
@@ -89,14 +93,15 @@ public sealed class CheckedFirstSelection
             _log.Incident("selection", ("problem", "empty-batch"));
             return EmptyResult();
         }
-        var ports = batch.Select(_ => PickLoopbackPort()).ToList();
+        var ports = PickDistinctLoopbackPorts(batch.Count, localSocksPort);
         var reuseRunning = _supervisor.State == ChainState.Running
             && _supervisor.CurrentAttempt == attempt
             && _supervisor.CurrentCredentials != null;
         var credentials = reuseRunning
             ? _supervisor.CurrentCredentials!
             : SecondaryCredentials.New();
-        var testConfig = ChainConfig.TestBatch(batch, ports, credentials);
+        var testConfig = ChainConfig.TestBatch(
+            batch, ports, credentials, options.EgressInterface);
         if (reuseRunning)
         {
             await _supervisor.SwapXrayAsync(testConfig, ct).ConfigureAwait(false);
@@ -194,7 +199,8 @@ public sealed class CheckedFirstSelection
         var serving = answered[0];
         var spares = answered.Skip(1).Take(EngineConstants.Spares).ToList();
         await _supervisor.SwapXrayAsync(
-            ChainConfig.Serving(serving, localSocksPort, credentials), ct)
+            ChainConfig.Serving(serving, localSocksPort, credentials,
+                options.EgressInterface), ct)
             .ConfigureAwait(false);
         _log.Info("selection",
             $"serving id={serving.Id} spares={spares.Count} localSocks={EngineConstants.Loopback}:{localSocksPort}");
@@ -415,6 +421,35 @@ public sealed class CheckedFirstSelection
             offset += read;
         }
         return buffer;
+    }
+
+    /// <summary>Distinct test ports, off the fixed chain ports and
+    /// the local SOCKS port. PickLoopbackPort closes its probe
+    /// listener, so back-to-back picks can repeat; a repeated test
+    /// port makes Xray refuse the whole batch.</summary>
+    public static List<int> PickDistinctLoopbackPorts(
+        int count, params int[] excluded)
+    {
+        var ports = new List<int>(count);
+        var taken = new HashSet<int>(excluded)
+        {
+            EngineConstants.AetherListenPort,
+            EngineConstants.SecondaryPort,
+        };
+        for (var guard = 0; ports.Count < count; guard++)
+        {
+            if (guard > count * 64 + 64)
+            {
+                throw new InvalidOperationException(
+                    "no distinct free loopback ports for the test batch");
+            }
+            var port = PickLoopbackPort();
+            if (taken.Add(port))
+            {
+                ports.Add(port);
+            }
+        }
+        return ports;
     }
 
     /// <summary>Copied shape from PattN AetherPorts.PickLoopbackPort.</summary>

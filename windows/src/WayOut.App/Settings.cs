@@ -29,6 +29,12 @@ public sealed class Settings
     public string Mode { get; set; } = nameof(ConnectionMode.Tun);
     public string ExitCountryCode { get; set; } = "";
     public string LastCarrier { get; set; } = "";
+    // Entry rotation offset into the full SNI/fingerprint plan.
+    // A dead-road connect advances it attempt by attempt and the
+    // next connect continues where it stopped, so the plan tail
+    // is reachable across connects under the whole-start ceiling.
+    // A proven connect resets it to the lead attempts.
+    public int EntryPlanOffset { get; set; }
     public int SocksPort { get; set; } = 10808;
     public bool LanOn { get; set; }
     public bool LanAuthenticated { get; set; } = true;
@@ -84,6 +90,7 @@ public sealed class Settings
             !ExitCountryCode.All(c => c is >= 'A' and <= 'Z'))
             ExitCountryCode = "";
         if (LastCarrier is not ("h2" or "h3-stun")) LastCarrier = "";
+        if (EntryPlanOffset is < 0 or > 10000) EntryPlanOffset = 0;
         if (SocksPort is < 1024 or > 65535) SocksPort = 10808;
         LanUser = (LanUser ?? "").Trim();
         LanPassword ??= "";

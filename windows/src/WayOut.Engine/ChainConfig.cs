@@ -93,9 +93,19 @@ public static class ChainConfig
     /// position 0 is always secondary to exit-node.
     /// </summary>
     public static string Serving(
-        ExitCandidate serving, int localSocksPort, SecondaryCredentials credentials)
+        ExitCandidate serving, int localSocksPort, SecondaryCredentials credentials,
+        string? egressInterface = null)
     {
         credentials.RequireUsable();
+        // Preflight fix: when TUN will rise beside this supervisor
+        // config, the caller names the physical uplink here, before
+        // TUN exists, so the freedom exit-node that actually carries
+        // Aether egress (secondary rule 0 in THIS config) binds
+        // outside the TUN default route. The helper TUN config's own
+        // exit-node carries nothing: Aether upstream points at this
+        // supervisor secondary, never at the moved TUN secondary.
+        var bindInterface = egressInterface is null
+            ? null : RequirePhysicalInterface(egressInterface);
         var exit = ChainedExit(serving, EngineConstants.ExitOutTag);
         var config = new JsonObject
         {
@@ -109,7 +119,7 @@ public static class ChainConfig
             {
                 exit,
                 AetherEntryOutbound(),
-                ExitNodeOutbound(bindInterface: null),
+                ExitNodeOutbound(bindInterface),
             },
             ["routing"] = new JsonObject
             {
@@ -197,15 +207,29 @@ public static class ChainConfig
     public static string TestBatch(
         IReadOnlyList<ExitCandidate> candidates,
         IReadOnlyList<int> testPorts,
-        SecondaryCredentials credentials)
+        SecondaryCredentials credentials,
+        string? egressInterface = null)
     {
         credentials.RequireUsable();
         if (candidates.Count != testPorts.Count)
         {
             throw new ChainConfigException("test batch needs one port per candidate");
         }
+        // Dedupe test ports at build time, not only at pick time:
+        // a repeated or fixed chain port makes Xray refuse the
+        // whole batch and looks like a poison candidate.
+        if (testPorts.Distinct().Count() != testPorts.Count ||
+            testPorts.Any(port => port is < 1 or > 65535 ||
+                port == EngineConstants.AetherListenPort ||
+                port == EngineConstants.SecondaryPort))
+        {
+            throw new ChainConfigException(
+                "test batch ports must be distinct and off the fixed chain ports");
+        }
+        var bindInterface = egressInterface is null
+            ? null : RequirePhysicalInterface(egressInterface);
         var inbounds = new JsonArray { SecondaryInbound(credentials) };
-        var outbounds = new JsonArray { AetherEntryOutbound(), ExitNodeOutbound(bindInterface: null) };
+        var outbounds = new JsonArray { AetherEntryOutbound(), ExitNodeOutbound(bindInterface) };
         var rules = new JsonArray { SecondaryRule() };
         for (var i = 0; i < candidates.Count; i++)
         {
@@ -411,9 +435,22 @@ public static class ChainConfig
                     throw new ChainConfigException("exit-node must be plain freedom");
                 }
                 var bindInterface = TextOf(sockopt?["interface"]);
-                if (hasTun && (string.IsNullOrWhiteSpace(bindInterface)
-                    || string.Equals(bindInterface.Trim(), TunInbound.AdapterName,
-                        StringComparison.OrdinalIgnoreCase)))
+                // A bind that names the TUN adapter (or blank) is
+                // refused in every shape, not only beside a TUN
+                // inbound: the supervisor serving/test config is
+                // the one whose exit-node carries Aether egress
+                // while the helper TUN default route is up, and it
+                // has no TUN inbound of its own.
+                if (bindInterface is not null &&
+                    (string.IsNullOrWhiteSpace(bindInterface) ||
+                     string.Equals(bindInterface.Trim(), TunInbound.AdapterName,
+                         StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new ChainConfigException(
+                        "exit-node bind names no physical interface; " +
+                        "egress would loop into the TUN");
+                }
+                if (hasTun && bindInterface is null)
                 {
                     throw new ChainConfigException(
                         "TUN config exit-node is not bound to a physical interface; " +

@@ -229,6 +229,7 @@ public class SettingsValidationTests
             WindowHeight = 10,
             WindowLeft = double.PositiveInfinity,
             WindowTop = 100,
+            EntryPlanOffset = -5,
         };
         settings.Validate();
         Assert.Equal("system", settings.ThemeMode);
@@ -240,6 +241,7 @@ public class SettingsValidationTests
         Assert.Equal(560, settings.WindowHeight);
         Assert.Null(settings.WindowLeft);
         Assert.Null(settings.WindowTop);
+        Assert.Equal(0, settings.EntryPlanOffset);
     }
 
     [Fact]
@@ -253,5 +255,46 @@ public class SettingsValidationTests
         Assert.Equal(1080, height);
         Assert.True(left <= 1920 - 120);
         Assert.Equal(0, top);
+    }
+}
+
+public class PoisonLineParserTests
+{
+    private const string Uuid = "11111111-2222-3333-4444-555555555555";
+
+    [Fact]
+    public void RealityWithoutPublicKeyIsSkipped()
+    {
+        Assert.Null(ConfigLinkParser.TryParse(
+            $"vless://{Uuid}@example.com:443?type=tcp&security=reality" +
+            "&sni=www.microsoft.com&fp=chrome#NL", false));
+        Assert.NotNull(ConfigLinkParser.TryParse(
+            $"vless://{Uuid}@example.com:443?type=tcp&security=reality" +
+            "&sni=www.microsoft.com&fp=chrome&pbk=publickey#NL", false));
+    }
+
+    [Fact]
+    public void NonUuidVlessAndBadFingerprintAreSkipped()
+    {
+        Assert.Null(ConfigLinkParser.TryParse(
+            "vless://not-a-uuid@example.com:443?security=tls#NL", false));
+        Assert.Null(ConfigLinkParser.TryParse(
+            $"vless://{Uuid}@example.com:443?security=tls&fp=opera#NL",
+            false));
+        Assert.Null(ConfigLinkParser.TryParse(
+            $"vless://{Uuid}@example.com:443?security=xtls#NL", false));
+    }
+
+    [Fact]
+    public void BadShadowsocksMethodIsSkipped()
+    {
+        var bad = "ss://" + Convert.ToBase64String(
+            System.Text.Encoding.UTF8.GetBytes("aes-999-ultra:secret")) +
+            "@example.com:8388#US";
+        Assert.Null(ConfigLinkParser.TryParse(bad, false));
+        var good = "ss://" + Convert.ToBase64String(
+            System.Text.Encoding.UTF8.GetBytes("chacha20-poly1305:secret")) +
+            "@example.com:8388#US";
+        Assert.NotNull(ConfigLinkParser.TryParse(good, false));
     }
 }

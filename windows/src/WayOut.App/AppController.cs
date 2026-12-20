@@ -16,9 +16,12 @@
 //    take the selection credentials (SelectionResult.Credentials):
 //    the secondary inbound is password authenticated and only
 //    Aether, proving those credentials to the supervisor config,
-//    may reach the freedom exit-node. ServingTun also names the
-//    physical uplink adapter (default-route interface, never
-//    xray_tun) so egress binds outside the TUN.
+//    may reach the freedom exit-node. The supervisor serving and
+//    test configs bind that exit-node to the physical uplink
+//    (default-route interface, never xray_tun) before TUN rises,
+//    because Aether egress rides the supervisor secondary; the
+//    helper TUN config bind alone was an unused road and egress
+//    looped into xray_tun.
 // 3. ChainSupervisor cannot stop Xray alone, so TUN runs a second
 //    Xray under the helper (tun-in plus its own loopback inbound
 //    on free ports) while the supervisor Xray keeps serving the
@@ -60,9 +63,20 @@ public sealed class AppController : IDisposable
 {
     private const string ListUrl =
         "https://raw.githubusercontent.com/justVisiting992/xray-Config-Collector/main/mixed_iran.txt";
-    private const int EntryAttempts = 8;
-    private const int BatchesPerAttempt = 3;
+    private const int ReselectBatches = 3;
+    // A chain-start failure isolates its batch (poison candidate);
+    // this many in a row is systemic (dead core, busy port), not
+    // poison, and selection stops instead of burning the pool.
+    private const int MaxConsecutiveChainFailures = 4;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
+    // Entry maturation per attempt, BrainConstants no-evidence
+    // budget: an attempt is not rotated away before the entry had
+    // its 45 seconds, and the same batch is retested while it
+    // matures instead of burning 45 candidates per dead attempt.
+    private static readonly TimeSpan AttemptMaturation =
+        TimeSpan.FromSeconds(BrainConstants.NoEvidenceSeconds);
+    private static readonly TimeSpan WholeStartCeiling =
+        TimeSpan.FromSeconds(BrainConstants.WholeStartCeilingSeconds);
 
     private readonly Settings _settings;
     private readonly AppState _state;
@@ -77,6 +91,15 @@ public sealed class AppController : IDisposable
 
     private HelperClient? _helper;
     private bool _tunUp;
+    // Egress bind: _egressInterface is the physical uplink the
+    // supervisor exit-node must bind to before TUN rises;
+    // _boundInterface is what the running supervisor config
+    // actually carries. They differ only until the bind swap.
+    private string? _egressInterface;
+    private string? _boundInterface;
+    private bool _strandedKillSwitch;
+    private bool _pendingListRefresh;
+    private int _consecutiveChainFailures;
     private int _tunLocalPort;
     private int _apiPort;
     private int _tunApiPort;
@@ -143,6 +166,7 @@ public sealed class AppController : IDisposable
         // build trusts its own folder, and a credential-bearing
         // TUN config a crash left behind is deleted, never reused.
         DeleteTunConfigFile();
+        DetectStrandedKillSwitch();
         RecoverUpdateSwapOnLaunch();
         // Crash recovery before anything else touches the proxy.
         try
@@ -189,6 +213,158 @@ public sealed class AppController : IDisposable
                 ("error", ex.GetType().Name));
             AddLog($"TUN config delete failed: {ex.Message}");
         }
+    }
+
+
+    // ---- stranded kill switch ------------------------------------
+    // Filters are persistent WFP objects: a crash strands them and
+    // they keep blocking everything except the cores. Detection at
+    // launch needs no elevation (read-only enumeration where
+    // Windows allows it, else the marker), so launch never prompts
+    // UAC just to look. The marker is written before install is
+    // requested and cleared only after removal plus sweep are
+    // confirmed, so a crash at any point after intent is detected.
+
+    private string KillSwitchMarkerFile =>
+        Path.Combine(_stateDir, KillSwitchMarker.FileName);
+
+    private void WriteKillSwitchMarker()
+    {
+        try
+        {
+            Directory.CreateDirectory(_stateDir);
+            using var stream = new FileStream(KillSwitchMarkerFile,
+                FileMode.Create, FileAccess.Write, FileShare.None);
+            var bytes = System.Text.Encoding.UTF8.GetBytes(
+                $"kill switch install requested {DateTimeOffset.UtcNow:O}\n");
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush(flushToDisk: true);
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException)
+        {
+            _log.Incident("kill-switch", ("leg", "marker-write"),
+                ("error", ex.GetType().Name));
+            AddLog($"kill switch marker write failed: {ex.Message}");
+        }
+    }
+
+    private void ClearKillSwitchMarker()
+    {
+        try
+        {
+            if (File.Exists(KillSwitchMarkerFile))
+                File.Delete(KillSwitchMarkerFile);
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException)
+        {
+            _log.Incident("kill-switch", ("leg", "marker-clear"),
+                ("error", ex.GetType().Name));
+        }
+    }
+
+    private void DetectStrandedKillSwitch()
+    {
+        var markerPresent = File.Exists(KillSwitchMarkerFile);
+        int? enumerated = null;
+        try
+        {
+            enumerated = WfpKillSwitch.TryCountProviderFilters();
+        }
+        catch (Exception ex) when (ex is DllNotFoundException
+            or EntryPointNotFoundException)
+        {
+            enumerated = null;
+        }
+        if (KillSwitchMarker.MarkerIsStale(markerPresent, enumerated))
+            ClearKillSwitchMarker();
+        if (KillSwitchMarker.Decide(markerPresent, enumerated) !=
+            StrandedKillSwitch.Stranded)
+            return;
+        _strandedKillSwitch = true;
+        _state.KillSwitchUp = true;
+        if (!markerPresent) WriteKillSwitchMarker();
+        AddStep("Kill switch");
+        AddLog("stranded kill switch filters from a previous session " +
+               $"detected (marker={markerPresent} " +
+               $"enumerated={enumerated?.ToString() ?? "unavailable"}); " +
+               "direct traffic stays blocked until the elevated sweep " +
+               "on connect or disconnect removes them");
+        _log.Incident("kill-switch", ("problem", "stranded"),
+            ("marker", markerPresent.ToString()),
+            ("enumerated", enumerated?.ToString() ?? "unavailable"));
+    }
+
+    // Elevated sweep road for stranded filters. Called on connect
+    // (non-TUN modes; a TUN install cleans stale filters inside
+    // its own helper session) and on disconnect/teardown. Only
+    // ever runs when detection found something, so a clean launch
+    // and a clean connect never prompt.
+    private async Task<bool> SweepStrandedLockedAsync(CancellationToken ct)
+    {
+        if (!_strandedKillSwitch) return true;
+        if (_helper is not null)
+        {
+            // A live helper session owns its filters; sweep is a
+            // recovery road the helper refuses mid-session, and
+            // StopHelperLockedAsync remove plus sweep is the road
+            // that clears them there.
+            return false;
+        }
+        if (!File.Exists(HelperExe))
+        {
+            AddLog($"stranded kill switch sweep refused: helper missing at {HelperExe}");
+            return false;
+        }
+        if (!await LaunchHelperLockedAsync(ct).ConfigureAwait(false))
+        {
+            AddLog("stranded kill switch filters remain: elevation " +
+                   "was declined or the helper could not start; " +
+                   "direct traffic stays blocked, the chain cores " +
+                   "are still permitted");
+            return false;
+        }
+        try
+        {
+            var swept = await _helper!.SendAsync(
+                new HelperRequest(HelperOp.SweepKillSwitch), ct)
+                .ConfigureAwait(false);
+            if (swept.Ok)
+            {
+                _strandedKillSwitch = false;
+                _state.KillSwitchUp = false;
+                ClearKillSwitchMarker();
+                AddLog($"stranded kill switch swept: {swept.Message}");
+                return true;
+            }
+            AddLog($"stranded kill switch sweep failed: {swept.Message}; " +
+                   "filters remain up");
+            return false;
+        }
+        finally
+        {
+            await StopHelperLockedAsync(removeKillSwitch: false)
+                .ConfigureAwait(false);
+        }
+    }
+
+    // Launch the elevated helper once; shared by TUN start and
+    // the stranded sweep so decline narration has one source.
+    private async Task<bool> LaunchHelperLockedAsync(CancellationToken ct)
+    {
+        _helper ??= new HelperClient();
+        var outcome = await _helper.StartAsync(HelperExe, _stateDir, ct)
+            .ConfigureAwait(false);
+        var (allowed, _, narration) = ElevationRoad.Decide(outcome);
+        AddLog(narration);
+        if (!allowed)
+        {
+            _helper.Dispose();
+            _helper = null;
+            return false;
+        }
+        return true;
     }
 
     private void RecoverUpdateSwapOnLaunch()
@@ -314,7 +490,12 @@ public sealed class AppController : IDisposable
         _state.LanAuthenticated = _settings.LanAuthenticated;
         _state.LanUser = _settings.LanUser;
         _state.LanPassword = _settings.LanPassword;
-        _state.LanBind = _settings.LanOn ? "0.0.0.0" : "127.0.0.1";
+        // The panel shows the address other devices dial: the
+        // real LAN IPv4 on the physical uplink, never the 0.0.0.0
+        // bind wildcard. No usable address is said plainly.
+        _state.LanBind = !_settings.LanOn
+            ? "127.0.0.1"
+            : PhysicalLanAddress() ?? "no LAN address";
     }
 
     private void EnsureLanCredentials()
@@ -331,6 +512,19 @@ public sealed class AppController : IDisposable
         }
         if (changed) SaveSettings();
         RestoreLanToState();
+    }
+
+    private static string? PhysicalLanAddress()
+    {
+        try
+        {
+            return TunVerificationRunner.PhysicalUplinkAddress();
+        }
+        catch (Exception ex) when (ex is NetworkInformationException
+            or SocketException)
+        {
+            return null;
+        }
     }
 
     private LanSettings CurrentLan() => new(
@@ -357,6 +551,29 @@ public sealed class AppController : IDisposable
             _probeFailures = 0;
             EnsureLanCredentials();
             PickLiveSocksPort();
+            _consecutiveChainFailures = 0;
+            _pendingListRefresh = false;
+            // Stranded filters first, non-TUN modes only: a TUN
+            // connect cleans stale filters inside its own helper
+            // install, one prompt total. Decline narrates and the
+            // connect continues; the cores are permitted either way.
+            if (_strandedKillSwitch &&
+                _settings.ConnectionMode != ConnectionMode.Tun)
+            {
+                await SweepStrandedLockedAsync(ct).ConfigureAwait(false);
+                Notify(causedByUser);
+            }
+            // Name the physical uplink before selection when TUN is
+            // the mode, so test and serving configs bind the
+            // supervisor exit-node outside the TUN from the start.
+            _egressInterface = _settings.ConnectionMode == ConnectionMode.Tun
+                ? TunVerificationRunner.PhysicalUplinkInterfaceName()
+                : null;
+            _boundInterface = null;
+            if (_settings.ConnectionMode == ConnectionMode.Tun &&
+                _egressInterface is null)
+                AddLog("no physical uplink interface found yet; " +
+                       "TUN will refuse rather than loop egress");
             AddStep("Fetching list");
             Notify(causedByUser);
 
@@ -379,12 +596,24 @@ public sealed class AppController : IDisposable
             }
             await ApplyModeLockedAsync(_settings.ConnectionMode, ct)
                 .ConfigureAwait(false);
+            if (_state.State == ConnectionState.Error)
+            {
+                // Mode application killed the chain and already
+                // tore down; Connected would be a lie.
+                Notify(causedByUser);
+                return;
+            }
             _state.State = ConnectionState.Connected;
             AddStep("Connected");
             CleanPreviousAfterConnect();
             StartSessionLoop();
             Notify(causedByUser);
             Fire(ProveExitCountryAsync());
+            // List refresh only now, through the local SOCKS, in
+            // the background and bounded: a direct download on a
+            // filtered road was the refresh that never landed.
+            if (_pendingListRefresh && _sessionCts is not null)
+                Fire(RefreshListThroughSocksAsync(_sessionCts.Token));
         }
         catch (OperationCanceledException)
         {
@@ -444,19 +673,32 @@ public sealed class AppController : IDisposable
             isParseable: ConfigLinkParser.IsSupportedScheme);
         var result = await bootstrap.LoadAsync(ct).ConfigureAwait(false);
         AddLog($"list source={result.Source} lines={result.Lines.Count} {result.Detail}");
-        if (result.RefreshInBackground)
-            Fire(bootstrap.RefreshCacheAsync(CancellationToken.None));
+        // Refresh is queued, not fired: it runs after connect,
+        // through the local SOCKS (RefreshListThroughSocksAsync).
+        _pendingListRefresh = result.RefreshInBackground;
         return result.Source == ListSource.None ? null : result.Lines;
     }
 
-    private async Task<string?> DownloadListAsync(CancellationToken ct)
+    private async Task<string?> DownloadListAsync(
+        CancellationToken ct, int? socksPort = null)
     {
-        var timeout = File.Exists(SeedFile)
-            ? ListSeed.FetchTimeoutWithSeedMs
-            : ListSeed.FetchTimeoutWithoutSeedMs;
+        // Through the chain the road is slower but it exists;
+        // bounded at 60 seconds either way, size cap below.
+        var timeout = socksPort is not null
+            ? 60_000
+            : File.Exists(SeedFile)
+                ? ListSeed.FetchTimeoutWithSeedMs
+                : ListSeed.FetchTimeoutWithoutSeedMs;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(timeout);
-        using var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var handler = new HttpClientHandler();
+        if (socksPort is { } port)
+        {
+            handler.Proxy = new WebProxy($"socks5://127.0.0.1:{port}");
+            handler.UseProxy = true;
+        }
+        using var client = new HttpClient(handler)
+            { Timeout = Timeout.InfiniteTimeSpan };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("WayOut-Windows");
         using var response = await client.GetAsync(ListUrl,
             HttpCompletionOption.ResponseHeadersRead, deadline.Token)
@@ -474,6 +716,45 @@ public sealed class AppController : IDisposable
             if (memory.Length > EngineConstants.ListSizeCapBytes) return null;
         }
         return System.Text.Encoding.UTF8.GetString(memory.ToArray());
+    }
+
+    // Background list refresh after connect, through the local
+    // SOCKS only, one bounded attempt per connect. A failed or
+    // rejected download leaves the cache untouched (ListBootstrap
+    // floor and cap decide); disconnect cancels it via the
+    // session token.
+    private async Task RefreshListThroughSocksAsync(CancellationToken ct)
+    {
+        if (!_pendingListRefresh) return;
+        _pendingListRefresh = false;
+        try
+        {
+            var socksPort = _state.SocksPort;
+            var bootstrap = new ListBootstrap(
+                CacheFile, SeedFile, _log,
+                download: token => DownloadListAsync(token, socksPort),
+                isParseable: ConfigLinkParser.IsSupportedScheme);
+            var refreshed = await bootstrap.RefreshCacheAsync(ct)
+                .ConfigureAwait(false);
+            AddLog(refreshed
+                ? "list refreshed through the tunnel"
+                : "list refresh through the tunnel did not land; cache kept");
+            if (refreshed && _state.IsConnected)
+            {
+                LoadCountryCountsFromDisk();
+                Notify(causedByUser: true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog("list refresh cancelled with the session");
+        }
+        catch (Exception ex)
+        {
+            _log.Incident("list", ("problem", "socks-refresh-failed"),
+                ("error", ex.GetType().Name));
+            AddLog($"list refresh failed: {ex.Message}");
+        }
     }
 
     // Candidates for the selected pool, shuffled once per connect.
@@ -501,13 +782,27 @@ public sealed class AppController : IDisposable
         return pool;
     }
 
-    private SelectionOptions Options() => new(
-        ProbeTimeout,
+    private SelectionOptions Options(TimeSpan? probeTimeout = null) => new(
+        probeTimeout ?? ProbeTimeout,
         CountryProof: _settings.ExitCountryCode.Length == 2
             ? (candidate, port, token) => ProveCountryAsync(
                 port, candidate.ExpectedCountry!, token)
-            : null);
+            : null,
+        EgressInterface: _egressInterface);
 
+    private enum BatchOutcome { Served, NoAnswer, ChainFailed }
+
+    // Entry rotation over the full plan (every SNI with every
+    // fingerprint, carriers alternating). No founded known-MCI
+    // detection road exists in this tree, so knownMci stays false
+    // and the SNI order starts chatgpt.com, grok.com,
+    // www.chess.com; inventing a detection would be guessing.
+    // Each attempt matures for the BrainConstants no-evidence
+    // budget: the same batch is retested while the entry comes
+    // up, so a dead attempt consumes one batch, not three. A
+    // poison batch (chain start failure) is isolated and fresh
+    // candidates retry inside the same attempt. The whole start
+    // is capped at the BrainConstants ceiling.
     private async Task<bool> SelectWithEntryRotationAsync(CancellationToken ct)
     {
         var pool = BuildPool();
@@ -520,50 +815,107 @@ public sealed class AppController : IDisposable
         }
         var firstCarrier = _settings.LastCarrier == "h3-stun"
             ? Carrier.H3Stun : Carrier.H2;
+        var fullPlan = EntryRotation.Plan(firstCarrier, knownMci: false);
+        var offset = fullPlan.Count == 0
+            ? 0 : _settings.EntryPlanOffset % fullPlan.Count;
+        var plan = fullPlan.Skip(offset).Concat(fullPlan.Take(offset)).ToList();
+        if (offset > 0)
+            AddLog($"entry rotation continues at plan offset {offset}");
         var index = 0;
-        for (var attempt = 0; attempt < EntryAttempts; attempt++)
+        var ceiling = DateTimeOffset.UtcNow + WholeStartCeiling;
+        for (var planIndex = 0; planIndex < plan.Count; planIndex++)
         {
+            var planned = plan[planIndex];
             ct.ThrowIfCancellationRequested();
-            var carrier = attempt % 2 == 0 ? firstCarrier : firstCarrier.Other();
-            var round = attempt / 2;
-            var snis = EntryRotation.SnisFor(carrier, null, knownMci: false);
-            var fingerprints = EntryRotation.AllowedFingerprints(
-                null, knownMci: false);
-            var sni = snis[round % snis.Count];
-            var fingerprint = fingerprints[round % fingerprints.Count];
+            if (index >= pool.Count) break;
+            if (DateTimeOffset.UtcNow >= ceiling)
+            {
+                AddLog("entry rotation stopped at the whole-start ceiling");
+                break;
+            }
+            // Advance the persisted offset past this attempt, so
+            // a connect that dies on the ceiling hands the next
+            // connect the rest of the plan instead of the lead
+            // attempts forever.
+            _settings.EntryPlanOffset =
+                (offset + planIndex + 1) % fullPlan.Count;
+            SaveSettings();
             AddStep("Connecting entry");
-            AddLog($"entry attempt {attempt + 1} carrier={carrier.Type()} " +
-                   $"sni={sni} fingerprint={fingerprint}");
+            AddLog($"entry carrier={planned.Carrier.Type()} " +
+                   $"sni={planned.Sni} fingerprint={planned.Fingerprint}");
             Notify(causedByUser: true);
             _aetherArguments = AetherArguments.Build(new EntryAttempt(
-                carrier == Carrier.H2 ? AetherCarrier.H2 : AetherCarrier.H3,
-                sni, fingerprint));
-            for (var batch = 0; batch < BatchesPerAttempt; batch++)
+                planned.Carrier == Carrier.H2
+                    ? AetherCarrier.H2 : AetherCarrier.H3,
+                planned.Sni, planned.Fingerprint));
+            var attemptDeadline = DateTimeOffset.UtcNow + AttemptMaturation;
+            if (attemptDeadline > ceiling) attemptDeadline = ceiling;
+            var candidates = pool.Skip(index)
+                .Take(EngineConstants.BatchWidth).ToList();
+            index += candidates.Count;
+            var poisonRetries = 0;
+            while (true)
             {
-                if (index >= pool.Count) break;
-                var candidates = pool.Skip(index)
-                    .Take(EngineConstants.BatchWidth).ToList();
-                index += candidates.Count;
-                if (await RunSelectionBatchAsync(candidates, ct)
-                        .ConfigureAwait(false))
+                var remaining = attemptDeadline - DateTimeOffset.UtcNow;
+                var probeTimeout = remaining < ProbeTimeout
+                    ? remaining : ProbeTimeout;
+                if (probeTimeout < TimeSpan.FromSeconds(3)) break;
+                var outcome = await RunSelectionBatchAsync(
+                    candidates, probeTimeout, ct).ConfigureAwait(false);
+                if (outcome == BatchOutcome.Served)
                 {
-                    _settings.LastCarrier = carrier.Type();
+                    _settings.LastCarrier = planned.Carrier.Type();
+                    _settings.EntryPlanOffset = 0;
                     SaveSettings();
                     return true;
                 }
-                AddStep("No answering config");
-                Notify(causedByUser: true);
+                if (outcome == BatchOutcome.ChainFailed)
+                {
+                    if (_consecutiveChainFailures >=
+                        MaxConsecutiveChainFailures)
+                    {
+                        AddLog("chain start keeps failing; stopping " +
+                               "selection instead of burning the pool");
+                        return false;
+                    }
+                    // Poison batch isolated: fresh candidates, same
+                    // entry attempt, bounded retries.
+                    if (poisonRetries >= 2 || index >= pool.Count) break;
+                    poisonRetries++;
+                    // The pair restarted, so entry maturation
+                    // restarts with it, still under the ceiling.
+                    attemptDeadline = DateTimeOffset.UtcNow + AttemptMaturation;
+                    if (attemptDeadline > ceiling) attemptDeadline = ceiling;
+                    candidates = pool.Skip(index)
+                        .Take(EngineConstants.BatchWidth).ToList();
+                    index += candidates.Count;
+                    AddLog("poison batch isolated; retrying fresh candidates");
+                    continue;
+                }
+                // No answer yet: the entry may still be maturing.
+                // Retest the same batch until the attempt budget
+                // runs out instead of consuming fresh candidates.
+                if (DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5) >=
+                    attemptDeadline)
+                    break;
+                AddLog("no answering config yet; entry still " +
+                       "maturing, retesting the same batch");
+                await Task.Delay(TimeSpan.FromSeconds(2), ct)
+                    .ConfigureAwait(false);
             }
+            AddStep("No answering config");
+            Notify(causedByUser: true);
             // Next entry road needs a fresh Aether: stop the pair so
             // selection starts it with the new arguments.
             await _supervisor.StopAsync("entry-rotation").ConfigureAwait(false);
-            if (index >= pool.Count) break;
+            _boundInterface = null;
         }
         return false;
     }
 
-    private async Task<bool> RunSelectionBatchAsync(
-        List<ParsedCandidate> candidates, CancellationToken ct)
+    private async Task<BatchOutcome> RunSelectionBatchAsync(
+        List<ParsedCandidate> candidates, TimeSpan probeTimeout,
+        CancellationToken ct)
     {
         var byId = candidates.ToDictionary(c => c.Candidate.Id);
         SelectionResult result;
@@ -571,15 +923,29 @@ public sealed class AppController : IDisposable
         {
             result = await _selection.SelectAndServeAsync(
                 candidates.Select(c => c.Candidate).ToList(),
-                _state.SocksPort, _aetherArguments, Options(), ct)
+                _state.SocksPort, _aetherArguments, Options(probeTimeout), ct)
                 .ConfigureAwait(false);
+            // The serving config selection installed carries the
+            // egress bind the options named.
+            _boundInterface = _egressInterface;
         }
         catch (ChainStartException ex)
         {
+            // Poison batch or systemic core failure: isolate this
+            // batch and let the caller retry fresh candidates
+            // instead of failing the whole connect. The pair is
+            // stopped by the supervisor on start failure, so no
+            // bound config is running.
+            _consecutiveChainFailures++;
+            _boundInterface = null;
             AddStep("Core failed");
-            AddLog($"chain start failed layer={ex.Layer}: {ex.Message}");
-            throw;
+            AddLog($"chain start failed layer={ex.Layer}: {ex.Message}; " +
+                   "batch isolated");
+            _log.Incident("selection", ("problem", "chain-start-failed"),
+                ("layer", ex.Layer), ("detail", ex.Message));
+            return BatchOutcome.ChainFailed;
         }
+        _consecutiveChainFailures = 0;
         // The credentials selection ran with are the only ones
         // Aether proves upstream; every later serving or TUN
         // config in this chain start must carry exactly these,
@@ -588,14 +954,25 @@ public sealed class AppController : IDisposable
             _credentials = result.Credentials;
         AddLog($"selection tested={result.Tested} " +
                $"answered={result.AnsweredIds.Count} failed={result.FailedIds.Count}");
-        if (result.Serving is null) return false;
+        if (result.Serving is null) return BatchOutcome.NoAnswer;
         _serving = byId[result.Serving.Id];
         _spares.Clear();
         foreach (var spare in result.Spares)
             if (byId.TryGetValue(spare.Id, out var parsed)) _spares.Enqueue(parsed);
-        await ApplyServingInboundLockedAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await ApplyServingInboundLockedAsync(ct).ConfigureAwait(false);
+        }
+        catch (ChainStartException ex)
+        {
+            _consecutiveChainFailures++;
+            _boundInterface = null;
+            AddStep("Core failed");
+            AddLog($"serving swap failed layer={ex.Layer}: {ex.Message}");
+            return BatchOutcome.ChainFailed;
+        }
         SetExitCountry(_serving.CountryCode);
-        return true;
+        return BatchOutcome.Served;
     }
 
     // Swap the plain serving config selection installed for the
@@ -603,13 +980,22 @@ public sealed class AppController : IDisposable
     private async Task ApplyServingInboundLockedAsync(CancellationToken ct)
     {
         if (_serving is null) return;
-        _apiPort = PickDistinctPort(_state.SocksPort);
-        var json = InboundConfig.Apply(
-            ChainConfig.Serving(_serving.Candidate, _state.SocksPort,
-                RequireCredentials()),
-            CurrentLan(), _apiPort);
+        var json = ServingJsonLocked();
         await _supervisor.SwapXrayAsync(json, ct).ConfigureAwait(false);
+        _boundInterface = _egressInterface;
         RestoreLanToState();
+    }
+
+    // The supervisor serving config, LAN and stats applied, with
+    // the egress bind this session owes TUN. One builder so the
+    // bind cannot be present on one road and missing on another.
+    private string ServingJsonLocked()
+    {
+        _apiPort = PickDistinctPort(_state.SocksPort);
+        return InboundConfig.Apply(
+            ChainConfig.Serving(_serving!.Candidate, _state.SocksPort,
+                RequireCredentials(), _egressInterface),
+            CurrentLan(), _apiPort);
     }
 
     private SecondaryCredentials RequireCredentials() =>
@@ -741,13 +1127,30 @@ public sealed class AppController : IDisposable
                     _state.Mode = ConnectionMode.Tun;
                     return;
                 }
-                AddStep("TUN stays off; SOCKS and system proxy keep working");
-                if (ApplySystemProxyLocked())
+                if (_supervisor.State != ChainState.Running)
                 {
-                    _state.Mode = ConnectionMode.SystemProxy;
+                    // The bind swap or a core failure killed the
+                    // chain; claiming SOCKS keeps working would
+                    // be a lie. Tear down and say so.
+                    await TeardownLockedAsync("tun-bind-failed")
+                        .ConfigureAwait(false);
+                    _state.State = ConnectionState.Error;
+                    AddStep("Core failed");
                     return;
                 }
-                _state.Mode = ConnectionMode.SocksOnly;
+                // TUN fallback is persisted: the next connect goes
+                // straight to the working mode instead of prompting
+                // UAC again every time. Picking TUN explicitly in
+                // the panel is the retry road.
+                var fallback = ApplySystemProxyLocked()
+                    ? ConnectionMode.SystemProxy
+                    : ConnectionMode.SocksOnly;
+                _state.Mode = fallback;
+                _settings.Mode = fallback.ToString();
+                SaveSettings();
+                AddStep("TUN stays off; SOCKS and system proxy keep working");
+                AddLog($"TUN fallback saved as {fallback}; no elevation " +
+                       "prompt next connect, pick TUN again to retry");
                 return;
             case ConnectionMode.SystemProxy:
                 _state.Mode = ApplySystemProxyLocked()
@@ -776,6 +1179,48 @@ public sealed class AppController : IDisposable
         return false;
     }
 
+    // Bind the supervisor exit-node to the physical uplink before
+    // TUN rises, before the helper launches, before any UAC
+    // prompt: Aether egress rides the supervisor secondary rule 0,
+    // so that is the config whose freedom outbound must not route
+    // into xray_tun. False means TUN refuses, honestly, and no
+    // prompt was spent finding out.
+    private async Task<bool> EnsureSupervisorBoundLockedAsync(
+        CancellationToken ct, bool keepExistingIfUnresolved = false)
+    {
+        var physical = TunVerificationRunner.PhysicalUplinkInterfaceName();
+        if (physical is null)
+        {
+            if (keepExistingIfUnresolved && _boundInterface is not null)
+            {
+                AddLog("physical uplink not re-resolved; keeping " +
+                       $"existing egress bind {_boundInterface}");
+                return true;
+            }
+            AddLog("TUN refused: no physical uplink interface found; " +
+                   "egress would loop into the tunnel");
+            _log.Incident("tun", ("leg", "physical-interface"),
+                ("verdict", "none-found"));
+            return false;
+        }
+        _egressInterface = physical;
+        if (_boundInterface == physical) return true;
+        if (_serving is null) return true;
+        try
+        {
+            await ApplyServingInboundLockedAsync(ct).ConfigureAwait(false);
+            AddLog($"supervisor egress bound to {physical} before TUN rises");
+            return true;
+        }
+        catch (ChainStartException ex)
+        {
+            _boundInterface = null;
+            AddStep("Core failed");
+            AddLog($"egress bind swap failed layer={ex.Layer}: {ex.Message}");
+            return false;
+        }
+    }
+
     private async Task<bool> StartTunLockedAsync(CancellationToken ct)
     {
         if (_tunUp) return true;
@@ -785,18 +1230,20 @@ public sealed class AppController : IDisposable
             AddLog($"helper missing at {HelperExe}");
             return false;
         }
-        _helper ??= new HelperClient();
-        var outcome = await _helper.StartAsync(HelperExe, _stateDir, ct).ConfigureAwait(false);
-        var (tunAllowed, _, narration) = ElevationRoad.Decide(outcome);
-        AddLog(narration);
-        if (!tunAllowed)
-        {
-            _helper.Dispose();
-            _helper = null;
+        // Egress bind first, before elevation: no named uplink or
+        // a failed bind swap refuses TUN without a UAC prompt.
+        if (!await EnsureSupervisorBoundLockedAsync(ct).ConfigureAwait(false))
             return false;
-        }
-        // Kill switch first, before TUN rises: blocking hold.
-        var install = await _helper.SendAsync(new HelperRequest(
+        if (!await LaunchHelperLockedAsync(ct).ConfigureAwait(false))
+            return false;
+        // Marker before install is requested: a crash from here
+        // on strands persistent filters, and launch detection
+        // must find them.
+        WriteKillSwitchMarker();
+        // Kill switch first, before TUN rises: blocking hold. The
+        // install also removes stale filters a crashed session
+        // stranded, inside this same helper session.
+        var install = await _helper!.SendAsync(new HelperRequest(
             HelperOp.InstallKillSwitch,
             XrayPath: _folders.XrayFile, AetherPath: _folders.AetherFile), ct)
             .ConfigureAwait(false);
@@ -807,6 +1254,7 @@ public sealed class AppController : IDisposable
             return false;
         }
         _state.KillSwitchUp = true;
+        _strandedKillSwitch = false;
         if (!await StartTunCoreLockedAsync(ct).ConfigureAwait(false))
         {
             await StopHelperLockedAsync(removeKillSwitch: true).ConfigureAwait(false);
@@ -822,12 +1270,12 @@ public sealed class AppController : IDisposable
         if (_helper is null || _serving is null) return false;
         try
         {
-            // Egress must bind to the real uplink, named from the
-            // default route before TUN rises (on a core restart the
-            // TUN default route may still linger, so xray_tun is
-            // refused and the next default route wins). No named
-            // uplink, no TUN config: fail closed to system proxy.
-            var physicalInterface =
+            // The supervisor config already binds egress to this
+            // interface (EnsureSupervisorBoundLockedAsync, before
+            // TUN rose). The helper config carries the same bind
+            // as defense in depth, though its exit-node is not
+            // the road Aether egress takes.
+            var physicalInterface = _egressInterface ??
                 TunVerificationRunner.PhysicalUplinkInterfaceName();
             if (physicalInterface is null)
             {
@@ -836,6 +1284,7 @@ public sealed class AppController : IDisposable
                     ("verdict", "none-found"));
                 return false;
             }
+            _egressInterface = physicalInterface;
             _tunLocalPort = PickDistinctPort(_state.SocksPort);
             _tunApiPort = PickDistinctPort(_state.SocksPort, _tunLocalPort);
             var secondaryPort = PickDistinctPort(
@@ -973,19 +1422,30 @@ public sealed class AppController : IDisposable
                 // crashed session or a partial removal left behind.
                 // It is a recovery road: helper ordering refuses it
                 // in a live session, so it can never drop the block
-                // under a running core. No launch sweep: that would
-                // mean a UAC prompt on every start, and the next
-                // install removes stale filters fail-closed anyway.
+                // under a running core. Launch only detects
+                // stranded filters (marker plus read-only
+                // enumeration); the elevated sweep runs on connect
+                // or disconnect, never as a launch prompt.
                 var swept = await _helper.SendAsync(
                     new HelperRequest(HelperOp.SweepKillSwitch))
                     .ConfigureAwait(false);
                 _state.KillSwitchUp = !(removed.Ok && swept.Ok) &&
                                       !(swept.Ok && stopped.Ok);
-                if (_state.KillSwitchUp)
+                if (!_state.KillSwitchUp)
                 {
+                    // Removal plus sweep confirmed: the marker and
+                    // any stranded verdict clear with the filters.
+                    _strandedKillSwitch = false;
+                    ClearKillSwitchMarker();
+                }
+                else
+                {
+                    _strandedKillSwitch = true;
+                    WriteKillSwitchMarker();
                     AddStep("Kill switch");
                     AddLog($"kill switch removal failed: {removed.Message}; " +
-                           $"sweep: {swept.Message}");
+                           $"sweep: {swept.Message}; filters remain and " +
+                           "will be swept on next connect or disconnect");
                 }
             }
             await _helper.SendAsync(new HelperRequest(HelperOp.Shutdown))
@@ -1009,15 +1469,39 @@ public sealed class AppController : IDisposable
     private async Task RestartTunCoreLockedAsync(CancellationToken ct)
     {
         if (!_tunUp || _helper is null) return;
+        // Re-bind supervisor egress first if the uplink changed
+        // under the live TUN; the kill-switch hold covers the swap.
+        if (!await EnsureSupervisorBoundLockedAsync(
+                ct, keepExistingIfUnresolved: true).ConfigureAwait(false) ||
+            _supervisor.State != ChainState.Running)
+        {
+            AddStep("Tunnel failed");
+            await StopTunLockedAsync().ConfigureAwait(false);
+            PersistTunFallbackLocked();
+            return;
+        }
         await _helper.SendAsync(new HelperRequest(HelperOp.StopTunCore), ct)
             .ConfigureAwait(false);
         if (!await StartTunCoreLockedAsync(ct).ConfigureAwait(false))
         {
             AddStep("Tunnel failed");
             await StopTunLockedAsync().ConfigureAwait(false);
-            _state.Mode = ApplySystemProxyLocked()
-                ? ConnectionMode.SystemProxy : ConnectionMode.SocksOnly;
+            PersistTunFallbackLocked();
         }
+    }
+
+    // TUN fell back mid-session: persist the working mode so the
+    // next connect does not prompt UAC into the same failure.
+    private void PersistTunFallbackLocked()
+    {
+        var fallback = ApplySystemProxyLocked()
+            ? ConnectionMode.SystemProxy
+            : ConnectionMode.SocksOnly;
+        _state.Mode = fallback;
+        _settings.Mode = fallback.ToString();
+        SaveSettings();
+        AddStep("TUN stays off; SOCKS and system proxy keep working");
+        AddLog($"TUN fallback saved as {fallback}; pick TUN again to retry");
     }
 
     // ---- next exit, country, LAN ---------------------------------
@@ -1045,7 +1529,7 @@ public sealed class AppController : IDisposable
             }
             else if (!await ReselectLockedAsync().ConfigureAwait(false))
             {
-                AddStep("Switch failed, staying");
+                if (_state.IsConnected) AddStep("Switch failed, staying");
             }
             else AddStep("Exit switched");
             Notify(causedByUser: true);
@@ -1054,7 +1538,14 @@ public sealed class AppController : IDisposable
         catch (Exception ex)
         {
             AddLog($"next exit failed: {ex.Message}");
-            AddStep("Switch failed, staying");
+            if (_supervisor.State != ChainState.Running)
+            {
+                await TeardownLockedAsync("next-exit-failed")
+                    .ConfigureAwait(false);
+                _state.State = ConnectionState.Error;
+                AddStep("Core failed");
+            }
+            else AddStep("Switch failed, staying");
             Notify(causedByUser: true);
         }
         finally
@@ -1074,33 +1565,83 @@ public sealed class AppController : IDisposable
             .Where(c => previous is null || c.Candidate.Id != previous.Candidate.Id)
             .ToList();
         var index = 0;
-        for (var batch = 0; batch < BatchesPerAttempt && index < pool.Count; batch++)
+        // Entry is already proven on a reselection, so no
+        // maturation retests: fresh batches only, and a poison
+        // batch is isolated for the next fresh batch instead of
+        // failing the switch.
+        for (var batch = 0; batch < ReselectBatches && index < pool.Count; batch++)
         {
             var candidates = pool.Skip(index)
                 .Take(EngineConstants.BatchWidth).ToList();
             index += candidates.Count;
-            if (await RunSelectionBatchAsync(candidates, CancellationToken.None)
-                    .ConfigureAwait(false))
+            var outcome = await RunSelectionBatchAsync(
+                candidates, ProbeTimeout, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (outcome == BatchOutcome.Served)
             {
                 await RestartTunCoreLockedAsync(CancellationToken.None)
                     .ConfigureAwait(false);
                 return true;
             }
+            if (outcome == BatchOutcome.ChainFailed &&
+                _consecutiveChainFailures >= MaxConsecutiveChainFailures)
+                break;
         }
         if (previous is not null)
         {
             _serving = previous;
-            try
+            if (!await RestorePreviousLockedAsync().ConfigureAwait(false))
             {
-                await ApplyServingInboundLockedAsync(CancellationToken.None)
+                // The chain is dead and would not restart on the
+                // previous exit: staying would be a lie.
+                await TeardownLockedAsync("reselect-failed")
                     .ConfigureAwait(false);
+                _state.State = ConnectionState.Error;
+                AddStep("Core failed");
             }
-            catch (Exception ex)
+            else if (_tunUp)
             {
-                AddLog($"restoring previous exit failed: {ex.Message}");
+                await RestartTunCoreLockedAsync(CancellationToken.None)
+                    .ConfigureAwait(false);
             }
         }
         return false;
+    }
+
+    // Put the previous exit back. A poison batch can kill the
+    // pair, so a failed swap falls to a full pair restart on the
+    // previous serving config with the same entry attempt; the
+    // config credentials are what Aether proves upstream either
+    // way.
+    private async Task<bool> RestorePreviousLockedAsync()
+    {
+        try
+        {
+            await ApplyServingInboundLockedAsync(CancellationToken.None)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is ChainStartException
+            or InvalidOperationException)
+        {
+            AddLog($"restoring previous exit by swap failed: {ex.Message}; " +
+                   "restarting the pair on it");
+        }
+        try
+        {
+            await _supervisor.StartAsync(
+                ServingJsonLocked(), _aetherArguments, CancellationToken.None)
+                .ConfigureAwait(false);
+            _boundInterface = _egressInterface;
+            _consecutiveChainFailures = 0;
+            return true;
+        }
+        catch (Exception ex) when (ex is ChainStartException
+            or InvalidOperationException)
+        {
+            AddLog($"restoring previous exit failed: {ex.Message}");
+            return false;
+        }
     }
 
     public async Task SetCountryAsync(string code)
@@ -1119,7 +1660,8 @@ public sealed class AppController : IDisposable
             if (_state.IsConnected)
             {
                 _operating = true;
-                if (!await ReselectLockedAsync().ConfigureAwait(false))
+                if (!await ReselectLockedAsync().ConfigureAwait(false) &&
+                    _state.IsConnected)
                     AddStep("No answering config, staying");
                 Fire(ProveExitCountryAsync());
             }
@@ -1202,7 +1744,20 @@ public sealed class AppController : IDisposable
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_state.State == ConnectionState.Disconnected) return;
+            if (_state.State == ConnectionState.Disconnected)
+            {
+                // Disconnect is also the sweep road for filters a
+                // crashed session stranded, even with no live
+                // connection to tear down.
+                if (_strandedKillSwitch)
+                {
+                    _operating = true;
+                    await SweepStrandedLockedAsync(CancellationToken.None)
+                        .ConfigureAwait(false);
+                    Notify(causedByUser);
+                }
+                return;
+            }
             _operating = true;
             await TeardownLockedAsync("user").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
@@ -1223,8 +1778,16 @@ public sealed class AppController : IDisposable
         _sessionCts?.Cancel();
         _sessionCts?.Dispose();
         _sessionCts = null;
+        _pendingListRefresh = false;
         if (_tunUp || _helper is not null)
             await StopTunLockedAsync().ConfigureAwait(false);
+        // Filters still stranded after the helper road (removal
+        // failed, or they predated this session and TUN was never
+        // picked): the elevated sweep is the disconnect road.
+        if (_strandedKillSwitch && _helper is null &&
+            initiator is "user" or "quit")
+            await SweepStrandedLockedAsync(CancellationToken.None)
+                .ConfigureAwait(false);
         if (_systemProxy.IsApplied)
         {
             var restored = _systemProxy.Restore();
@@ -1246,6 +1809,8 @@ public sealed class AppController : IDisposable
         _serving = null;
         _credentials = null;
         _spares.Clear();
+        _egressInterface = null;
+        _boundInterface = null;
     }
 
     private void OnCoreDied(string layer, int exitCode)

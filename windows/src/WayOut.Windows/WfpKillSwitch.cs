@@ -46,6 +46,45 @@ public sealed record WfpInstallResult(
     IReadOnlyList<ulong> StaleNotRemoved,
     string? StaleRemovalError);
 
+/// <summary>Launch verdict for filters a crashed session may have
+/// stranded. Enumeration is tried read-only first; where Windows
+/// refuses it unelevated, the marker file the GUI writes before it
+/// asks for install (and clears only after removal plus sweep are
+/// confirmed) is the evidence. Neither road needs elevation, so
+/// launch never prompts UAC just to look.</summary>
+public enum StrandedKillSwitch
+{
+    None,
+    Stranded,
+}
+
+public static class KillSwitchMarker
+{
+    public const string FileName = "killswitch-up.marker";
+
+    /// <summary>Pure verdict. A live enumeration count decides
+    /// outright: filters present is stranded whatever the marker
+    /// says, zero filters means a present marker is stale. Only
+    /// when enumeration is unavailable (null) does the marker
+    /// decide.</summary>
+    public static StrandedKillSwitch Decide(
+        bool markerPresent, int? enumeratedFilterCount) =>
+        enumeratedFilterCount switch
+        {
+            > 0 => StrandedKillSwitch.Stranded,
+            0 => StrandedKillSwitch.None,
+            _ => markerPresent
+                ? StrandedKillSwitch.Stranded
+                : StrandedKillSwitch.None,
+        };
+
+    /// <summary>True when the marker is proven stale by a zero
+    /// enumeration and may be cleared without elevation.</summary>
+    public static bool MarkerIsStale(
+        bool markerPresent, int? enumeratedFilterCount) =>
+        markerPresent && enumeratedFilterCount == 0;
+}
+
 public static class WfpKillSwitch
 {
     // Own provider and sublayer, fixed forever so the sweep can find
@@ -297,6 +336,43 @@ public static class WfpKillSwitch
                 throw new WfpException("sweep provider delete", result);
             }
             return ids.Count;
+        }
+        finally
+        {
+            FwpmEngineClose0(engine);
+        }
+    }
+
+    /// <summary>Read-only stranded-filter detection for launch:
+    /// count our provider filters without changing anything.
+    /// Returns null when Windows refuses the engine open or the
+    /// enumeration to this (unelevated) caller; the caller then
+    /// falls back to the marker file instead of guessing or
+    /// prompting UAC just to look.</summary>
+    public static int? TryCountProviderFilters()
+    {
+        IntPtr engine;
+        try
+        {
+            var result = FwpmEngineOpen0(
+                null, RpcAuthnWinnt, IntPtr.Zero, IntPtr.Zero, out engine);
+            if (result != 0)
+            {
+                return null;
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException
+            or EntryPointNotFoundException)
+        {
+            return null;
+        }
+        try
+        {
+            return EnumerateProviderFilterIds(engine).Count;
+        }
+        catch (WfpException)
+        {
+            return null;
         }
         finally
         {

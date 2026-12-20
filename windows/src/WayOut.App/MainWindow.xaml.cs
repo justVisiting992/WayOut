@@ -62,8 +62,7 @@ public partial class MainWindow : Window
             SpeedSizeBox.Items.Add(size.Name == "Light"
                 ? L10n.T("Light size") : size.Name);
         SpeedSizeBox.SelectedIndex = 0;
-        foreach (var accent in Enum.GetValues<Accent>())
-            AccentBox.Items.Add(accent.ToString());
+        FillAccentBox();
         LogScroll.ScrollChanged += (_, e) =>
         {
             // Autoscroll follows the newest entry; scroll-up is
@@ -112,7 +111,8 @@ public partial class MainWindow : Window
         _rendering = true;
         try
         {
-            FlowDirection = L10n.IsFa
+            // RTL is Persian only; Chinese and Russian are LTR.
+            FlowDirection = L10n.IsRtl
                 ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
             // The body grid stays LeftToRight so the hero is
             // physically left in Persian too; only the right
@@ -121,10 +121,11 @@ public partial class MainWindow : Window
             var state = _app.State;
             // Letterspaced kicker, Android style. WPF has no
             // tracking, so English gets hair spaces between the
-            // letters; Persian script must never be split.
-            Kicker.Text = L10n.IsFa
-                ? L10n.T("SEAMLESS CONNECTION")
-                : string.Join("\u200a", "SEAMLESS CONNECTION".ToCharArray());
+            // letters; Persian, Chinese and Russian show their
+            // own words unsplit.
+            Kicker.Text = L10n.Language == L10n.English
+                ? string.Join("\u200a", "SEAMLESS CONNECTION".ToCharArray())
+                : L10n.T("SEAMLESS CONNECTION");
             ShareButton.ToolTip = L10n.T("Share proxy");
             InfoButton.ToolTip = L10n.T("About");
             SettingsButton.ToolTip = L10n.T("Settings");
@@ -139,6 +140,8 @@ public partial class MainWindow : Window
                 _ => "Connect",
             });
             Hero.Refresh();
+            System.Windows.Automation.AutomationProperties.SetName(
+                Hero, Hero.Label);
             // Status pill: hidden while Off, narration while busy
             // (the newest step), plain state once settled. Tapping
             // it opens the session steps and log sheet.
@@ -222,10 +225,8 @@ public partial class MainWindow : Window
                     state.Steps.Select(step => L10n.T(step))
                         .Concat(state.LogLines));
             if (_logPinnedToBottom) LogScroll.ScrollToBottom();
-            // No Android keys for these two Windows export roads;
-            // written in both languages directly, like the footer.
-            LogCopyButton.Content = L10n.IsFa ? "کپی گزارش" : "Copy log";
-            LogSaveButton.Content = L10n.IsFa ? "ذخیرهٔ گزارش" : "Save log";
+            LogCopyButton.Content = L10n.T("Copy log");
+            LogSaveButton.Content = L10n.T("Save log");
             LogCloseButton.Content = L10n.T("Close");
             CountryLabelText.Text = L10n.T("EXIT COUNTRY");
             CountryValueText.Text = state.SelectedCountryCode.Length > 0
@@ -234,11 +235,10 @@ public partial class MainWindow : Window
                     ?? state.SelectedCountryCode)
                 : L10n.T("Automatic");
             CountryChevron.Text = L10n.IsFa ? "‹" : "›";
-            FooterText.Text = L10n.IsFa
-                ? "ساخته شده با عشق ♥️ در ایران"
-                : "Made with love ♥️ in Iran";
+            // One line, exact in all four languages.
+            FooterText.Text = L10n.T("Made with love ♥️ in Iran");
             LanguageButton.Content = L10n.T("Language") + ": " +
-                (L10n.IsFa ? "پارسی" : "English");
+                L10n.NativeName(L10n.Language);
             ThemeButton.Content = L10n.T("Appearance") + ": " +
                 L10n.T(_app.Settings.ThemeMode switch
                 {
@@ -252,6 +252,15 @@ public partial class MainWindow : Window
             AboutTitle.Text = L10n.T("ABOUT WAYOUT");
             AboutText.Text = L10n.T(
                 "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel.");
+            AboutVersionText.Text = L10n.Language switch
+            {
+                L10n.Persian => $"نسخهٔ {UpdateCheck.CurrentVersion()}",
+                L10n.Chinese => $"版本 {UpdateCheck.CurrentVersion()}",
+                L10n.Russian => $"Версия {UpdateCheck.CurrentVersion()}",
+                _ => $"Version {UpdateCheck.CurrentVersion()}",
+            };
+            AboutReleasesButton.Content = L10n.T("Releases");
+            AboutTelegramButton.Content = L10n.T("Telegram channel");
             AboutCloseButton.Content = L10n.T("Close");
             RenderSettings();
         }
@@ -357,12 +366,74 @@ public partial class MainWindow : Window
         Curve(up, "Secondary");
     }
 
-    private void OnHeroTap(object sender, MouseButtonEventArgs e)
+    private void ToggleConnection()
     {
         if (_app.State.State is ConnectionState.Connected
             or ConnectionState.Connecting or ConnectionState.Jammed)
             _app.Intents.Disconnect();
         else _app.Intents.Connect();
+    }
+
+    private void OnHeroTap(object sender, MouseButtonEventArgs e)
+    {
+        Hero.Focus();
+        ToggleConnection();
+    }
+
+    private void OnHeroKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.Enter or Key.Space)
+        {
+            e.Handled = true;
+            ToggleConnection();
+        }
+    }
+
+    // Esc closes the open sheet, topmost first. An open combo
+    // dropdown keeps its own Esc, so the sheet under it survives.
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape) return;
+        if (Keyboard.FocusedElement is ComboBox { IsDropDownOpen: true })
+            return;
+        foreach (var panel in new[] { LogPanel, AboutPanel, SharePanel, SettingsPanel })
+        {
+            if (panel.Visibility != Visibility.Visible) continue;
+            panel.Visibility = Visibility.Collapsed;
+            e.Handled = true;
+            return;
+        }
+    }
+
+    // Guarded roads out of the app: a busy clipboard or a machine
+    // with no browser handler must report Failed, never crash a
+    // click handler.
+    private static bool TryCopy(string text)
+    {
+        try { Clipboard.SetText(text); return true; }
+        catch { return false; }
+    }
+
+    private static bool OpenUrl(string url)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private void OnAboutReleases(object sender, RoutedEventArgs e)
+    {
+        if (!OpenUrl(UpdateCheck.ReleasesPage))
+            AboutReleasesButton.Content = L10n.T("Failed");
+    }
+
+    private void OnAboutTelegram(object sender, RoutedEventArgs e)
+    {
+        if (!OpenUrl("https://t.me/WayOut_Proxy"))
+            AboutTelegramButton.Content = L10n.T("Failed");
     }
 
     private void OnNextExit(object sender, RoutedEventArgs e) =>
@@ -390,21 +461,32 @@ public partial class MainWindow : Window
             .ToList();
         var visible = Countries.Visible(counted, state.SelectedCountryCode);
         var list = new ListBox { MinWidth = 340, MinHeight = 320 };
-        list.Items.Add(new ListBoxItem
+        // Single click picks and closes, Enter picks the
+        // highlighted row, Esc closes without picking. Arrow
+        // keys only move the highlight, they never pick.
+        Window? dialogueRef = null;
+        void Pick(ListBoxItem item)
         {
-            Content = L10n.T("Automatic"),
-            Tag = "",
-            IsSelected = state.SelectedCountryCode.Length == 0,
-        });
+            _app.Intents.SetCountry(item.Tag as string ?? "");
+            dialogueRef?.Close();
+        }
+        ListBoxItem Row(string content, string code, bool selected)
+        {
+            var item = new ListBoxItem
+            {
+                Content = content, Tag = code, IsSelected = selected,
+            };
+            item.PreviewMouseLeftButtonUp += (_, _) => Pick(item);
+            return item;
+        }
+        list.Items.Add(Row(L10n.T("Automatic"), "",
+            state.SelectedCountryCode.Length == 0));
         foreach (var (country, count) in visible)
         {
-            list.Items.Add(new ListBoxItem
-            {
-                Content = $"{L10n.CountryName(country.Code, country.EnglishName)}" +
-                          $"  ({L10n.Counter(count.ToString())})",
-                Tag = country.Code,
-                IsSelected = country.Code == state.SelectedCountryCode,
-            });
+            list.Items.Add(Row(
+                $"{L10n.CountryName(country.Code, country.EnglishName)}" +
+                $"  ({L10n.Counter(count.ToString())})",
+                country.Code, country.Code == state.SelectedCountryCode));
         }
         var dialogue = new Window
         {
@@ -418,13 +500,33 @@ public partial class MainWindow : Window
             Foreground = (Brush)FindResource("OnSurface"),
             FontFamily = (FontFamily)FindResource("Vazir"),
         };
-        list.MouseDoubleClick += (_, _) =>
+        dialogueRef = dialogue;
+        list.PreviewKeyDown += (_, e) =>
         {
-            if (list.SelectedItem is ListBoxItem item)
+            if (e.Key == Key.Enter && list.SelectedItem is ListBoxItem item)
             {
-                _app.Intents.SetCountry(item.Tag as string ?? "");
+                e.Handled = true;
+                Pick(item);
+            }
+        };
+        dialogue.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
                 dialogue.Close();
             }
+        };
+        dialogue.Loaded += (_, _) =>
+        {
+            // The current pick starts in view and focused, not
+            // buried wherever the alphabet left it.
+            if (list.SelectedItem is ListBoxItem selected)
+            {
+                list.ScrollIntoView(selected);
+                selected.Focus();
+            }
+            else list.Focus();
         };
         dialogue.ShowDialog();
     }
@@ -437,11 +539,37 @@ public partial class MainWindow : Window
             LanAuthToggle.IsChecked == true);
     }
 
+    // Language picker: English, Persian, Simplified Chinese and
+    // Russian, each named in its own language, current one ticked.
+    // Picking applies at once and the saved choice wins on every
+    // later launch, in every direction.
     private void OnLanguage(object sender, RoutedEventArgs e)
     {
-        L10n.Save(L10n.IsFa ? L10n.English : L10n.Persian, lang =>
+        var menu = new ContextMenu
         {
-            _app.Settings.Language = lang;
+            PlacementTarget = LanguageButton,
+            FlowDirection = FlowDirection,
+        };
+        foreach (var lang in L10n.Supported)
+        {
+            var picked = lang;
+            var item = new MenuItem
+            {
+                Header = L10n.NativeName(lang),
+                IsCheckable = true,
+                IsChecked = lang == L10n.Language,
+            };
+            item.Click += (_, _) => ApplyLanguage(picked);
+            menu.Items.Add(item);
+        }
+        menu.IsOpen = true;
+    }
+
+    private void ApplyLanguage(string lang)
+    {
+        L10n.Save(lang, saved =>
+        {
+            _app.Settings.Language = saved;
             _app.SaveSettings();
         });
         // Speed size labels carry the language too.
@@ -451,6 +579,14 @@ public partial class MainWindow : Window
             SpeedSizeBox.Items.Add(size.Name == "Light"
                 ? L10n.T("Light size") : size.Name);
         SpeedSizeBox.SelectedIndex = Math.Max(0, selected);
+        var accentSelected = AccentBox.SelectedIndex;
+        _rendering = true;
+        try
+        {
+            FillAccentBox();
+            AccentBox.SelectedIndex = Math.Max(0, accentSelected);
+        }
+        finally { _rendering = false; }
         Render();
         _app.Tray?.SetState(_app.State.State, _app.State.Mode,
             causedByUser: true, _app.Palette);
@@ -543,18 +679,9 @@ public partial class MainWindow : Window
             .Select(line => DecisiveLog.Redact(line.TrimEnd('\r'))));
     }
 
-    private void OnLogCopy(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            Clipboard.SetText(LogExportText());
-            LogNoteText.Text = L10n.T("Copied") + ".";
-        }
-        catch
-        {
-            LogNoteText.Text = L10n.T("Failed");
-        }
-    }
+    private void OnLogCopy(object sender, RoutedEventArgs e) =>
+        LogNoteText.Text = TryCopy(LogExportText())
+            ? L10n.T("Copied") + "." : L10n.T("Failed");
 
     private void OnLogSave(object sender, RoutedEventArgs e)
     {
@@ -622,9 +749,36 @@ public partial class MainWindow : Window
         }
     }
 
+    // Translated display names, Android accent names; the enum
+    // name rides in Tag because that is what Settings persists.
+    private static string AccentLabel(Accent accent) => L10n.T(accent switch
+    {
+        Accent.Ocean => "Ocean teal",
+        Accent.Violet => "Violet nebula",
+        Accent.Sunset => "Sunset copper",
+        Accent.Forest => "Forest emerald",
+        Accent.Rose => "Rose quartz",
+        Accent.Arctic => "Arctic blue",
+        Accent.Amber => "Amber gold",
+        Accent.WindowsAccent => "Windows accent",
+        _ => "Default",
+    });
+
+    private void FillAccentBox()
+    {
+        AccentBox.Items.Clear();
+        foreach (var accent in Enum.GetValues<Accent>())
+            AccentBox.Items.Add(new ComboBoxItem
+            {
+                Content = AccentLabel(accent),
+                Tag = accent.ToString(),
+            });
+    }
+
     private void OnAccentChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_rendering || AccentBox.SelectedItem is not string name) return;
+        if (_rendering || AccentBox.SelectedItem is not ComboBoxItem { Tag: string name })
+            return;
         _app.Settings.Accent = name;
         _app.SaveSettings();
         _app.ApplyTheme();
@@ -635,10 +789,10 @@ public partial class MainWindow : Window
     {
         // Live port, never hardcoded. PowerShell text is the
         // Windows-native default; the note names the warning.
-        Clipboard.SetText(TerminalProxy.CopyText(
-            TerminalShell.PowerShell, _app.State.SocksPort));
-        SettingsNote.Text = L10n.T("Copied") + ". " +
-            TerminalProxy.AlreadyOpenWarning;
+        SettingsNote.Text = TryCopy(TerminalProxy.CopyText(
+                TerminalShell.PowerShell, _app.State.SocksPort))
+            ? L10n.T("Copied") + ". " + TerminalProxy.AlreadyOpenWarning
+            : L10n.T("Failed");
     }
 
     private void OnRestoreProxy(object sender, RoutedEventArgs e)
@@ -759,6 +913,10 @@ public partial class MainWindow : Window
             FontFamily = (FontFamily)FindResource("Vazir"),
         };
         close.Click += (_, _) => dialogue.Close();
+        dialogue.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) { e.Handled = true; dialogue.Close(); }
+        };
         dialogue.ShowDialog();
     }
 
@@ -773,9 +931,13 @@ public partial class MainWindow : Window
         var panel = new StackPanel { Margin = new Thickness(20) };
         panel.Children.Add(new TextBlock
         {
-            Text = L10n.IsFa
-                ? $"نسخهٔ {release.Version} آمده است"
-                : $"Version {release.Version} is available",
+            Text = L10n.Language switch
+            {
+                L10n.Persian => $"نسخهٔ {release.Version} آمده است",
+                L10n.Chinese => $"版本 {release.Version} 已发布",
+                L10n.Russian => $"Доступна версия {release.Version}",
+                _ => $"Version {release.Version} is available",
+            },
             FontSize = 18,
             FontFamily = (FontFamily)FindResource("VazirBold"),
         });
@@ -834,9 +996,13 @@ public partial class MainWindow : Window
         {
             var url = ReleaseNotes.IsSafeLink(release.HtmlUrl)
                 ? release.HtmlUrl : UpdateCheck.ReleasesPage;
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            if (!OpenUrl(url)) open.Content = L10n.T("Failed");
         };
         close.Click += (_, _) => dialogue.Close();
+        dialogue.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) { e.Handled = true; dialogue.Close(); }
+        };
         dialogue.ShowDialog();
     }
 

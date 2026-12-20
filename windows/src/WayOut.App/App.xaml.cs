@@ -53,7 +53,10 @@ public partial class App : Application
         }));
         if (!_single.IsFirst)
         {
-            if (wantsConnect) LeaveConnectRequest();
+            // Manual relaunch of a tray-hidden instance is a
+            // launch too: Connect on start alone forwards.
+            if (wantsConnect || Settings.ConnectOnStart)
+                LeaveConnectRequest();
             Shutdown();
             return;
         }
@@ -70,7 +73,11 @@ public partial class App : Application
         _window.Render();
         Tray.SetState(State.State, State.Mode, causedByUser: true, Palette);
         _window.Show();
-        if (wantsConnect && Settings.ConnectOnStart)
+        // Connect on start means any launch, manual included, not
+        // only the autostart argument: the toggle alone must work
+        // with Start on login off. The explicit argument connects
+        // even with the toggle off.
+        if (wantsConnect || Settings.ConnectOnStart)
             Intents.Connect();
         else if (Settings.AutoUpdateCheck)
             _ = CheckUpdateOnLaunchAsync();

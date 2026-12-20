@@ -190,8 +190,15 @@ public static class Theme
     // application resource dictionary, XAML reads roles only.
     public static void Apply(System.Windows.ResourceDictionary resources, Palette p)
     {
-        void Set(string name, Color color) =>
+        // Brush under the role name for Fill/Background/Foreground,
+        // raw Color under name+"Color" for GradientStop.Color and
+        // any other Color-typed property: binding a brush there
+        // throws at load and the window never opens.
+        void Set(string name, Color color)
+        {
             resources[name] = new SolidColorBrush(color);
+            resources[name + "Color"] = color;
+        }
         Set("Primary", p.Primary); Set("OnPrimary", p.OnPrimary);
         Set("PrimaryContainer", p.PrimaryContainer); Set("OnPrimaryContainer", p.OnPrimaryContainer);
         Set("Secondary", p.Secondary); Set("OnSecondary", p.OnSecondary);

@@ -118,13 +118,62 @@ public static class ConfigLinkParser
 
     // ---- shared stream settings ---------------------------------
 
-    private static JsonObject StreamSettings(
+    // uTLS fingerprint names Xray accepts in tls/reality settings.
+    // Anything else makes Xray refuse the whole config at spawn,
+    // which used to poison the selection batch it rode in.
+    private static readonly HashSet<string> KnownFingerprints =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "chrome", "firefox", "safari", "ios", "android", "edge",
+            "360", "qq", "random", "randomized",
+        };
+
+    private static readonly HashSet<string> KnownNetworks =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "tcp", "raw", "ws", "grpc", "http", "h2", "httpupgrade",
+            "xhttp", "splithttp", "kcp", "quic",
+        };
+
+    // Shadowsocks methods Xray accepts. An unknown method string
+    // is a spawn-refusing poison line, skipped here instead.
+    private static readonly HashSet<string> KnownSsMethods =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+            "chacha20-poly1305", "xchacha20-poly1305",
+            "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+            "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+            "camellia-128-cfb", "camellia-192-cfb", "camellia-256-cfb",
+            "chacha20", "chacha20-ietf", "salsa20", "rc4-md5",
+            "none", "plain",
+            "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+            "2022-blake3-chacha20-poly1305",
+        };
+
+    // Null means the line is refused: unknown network or security,
+    // a bad fingerprint, or reality without its public key. Each
+    // of those used to build an outbound Xray refuses at spawn,
+    // killing the whole test batch around it.
+    private static JsonObject? StreamSettings(
         string network, string security, Func<string, string?> query,
         string address, string? fallbackSni = null)
     {
+        security = security.ToLowerInvariant();
+        if (security is not ("" or "none" or "tls" or "reality"))
+            return null;
+        if (network.Length > 0 && !KnownNetworks.Contains(network))
+            return null;
+        var fp = query("fp");
+        if (!string.IsNullOrEmpty(fp) && !KnownFingerprints.Contains(fp))
+            return null;
+        if (security == "reality" &&
+            string.IsNullOrWhiteSpace(query("pbk")))
+            return null;
         var normalized = network.ToLowerInvariant() switch
         {
             "" => "tcp",
+            "raw" => "tcp",
             "h2" => "http",
             var other => other,
         };
@@ -144,7 +193,6 @@ public static class ConfigLinkParser
                 if (!string.IsNullOrEmpty(alpn))
                     tls["alpn"] = new JsonArray(
                         alpn.Split(',').Select(a => (JsonNode)JsonValue.Create(a.Trim())!).ToArray());
-                var fp = query("fp");
                 if (!string.IsNullOrEmpty(fp)) tls["fingerprint"] = fp;
                 stream["tlsSettings"] = tls;
             }
@@ -156,7 +204,6 @@ public static class ConfigLinkParser
                     ["publicKey"] = query("pbk") ?? "",
                     ["shortId"] = query("sid") ?? "",
                 };
-                var fp = query("fp");
                 if (!string.IsNullOrEmpty(fp)) reality["fingerprint"] = fp;
                 var spx = query("spx");
                 if (!string.IsNullOrEmpty(spx)) reality["spiderX"] = spx;
@@ -267,16 +314,28 @@ public static class ConfigLinkParser
     private static JsonObject? ParseVless(string line)
     {
         var uri = new Uri(line);
-        if (!ValidEndpoint(uri.Host, uri.Port) || uri.UserInfo.Length == 0) return null;
+        var id = Uri.UnescapeDataString(uri.UserInfo);
+        // A non-UUID vless id is refused by Xray at spawn and
+        // poisons its whole test batch; skip the line here.
+        if (!ValidEndpoint(uri.Host, uri.Port) || !Guid.TryParse(id, out _))
+            return null;
         var query = QueryOf(uri);
         string? Get(string key) => query.TryGetValue(key, out var v) ? v : null;
+        var stream = StreamSettings(
+            Get("type") ?? "tcp", Get("security") ?? "none", Get, uri.Host);
+        if (stream is null) return null;
         var user = new JsonObject
         {
-            ["id"] = Uri.UnescapeDataString(uri.UserInfo),
+            ["id"] = id,
             ["encryption"] = Get("encryption") ?? "none",
         };
         var flow = Get("flow");
-        if (!string.IsNullOrEmpty(flow)) user["flow"] = flow;
+        if (!string.IsNullOrEmpty(flow))
+        {
+            if (flow is not ("xtls-rprx-vision" or "xtls-rprx-vision-udp443"))
+                return null;
+            user["flow"] = flow;
+        }
         return new JsonObject
         {
             ["protocol"] = "vless",
@@ -292,8 +351,7 @@ public static class ConfigLinkParser
                     },
                 },
             },
-            ["streamSettings"] = StreamSettings(
-                Get("type") ?? "tcp", Get("security") ?? "none", Get, uri.Host),
+            ["streamSettings"] = stream,
         };
     }
 
@@ -303,6 +361,9 @@ public static class ConfigLinkParser
         if (!ValidEndpoint(uri.Host, uri.Port) || uri.UserInfo.Length == 0) return null;
         var query = QueryOf(uri);
         string? Get(string key) => query.TryGetValue(key, out var v) ? v : null;
+        var stream = StreamSettings(
+            Get("type") ?? "tcp", Get("security") ?? "tls", Get, uri.Host);
+        if (stream is null) return null;
         return new JsonObject
         {
             ["protocol"] = "trojan",
@@ -318,8 +379,7 @@ public static class ConfigLinkParser
                     },
                 },
             },
-            ["streamSettings"] = StreamSettings(
-                Get("type") ?? "tcp", Get("security") ?? "tls", Get, uri.Host),
+            ["streamSettings"] = stream,
         };
     }
 
@@ -335,7 +395,8 @@ public static class ConfigLinkParser
                 : "";
         var address = Text("add");
         if (!int.TryParse(Text("port"), out var port) ||
-            !ValidEndpoint(address, port) || Text("id").Length == 0)
+            !ValidEndpoint(address, port) ||
+            !Guid.TryParse(Text("id"), out _))
             return null;
         var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -349,6 +410,14 @@ public static class ConfigLinkParser
         };
         string? Get(string key) =>
             fields.TryGetValue(key, out var v) && v.Length > 0 ? v : null;
+        if (Text("scy").Length > 0 && Text("scy") is not
+            ("auto" or "aes-128-gcm" or "chacha20-poly1305" or "none" or "zero"))
+            return null;
+        var stream = StreamSettings(
+            Text("net").Length > 0 ? Text("net") : "tcp",
+            Text("tls") == "tls" ? "tls" : "none", Get, address,
+            fallbackSni: Text("host").Length > 0 ? Text("host") : null);
+        if (stream is null) return null;
         var user = new JsonObject
         {
             ["id"] = Text("id"),
@@ -370,10 +439,7 @@ public static class ConfigLinkParser
                     },
                 },
             },
-            ["streamSettings"] = StreamSettings(
-                Text("net").Length > 0 ? Text("net") : "tcp",
-                Text("tls") == "tls" ? "tls" : "none", Get, address,
-                fallbackSni: Text("host").Length > 0 ? Text("host") : null),
+            ["streamSettings"] = stream,
         };
     }
 
@@ -412,7 +478,9 @@ public static class ConfigLinkParser
             password = decoded[(colon + 1)..innerAt];
             if (!SplitEndpoint(decoded[(innerAt + 1)..], out host, out port)) return null;
         }
-        if (!ValidEndpoint(host, port) || method.Length == 0) return null;
+        if (!ValidEndpoint(host, port) || password.Length == 0 ||
+            !KnownSsMethods.Contains(method))
+            return null;
         return new JsonObject
         {
             ["protocol"] = "shadowsocks",

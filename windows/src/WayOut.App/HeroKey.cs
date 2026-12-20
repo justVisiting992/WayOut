@@ -26,6 +26,13 @@ public sealed class HeroKey : FrameworkElement
     private DateTime _started = DateTime.UtcNow;
     private bool _running;
 
+    public HeroKey()
+    {
+        // Keyboard road: the hero is the connect switch, so it
+        // takes focus and the window toggles on Enter and Space.
+        Focusable = true;
+    }
+
     // Android heartbeat envelope, copied exactly.
     public static double Heartbeat(double f)
     {
@@ -35,6 +42,20 @@ public sealed class HeroKey : FrameworkElement
             return height * Math.Exp(-d * d);
         }
         return Math.Max(Beat(0.11, 0.07, 1.0, f), Beat(0.33, 0.09, 0.55, f));
+    }
+
+    protected override void OnGotKeyboardFocus(
+        System.Windows.Input.KeyboardFocusChangedEventArgs e)
+    {
+        base.OnGotKeyboardFocus(e);
+        InvalidateVisual();
+    }
+
+    protected override void OnLostKeyboardFocus(
+        System.Windows.Input.KeyboardFocusChangedEventArgs e)
+    {
+        base.OnLostKeyboardFocus(e);
+        InvalidateVisual();
     }
 
     public void Refresh()
@@ -74,6 +95,11 @@ public sealed class HeroKey : FrameworkElement
     {
         // Capped so the key keeps Android proportions in a tall
         // full-height hero column instead of growing with it.
+        // Whole-section hit area: a transparent fill over the
+        // full element, so taps anywhere in the hero column
+        // toggle, not only on the painted disc and ring.
+        dc.DrawRectangle(Brushes.Transparent, null,
+            new Rect(0, 0, ActualWidth, ActualHeight));
         var size = Math.Min(Math.Min(ActualWidth, ActualHeight), 440);
         if (size <= 0) return;
         var center = new Point(ActualWidth / 2, ActualHeight / 2);
@@ -133,6 +159,11 @@ public sealed class HeroKey : FrameworkElement
         dc.DrawLine(glyphPen, new Point(center.X, center.Y - arcR * 1.25),
             new Point(center.X, center.Y - arcR * 0.25));
         dc.Pop();
+        if (IsKeyboardFocused)
+            dc.DrawEllipse(null,
+                new Pen(new SolidColorBrush(Palette.OnSurfaceVariant), 1.5)
+                    { DashStyle = DashStyles.Dash },
+                center, discR + 8, discR + 8);
         if (Label.Length > 0)
         {
             var text = new FormattedText(Label, System.Globalization.CultureInfo.CurrentUICulture,

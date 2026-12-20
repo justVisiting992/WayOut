@@ -679,3 +679,53 @@ public class ScenarioTests
         Assert.False(boundary.QueueRefreshAfterConnect);
     }
 }
+
+public class EntryPlanTests
+{
+    [Fact]
+    public void PlanReachesEverySniAndFingerprintOnBothCarriers()
+    {
+        var plan = EntryRotation.Plan(Carrier.H2, knownMci: false);
+        // 8 SNIs x 5 fingerprints x 2 carriers, all pairs present.
+        Assert.Equal(80, plan.Count);
+        Assert.Equal(80, plan.Distinct().Count());
+        foreach (var carrier in new[] { Carrier.H2, Carrier.H3Stun })
+        {
+            var mine = plan.Where(p => p.Carrier == carrier).ToList();
+            Assert.Equal(
+                BrainConstants.SniOrder.OrderBy(s => s),
+                mine.Select(p => p.Sni).Distinct().OrderBy(s => s));
+            Assert.Equal(
+                BrainConstants.Fingerprints.OrderBy(f => f),
+                mine.Select(p => p.Fingerprint).Distinct().OrderBy(f => f));
+            // Within the first SNI-list length of attempts on this
+            // carrier, every SNI and every fingerprint appeared:
+            // not the old four-deep diagonal.
+            var head = mine.Take(BrainConstants.SniOrder.Count).ToList();
+            Assert.Equal(BrainConstants.SniOrder.Count,
+                head.Select(p => p.Sni).Distinct().Count());
+            Assert.Equal(BrainConstants.Fingerprints.Count,
+                head.Select(p => p.Fingerprint).Distinct().Count());
+        }
+        // Carriers alternate, lead pair first, SNI order starts
+        // chatgpt.com, grok.com, www.chess.com per carrier.
+        Assert.Equal(Carrier.H2, plan[0].Carrier);
+        Assert.Equal(Carrier.H3Stun, plan[1].Carrier);
+        Assert.Equal("chatgpt.com", plan[0].Sni);
+        Assert.Equal("firefox", plan[0].Fingerprint);
+        var h2Snis = plan.Where(p => p.Carrier == Carrier.H2)
+            .Take(3).Select(p => p.Sni).ToList();
+        Assert.Equal(
+            new[] { "chatgpt.com", "grok.com", "www.chess.com" }, h2Snis);
+    }
+
+    [Fact]
+    public void PlanKnownMciNeverChromeAndLeadsPrescribed()
+    {
+        var plan = EntryRotation.Plan(Carrier.H3Stun, knownMci: true);
+        Assert.DoesNotContain(plan, p => p.Fingerprint == "chrome");
+        Assert.Equal("www.chess.com", plan[0].Sni);
+        var h2 = plan.First(p => p.Carrier == Carrier.H2);
+        Assert.Equal("grok.com", h2.Sni);
+    }
+}

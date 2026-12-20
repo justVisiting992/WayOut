@@ -22,9 +22,15 @@
       <Setter Property="Background" Value="{DynamicResource Surface}" />
       <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
     </Style>
+    <!-- No Foreground setter here on purpose: an implicit
+         TextBlock style outranks inheritance, so it repainted
+         button, checkbox and combo content OnSurface even on
+         primary-container and secondary-container fills.
+         Foreground flows from the window root (MainWindow sets
+         it directly, plain dialogues through the Window style
+         above or explicitly) and each control sets its own. -->
     <Style TargetType="TextBlock">
       <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
     </Style>
     <Style TargetType="ToolTip">
       <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
@@ -369,12 +375,15 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Thumb">
-            <Border x:Name="Chrome" CornerRadius="4" Margin="1"
-                    Background="{DynamicResource OutlineVariant}" />
+            <!-- Outline, not OutlineVariant: the variant tone
+                 nearly vanishes on SurfaceContainer, which left
+                 the settings sheet scrollbar invisible. -->
+            <Border x:Name="Chrome" CornerRadius="5" Margin="1"
+                    Background="{DynamicResource Outline}" />
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="Chrome" Property="Background"
-                        Value="{DynamicResource Outline}" />
+                        Value="{DynamicResource OnSurfaceVariant}" />
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -382,7 +391,7 @@
       </Setter>
     </Style>
     <Style TargetType="ScrollBar">
-      <Setter Property="Width" Value="8" />
+      <Setter Property="Width" Value="10" />
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="Template">
         <Setter.Value>

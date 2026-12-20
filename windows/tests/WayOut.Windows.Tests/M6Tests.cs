@@ -601,3 +601,34 @@ public class PhysicalUplinkPickTests
             new List<(int, int)>(), names));
     }
 }
+
+public class StrandedKillSwitchTests
+{
+    [Fact]
+    public void MarkerVerdictTable()
+    {
+        // Enumeration decides outright when it answers.
+        Assert.Equal(StrandedKillSwitch.Stranded,
+            KillSwitchMarker.Decide(markerPresent: false, 3));
+        Assert.Equal(StrandedKillSwitch.None,
+            KillSwitchMarker.Decide(markerPresent: true, 0));
+        Assert.True(KillSwitchMarker.MarkerIsStale(true, 0));
+        // Enumeration unavailable: the marker decides, no prompt.
+        Assert.Equal(StrandedKillSwitch.Stranded,
+            KillSwitchMarker.Decide(markerPresent: true, null));
+        Assert.Equal(StrandedKillSwitch.None,
+            KillSwitchMarker.Decide(markerPresent: false, null));
+        Assert.False(KillSwitchMarker.MarkerIsStale(true, null));
+    }
+
+    [Fact]
+    public void LanAddressPickNeverShowsWildcardOrLoopback()
+    {
+        Assert.Equal("192.168.1.5", TunVerificationRunner.PickLanAddress(
+            new[] { "127.0.0.1", "169.254.1.2", "192.168.1.5" }));
+        Assert.Null(TunVerificationRunner.PickLanAddress(
+            new[] { "0.0.0.0", "127.0.0.1" }));
+        Assert.Null(TunVerificationRunner.PickLanAddress(
+            Array.Empty<string>()));
+    }
+}

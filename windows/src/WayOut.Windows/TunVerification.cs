@@ -145,6 +145,62 @@ public static class TunVerificationRunner
         return PickPhysicalInterface(DefaultRoutes(), byIndex);
     }
 
+    /// <summary>The real LAN IPv4 address on the physical uplink
+    /// interface, for the LAN sharing panel: other devices dial
+    /// this address, never the 0.0.0.0 bind wildcard. Null when
+    /// the uplink has no usable IPv4 address; the caller narrates
+    /// that instead of showing a wildcard as if it were an
+    /// address.</summary>
+    public static string? PhysicalUplinkAddress()
+    {
+        var name = PhysicalUplinkInterfaceName();
+        if (name is null)
+        {
+            return null;
+        }
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (!string.Equals(adapter.Name, name,
+                    StringComparison.OrdinalIgnoreCase) ||
+                adapter.OperationalStatus != OperationalStatus.Up)
+            {
+                continue;
+            }
+            var addresses = adapter.GetIPProperties().UnicastAddresses
+                .Select(a => a.Address)
+                .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
+                .Select(a => a.ToString())
+                .ToList();
+            return PickLanAddress(addresses);
+        }
+        return null;
+    }
+
+    /// <summary>Pure LAN address pick, tests pin it: first private
+    /// IPv4 wins; loopback, link-local and the wildcard are
+    /// never shown as a dialable address. The adapter itself is
+    /// already the physical uplink, never xray_tun.</summary>
+    internal static string? PickLanAddress(
+        IReadOnlyList<string> addresses)
+    {
+        foreach (var text in addresses)
+        {
+            if (!IPAddress.TryParse(text, out var address) ||
+                address.AddressFamily != AddressFamily.InterNetwork)
+            {
+                continue;
+            }
+            var bytes = address.GetAddressBytes();
+            if (bytes[0] == 127 || bytes[0] == 0 ||
+                (bytes[0] == 169 && bytes[1] == 254))
+            {
+                continue;
+            }
+            return text;
+        }
+        return null;
+    }
+
     /// <summary>Pure pick, tests pin it: lowest metric first,
     /// xray_tun and unknown interfaces skipped, never guessed.</summary>
     internal static string? PickPhysicalInterface(

@@ -383,3 +383,53 @@ public class EngineTests
         }
     }
 }
+
+public class EgressBindTests
+{
+    private static ExitCandidate Candidate(string id = "cand-1") => new(
+        id,
+        JsonNode.Parse(
+            """{"protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443}]}}""")
+            as JsonObject ?? throw new InvalidOperationException());
+
+    [Fact]
+    public void SupervisorServingAndTestBindEgressBeforeTun()
+    {
+        var credentials = SecondaryCredentials.New();
+        // The supervisor config is the one whose exit-node carries
+        // Aether egress while TUN is up; it must bind physical.
+        var serving = ChainConfig.Serving(
+            Candidate(), 10808, credentials, egressInterface: "Wi-Fi");
+        Assert.Contains("\"interface\": \"Wi-Fi\"", serving);
+        Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(serving));
+        var batch = ChainConfig.TestBatch(
+            [Candidate()], [21001], credentials, egressInterface: "Wi-Fi");
+        Assert.Contains("\"interface\": \"Wi-Fi\"", batch);
+        Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(batch));
+        // Binding to the TUN adapter itself is refused everywhere.
+        Assert.Throws<ChainConfigException>(() => ChainConfig.Serving(
+            Candidate(), 10808, credentials,
+            egressInterface: TunInbound.AdapterName));
+        var looping = serving.Replace(
+            "\"interface\": \"Wi-Fi\"", "\"interface\": \"xray_tun\"");
+        Assert.Throws<ChainConfigException>(
+            () => ChainConfig.ValidateBuiltShape(looping));
+    }
+
+    [Fact]
+    public void TestBatchPortsMustBeDistinctAndOffFixedPorts()
+    {
+        var credentials = SecondaryCredentials.New();
+        Assert.Throws<ChainConfigException>(() => ChainConfig.TestBatch(
+            [Candidate("a"), Candidate("b")], [21001, 21001], credentials));
+        Assert.Throws<ChainConfigException>(() => ChainConfig.TestBatch(
+            [Candidate()], [EngineConstants.SecondaryPort], credentials));
+        Assert.Throws<ChainConfigException>(() => ChainConfig.TestBatch(
+            [Candidate()], [EngineConstants.AetherListenPort], credentials));
+        var ports = CheckedFirstSelection.PickDistinctLoopbackPorts(15, 10808);
+        Assert.Equal(15, ports.Distinct().Count());
+        Assert.DoesNotContain(10808, ports);
+        Assert.DoesNotContain(EngineConstants.SecondaryPort, ports);
+        Assert.DoesNotContain(EngineConstants.AetherListenPort, ports);
+    }
+}

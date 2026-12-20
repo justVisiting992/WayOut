@@ -146,11 +146,17 @@ public sealed class Tray : IDisposable
     private void RebuildMenu()
     {
         var menu = new ContextMenuStrip();
-        if (_state is ConnectionState.Connected or ConnectionState.Connecting)
+        // Jammed still holds a serving exit, so Disconnect and
+        // Next exit both mean something there, same as Connected.
+        // While Connecting there is no exit to advance from yet:
+        // Disconnect only, never a dead Next exit.
+        if (_state is ConnectionState.Connected or ConnectionState.Jammed)
         {
             menu.Items.Add(L10n.T("Disconnect"), null, (_, _) => _intents.Disconnect());
             menu.Items.Add(L10n.T("Next exit"), null, (_, _) => _intents.NextExit());
         }
+        else if (_state is ConnectionState.Connecting)
+            menu.Items.Add(L10n.T("Disconnect"), null, (_, _) => _intents.Disconnect());
         else menu.Items.Add(L10n.T("Connect"), null, (_, _) => _intents.Connect());
         var mode = new ToolStripMenuItem(L10n.T("Connection mode"));
         void AddMode(string label, ConnectionMode value)

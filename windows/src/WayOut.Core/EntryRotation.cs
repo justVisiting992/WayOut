@@ -85,6 +85,58 @@ public static class EntryRotation
         return list;
     }
 
+    /// <summary>One planned entry attempt in rotation order.</summary>
+    public sealed record PlannedAttempt(
+        Carrier Carrier, string Sni, string Fingerprint);
+
+    /// <summary>
+    /// The full attempt plan: every SNI paired with every allowed
+    /// fingerprint on each carrier, carriers alternating attempt by
+    /// attempt (h2 and h3 equal, no priority). Pairing is a Latin
+    /// rotation, not the old diagonal that only ever reached the
+    /// first four names of each list: within the first SNI-list
+    /// length of attempts on a carrier every SNI and every
+    /// fingerprint has appeared, and later cycles shift the
+    /// fingerprint offset so all pairs are eventually reached.
+    /// First attempt per carrier is lead SNI with lead fingerprint.
+    /// No founded known-MCI detection road exists in this tree, so
+    /// callers pass knownMci false until one is proven; the SNI
+    /// order then starts chatgpt.com, grok.com, www.chess.com.
+    /// </summary>
+    public static List<PlannedAttempt> Plan(
+        Carrier firstCarrier,
+        string? learnedSni = null,
+        string? learnedFingerprint = null,
+        bool knownMci = false)
+    {
+        var perCarrier = new Dictionary<Carrier, List<PlannedAttempt>>();
+        foreach (var carrier in new[] { Carrier.H2, Carrier.H3Stun })
+        {
+            var snis = SnisFor(carrier, learnedSni, knownMci);
+            var fingerprints = AllowedFingerprints(learnedFingerprint, knownMci);
+            var attempts = new List<PlannedAttempt>();
+            for (var cycle = 0; cycle < fingerprints.Count; cycle++)
+            {
+                for (var i = 0; i < snis.Count; i++)
+                {
+                    attempts.Add(new PlannedAttempt(
+                        carrier, snis[i],
+                        fingerprints[(cycle + i) % fingerprints.Count]));
+                }
+            }
+            perCarrier[carrier] = attempts;
+        }
+        var plan = new List<PlannedAttempt>();
+        var first = perCarrier[firstCarrier];
+        var second = perCarrier[firstCarrier.Other()];
+        for (var i = 0; i < Math.Max(first.Count, second.Count); i++)
+        {
+            if (i < first.Count) plan.Add(first[i]);
+            if (i < second.Count) plan.Add(second[i]);
+        }
+        return plan;
+    }
+
     /// <summary>
     /// One attempt's admissibility, the two addPlan filters: a
     /// ghost-condemned name is out for this incident, and chrome is
