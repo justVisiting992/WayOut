@@ -272,9 +272,38 @@ jobs:
         with:
           dotnet-version: "10.0.100"
 
-      - name: Install Inno Setup
+      # Inno Setup: the windows-latest runner image preinstalls it
+      # (6.7.1 on the 2026-12-20 image), and choco refuses to
+      # downgrade to our 6.3.3 pin, which failed debug run 212.
+      # Founded road: use the preinstalled ISCC when present and
+      # at least the pinned floor, never downgrade. The choco pin
+      # stays as the install road only when ISCC is truly missing,
+      # so a runner image without Inno still builds the same way.
+      - name: Ensure Inno Setup
         if: steps.gate.outputs.build == 'true'
-        run: choco install innosetup --version=6.3.3 -y --no-progress
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $floor = [version]'6.3.3'
+          $candidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not $candidates) {
+            choco install innosetup --version=6.3.3 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
+            $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
+              Where-Object { Test-Path $_ }
+          }
+          if (-not $candidates) { throw "ISCC.exe not found after install attempt." }
+          $iscc = $candidates[0]
+          $version = [version](Get-Item $iscc).VersionInfo.FileVersion
+          Write-Host "ISCC: $iscc (version $version, floor $floor)"
+          if ($version -lt $floor) {
+            throw "ISCC $version is below the pinned floor $floor; refusing to build the installer with it."
+          }
+          Split-Path $iscc | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       # One step per test project: in a single pwsh block only the
       # last native exit code decides the step, so a failing Core
