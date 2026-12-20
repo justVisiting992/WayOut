@@ -46,7 +46,7 @@ That warning is expected, not a sign of a bad file. The signing
 certificate SHA-256 fingerprint is pinned here and in
 `scripts/pins.env`, so you can check the signer yourself:
 
-`28:47:90:BC:30:F9:97:56:F5:8A:61:E9:69:59:FE:25:F6:B5:91:E4:AA:67:19:7B:2E:EF:84:EF:8C:B9:E9:C9`
+`25:D0:12:08:99:E7:CD:76:35:96:40:B2:8B:96:D3:18:A7:06:B7:41:0C:49:B3:37:19:42:2A:E1:FC:9E:AA:DA`
 
 1. Check the file name matches the release asset and, if you want
    certainty, compare its SHA-256 with `SHA256SUMS.txt`.
