@@ -92,12 +92,17 @@ public class EngineTests
         foreach (var text in cases)
         {
             var redacted = DecisiveLog.Redact(text);
-            Assert.DoesNotContain("secret", redacted);
-            Assert.DoesNotContain("hunter2", redacted);
-            Assert.DoesNotContain("ab12cd34", redacted);
-            Assert.DoesNotContain("\r", redacted);
-            Assert.DoesNotContain("\n", redacted);
-            Assert.DoesNotContain("\u0007", redacted);
+            // Ordinal, always: xUnit's default substring comparison is
+            // culture sensitive, and culture collation treats control
+            // characters like bell as ignorable, so searching for one
+            // matches at position 0 of any string (CI run 225 failed
+            // exactly that way on a correctly redacted line).
+            Assert.DoesNotContain("secret", redacted, StringComparison.Ordinal);
+            Assert.DoesNotContain("hunter2", redacted, StringComparison.Ordinal);
+            Assert.DoesNotContain("ab12cd34", redacted, StringComparison.Ordinal);
+            Assert.DoesNotContain("\r", redacted, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n", redacted, StringComparison.Ordinal);
+            Assert.DoesNotContain("\u0007", redacted, StringComparison.Ordinal);
         }
     }
 
