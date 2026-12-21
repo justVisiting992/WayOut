@@ -52,11 +52,7 @@ class DonationsTest {
                 "0xfbd156D521455C7438BB13112dDaEF7dD172a3e2",
             ),
             DonationEntry(
-                "GRAM", "TON",
-                "UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5",
-            ),
-            DonationEntry(
-                "USDT", "TON (JETTON)",
+                "TON (GRAM)", "TON",
                 "UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5",
             ),
         )

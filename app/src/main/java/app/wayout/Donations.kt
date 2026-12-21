@@ -46,17 +46,12 @@ object Donations {
             network = "BEP20",
             address = "0xfbd156D521455C7438BB13112dDaEF7dD172a3e2",
         ),
+        // Native coin of the TON network, renamed GRAM:
+        // both names stand so donors recognise it either
+        // way (user order 2026-12-21).
         DonationEntry(
-            coin = "GRAM",
+            coin = "TON (GRAM)",
             network = "TON",
-            address =
-                "UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5",
-        ),
-        // USDT Jetton on TON, same UQ wallet address as
-        // GRAM above, confirmed by Arman 2026-12-21.
-        DonationEntry(
-            coin = "USDT",
-            network = "TON (JETTON)",
             address =
                 "UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5",
         ),
