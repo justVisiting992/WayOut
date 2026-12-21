@@ -109,7 +109,7 @@ class DonationsTest {
         )
         // Tap opens the floating dialogue, capped like the
         // announcement dialogue, never fullscreen.
-        assertTrue(main.contains("fun showDonationDialog()"))
+        assertTrue(main.contains("fun showDonationDialog(fromAnnouncement: Boolean = false)"))
         assertTrue(main.contains("OverlayKind.DONATION"))
         // Empty state is honest. No QR codes in the dialogue
         // (user order 2026-12-21): address and copy button
@@ -166,6 +166,9 @@ class DonationsTest {
     fun donationStringsReadInEveryLanguage() {
         val keys = listOf(
             "Support Me",
+            "Support",
+            "Not now",
+            "Please wait a few seconds",
             "WayOut needs your love",
             "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation.",
             "Donation addresses are coming soon.",

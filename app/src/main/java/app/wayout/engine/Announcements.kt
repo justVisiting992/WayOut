@@ -60,6 +60,54 @@ import java.time.ZoneOffset
  *   in that same connection, throttle or not, from cache.
  *   Older app versions ignore the unknown field and show the
  *   entry at once; the gate binds only versions that know it.
+ * - An entry may carry dismiss_delay_seconds: dismissal and
+ *   every link wait until that many seconds of the dialogue
+ *   standing visible have passed (the support note asks for
+ *   five, so it is read instead of reflex-tapped away).
+ *   Absent means no delay. The countdown road itself lives
+ *   with the dialogue in MainActivity; the remaining time is
+ *   kept process-global beside the preserved announcement,
+ *   so rotation resumes it where it stood and never resets
+ *   or extends it, and time with the app hidden does not
+ *   count. Older versions ignore the field and let the entry
+ *   be dismissed at once.
+ * - An entry may carry action, today only "donation": it
+ *   becomes a blocking pre-connect announcement. Its primary
+ *   button runs the action (Support opens the donation
+ *   dialogue, standing from the first second), its secondary
+ *   button is Not now under the dismiss delay, and scrim and
+ *   back cannot bypass either. It shows before the user
+ *   connects, from the persisted cache below, and power
+ *   stays blocked on the main screen and the tile until it
+ *   is dismissed or the action flow it opened has closed.
+ *   An action value this version does not know skips the
+ *   entry whole, never a dialogue with a dead button. Plain
+ *   entries keep the after-connect road and never block
+ *   power. Older versions ignore the field and show the
+ *   entry as a plain announcement after connecting.
+ * - The fetched file is persisted whole beside the dismissed
+ *   ids, so a blocking entry fetched in one session stands
+ *   ready at the next launch with no fetch and no direct
+ *   leak beside the tunnel. The after-connect check still
+ *   fetches through the tunnel and rewrites the persisted
+ *   copy; an entry first fetched while connected therefore
+ *   meets the user before a later connection, never stacked
+ *   over the session that fetched it.
+ * - The support entry also rides bundled in the APK, merged
+ *   under whatever file was last fetched: an existing user
+ *   whose successful-connection count already stands at the
+ *   threshold meets it before the first connection of the
+ *   updated app, even though no fetch has carried the new
+ *   entry to the phone yet. The counter and dismissed ids
+ *   are the standing persisted ones, untouched by the
+ *   update, so only dismissing this entry's own id silences
+ *   it. A fetched entry with the same id overrides the
+ *   bundled one whole, wording, gate, delay, action and
+ *   expiry included, so the maintainer can still retire it
+ *   remotely with an expired copy; removing it from the
+ *   file does not withdraw the bundled seed, and a broken
+ *   fetched copy is skipped at parse and leaves the seed
+ *   standing.
  *
  * Sections: the Announcement value and its language fallback,
  * Announcements.check and eligibility, the pure parse and
@@ -69,9 +117,10 @@ import java.time.ZoneOffset
  * throttled check, or a fetch the server refused, still offers
  * the in-memory queue so dismissing one entry can surface the
  * next without a refetch; a fetch that throws returns null
- * and queues nothing new.
- * The cache is process memory only; a restart refetches after
- * connecting. MAX_BODY_BYTES is compared against the decoded
+ * and queues nothing new. check and nextFromCache offer
+ * plain entries only; blocking action entries are offered
+ * through nextBlocking, from memory or the persisted copy.
+ * MAX_BODY_BYTES is compared against the decoded
  * body length in characters, with SocksHttp's byte cap as the
  * outer bound, so it is a junk guard, not an exact byte budget.
  */
@@ -97,7 +146,22 @@ data class Announcement(
     // before this entry may show. 0 is no gate, the shape
     // every entry written before the field existed keeps.
     val minSuccessfulConnections: Int = 0,
+    // Seconds the dialogue must stand visible before it can
+    // be dismissed or any link in it opens. 0 is no delay,
+    // the shape every entry written before the field existed
+    // keeps.
+    val dismissDelaySeconds: Int = 0,
+    // The in-app action the primary button runs, "" for a
+    // plain announcement. Only ACTION_DONATION is recognized;
+    // anything else skips the entry at parse time. An action
+    // entry is blocking and pre-connect (see the file note),
+    // and its link_url, if any, is not rendered: the action
+    // button holds the primary seat.
+    val action: String = "",
 ) {
+    /** True for a blocking pre-connect action announcement. */
+    val isBlocking: Boolean get() = action.isNotEmpty()
+
     // Language fallback, one road for title, body and label:
     // the asked language first, then English, then Persian,
     // then Chinese, then Russian, first nonempty wins. An
@@ -142,19 +206,92 @@ object Announcements {
     // is skipped as broken rather than clamped, so a typo can
     // neither show it early nor hide it forever in silence.
     const val MAX_MIN_SUCCESSFUL_CONNECTIONS = 10_000
+    // A dismiss delay past a minute is a trap, not a reading
+    // pause: the entry is skipped as broken rather than
+    // clamped, the same typo road as the connection gate.
+    const val MAX_DISMISS_DELAY_SECONDS = 60
+    // The one recognized action: the primary button opens
+    // the donation dialogue. A future action gets its own
+    // constant and its own button road; an unrecognized
+    // value skips the entry, so a file written for a newer
+    // app never shows a dialogue this version cannot finish.
+    const val ACTION_DONATION = "donation"
+
+    // The bundled seed: the support entry exactly as
+    // announcements.json carries it, parsed through the same
+    // road as a fetched file so it can claim nothing a file
+    // entry could not. A unit test holds the two copies
+    // equal, so they cannot drift apart in silence.
+    private val BUNDLED_JSON = """
+{
+ "announcements": [
+  {
+   "id": "2026-12-21-support-wayout",
+   "title_en": "Support Me",
+   "title_fa": "از من حمایت کنید",
+   "title_zh": "支持我",
+   "title_ru": "Поддержите меня",
+   "body_en": "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation.",
+   "body_fa": "WayOut رایگان و مستقل است و یک توسعه‌دهنده آن را می‌سازد. زنده نگه داشتنش وقت و تلاش زیادی می‌خواهد. اگر به کارتان آمده، لطفاً کمک مالی را در نظر بگیرید.",
+   "body_zh": "WayOut 免费且独立，由一位开发者制作。维护它需要很多时间和精力。如果它帮到了你，请考虑捐赠支持。",
+   "body_ru": "WayOut бесплатный и независимый, его делает один разработчик. Поддерживать проект требует много времени и сил. Если он вам помог, пожалуйста, подумайте о пожертвовании.",
+   "min_successful_connections": 10,
+   "dismiss_delay_seconds": 5,
+   "action": "donation"
+  }
+ ]
+}
+    """.trimIndent()
+
+    /** The bundled seed entries, parsed and validated. */
+    val bundledEntries: List<Announcement> by lazy {
+        parse(BUNDLED_JSON)
+    }
+
+    /**
+     * Pure merge, unit-tested: bundled seed under the last
+     * fetched file. A fetched entry with a bundled id
+     * replaces the seed whole and takes the fetched file's
+     * place in the queue; bundled entries the file does not
+     * name stand after the fetched ones, newest seed last,
+     * so the support note precedes older plain entries in
+     * its own blocking queue and never hides behind them.
+     */
+    fun mergeEntries(
+        bundled: List<Announcement>,
+        fetched: List<Announcement>,
+    ): List<Announcement> {
+        val fetchedIds = fetched.map { it.id }.toSet()
+        return fetched + bundled.filter { it.id !in fetchedIds }
+    }
 
     private val checkLock = Any()
 
-    // The last parsed list this process fetched, so a queue of
-    // announcements drains from memory instead of refetching
-    // after every dismissal.
+    // The merged list this process stands on: the bundled
+    // seed under the last fetched or persisted file, so a
+    // queue drains from memory instead of refetching after
+    // every dismissal, and the seed stands ready before any
+    // fetch has ever landed. Null until first read, which
+    // folds in the persisted copy.
     @Volatile
-    private var cached: List<Announcement> = emptyList()
+    private var cached: List<Announcement>? = null
+
+    private fun standingEntries(context: Context): List<Announcement> =
+        cached ?: mergeEntries(
+            bundledEntries,
+            parse(AnnouncementPrefs.cachedBody(context)),
+        ).also { cached = it }
 
     /**
      * Blocking. Run on a background thread after connecting.
-     * Returns the next announcement to show, or null for none,
-     * throttled, not connected, or anything broken. Never throws.
+     * Returns the next plain announcement to show, or null
+     * for none, throttled, not connected, or anything
+     * broken. A fetched file is persisted whole before
+     * anything is offered, so a blocking action entry in it
+     * stands ready before a later connection even if this
+     * process dies first; blocking entries themselves are
+     * never offered here, over the session that fetched
+     * them. Never throws.
      */
     fun check(context: Context, currentVersion: String): Announcement? =
         synchronized(checkLock) {
@@ -176,7 +313,10 @@ object Announcements {
                     )
                     return nextEligible(context, currentVersion, now)
                 }
-                cached = parse(response.body)
+                cached = mergeEntries(
+                    bundledEntries, parse(response.body),
+                )
+                AnnouncementPrefs.saveCachedBody(context, response.body)
                 AnnouncementPrefs.setNextCheckMs(
                     context, now + CHECK_INTERVAL_MS,
                 )
@@ -192,17 +332,44 @@ object Announcements {
             }
         }
 
-    /** Next eligible from the in-memory list, no fetch. */
+    /**
+     * Next eligible plain announcement from the in-memory
+     * list, no fetch: the after-connect queue drain.
+     */
     fun nextFromCache(context: Context, currentVersion: String): Announcement? =
         nextEligible(context, currentVersion, System.currentTimeMillis())
+
+    /**
+     * The next blocking action announcement standing ready,
+     * from memory or, on a fresh process, the persisted
+     * fetched file. No fetch and no network: this is the
+     * pre-connect road, safe at launch and on the tile tap,
+     * and it reads the successful-connection count a
+     * previous session left behind. Null when none stands
+     * eligible, which is also the power gate's answer.
+     */
+    fun nextBlocking(
+        context: Context,
+        currentVersion: String,
+    ): Announcement? {
+        return eligible(
+            standingEntries(context),
+            AnnouncementPrefs.dismissed(context),
+            currentVersion, System.currentTimeMillis(),
+            AnnouncementPrefs.successfulConnections(context),
+            blocking = true,
+        )
+    }
 
     private fun nextEligible(
         context: Context,
         currentVersion: String,
         nowMs: Long,
     ): Announcement? = eligible(
-        cached, AnnouncementPrefs.dismissed(context), currentVersion, nowMs,
+        standingEntries(context), AnnouncementPrefs.dismissed(context),
+        currentVersion, nowMs,
         AnnouncementPrefs.successfulConnections(context),
+        blocking = false,
     )
 
     /**
@@ -211,8 +378,10 @@ object Announcements {
      * connection count at or past the entry's own threshold,
      * newest (last in the file) first. A gated entry simply is
      * not eligible yet, so an older ungated entry behind it in
-     * the queue still shows, and the gated one surfaces on the
-     * connection that reaches its threshold.
+     * the queue still shows. The blocking road selects action
+     * entries only, the plain road everything else, so a
+     * blocking entry never surfaces over the session that
+     * fetched it and a plain entry never blocks power.
      */
     fun eligible(
         entries: List<Announcement>,
@@ -220,8 +389,10 @@ object Announcements {
         currentVersion: String,
         nowMs: Long,
         successfulConnections: Int,
+        blocking: Boolean = false,
     ): Announcement? = entries.asReversed().firstOrNull { entry ->
-        entry.id !in dismissed &&
+        entry.isBlocking == blocking &&
+            entry.id !in dismissed &&
             successfulConnections >= entry.minSuccessfulConnections &&
             (entry.expiresAtMs == null || nowMs < entry.expiresAtMs) &&
             (entry.minVersion.isEmpty() ||
@@ -268,8 +439,32 @@ object Announcements {
         // else (text, fraction, negative, over the cap, both
         // spellings disagreeing) makes the entry broken and
         // skipped, never silently ungated.
-        val minConnections = parseMinSuccessfulConnections(entry)
-            ?: return null
+        val minConnections = parseWholeField(
+            entry, "min_successful_connections",
+            "minSuccessfulConnections",
+            MAX_MIN_SUCCESSFUL_CONNECTIONS,
+        ) ?: return null
+        // The dismiss delay, same road: absent is no delay, a
+        // present broken value skips the entry, never silently
+        // undelayed.
+        val dismissDelay = parseWholeField(
+            entry, "dismiss_delay_seconds", "dismissDelaySeconds",
+            MAX_DISMISS_DELAY_SECONDS,
+        ) ?: return null
+        // The action: absent or explicit null is a plain
+        // announcement. A present value must name an action
+        // this version recognizes, exactly; anything else
+        // (another word, a number, a boolean) skips the entry
+        // whole, never a dialogue whose primary button this
+        // version cannot run.
+        val rawAction = entry.opt("action")
+            .takeIf { it != null && it != JSONObject.NULL }
+        val action = when {
+            rawAction == null -> ""
+            rawAction is String &&
+                rawAction.trim() == ACTION_DONATION -> ACTION_DONATION
+            else -> return null
+        }
         return Announcement(
             id = id,
             titleFa = clean(entry.optString("title_fa"), MAX_TITLE),
@@ -293,26 +488,35 @@ object Announcements {
             minVersion = clean(entry.optString("min_version"), 32),
             maxVersion = clean(entry.optString("max_version"), 32),
             minSuccessfulConnections = minConnections,
+            dismissDelaySeconds = dismissDelay,
+            action = action,
         )
     }
 
     /**
-     * Pure gate parse, unit-tested through parse. Returns 0
-     * for no gate, the threshold for a valid value, and null
-     * for a present but invalid one. JSON numbers arrive as
-     * Int, Long, Double or BigDecimal depending on parser and
-     * shape: Android org.json hands back a Double for 5.0,
-     * the desktop org.json a BigDecimal. An integral value
-     * like 5.0 is the same whole number a maintainer meant,
-     * a fraction is not, so every Number shape is read
-     * through BigDecimal and only an exact int survives.
+     * Pure whole-number field parse, unit-tested through
+     * parse: the connection gate and the dismiss delay share
+     * it. Returns 0 when the field is absent, the value for a
+     * valid one inside 0..max, and null for a present but
+     * invalid one. JSON numbers arrive as Int, Long, Double
+     * or BigDecimal depending on parser and shape: Android
+     * org.json hands back a Double for 5.0, the desktop
+     * org.json a BigDecimal. An integral value like 5.0 is
+     * the same whole number a maintainer meant, a fraction is
+     * not, so every Number shape is read through BigDecimal
+     * and only an exact int survives.
      */
-    private fun parseMinSuccessfulConnections(entry: JSONObject): Int? {
+    private fun parseWholeField(
+        entry: JSONObject,
+        snakeName: String,
+        camelName: String,
+        max: Int,
+    ): Int? {
         // An explicit JSON null is the field saying nothing,
         // the same as absent, not a broken value.
-        val snake = entry.opt("min_successful_connections")
+        val snake = entry.opt(snakeName)
             .takeIf { it != null && it != JSONObject.NULL }
-        val camel = entry.opt("minSuccessfulConnections")
+        val camel = entry.opt(camelName)
             .takeIf { it != null && it != JSONObject.NULL }
         if (snake == null && camel == null) return 0
         val snakeValue = snake?.let { wholeNumber(it) }
@@ -323,8 +527,37 @@ object Announcements {
             snakeValue != camelValue
         ) return null
         val value = snakeValue ?: camelValue ?: return 0
-        return value.takeIf { it in 0..MAX_MIN_SUCCESSFUL_CONNECTIONS }
+        return value.takeIf { it in 0..max }
     }
+
+    /**
+     * The dismiss countdown arithmetic, pure and unit-tested.
+     * Only time the dialogue stands visible counts: a tick
+     * while the app is hidden leaves the remaining time
+     * untouched, so backgrounding cannot wait the delay out,
+     * and the remaining time itself is kept process-global
+     * beside the preserved announcement, so recreation
+     * resumes it instead of restarting the full delay.
+     */
+    fun tickDismissRemaining(
+        remainingMs: Long,
+        elapsedMs: Long,
+        visible: Boolean,
+    ): Long = if (!visible || elapsedMs <= 0L) {
+        remainingMs.coerceAtLeast(0L)
+    } else {
+        (remainingMs - elapsedMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * Whole seconds left to show on the disabled button: any
+     * part of a second still standing shows as that second,
+     * so a five second delay reads 5, 4, 3, 2, 1 and only
+     * then enables. Zero means the delay is spent.
+     */
+    fun dismissCountdownSeconds(remainingMs: Long): Int =
+        if (remainingMs <= 0L) 0
+        else ((remainingMs + 999L) / 1000L).toInt()
 
     private fun wholeNumber(raw: Any): Int? {
         if (raw !is Number) return null
@@ -403,8 +636,14 @@ object Announcements {
 }
 
 /**
- * Dismissed ids, the check throttle and the successful
- * connection counter, persisted like UpdatePrefs.
+ * Dismissed ids, the check throttle, the successful
+ * connection counter and the last fetched file whole,
+ * persisted like UpdatePrefs. The persisted file is what
+ * lets a blocking action entry stand ready before a
+ * connection, at launch and on the tile tap, with no fetch
+ * beside the tunnel; it is the public announcements file
+ * verbatim, re-parsed and re-validated on every read, so a
+ * corrupt copy degrades to no announcement, never a trap.
  *
  * The counter starts at zero when this version first runs:
  * no earlier version recorded connections, so there is no
@@ -423,6 +662,7 @@ object AnnouncementPrefs {
     private const val KEY_NEXT_CHECK = "next_check_ms"
     private const val KEY_SUCCESSFUL_CONNECTIONS =
         "successful_connections"
+    private const val KEY_CACHED_BODY = "cached_body"
     private const val MAX_DISMISSED = 200
 
     // The session generation last counted, process memory
@@ -499,5 +739,19 @@ object AnnouncementPrefs {
 
     fun setNextCheckMs(context: Context, atMs: Long) {
         prefs(context).edit().putLong(KEY_NEXT_CHECK, atMs).apply()
+    }
+
+    /** The last fetched announcements file, verbatim, or empty. */
+    fun cachedBody(context: Context): String =
+        prefs(context).getString(KEY_CACHED_BODY, "").orEmpty()
+
+    /**
+     * Persist a fetched file whole. commit, not apply: the
+     * session that fetched a blocking entry may die before
+     * the next launch, and the entry must still stand ready
+     * before that launch's first connection.
+     */
+    fun saveCachedBody(context: Context, body: String) {
+        prefs(context).edit().putString(KEY_CACHED_BODY, body).commit()
     }
 }

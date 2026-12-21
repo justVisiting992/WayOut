@@ -347,6 +347,12 @@ class MainActivity : Activity() {
     private var updateDialogOpen = false
     private var firstRunNoticeOpen = false
     private var announcementOpen = false
+    // True once the launch post has restored preserved
+    // overlays and offered the first-run notice: only then
+    // may a blocking announcement take the screen, so it
+    // never stacks over a restored panel or the first-run
+    // notice, and the refresh beat cannot jump the queue.
+    private var announcementLaunchReady = false
     private var settingsPanelOpen = false
     // The battery entry at the top of settings, while the panel
     // stands: onResume rechecks the exemption (ZedSecure's
@@ -399,11 +405,34 @@ class MainActivity : Activity() {
             when (kind) {
                 OverlayKind.SHARE -> showShareProxyPanel()
                 OverlayKind.ABOUT -> showAboutPanel()
-                OverlayKind.DONATION -> showDonationDialog()
+                OverlayKind.DONATION -> showDonationDialog(
+                    fromAnnouncement = donationFromAnnouncementOpen,
+                )
                 OverlayKind.FIRST_RUN -> maybeShowFirstRunNotice(forceRestore = true)
                 OverlayKind.UPDATE -> preservedUpdateInfo?.let { showUpdateDialog(it) }
-                OverlayKind.ANNOUNCEMENT ->
-                    preservedAnnouncement?.let { showAnnouncementDialog(it) }
+                OverlayKind.ANNOUNCEMENT -> {
+                    // Rotation inside the closing motion: an
+                    // entry already marked dismissed never
+                    // resurrects. Support chosen before the
+                    // recreation goes straight to the donation
+                    // dialogue it was opening, power still
+                    // blocked behind it; a plain dismissal
+                    // simply stands resolved.
+                    val entry = preservedAnnouncement
+                    when {
+                        entry == null -> Unit
+                        preservedAnnouncementSupportChosen -> {
+                            preservedAnnouncementSupportChosen = false
+                            unregisterOverlay(OverlayKind.ANNOUNCEMENT)
+                            showDonationDialog(fromAnnouncement = true)
+                        }
+                        entry.id in AnnouncementPrefs.dismissed(this) -> {
+                            unregisterOverlay(OverlayKind.ANNOUNCEMENT)
+                            refreshPendingBlockingAnnouncement()
+                        }
+                        else -> showAnnouncementDialog(entry)
+                    }
+                }
                 OverlayKind.SETTINGS -> showSettingsPanel()
                 OverlayKind.COUNTRY -> showCountryDialog()
                 OverlayKind.ADD_SUBSCRIPTION -> showAddSubscriptionDialog { refresh() }
@@ -1019,7 +1048,9 @@ class MainActivity : Activity() {
             )
             contentDescription = L10n.t("Next exit. Switch to another checked exit.")
             setOnClickListener {
-                if (Engine.blockingHold) {
+                if (Engine.blockingHold &&
+                    !announcementPowerBlocked()
+                ) {
                     // The pill is Retry while traffic is held;
                     // the hero key disconnects. Both roads stay
                     // on the main screen, nobody is trapped.
@@ -1653,6 +1684,12 @@ class MainActivity : Activity() {
 
         localeTextDirection(mainOuter)
         setContentView(mainOuter)
+        // A blocking announcement fetched in an earlier
+        // session stands ready from the persisted cache
+        // before this screen can be tapped: power reads the
+        // pending flag from the first frame, and the launch
+        // post below shows the dialogue before any connect.
+        refreshPendingBlockingAnnouncement()
         refresh()
         // First run only: the notice explains why the first tries
         // can be slow or fail, before the user ever taps connect.
@@ -1663,7 +1700,18 @@ class MainActivity : Activity() {
         // check's own overlay guard keeps it quiet meanwhile.
         handler.post {
             restorePreservedOverlays()
+            announcementLaunchReady = true
             maybeShowFirstRunNotice()
+            // Before the user connects, and before the update
+            // dialogue can take the screen: a standing
+            // blocking announcement shows now, unless a
+            // restored overlay or the first-run notice holds
+            // the screen, in which case its dismissal offers
+            // it. Already connected at launch (always-on, a
+            // live session returned to) still resolves it now;
+            // disconnect stays possible only through resolving
+            // it, never around it.
+            offerBlockingAnnouncement(atLaunch = true)
         }
         maybeAutoUpdateCheck()
         // Already connected when the screen opens (returning to
@@ -1787,6 +1835,9 @@ class MainActivity : Activity() {
             preservedCleanness = null
             preservedUpdateInfo = null
             preservedAnnouncement = null
+            preservedAnnouncementDismissRemainingMs = null
+            donationFromAnnouncementOpen = false
+            preservedAnnouncementSupportChosen = false
             preservedScrollY.clear()
         }
         // Every dialog window goes down with the activity. A sheet
@@ -2749,6 +2800,7 @@ class MainActivity : Activity() {
         // flag reads while nothing stands, and neither runs
         // a check here: the offer only opens its dialogue
         // and the retry only sets its staggered timer.
+        offerBlockingAnnouncement()
         offerPendingUpdate()
         scheduleUpdateRetryIfConnected()
         speedSheetSync?.invoke()
@@ -4334,6 +4386,12 @@ class MainActivity : Activity() {
         // centered panel with scrim and margins at that cap,
         // never a fullscreen sheet.
         private val capAtSettingsHeight: Boolean = false,
+        // The announcement dialogue wears the donation card's
+        // flowing glow behind its whole panel (user order
+        // 2026-12-21): same drawable, same controller, same
+        // contrast budget, so its text wears onPrimary. Every
+        // other panel keeps the plain surface.
+        private val flowingGlow: Boolean = false,
     ) {
         private val stretchToTop: Boolean = stretchMenu && menuStretchLandscape
         // In landscape the capped dialogue floats with the
@@ -4366,6 +4424,9 @@ class MainActivity : Activity() {
         private fun noteDismissStarted() {
             if (dismissStartedFired) return
             dismissStartedFired = true
+            // Leaving begins: the flowing glow freezes with
+            // the panel, never animating behind the exit.
+            glowController?.stop()
             for (callback in dismissStartedCallbacks.toList()) callback()
             dismissStartedCallbacks.clear()
         }
@@ -4375,6 +4436,21 @@ class MainActivity : Activity() {
         private var animGen = 0
         private var shownFraction = 0f
         private val risePx: Float = dp(8).toFloat()
+        // The flowing glow driver when flowingGlow stands,
+        // assigned in init once the panel exists. Dismissal
+        // freezes it; attach, window visibility and view
+        // visibility pause and resume it through the panel's
+        // own overrides, the donation card's battery road.
+        private var glowController: FlowingGlowController? = null
+        /**
+         * While this answers true, dismiss() refuses: scrim,
+         * back and programmatic dismissal all take that one
+         * road, so the announcement dismiss delay locks every
+         * exit with a single gate. dismissNow, the teardown
+         * road, never consults it, so recreation and activity
+         * finish still take the window down at once.
+         */
+        var dismissGate: (() -> Boolean)? = null
 
         /** True once dismissal has begun; late callbacks check it before touching the panel's views. */
         val isDismissed: Boolean get() = dismissing
@@ -4484,6 +4560,32 @@ class MainActivity : Activity() {
                     )
                     super.onMeasure(widthMeasureSpec, capped)
                 }
+
+                // The flowing glow, when this panel wears it,
+                // runs only while the panel stands attached
+                // and visible: the donation card's battery
+                // road, through the shared controller.
+                override fun onAttachedToWindow() {
+                    super.onAttachedToWindow()
+                    this@CenterPanelSession.glowController?.update()
+                }
+
+                override fun onDetachedFromWindow() {
+                    this@CenterPanelSession.glowController?.detach()
+                    super.onDetachedFromWindow()
+                }
+
+                override fun onWindowVisibilityChanged(
+                    visibility: Int,
+                ) {
+                    super.onWindowVisibilityChanged(visibility)
+                    this@CenterPanelSession.glowController?.update()
+                }
+
+                override fun setVisibility(visibility: Int) {
+                    super.setVisibility(visibility)
+                    this@CenterPanelSession.glowController?.update()
+                }
             }.apply {
                 orientation = LinearLayout.VERTICAL
                 // The panel owns every touch that lands on it. Without
@@ -4493,10 +4595,26 @@ class MainActivity : Activity() {
                 setOnTouchListener { _, _ -> true }
                 val pad = DesignTokens.Component.SheetPaddingDp
                 setPadding(dp(pad), 0, dp(pad), dp(pad))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(DesignTokens.Radius.SheetTop).toFloat()
-                    setColor(palette.surfaceContainerLow)
+                // The announcement panel's whole background is
+                // the donation card's flowing glow; only the
+                // background travels, the text on it stands
+                // constant in onPrimary. Other panels keep the
+                // plain surface.
+                background = if (flowingGlow) {
+                    FlowingGlowDrawable(
+                        palette,
+                        dp(DesignTokens.Radius.SheetTop).toFloat(),
+                    ).also {
+                        glowController =
+                            FlowingGlowController(this, it)
+                    }
+                } else {
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius =
+                            dp(DesignTokens.Radius.SheetTop).toFloat()
+                        setColor(palette.surfaceContainerLow)
+                    }
                 }
                 elevation = dp(8).toFloat()
                 outlineProvider = object : android.view.ViewOutlineProvider() {
@@ -4660,6 +4778,7 @@ class MainActivity : Activity() {
             panel.rootView.requestApplyInsets()
             countedOpen = true
             openOverlayCount++
+            glowController?.start()
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 applyFraction(1f)
                 return true
@@ -4689,6 +4808,13 @@ class MainActivity : Activity() {
         /** The one and only way the panel leaves. Safe to call twice. */
         fun dismiss() {
             if (dismissing || finished) return
+            // The dismiss gate (the announcement delay) locks
+            // scrim, back and buttons alike, since all three
+            // arrive here. A panel whose window never opened
+            // still cleans up below, gate or not.
+            if (dialog.isShowing && dismissGate?.invoke() == true) {
+                return
+            }
             if (!dialog.isShowing) {
                 dismissing = true
                 noteDismissStarted()
@@ -5413,9 +5539,15 @@ class MainActivity : Activity() {
      * Opening it freezes the About card's glow behind it;
      * closing resumes the flow where it froze.
      */
-    private fun showDonationDialog() {
+    private fun showDonationDialog(fromAnnouncement: Boolean = false) {
         if (!alive() || donationDialogOpen) return
         donationDialogOpen = true
+        // Opened from a blocking announcement, power stays
+        // blocked behind this dialogue until it closes; the
+        // standing flag rides recreation with the preserved
+        // overlay, and process death simply ends the flow,
+        // the announcement already dismissed for good.
+        donationFromAnnouncementOpen = fromAnnouncement
         registerOverlay(OverlayKind.DONATION)
         val card = aboutDonationCard
         card?.stopGlow()
@@ -5427,6 +5559,17 @@ class MainActivity : Activity() {
             donationDialogOpen = false
             unregisterOverlay(OverlayKind.DONATION)
             if (aboutPanelOpen) card?.startGlow()
+            if (!preservingOverlays && donationFromAnnouncementOpen) {
+                donationFromAnnouncementOpen = false
+                // The support flow is closed: power unblocks,
+                // the next blocking announcement, if one
+                // stands, takes its turn, else a waiting
+                // update offer may land.
+                refreshPendingBlockingAnnouncement()
+                if (!offerBlockingAnnouncement()) {
+                    offerPendingUpdate()
+                }
+            }
         }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5851,6 +5994,10 @@ class MainActivity : Activity() {
     private fun offerPendingUpdate() {
         val info = pendingUpdateOffer ?: return
         if (!alive() || !activityStarted || updateDialogOpen) return
+        // A blocking announcement, or the donation dialogue
+        // it opened, holds the screen first; the offer waits
+        // pending and lands after it resolves.
+        if (announcementPowerBlocked()) return
         val dismissed = UpdatePrefs.dismissedVersion(applicationContext)
         if (dismissed == info.version) {
             pendingUpdateOffer = null
@@ -5871,12 +6018,17 @@ class MainActivity : Activity() {
     /**
      * Announcements (user order 2026-12-17): after connecting,
      * ask the repo file through the tunnel, throttled inside
-     * Announcements, and show the next unseen one in a dialogue
-     * like the welcome dialogue. Quiet means quiet, the update
-     * check's rule: nothing stacks over a panel the user has
-     * open. A waiting announcement retries while this screen
-     * lives, so opening settings at the wrong second delays it
-     * instead of losing it for the throttle hour.
+     * Announcements, and show the next unseen plain one in a
+     * dialogue like the welcome dialogue. Quiet means quiet,
+     * the update check's rule: nothing stacks over a panel
+     * the user has open. A waiting announcement retries while
+     * this screen lives, so opening settings at the wrong
+     * second delays it instead of losing it for the throttle
+     * hour. The fetch also persists the file whole and
+     * refreshes the standing blocking entry, which is never
+     * shown over the session that fetched it: it meets the
+     * user before a later connection, from the persisted
+     * cache, with no fetch beside the tunnel.
      */
     private fun maybeCheckAnnouncements() {
         if (!alive() || announcementOpen || announcementChecking) return
@@ -5885,9 +6037,56 @@ class MainActivity : Activity() {
             val next = Announcements.check(this, BuildConfig.VERSION_NAME)
             handler.post {
                 announcementChecking = false
+                refreshPendingBlockingAnnouncement()
                 if (next != null) offerAnnouncement(next, attemptsLeft = 24)
             }
         }, "wayout-announcements").apply { isDaemon = true }.start()
+    }
+
+    /** Recompute the standing blocking entry from cache. */
+    private fun refreshPendingBlockingAnnouncement() {
+        pendingBlockingAnnouncement = Announcements.nextBlocking(
+            this, BuildConfig.VERSION_NAME,
+        )
+    }
+
+    /**
+     * Power stands blocked while a blocking announcement is
+     * unresolved, standing open, or its Support flow's
+     * donation dialogue is open. Disconnect is never gated
+     * by this: only starting a connection waits.
+     */
+    private fun announcementPowerBlocked(): Boolean =
+        pendingBlockingAnnouncement != null || announcementOpen ||
+            donationFromAnnouncementOpen
+
+    /**
+     * Show the standing blocking announcement before a
+     * connection, one modal at a time: never over a restored
+     * overlay, the first-run notice, the update dialogue or
+     * any panel the user has open, whose dismissals re-offer
+     * it, and the refresh beat re-asks while the screen
+     * stands disconnected. At launch it shows even over a
+     * live session returned to, so it resolves instead of
+     * waiting behind a connection it was meant to precede;
+     * later offers wait for a disconnected screen, so an
+     * entry fetched while connected never stacks over that
+     * session. True when the dialogue took the screen.
+     */
+    private fun offerBlockingAnnouncement(
+        atLaunch: Boolean = false,
+    ): Boolean {
+        if (!alive() || !announcementLaunchReady ||
+            announcementOpen || donationDialogOpen
+        ) return false
+        if (preservedOverlayStack.isNotEmpty()) return false
+        if (!atLaunch && Engine.phase != Engine.Phase.OFF &&
+            Engine.phase != Engine.Phase.FAILED
+        ) return false
+        refreshPendingBlockingAnnouncement()
+        val entry = pendingBlockingAnnouncement ?: return false
+        showAnnouncementDialog(entry)
+        return announcementOpen
     }
 
     private fun offerAnnouncement(entry: Announcement, attemptsLeft: Int) {
@@ -5931,12 +6130,50 @@ class MainActivity : Activity() {
      * button). Tapping a body link opens it and leaves the
      * dialogue standing; the link button remains the
      * dismissing call to action.
+     *
+     * The panel background is the donation card's flowing
+     * glow (user order 2026-12-21): the gradient travels
+     * behind constant text, which therefore wears onPrimary
+     * in every language and theme, the glow's own contrast
+     * budget. It flows only while the dialogue stands
+     * visible, freezes the moment dismissal begins, and
+     * stands still with animators off, all through the
+     * shared FlowingGlowController.
+     *
+     * An entry with dismiss_delay_seconds stands locked for
+     * that many visible seconds (the support note asks for
+     * five): the dismiss button disabled wearing the
+     * countdown, the link button disabled, body links
+     * answering nothing, and scrim and back refused by the
+     * panel's dismiss gate. The remaining time lives
+     * process-global beside the preserved announcement, so
+     * rotation and recreation resume it where it stood,
+     * never resetting or extending it, and time with the app
+     * hidden does not count, so backgrounding cannot wait it
+     * out. Process death loses the preserved dialogue with
+     * it, and the entry, never dismissed, simply shows again
+     * later with its full delay: no road around the wait.
+     *
+     * An action entry (action: donation) is blocking and
+     * pre-connect: Support primary from the first second,
+     * Not now secondary under the countdown, shown from the
+     * persisted cache before the user connects, power held
+     * on the main screen and the tile until it resolves.
+     * Support marks it dismissed for good, closes this
+     * dialogue and opens the donation dialogue modal with
+     * power still held; closing that returns to the main
+     * screen unblocked, and the announcement never returns.
+     * It never stacks over the first-run notice, the update
+     * dialogue or any open panel: those hold the screen
+     * first and their dismissals offer it, and a waiting
+     * update offer lands only after it resolves.
      */
     private fun announcementContentView(
         titleView: TextView,
         body: String,
         buttons: View,
         session: CenterPanelSession,
+        linksEnabled: () -> Boolean,
     ): ScrollView {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5947,6 +6184,10 @@ class MainActivity : Activity() {
                 Announcements.bodyBlocks(body),
                 textSize = DesignTokens.Type.Body,
                 card = false,
+                textColor = palette.onPrimary,
+                accentColor = palette.onPrimary,
+                codeColor = flowingGlowAlphaOf(palette.onPrimary, 0.22f),
+                linksEnabled = linksEnabled,
             ),
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -6028,25 +6269,80 @@ class MainActivity : Activity() {
     private fun showAnnouncementDialog(entry: Announcement) {
         if (!alive() || announcementOpen) return
         announcementOpen = true
+        // The dismiss delay's remaining time, process-global
+        // beside the preserved announcement: a fresh entry
+        // starts at its full delay, a recreation restore of
+        // the same entry resumes what stood, never resetting
+        // or extending it.
+        if (preservedAnnouncement?.id != entry.id ||
+            preservedAnnouncementDismissRemainingMs == null
+        ) {
+            preservedAnnouncementDismissRemainingMs =
+                entry.dismissDelaySeconds * 1000L
+        }
         preservedAnnouncement = entry
         registerOverlay(OverlayKind.ANNOUNCEMENT)
         val session = CenterPanelSession(
             stretchMenu = false,
             capAtSettingsHeight = true,
+            flowingGlow = true,
         )
+        var dismissLocked =
+            (preservedAnnouncementDismissRemainingMs ?: 0L) > 0L
+        // An action entry's primary button is the one intended
+        // exit during the countdown: Support stands from the
+        // first second, Not now waits. Plain entries keep Got
+        // it, with the link button primary when one stands.
+        val isDonationAction =
+            entry.action == Announcements.ACTION_DONATION
+        var supportChosen = false
+        // Scrim, back and dismissal all leave through
+        // dismiss(), so the gate locks every bypass at once.
+        // Body links and the link button check the same flag
+        // below; Support lifts it deliberately, as the exit
+        // the countdown exists to point at.
+        session.dismissGate = { dismissLocked }
+        var countdownTick: Runnable? = null
+        session.addOnDismissStarted {
+            countdownTick?.let { handler.removeCallbacks(it) }
+        }
         session.addOnDismissed {
             announcementOpen = false
             if (!preservingOverlays) {
                 AnnouncementPrefs.markDismissed(applicationContext, entry.id)
                 unregisterOverlay(OverlayKind.ANNOUNCEMENT)
                 preservedAnnouncement = null
-                // The queue drains one at a time from memory,
-                // after the closing motion has room to finish.
+                preservedAnnouncementDismissRemainingMs = null
+                refreshPendingBlockingAnnouncement()
+                // One modal at a time, after the closing motion
+                // has room to finish: Support opens the
+                // donation dialogue with power still blocked
+                // behind it, another blocking entry takes its
+                // turn, a plain entry drains only over a live
+                // connection (its own road), else a waiting
+                // update offer may land.
                 handler.postDelayed({
-                    val next = Announcements.nextFromCache(
-                        this, BuildConfig.VERSION_NAME,
-                    )
-                    if (next != null) offerAnnouncement(next, attemptsLeft = 24)
+                    when {
+                        supportChosen -> {
+                            preservedAnnouncementSupportChosen = false
+                            showDonationDialog(
+                                fromAnnouncement = true,
+                            )
+                        }
+                        pendingBlockingAnnouncement != null ->
+                            offerBlockingAnnouncement()
+                        Engine.phase == Engine.Phase.CONNECTED -> {
+                            val next = Announcements.nextFromCache(
+                                this, BuildConfig.VERSION_NAME,
+                            )
+                            if (next != null) {
+                                offerAnnouncement(next, attemptsLeft = 24)
+                            } else {
+                                offerPendingUpdate()
+                            }
+                        }
+                        else -> offerPendingUpdate()
+                    }
                 }, DesignTokens.Motion.StandardMs)
             }
         }
@@ -6056,75 +6352,150 @@ class MainActivity : Activity() {
             text = title
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
-            setTextColor(palette.onSurface)
+            // On the flowing glow, onPrimary is the readable
+            // color in every theme; the surface text colors
+            // would vanish into the gradient.
+            setTextColor(palette.onPrimary)
         }
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
+        // Buttons on the glow: the filled call to action wears
+        // onPrimary with onSurface text, readable on the flow
+        // in light and dark alike, where a primary fill would
+        // melt into the gradient behind it. The secondary
+        // button is an onPrimary outline with onPrimary text.
+        fun filledOnGlow(): RippleDrawable {
+            val states = StateListDrawable()
+            states.addState(
+                intArrayOf(android.R.attr.state_pressed),
+                rounded(
+                    flowingGlowAlphaOf(palette.onPrimary, 0.82f),
+                    DesignTokens.Radius.Full,
+                ),
+            )
+            states.addState(
+                intArrayOf(),
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
+            )
+            return RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onSurface)),
+                states,
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
+            )
+        }
+        val dismissLabel =
+            L10n.t(if (isDonationAction) "Not now" else "Got it")
+        val hasPrimary = isDonationAction || entry.linkUrl.isNotEmpty()
         val gotItButton = Button(this).apply {
-            text = L10n.t("Got it")
+            text = dismissLabel
             textSize = DesignTokens.Type.Body
             typeface = rajdhaniBold
             isAllCaps = false
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             minWidth = 0
             setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
-            if (entry.linkUrl.isEmpty()) {
+            if (!hasPrimary) {
+                setTextColor(palette.onSurface)
+                background = filledOnGlow()
+            } else {
                 setTextColor(palette.onPrimary)
-                val states = StateListDrawable()
-                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
-                states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
                 background = RippleDrawable(
                     ColorStateList.valueOf(rippleOf(palette.onPrimary)),
-                    states,
-                    rounded(palette.onPrimary, DesignTokens.Radius.Full),
-                )
-            } else {
-                setTextColor(palette.onSecondaryContainer)
-                background = RippleDrawable(
-                    ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
-                    rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
+                    rounded(
+                        Color.TRANSPARENT, DesignTokens.Radius.Full,
+                        flowingGlowAlphaOf(palette.onPrimary, 0.55f),
+                    ),
                     rounded(Color.WHITE, DesignTokens.Radius.Full),
                 )
             }
-            setOnClickListener { session.dismiss() }
+            setOnClickListener { if (!dismissLocked) session.dismiss() }
         }
         addPressScale(gotItButton)
         buttons.addView(gotItButton)
-        if (entry.linkUrl.isNotEmpty()) {
-            val linkButton = Button(this).apply {
-                text = entry.linkLabel(L10n.language)
-                    .ifEmpty { L10n.t("Open link") }
+        var linkButton: Button? = null
+        if (hasPrimary) {
+            val button = Button(this).apply {
+                text = if (isDonationAction) {
+                    L10n.t("Support")
+                } else {
+                    entry.linkLabel(L10n.language)
+                        .ifEmpty { L10n.t("Open link") }
+                }
                 textSize = DesignTokens.Type.Body
                 typeface = rajdhaniBold
                 isAllCaps = false
-                setTextColor(palette.onPrimary)
+                setTextColor(palette.onSurface)
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 minWidth = 0
                 setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
-                val states = StateListDrawable()
-                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
-                states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
-                background = RippleDrawable(
-                    ColorStateList.valueOf(rippleOf(palette.onPrimary)),
-                    states,
-                    rounded(palette.onPrimary, DesignTokens.Radius.Full),
-                )
+                background = filledOnGlow()
                 setOnClickListener {
-                    openExternal(entry.linkUrl)
-                    session.dismiss()
+                    if (isDonationAction) {
+                        // Support resolves the announcement for
+                        // good, marked dismissed before the
+                        // closing motion so process death inside
+                        // it cannot resurrect the entry, then
+                        // the donation dialogue opens from the
+                        // dismissal road with power still
+                        // blocked behind it.
+                        supportChosen = true
+                        preservedAnnouncementSupportChosen = true
+                        // Power stays held through the closing
+                        // motion and the gap before the donation
+                        // dialogue opens, not just behind it.
+                        donationFromAnnouncementOpen = true
+                        AnnouncementPrefs.markDismissed(
+                            applicationContext, entry.id,
+                        )
+                        dismissLocked = false
+                        session.dismiss()
+                    } else if (!dismissLocked) {
+                        openExternal(entry.linkUrl)
+                        session.dismiss()
+                    }
                 }
             }
-            addPressScale(linkButton)
+            linkButton = button
+            addPressScale(button)
             buttons.addView(
-                linkButton,
+                button,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { marginStart = dp(DesignTokens.Space.S2) },
             )
         }
+        // The lock's face: the dismiss button (Not now on an
+        // action entry, Got it on a plain one) disabled
+        // wearing the seconds left, the link button disabled
+        // beside it, Support standing enabled throughout.
+        // The countdown text keeps full contrast; the disabled
+        // state reads from the number itself and the missing
+        // ripple. Accessibility hears the wait once, then the
+        // dismiss label when the lock lifts, through the
+        // button's live region and description.
+        fun applyDismissLock() {
+            val remainingMs =
+                preservedAnnouncementDismissRemainingMs ?: 0L
+            dismissLocked = remainingMs > 0L
+            gotItButton.isEnabled = !dismissLocked
+            if (!isDonationAction) {
+                linkButton?.isEnabled = !dismissLocked
+            }
+            if (dismissLocked) {
+                val seconds =
+                    Announcements.dismissCountdownSeconds(remainingMs)
+                gotItButton.text = dismissLabel + " · " + seconds
+                gotItButton.contentDescription =
+                    L10n.t("Please wait a few seconds")
+            } else {
+                gotItButton.text = dismissLabel
+                gotItButton.contentDescription = null
+            }
+        }
+        applyDismissLock()
         // Content first, buttons pinned below it outside the
         // scroll: the panel grows with the message to the
         // settings height, then the content scrolls and the
@@ -6135,6 +6506,7 @@ class MainActivity : Activity() {
                 entry.body(L10n.language),
                 buttons,
                 session,
+                linksEnabled = { !dismissLocked },
             ),
         )
         panel.addView(buttons, topMarginParams())
@@ -6142,6 +6514,56 @@ class MainActivity : Activity() {
             announcementOpen = false
             unregisterOverlay(OverlayKind.ANNOUNCEMENT)
             preservedAnnouncement = null
+            preservedAnnouncementDismissRemainingMs = null
+            refreshPendingBlockingAnnouncement()
+            return
+        }
+        if (dismissLocked) {
+            gotItButton.accessibilityLiveRegion =
+                View.ACCESSIBILITY_LIVE_REGION_POLITE
+            gotItButton.announceForAccessibility(
+                L10n.t("Please wait a few seconds"),
+            )
+            // Only visible time counts: each tick charges the
+            // elapsed span only while the activity stands
+            // started, so hiding the app pauses the countdown
+            // instead of waiting it out, and the remaining
+            // time written back process-global is what a
+            // recreation restore resumes from.
+            var lastTickMs = android.os.SystemClock.elapsedRealtime()
+            var shownSeconds = Announcements.dismissCountdownSeconds(
+                preservedAnnouncementDismissRemainingMs ?: 0L,
+            )
+            val tick = object : Runnable {
+                override fun run() {
+                    if (session.isDismissed || !alive()) return
+                    val nowMs =
+                        android.os.SystemClock.elapsedRealtime()
+                    val remainingMs = Announcements.tickDismissRemaining(
+                        preservedAnnouncementDismissRemainingMs ?: 0L,
+                        nowMs - lastTickMs,
+                        visible = activityStarted,
+                    )
+                    lastTickMs = nowMs
+                    preservedAnnouncementDismissRemainingMs = remainingMs
+                    if (remainingMs <= 0L) {
+                        applyDismissLock()
+                        gotItButton.announceForAccessibility(
+                            dismissLabel,
+                        )
+                        return
+                    }
+                    val seconds =
+                        Announcements.dismissCountdownSeconds(remainingMs)
+                    if (seconds != shownSeconds) {
+                        shownSeconds = seconds
+                        applyDismissLock()
+                    }
+                    handler.postDelayed(this, 200L)
+                }
+            }
+            countdownTick = tick
+            handler.postDelayed(tick, 200L)
         }
     }
 
@@ -6174,6 +6596,7 @@ class MainActivity : Activity() {
         session.addOnDismissed {
             firstRunNoticeOpen = false
             unregisterOverlay(OverlayKind.FIRST_RUN)
+            if (!preservingOverlays) offerBlockingAnnouncement()
         }
         val panel = session.panel
         panel.addView(sheetTitle("First connection"))
@@ -6365,6 +6788,7 @@ class MainActivity : Activity() {
         session.addOnDismissed {
             updateDialogOpen = false
             unregisterOverlay(OverlayKind.UPDATE)
+            if (!preservingOverlays) offerBlockingAnnouncement()
         }
         finishSheet(session, content, OverlayKind.UPDATE, footer = buttons)
     }
@@ -6385,12 +6809,23 @@ class MainActivity : Activity() {
      * and the whole block stack flips direction with the
      * language. The caller parses first; the update dialogue
      * only builds the card when a block exists, so a blank
-     * note shows no empty card.
+     * note shows no empty card. The announcement stands on
+     * the flowing glow, so it passes onPrimary for text and
+     * accent alike (the link underline still marks a link,
+     * and the contrast budget is the glow's own) with a
+     * translucent onPrimary code chip; the release note keeps
+     * the surface colors. While an announcement's dismiss
+     * delay runs, its body links answer nothing: linksEnabled
+     * is consulted at tap time, never baked in at build time.
      */
     private fun markdownBlocksView(
         blocks: List<ReleaseNotes.Block>,
         textSize: Float,
         card: Boolean,
+        textColor: Int = palette.onSurface,
+        accentColor: Int = palette.primary,
+        codeColor: Int = palette.surfaceContainerHigh,
+        linksEnabled: () -> Boolean = { true },
     ): LinearLayout {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6414,15 +6849,18 @@ class MainActivity : Activity() {
         for (block in blocks) {
             val view: View = when (block) {
                 is ReleaseNotes.Block.Heading -> TextView(this).apply {
-                    text = markdownSegments(block.segments)
+                    text = markdownSegments(
+                        block.segments, accentColor, codeColor,
+                        linksEnabled,
+                    )
                     this.textSize = when {
                         !card -> textSize
                         block.level <= 2 -> DesignTokens.Type.SheetTitle
                         else -> DesignTokens.Type.Status
                     }
                     typeface = rajdhaniBold
-                    setTextColor(palette.primary)
-                    setLinkTextColor(palette.primary)
+                    setTextColor(accentColor)
+                    setLinkTextColor(accentColor)
                     movementMethod = LinkMovementMethod.getInstance()
                     highlightColor = Color.TRANSPARENT
                 }
@@ -6433,6 +6871,10 @@ class MainActivity : Activity() {
                     segments = block.segments,
                     textSize = textSize,
                     lineSpacing = lineSpacing,
+                    textColor = textColor,
+                    accentColor = accentColor,
+                    codeColor = codeColor,
+                    linksEnabled = linksEnabled,
                 )
                 is ReleaseNotes.Block.Numbered -> markdownRow(
                     marker = "${block.number}.",
@@ -6441,12 +6883,19 @@ class MainActivity : Activity() {
                     segments = block.segments,
                     textSize = textSize,
                     lineSpacing = lineSpacing,
+                    textColor = textColor,
+                    accentColor = accentColor,
+                    codeColor = codeColor,
+                    linksEnabled = linksEnabled,
                 )
                 is ReleaseNotes.Block.Paragraph -> TextView(this).apply {
-                    text = markdownSegments(block.segments)
+                    text = markdownSegments(
+                        block.segments, accentColor, codeColor,
+                        linksEnabled,
+                    )
                     this.textSize = textSize
-                    setTextColor(palette.onSurface)
-                    setLinkTextColor(palette.primary)
+                    setTextColor(textColor)
+                    setLinkTextColor(accentColor)
                     setLineSpacing(0f, lineSpacing)
                     movementMethod = LinkMovementMethod.getInstance()
                     highlightColor = Color.TRANSPARENT
@@ -6474,6 +6923,10 @@ class MainActivity : Activity() {
         segments: List<ReleaseNotes.Segment>,
         textSize: Float,
         lineSpacing: Float,
+        textColor: Int = palette.onSurface,
+        accentColor: Int = palette.primary,
+        codeColor: Int = palette.surfaceContainerHigh,
+        linksEnabled: () -> Boolean = { true },
     ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -6482,17 +6935,19 @@ class MainActivity : Activity() {
             text = marker
             this.textSize = markerSize
             typeface = rajdhaniBold
-            setTextColor(palette.primary)
+            setTextColor(accentColor)
             gravity = Gravity.CENTER_HORIZONTAL
             // Sit on the first text line, not above it.
             setPadding(0, dp(3), 0, 0)
         }, LinearLayout.LayoutParams(dp(20), LinearLayout.LayoutParams.WRAP_CONTENT))
         row.addView(
             TextView(this).apply {
-                text = markdownSegments(segments)
+                text = markdownSegments(
+                    segments, accentColor, codeColor, linksEnabled,
+                )
                 this.textSize = textSize
-                setTextColor(palette.onSurface)
-                setLinkTextColor(palette.primary)
+                setTextColor(textColor)
+                setLinkTextColor(accentColor)
                 setLineSpacing(0f, lineSpacing)
                 movementMethod = LinkMovementMethod.getInstance()
                 highlightColor = Color.TRANSPARENT
@@ -6506,6 +6961,9 @@ class MainActivity : Activity() {
     /** Inline segments to spans: bold, italic, code chip, https link. */
     private fun markdownSegments(
         segments: List<ReleaseNotes.Segment>,
+        accentColor: Int = palette.primary,
+        codeColor: Int = palette.surfaceContainerHigh,
+        linksEnabled: () -> Boolean = { true },
     ): CharSequence {
         val out = SpannableStringBuilder()
         for (segment in segments) {
@@ -6533,7 +6991,7 @@ class MainActivity : Activity() {
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                     out.setSpan(
-                        BackgroundColorSpan(palette.surfaceContainerHigh),
+                        BackgroundColorSpan(codeColor),
                         start, out.length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
@@ -6543,11 +7001,16 @@ class MainActivity : Activity() {
                     out.setSpan(
                         object : ClickableSpan() {
                             override fun onClick(widget: View) {
-                                openExternal(segment.url)
+                                // A locked announcement (its
+                                // dismiss delay still running)
+                                // opens nothing from its body.
+                                if (linksEnabled()) {
+                                    openExternal(segment.url)
+                                }
                             }
 
                             override fun updateDrawState(ds: TextPaint) {
-                                ds.color = palette.primary
+                                ds.color = accentColor
                                 ds.isUnderlineText = true
                             }
                         },
@@ -12658,6 +13121,16 @@ class MainActivity : Activity() {
             showAlwaysOnDialog()
             return
         }
+        // A blocking announcement unresolved, or its Support
+        // flow still open, holds power: no connect until it
+        // is dismissed or the donation dialogue closes. The
+        // modal already covers the key; this gate covers the
+        // launch gap and every road that reaches toggle
+        // without a touch. Disconnect never waits.
+        if (!active && announcementPowerBlocked()) {
+            offerBlockingAnnouncement()
+            return
+        }
         optimisticFrom = phase
         optimisticPhase = if (active) Engine.Phase.OFF else Engine.Phase.ENTRY
         optimisticAtMs = android.os.SystemClock.elapsedRealtime()
@@ -12888,6 +13361,30 @@ class MainActivity : Activity() {
         private var preservedCleanness: PreservedCleanness? = null
         private var preservedUpdateInfo: UpdateInfo? = null
         private var preservedAnnouncement: Announcement? = null
+        // The preserved announcement's dismiss delay still
+        // standing, in milliseconds of visible time. It rides
+        // beside preservedAnnouncement through recreation, so
+        // rotation resumes the countdown where it stood and
+        // never resets or extends it; a real dismissal, a
+        // failed open and a non-recreation destroy clear it
+        // with the announcement itself.
+        private var preservedAnnouncementDismissRemainingMs: Long? = null
+        // The blocking action announcement standing eligible
+        // and unresolved, if any: power reads it, the update
+        // offer waits behind it, and the offer road shows it
+        // before a connection. Recomputed from the persisted
+        // cache at launch, after every fetch and after every
+        // resolution, so it never trusts a stale standing.
+        private var pendingBlockingAnnouncement: Announcement? = null
+        // The donation dialogue stands open from a blocking
+        // announcement's Support button: power stays blocked
+        // until it closes, across recreation.
+        private var donationFromAnnouncementOpen = false
+        // Support was tapped and the announcement is closing
+        // toward the donation dialogue: rides recreation so
+        // rotation inside the closing motion lands in the
+        // donation dialogue, never back on the announcement.
+        private var preservedAnnouncementSupportChosen = false
         private var announcementChecking = false
         private var updateChecking = false
         private var updateStatus: String? = null
@@ -12917,7 +13414,10 @@ class MainActivity : Activity() {
                 }
                 OverlayKind.CLEANNESS -> preservedCleanness = null
                 OverlayKind.UPDATE -> preservedUpdateInfo = null
-                OverlayKind.ANNOUNCEMENT -> preservedAnnouncement = null
+                OverlayKind.ANNOUNCEMENT -> {
+                    preservedAnnouncement = null
+                    preservedAnnouncementDismissRemainingMs = null
+                }
                 else -> Unit
             }
             preservedScrollY.remove(kind)

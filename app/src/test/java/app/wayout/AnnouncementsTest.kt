@@ -6,6 +6,7 @@ import app.wayout.engine.Announcement
 import app.wayout.engine.AnnouncementPrefs
 import app.wayout.engine.Announcements
 import app.wayout.engine.ReleaseNotes
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -21,7 +22,10 @@ import org.junit.Test
  * time, version targeting includes both bounds, and an entry
  * gated on min_successful_connections waits for the phone's
  * proven-connection count while ungated entries behind it
- * still show. Body blocks: the markdown-lite styling parses
+ * still show, and an entry carrying dismiss_delay_seconds
+ * keeps its whole delay inside 0..60 or is skipped, with
+ * the countdown counting visible time only. Body blocks:
+ * the markdown-lite styling parses
  * through the release notes road, bare https links are found
  * in both languages with their plain line breaks kept,
  * unsafe schemes and userinfo are rejected, sentence
@@ -478,6 +482,320 @@ class AnnouncementsTest {
             "newer-invite",
             Announcements.eligible(entries, emptySet(), "1.0", 0, 5)?.id,
         )
+    }
+
+    @Test
+    fun dismissDelayParsesFromTheFile() {
+        val parsed = Announcements.parse(
+            """
+            {"announcements": [
+              {"id": "undelayed", "body_en": "x"},
+              {"id": "delayed", "body_en": "x",
+               "dismiss_delay_seconds": 5},
+              {"id": "camel", "body_en": "x",
+               "dismissDelaySeconds": 3},
+              {"id": "integral-double", "body_en": "x",
+               "dismiss_delay_seconds": 5.0},
+              {"id": "zero", "body_en": "x",
+               "dismiss_delay_seconds": 0},
+              {"id": "at-cap", "body_en": "x",
+               "dismiss_delay_seconds": 60},
+              {"id": "explicit-null", "body_en": "x",
+               "dismiss_delay_seconds": null},
+              {"id": "both-agreeing", "body_en": "x",
+               "dismiss_delay_seconds": 5,
+               "dismissDelaySeconds": 5}
+            ]}
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf(0, 5, 3, 5, 0, 60, 0, 5),
+            parsed.map { it.dismissDelaySeconds },
+        )
+    }
+
+    @Test
+    fun invalidDismissDelaySkipsTheEntry() {
+        // A present but broken delay must never read as no
+        // delay: that would let the entry be reflex-dismissed,
+        // the exact thing the field exists to stop. Past the
+        // minute cap is a trap, not a reading pause.
+        val parsed = Announcements.parse(
+            """
+            {"announcements": [
+              {"id": "negative", "body_en": "x",
+               "dismiss_delay_seconds": -1},
+              {"id": "fraction", "body_en": "x",
+               "dismiss_delay_seconds": 2.5},
+              {"id": "text", "body_en": "x",
+               "dismiss_delay_seconds": "5"},
+              {"id": "boolean", "body_en": "x",
+               "dismiss_delay_seconds": true},
+              {"id": "over-cap", "body_en": "x",
+               "dismiss_delay_seconds": 61},
+              {"id": "disagreeing", "body_en": "x",
+               "dismiss_delay_seconds": 5,
+               "dismissDelaySeconds": 3},
+              {"id": "good", "body_en": "kept",
+               "dismiss_delay_seconds": 5}
+            ]}
+            """.trimIndent(),
+        )
+        assertEquals(listOf("good"), parsed.map { it.id })
+    }
+
+    @Test
+    fun shippedSupportEntryStandsAfterTelegram() {
+        // The repo file itself: the Telegram invite first, the
+        // support note after it, gated at ten proven
+        // connections with a five second dismiss delay, the
+        // donation dialogue's own words in all four languages
+        // and no link.
+        val candidates = listOf(
+            File("announcements.json"),
+            File("../announcements.json"),
+        )
+        val file = candidates.firstOrNull { it.exists() }
+            ?: error("announcements.json not found")
+        val parsed = Announcements.parse(file.readText())
+        assertEquals(
+            listOf(
+                "2026-12-18-telegram-channel-invite",
+                "2026-12-21-support-wayout",
+            ),
+            parsed.map { it.id },
+        )
+        val support = parsed[1]
+        // The bundled seed is this same entry, so an updated
+        // APK carries it before any fetch does, and the two
+        // copies cannot drift apart in silence.
+        assertEquals(listOf(support), Announcements.bundledEntries)
+        assertEquals(10, support.minSuccessfulConnections)
+        assertEquals(5, support.dismissDelaySeconds)
+        assertEquals(Announcements.ACTION_DONATION, support.action)
+        assertTrue(support.isBlocking)
+        assertEquals("", support.linkUrl)
+        assertEquals("Support Me", support.title("en"))
+        assertEquals("از من حمایت کنید", support.title("fa"))
+        assertEquals("支持我", support.title("zh"))
+        assertEquals("Поддержите меня", support.title("ru"))
+        assertEquals(
+            "WayOut is free and independent, made by one " +
+                "developer. Keeping it alive takes a lot of time " +
+                "and effort. If it helped you, please consider " +
+                "a donation.",
+            support.body("en"),
+        )
+        for (language in listOf("fa", "zh", "ru")) {
+            assertTrue(support.body(language).isNotEmpty())
+            assertTrue(support.body(language) != support.body("en"))
+        }
+        // The gate and the delay together: invisible at nine
+        // proven connections, eligible at ten, and only on
+        // the blocking road, never the plain after-connect
+        // one. The plain telegram entry keeps its own road.
+        assertNull(
+            Announcements.eligible(
+                parsed, emptySet(), "1.0", 0, 9, blocking = true,
+            ),
+        )
+        assertEquals(
+            support.id,
+            Announcements.eligible(
+                parsed, emptySet(), "1.0", 0, 10, blocking = true,
+            )?.id,
+        )
+        assertEquals(
+            "2026-12-18-telegram-channel-invite",
+            Announcements.eligible(
+                parsed, emptySet(), "1.0", 0, 10, blocking = false,
+            )?.id,
+        )
+    }
+
+    @Test
+    fun actionParsesAndInvalidActionSkipsTheEntry() {
+        val parsed = Announcements.parse(
+            """
+            {"announcements": [
+              {"id": "plain", "body_en": "x"},
+              {"id": "support", "body_en": "x",
+               "action": "donation"},
+              {"id": "explicit-null", "body_en": "x",
+               "action": null},
+              {"id": "unknown", "body_en": "x",
+               "action": "survey"},
+              {"id": "number", "body_en": "x", "action": 1},
+              {"id": "boolean", "body_en": "x", "action": true},
+              {"id": "empty", "body_en": "x", "action": ""},
+              {"id": "shouted", "body_en": "x",
+               "action": "DONATION"}
+            ]}
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf("plain", "support", "explicit-null"),
+            parsed.map { it.id },
+        )
+        assertEquals(
+            listOf("", "donation", ""),
+            parsed.map { it.action },
+        )
+        assertEquals(
+            listOf(false, true, false),
+            parsed.map { it.isBlocking },
+        )
+    }
+
+    @Test
+    fun blockingAndPlainRoadsNeverCross() {
+        val entries = listOf(
+            entry("plain-note"),
+            entry("support-note").copy(
+                action = Announcements.ACTION_DONATION,
+            ),
+        )
+        // Each road selects its own kind, newest first
+        // inside the kind, and dismissal still wins.
+        assertEquals(
+            "support-note",
+            Announcements.eligible(
+                entries, emptySet(), "1.0", 0, 0, blocking = true,
+            )?.id,
+        )
+        assertEquals(
+            "plain-note",
+            Announcements.eligible(
+                entries, emptySet(), "1.0", 0, 0, blocking = false,
+            )?.id,
+        )
+        assertNull(
+            Announcements.eligible(
+                entries, setOf("support-note"), "1.0", 0, 0,
+                blocking = true,
+            ),
+        )
+    }
+
+    @Test
+    fun bundledSeedMeetsAnExistingCounterBeforeAnyFetch() {
+        // The updated APK's first launch: no fetched file yet,
+        // or only the older file without the support entry,
+        // and a successful-connection count an earlier
+        // version already recorded. At the threshold the seed
+        // stands eligible on the blocking road; below it, it
+        // waits like any gated entry.
+        val olderFile = Announcements.parse(
+            "{\"announcements\":[{\"id\":" +
+                "\"2026-12-18-telegram-channel-invite\"," +
+                "\"body_en\":\"x\"," +
+                "\"min_successful_connections\":5}]}",
+        )
+        for (fetched in listOf(emptyList(), olderFile)) {
+            val standing = Announcements.mergeEntries(
+                Announcements.bundledEntries, fetched,
+            )
+            assertNull(
+                Announcements.eligible(
+                    standing, emptySet(), "1.0", 0, 9,
+                    blocking = true,
+                ),
+            )
+            assertEquals(
+                "2026-12-21-support-wayout",
+                Announcements.eligible(
+                    standing, emptySet(), "1.0", 0, 10,
+                    blocking = true,
+                )?.id,
+            )
+            // Dismissing another entry never silences it;
+            // dismissing its own id does, for good.
+            assertEquals(
+                "2026-12-21-support-wayout",
+                Announcements.eligible(
+                    standing,
+                    setOf("2026-12-18-telegram-channel-invite"),
+                    "1.0", 0, 25, blocking = true,
+                )?.id,
+            )
+            assertNull(
+                Announcements.eligible(
+                    standing,
+                    setOf("2026-12-21-support-wayout"),
+                    "1.0", 0, 25, blocking = true,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun fetchedEntryOverridesTheBundledSeed() {
+        // Same id fetched: the fetched copy wins whole, so an
+        // expired copy retires the seed remotely, and a copy
+        // with a new gate or delay replaces those too.
+        val retired = Announcements.parse(
+            "{\"announcements\":[{\"id\":" +
+                "\"2026-12-21-support-wayout\"," +
+                "\"body_en\":\"x\",\"action\":\"donation\"," +
+                "\"expires_at\":\"2026-12-21\"}]}",
+        )
+        val standing = Announcements.mergeEntries(
+            Announcements.bundledEntries, retired,
+        )
+        assertEquals(1, standing.size)
+        assertEquals(retired[0], standing[0])
+        assertNull(
+            Announcements.eligible(
+                standing, emptySet(), "1.0",
+                Announcements.parseExpiry("2026-12-22")!!, 25,
+                blocking = true,
+            ),
+        )
+        // Removing the entry from the file does not withdraw
+        // the seed, and a broken fetched copy, skipped at
+        // parse, leaves it standing.
+        val removed = Announcements.mergeEntries(
+            Announcements.bundledEntries, emptyList(),
+        )
+        assertEquals(Announcements.bundledEntries, removed)
+        val broken = Announcements.parse(
+            "{\"announcements\":[{\"id\":" +
+                "\"2026-12-21-support-wayout\"," +
+                "\"body_en\":\"x\",\"action\":\"survey\"}]}",
+        )
+        assertTrue(broken.isEmpty())
+        assertEquals(
+            Announcements.bundledEntries,
+            Announcements.mergeEntries(
+                Announcements.bundledEntries, broken,
+            ),
+        )
+    }
+
+    @Test
+    fun dismissCountdownCountsVisibleTimeOnly() {
+        // Visible ticks charge the remaining time; hidden
+        // ticks leave it standing, so backgrounding cannot
+        // wait the delay out and recreation resumes the rest.
+        assertEquals(
+            4_800L,
+            Announcements.tickDismissRemaining(5_000L, 200L, true),
+        )
+        assertEquals(
+            5_000L,
+            Announcements.tickDismissRemaining(5_000L, 60_000L, false),
+        )
+        assertEquals(
+            0L,
+            Announcements.tickDismissRemaining(200L, 500L, true),
+        )
+        // The button reads whole seconds still standing:
+        // 5, 4, 3, 2, 1, then enabled at zero.
+        assertEquals(5, Announcements.dismissCountdownSeconds(5_000L))
+        assertEquals(5, Announcements.dismissCountdownSeconds(4_999L))
+        assertEquals(4, Announcements.dismissCountdownSeconds(4_000L))
+        assertEquals(1, Announcements.dismissCountdownSeconds(1L))
+        assertEquals(0, Announcements.dismissCountdownSeconds(0L))
     }
 
     @Test

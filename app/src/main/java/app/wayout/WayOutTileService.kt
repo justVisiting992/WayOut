@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import app.wayout.engine.Announcements
 import app.wayout.engine.Engine
 import app.wayout.proxy.Countries
 
@@ -164,6 +165,19 @@ class WayOutTileService : TileService() {
                 return
             }
             if (isLocked) {
+                openApp()
+                return
+            }
+            // A blocking announcement standing unresolved
+            // holds power here too: the tap opens the app,
+            // where the dialogue stands before any connect,
+            // instead of starting around it. Stopping above
+            // never waits. The read is the persisted cache
+            // only, no fetch beside the tunnel.
+            if (Announcements.nextBlocking(
+                    this, BuildConfig.VERSION_NAME,
+                ) != null
+            ) {
                 openApp()
                 return
             }

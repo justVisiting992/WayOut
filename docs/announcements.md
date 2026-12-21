@@ -3,9 +3,12 @@
 WayOut can show a one-time dialogue on the main screen, like the
 welcome dialogue, without a new release. The app reads
 `announcements.json` in the repository root after connecting,
-through the tunnel, at most once an hour. A new announcement
-shows once per phone, in the app language, and never again
-after it is dismissed.
+through the tunnel, at most once an hour, and keeps the fetched
+file on the phone. A plain announcement shows after connecting;
+an entry carrying an `action` shows before the user connects,
+from that kept copy, and holds power until it is resolved. A
+new announcement shows once per phone, in the app language,
+and never again after it is dismissed.
 
 ## Push an announcement
 
@@ -100,6 +103,15 @@ Rules the app enforces on styled bodies:
 
 ## Donation announcement example
 
+The shipped support note is the standing example: `action`
+set to `donation`, `min_successful_connections` 10,
+`dismiss_delay_seconds` 5, the donation dialogue's own title
+and body in all four languages, and no link. It shows before
+connecting once the phone has ten proven connections, with
+Support and Not now buttons. The older shape below, a plain
+announcement with a Donate link button, still works for a
+non-blocking ask.
+
 A ready shape for asking for support. It carries no donation
 link or address on purpose: add `link_url` with the real
 donation page before pushing, and change the `id` to a fresh
@@ -146,6 +158,8 @@ come back from.
 | `min_version` | no | Only versions at or above this one see it, for example `0.9.17-beta`. |
 | `max_version` | no | Only versions at or below this one see it. To reach everyone older than a fix, set this to the last affected version. |
 | `min_successful_connections` | no | The phone must have at least this many successful proven connections before the announcement may show. The Telegram channel invite uses `5`, so a new user is not greeted with a channel pitch at the first connection; it appears on the fifth. Absent means no gate. The camelCase spelling `minSuccessfulConnections` is accepted too. |
+| `dismiss_delay_seconds` | no | Seconds the dialogue must stand visible before it can be dismissed or any link in it opens. The support note uses `5`, so it is read instead of reflex-tapped away: the dismiss button stands disabled wearing the countdown, and the link button, body links, a tap outside and the back button all wait with it. Absent means no delay. The camelCase spelling `dismissDelaySeconds` is accepted too. |
+| `action` | no | An in-app action for the primary button. The only value today is `donation`: the entry becomes blocking and pre-connect, with a Support button that opens the donation dialogue and a Not now button under the dismiss delay. Any other value skips the entry whole. Absent means a plain announcement with Got it. A `link_url` on an action entry is not rendered; the action button holds the primary seat. |
 
 ## Rules the app enforces
 
@@ -160,6 +174,56 @@ come back from.
   read without scrolling where you can.
 - Dismissing by the button, the link, a tap outside, or the
   phone back button all count as seen. It never nags twice.
+- The dialogue panel wears the donation card's flowing glow:
+  a primary into secondary into tertiary gradient travels
+  slowly behind constant text, which wears the palette's
+  onPrimary color so it stays readable in every theme and
+  language. The flow runs only while the dialogue stands
+  visible, freezes when dismissal begins or the app hides,
+  and stands still when animators are off system-wide.
+- `dismiss_delay_seconds` must be a whole number from 0 to
+  60. A broken value (text, fraction, negative, over the
+  cap, or both spellings disagreeing) skips the entry
+  entirely; it never silently becomes no delay. Only time
+  the dialogue stands visible counts: rotating resumes the
+  countdown where it stood, and hiding the app pauses it
+  instead of waiting it out. Older app versions do not know
+  the field and ignore it, so they let the entry be
+  dismissed at once; the delay binds only versions that
+  recognize it.
+- An `action` entry is blocking. It is fetched after
+  connecting like everything else, kept on the phone, and
+  shown before the next connection, at launch, with no
+  fetch and nothing sent beside the tunnel. An entry first
+  fetched while connected never stacks over that session;
+  it meets the user before a later connection. While it
+  stands unresolved, connecting is held on the main screen
+  and on the Quick Settings tile, whose tap opens the app
+  instead; disconnecting never waits. Support stands
+  enabled from the first second, marks the announcement
+  dismissed for good, and opens the donation dialogue with
+  power still held; closing that dialogue returns to the
+  main screen unblocked, and the announcement never
+  returns. Not now dismisses it once the countdown ends.
+  A tap outside and the back button cannot bypass either.
+  It never stacks over the first-run notice, the update
+  dialogue or any open panel: those hold the screen first,
+  and a waiting update offer lands only after it resolves.
+  Older app versions do not know the field and show the
+  entry as a plain announcement after connecting.
+- The support entry also rides bundled in the APK, merged
+  under the last fetched file, so an existing user whose
+  successful-connection count already stands at the
+  threshold meets it before the first connection of the
+  updated app, even though no fetch has carried the new
+  entry to the phone yet. The counter and dismissed ids
+  carry over untouched; only dismissing this entry's own
+  id silences it. A fetched entry with the same id
+  overrides the bundled one whole, wording, gate, delay,
+  action and expiry included, so an expired copy retires
+  it remotely. Removing it from the file does not withdraw
+  the bundled seed, and a broken fetched copy leaves the
+  seed standing.
 - Broken entries are skipped and a broken file is ignored, so
   a typo cannot break connecting. Keep the JSON valid anyway:
   a quick check is `python3 -m json.tool announcements.json`.
