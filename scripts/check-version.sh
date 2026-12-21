@@ -5,7 +5,7 @@
 # baseVersionCode come from app/build.gradle.kts, anchored to
 # their one assignment each. This script fails when a release
 # version handed to it (typed in the Actions tab or carried by
-# a tag) disagrees with the code, when either README points
+# a tag) disagrees with the code, when any README points
 # at a different version than the code (release tag links,
 # version badge, download badge and its alt text), when a
 # README states a bundled core version other than the
@@ -34,9 +34,10 @@
 #      equal v<versionName>.
 #   3. Pinned signing fingerprint shape: a whole 64-digit
 #      hex digest before it is searched for anywhere.
-#   4. Embedded Python, first half: both READMEs must agree
-#      with the code version (release tag links, version
-#      badge, download badge and alt text), print the
+#   4. Embedded Python, first half: all four READMEs must
+#      agree with the code version (release tag links,
+#      version badge, both direct APK download buttons and
+#      their alt text), print the
 #      pinned fingerprint whole, and state each bundled
 #      core at its pins.env version.
 #   5. Embedded Python, second half: the committed release
@@ -141,8 +142,8 @@ def shield_version(raw):
     return match.group(1).replace("--", "-")
 
 
-# Section 4: README agreement, same checks for both files.
-for readme in ("README.md", "README.fa.md"):
+# Section 4: README agreement, same checks for all four files.
+for readme in ("README.md", "README.fa.md", "README.zh-CN.md", "README.ru.md"):
     text = read_text(readme)
 
     # Every release tag link must name the code version.
@@ -164,28 +165,32 @@ for readme in ("README.md", "README.fa.md"):
                 f"but code versionName is {wanted}"
             )
 
-    # The download badge and its alt text, the button a user
-    # actually taps and reads, must name the code version too.
+    # Two download buttons, one per ABI, each linking straight
+    # to its APK asset, never to the release page. Badge, alt
+    # text and direct link must all name the code version and
+    # the same ABI, exactly once each.
+    abis = ("arm64-v8a", "armeabi-v7a")
     downloads = re.findall(r"badge/DOWNLOAD-([^\s?\"')]+)", text)
-    if not downloads:
-        fail(f"{readme} has no DOWNLOAD badge for {wanted}")
+    found_badges = []
     for download in downloads:
-        match = re.fullmatch(r"(v.+)_APK-([0-9A-Za-z]+)", download)
-        named = match.group(1).replace("--", "-") if match else None
-        if named != wanted:
+        match = re.fullmatch(r"(.+)_(v.+)-([0-9A-Za-z]+)", download)
+        abi = match.group(1).replace("--", "-") if match else None
+        named = match.group(2).replace("--", "-") if match else None
+        if abi not in abis or named != wanted:
             fail(
                 f"{readme} download badge says {download} "
-                f"but code versionName is {wanted}"
+                f"but code versionName is {wanted} and ABIs are {abis}"
             )
+        found_badges.append(abi)
+    if sorted(found_badges) != sorted(abis):
+        fail(f"{readme} download badges are {found_badges}, want one per ABI {abis}")
     alts = re.findall(r'alt="Download WayOut ([^"]*)"', text)
-    if not alts:
-        fail(f"{readme} has no Download WayOut alt text for {wanted}")
-    for alt in alts:
-        if alt != f"{wanted} APK":
-            fail(
-                f"{readme} download alt text says "
-                f"'Download WayOut {alt}' but code versionName is {wanted}"
-            )
+    if sorted(alts) != sorted(f"{wanted} {abi} APK" for abi in abis):
+        fail(f"{readme} download alt texts are {alts}, want one per ABI for {wanted}")
+    direct = re.findall(r"releases/download/([^\s\"')]+)", text)
+    want_direct = sorted(f"{wanted}/WayOut-{wanted}-{abi}.apk" for abi in abis)
+    if sorted(direct) != want_direct:
+        fail(f"{readme} direct APK links are {direct}, want {want_direct}")
 
     # The verify-your-download fingerprint must stay printed,
     # whole, as the pinned certificate: not a substring of a
@@ -215,7 +220,7 @@ for readme in ("README.md", "README.fa.md"):
     if not hev_pin:
         fail("scripts/pins.env carries no version pin for hev-socks5-tunnel")
     stated_hev = re.findall(
-        r"hev-socks5-tunnel[^\n]{0,40}?\((hev-[^)]+)\)", text
+        r"hev-socks5-tunnel[^()（）]{0,40}?[(（](hev-[^)）]+)[)）]", text
     )
     if not stated_hev:
         fail(f"{readme} states no hev-socks5-tunnel release; pin is {hev_pin}")

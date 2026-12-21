@@ -41,7 +41,8 @@
 
 <div align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/tag/v0.9.19-beta"><img alt="Download WayOut v0.9.19-beta APK" src="https://img.shields.io/badge/DOWNLOAD-v0.9.19--beta_APK-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/download/v0.9.19-beta/WayOut-v0.9.19-beta-arm64-v8a.apk"><img alt="Download WayOut v0.9.19-beta arm64-v8a APK" src="https://img.shields.io/badge/DOWNLOAD-arm64--v8a_v0.9.19--beta-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/download/v0.9.19-beta/WayOut-v0.9.19-beta-armeabi-v7a.apk"><img alt="Download WayOut v0.9.19-beta armeabi-v7a APK" src="https://img.shields.io/badge/DOWNLOAD-armeabi--v7a_v0.9.19--beta-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
 
 </div>
 
