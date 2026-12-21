@@ -5,6 +5,7 @@ package app.wayout.engine
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.net.URL
 import java.time.Instant
 import java.time.LocalDate
@@ -305,9 +306,12 @@ object Announcements {
      * Pure gate parse, unit-tested through parse. Returns 0
      * for no gate, the threshold for a valid value, and null
      * for a present but invalid one. JSON numbers arrive as
-     * Int, Long or Double depending on shape; an integral
-     * double like 5.0 is the same whole number a maintainer
-     * meant, a fraction is not.
+     * Int, Long, Double or BigDecimal depending on parser and
+     * shape: Android org.json hands back a Double for 5.0,
+     * the desktop org.json a BigDecimal. An integral value
+     * like 5.0 is the same whole number a maintainer meant,
+     * a fraction is not, so every Number shape is read
+     * through BigDecimal and only an exact int survives.
      */
     private fun parseMinSuccessfulConnections(entry: JSONObject): Int? {
         // An explicit JSON null is the field saying nothing,
@@ -328,16 +332,19 @@ object Announcements {
         return value.takeIf { it in 0..MAX_MIN_SUCCESSFUL_CONNECTIONS }
     }
 
-    private fun wholeNumber(raw: Any): Int? = when (raw) {
-        is Int -> raw
-        is Long -> raw.takeIf {
-            it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()
-        }?.toInt()
-        is Double -> raw.takeIf {
-            it.isFinite() && it == Math.floor(it) &&
-                it in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()
-        }?.toInt()
-        else -> null
+    private fun wholeNumber(raw: Any): Int? {
+        if (raw !is Number) return null
+        // NaN and infinities fail the BigDecimal read and
+        // land null, as a broken value should. The range
+        // check runs before intValueExact so a huge exponent
+        // like 1e999999999 is refused by comparison, never
+        // expanded into a giant integer first.
+        val decimal = runCatching { BigDecimal(raw.toString()) }
+            .getOrNull() ?: return null
+        if (decimal < BigDecimal(Int.MIN_VALUE) ||
+            decimal > BigDecimal(Int.MAX_VALUE)
+        ) return null
+        return runCatching { decimal.intValueExact() }.getOrNull()
     }
 
     /**

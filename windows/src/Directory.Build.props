@@ -1,4 +1,9 @@
 <Project>
+  <!-- MSBuild imports only the nearest Directory.Build.props,
+       so the windows root file (Source Link off for this
+       SHA-256 repository) is pulled in by hand here; the
+       test projects find the root file on their own. -->
+  <Import Project="../Directory.Build.props" />
   <!-- One publisher identity on every shipped assembly, app,
        helper and libraries alike: Explorer, SmartScreen and the
        UAC prompt read the same justVisiting992 AGPL line the

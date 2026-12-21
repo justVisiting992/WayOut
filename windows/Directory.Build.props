@@ -1,0 +1,16 @@
+<Project>
+  <!-- The WayOut repository uses SHA-256 object IDs, and
+       Microsoft.Build.Tasks.Git cannot read such a repo:
+       its LocateRepository task dies on the objectformat
+       extension and takes every Windows build with it
+       (CI run 252). Source Link is therefore off for the
+       whole windows tree, src and tests alike. Nothing
+       is lost: the package script stamps the version and
+       commit into InformationalVersion itself, and the
+       About passport reads that stamp, never git. -->
+  <PropertyGroup>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>
