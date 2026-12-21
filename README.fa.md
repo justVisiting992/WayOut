@@ -2,14 +2,7 @@
 
 <div align="center">
 
-<table dir="rtl" align="center">
-<tr>
-<td align="center"><a href="README.fa.md"><img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی</a></td>
-<td align="center"><a href="README.md">English</a></td>
-<td align="center"><a href="README.zh-CN.md">简体中文</a></td>
-<td align="center"><a href="README.ru.md">Русский</a></td>
-</tr>
-</table>
+[<img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی](README.fa.md) · [English](README.md) · [简体中文](README.zh-CN.md) · [Русский](README.ru.md)
 
 <img src="docs/icon.png" width="128" alt="آیکون WayOut">
 
