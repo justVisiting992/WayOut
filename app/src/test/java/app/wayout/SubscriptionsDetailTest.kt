@@ -50,6 +50,23 @@ class SubscriptionsDetailTest {
     }
 
     @Test
+    fun everyConfigInALargeSubscriptionKeepsItsOwnRowAndName() {
+        // Past one detail page of 200: every config stands
+        // as its own selectable row in stored order with its
+        // own name, so Show more reaches all of them and no
+        // tail config is silently unselectable.
+        val raws = (1..450).map { n ->
+            "vless://123e4567-e89b-12d3-a456-426614174000" +
+                "@host$n.example.com:443#Config%20$n"
+        }
+        val rows = Subscriptions.configRows(raws)
+        assertEquals(450, rows.size)
+        assertEquals(raws, rows.map { it.raw })
+        assertEquals("Config 1", rows.first().name)
+        assertEquals("Config 450", rows.last().name)
+    }
+
+    @Test
     fun unnamedConfigGetsProtocolAndServerName() {
         val raw = "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443"
         val rows = Subscriptions.configRows(listOf(raw))

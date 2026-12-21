@@ -225,12 +225,15 @@ object SavedExits {
                 }
                 parsedSaved.add(Saved(raw = raw, name = name, exitIp = exitIp, country = country))
             }
-            // The exact pick is a starred pick: a pick whose star
-            // is gone is dangling and clears instead of resurrecting
-            // an exit the user unstarred.
+            // The exact pick is one sole config order: a starred
+            // exit, a single pasted config, or one config inside
+            // a pasted subscription. It is not a star, so a pick
+            // with no star stands as long as its link parses,
+            // exactly like the pin above. Membership in its
+            // subscription is judged again at pick and refresh
+            // time in Engine, never by the star list here.
             val pickStored = root.optString("exactPick")
             val parsedExactPick = validRaw(pickStored)
-                ?.takeIf { pick -> parsedSaved.any { it.raw == pick } }
             if (pickStored.isNotEmpty() && parsedExactPick != pickStored) skipped++
             LoadedState(parsedPinned, parsedExactPick, parsedSaved, skipped)
         }.getOrNull()
@@ -445,7 +448,18 @@ object SavedExits {
         pinnedRaw
     }
 
-    /** Exact starred pick for next connect or live switch; consumed on proven serve, not a pin. */
+    /**
+     * Exact sole pick for next connect or live switch; consumed
+     * on proven serve, not a pin. The pick may be a starred
+     * exit, a single pasted config, or any one config inside
+     * any pasted subscription (user order 2026-12-21: every
+     * single config in every single subscription selectable
+     * solely). It is stored here only because this file is the
+     * one small persisted seat beside the pin; being unstarred
+     * is never a refusal, the same road setPinned takes.
+     * Engine judges subscription membership before it calls
+     * this, so an unreadable link is the only refusal left.
+     */
     fun exactPick(context: Context): String? = synchronized(lock) {
         ensureLoaded(context)
         exactPickRaw
@@ -456,8 +470,10 @@ object SavedExits {
             ensureLoaded(context)
             val identity = raw?.trim()
             if (exactPickRaw == identity) return
-            if (identity != null && saved.none { it.raw == identity }) {
-                LivingLog.log("APP", "exact pick refused, exit is not starred")
+            if (identity != null && saved.none { it.raw == identity } &&
+                (identity.length > MAX_RAW_CHARS || ProxyLink.parse(identity) == null)
+            ) {
+                LivingLog.log("APP", "exact pick refused, config link unreadable")
                 return
             }
             val old = exactPickRaw
