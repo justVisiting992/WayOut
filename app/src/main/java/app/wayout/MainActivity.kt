@@ -38,7 +38,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
-import android.text.SpannableString
 import android.text.SpannableStringBuilder
 import android.text.style.BackgroundColorSpan
 import android.text.style.StyleSpan
@@ -4289,8 +4288,21 @@ class MainActivity : Activity() {
         // Menus stretch to the top in landscape; the small
         // first-run and always-on dialogues keep their wrap shape.
         stretchMenu: Boolean = true,
+        // The announcement dialogue also keeps its wrap shape,
+        // height adjusted to its content and never fixed, but
+        // its panel may grow only to the settings menu height
+        // before its content scrolls. It stays a floating
+        // centered panel with scrim and margins at that cap,
+        // never a fullscreen sheet.
+        private val capAtSettingsHeight: Boolean = false,
     ) {
         private val stretchToTop: Boolean = stretchMenu && menuStretchLandscape
+        // In landscape the capped dialogue floats with the
+        // settings menu margins and top spacing, the same space
+        // above the panel as below it, without taking the
+        // settings menu fixed stretched height.
+        private val settingsFloating: Boolean =
+            capAtSettingsHeight && menuStretchLandscape
         private val dialog: Dialog
         private val scrim: View
         val panel: LinearLayout
@@ -4330,6 +4342,57 @@ class MainActivity : Activity() {
 
         /** True when this menu stretches to the top in landscape. */
         val stretchedToTop: Boolean get() = stretchToTop
+
+        /**
+         * The panel chrome height: the top spacer plus the
+         * bottom padding. Content that caps itself against
+         * [settingsHeightCapPx] subtracts this, its own pinned
+         * footer and the footer margin, so the whole panel,
+         * not just the scroll, stops at the cap.
+         */
+        fun chromeHeightPx(): Int =
+            dp(
+                if (stretchToTop || settingsFloating) {
+                    DesignTokens.Space.S1
+                } else {
+                    DesignTokens.Space.S3
+                },
+            ) + dp(DesignTokens.Component.SheetPaddingDp)
+
+        /**
+         * The settings menu panel height in this window, the
+         * cap a capped dialogue grows to and never past. In
+         * landscape the settings panel fills the space between
+         * its equal top and bottom margins, floating over the
+         * scrim, so the cap is the window height less those
+         * margins. In portrait the settings panel is its top
+         * spacer, its fixed header and its bottom padding
+         * around a scroll capped at SheetMaxFraction of the
+         * window and at 94 percent less the header room, and
+         * the panel itself never passes 94 percent less its
+         * margins. The same arithmetic, with the live margins
+         * the inset road last set, so rotation, split windows
+         * and keyboard insets all land on the settings height
+         * of the window as it stands.
+         */
+        fun settingsHeightCapPx(): Int {
+            val lp = panel.layoutParams as? FrameLayout.LayoutParams
+            val margins = (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)
+            if (menuStretchLandscape) {
+                return (windowHeightPx() - margins)
+                    .coerceAtLeast(dp(96))
+            }
+            val panelCap = (pctH(0.94f) - margins)
+                .coerceAtLeast(dp(96))
+            val settingsChrome = dp(DesignTokens.Space.S3) +
+                dp(DesignTokens.Component.MinTouchDp) +
+                dp(DesignTokens.Component.SheetPaddingDp)
+            val settingsScrollCap = minOf(
+                pctH(DesignTokens.Component.SheetMaxFraction),
+                (pctH(0.94f) - dp(120)).coerceAtLeast(dp(96)),
+            )
+            return minOf(panelCap, settingsChrome + settingsScrollCap)
+        }
 
         init {
             val root = FrameLayout(this@MainActivity)
@@ -4372,7 +4435,11 @@ class MainActivity : Activity() {
                         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                         return
                     }
-                    val cap = (pctH(0.94f) - margins).coerceAtLeast(dp(96))
+                    val cap = if (capAtSettingsHeight) {
+                        settingsHeightCapPx()
+                    } else {
+                        (pctH(0.94f) - margins).coerceAtLeast(dp(96))
+                    }
                     val capped = MeasureSpec.makeMeasureSpec(
                         cap, MeasureSpec.AT_MOST,
                     )
@@ -4423,7 +4490,7 @@ class MainActivity : Activity() {
                     // first frame; the listener below reaffirms
                     // them with this window's own dispatch.
                     bottomMargin = lastBarInsetsPx[3] + dp(8)
-                    topMargin = if (stretchToTop) {
+                    topMargin = if (stretchToTop || settingsFloating) {
                         bottomMargin
                     } else {
                         lastBarInsetsPx[1] + dp(8)
@@ -4449,13 +4516,17 @@ class MainActivity : Activity() {
                 // navigation space, so a stretched panel shrinks
                 // between them instead of sliding under either.
                 params.bottomMargin = maxOf(bars[3], imeBottom(insets)) + dp(8)
-                if (stretchToTop) {
-                    // Same space from the top as from the bottom,
-                    // and the panel fills everything between.
+                if (stretchToTop || settingsFloating) {
+                    // Same space from the top as from the bottom.
+                    // A stretched menu fills everything between;
+                    // a capped dialogue only may grow to that
+                    // height, its own content deciding the rest.
                     params.topMargin = bars[3] + dp(8)
-                    params.height =
-                        (windowHeightPx() - params.topMargin -
-                            params.bottomMargin).coerceAtLeast(dp(96))
+                    if (stretchToTop) {
+                        params.height =
+                            (windowHeightPx() - params.topMargin -
+                                params.bottomMargin).coerceAtLeast(dp(96))
+                    }
                 } else {
                     params.topMargin = bars[1] + dp(8)
                 }
@@ -4472,10 +4543,14 @@ class MainActivity : Activity() {
                 View(this@MainActivity),
                 LinearLayout.LayoutParams(
                     1,
-                    // Stretched landscape menu: the title rides
-                    // all the way up under the panel top.
-                    if (stretchToTop) dp(DesignTokens.Space.S1)
-                    else dp(DesignTokens.Space.S3),
+                    // Stretched or settings-capped landscape
+                    // panel: the title rides all the way up
+                    // under the panel top.
+                    if (stretchToTop || settingsFloating) {
+                        dp(DesignTokens.Space.S1)
+                    } else {
+                        dp(DesignTokens.Space.S3)
+                    },
                 ),
             )
             dialog = Dialog(this@MainActivity)
@@ -5288,50 +5363,125 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The announcement dialogue: the welcome dialogue's own
-     * shape, CenterPanelSession with the wrap shape in both
-     * orientations, standard 450 ms motion, animators-off
-     * instant, scrim and back dismiss through the panel road.
-     * Every dismissal counts as seen and is remembered, except
-     * the recreation teardown, which restores the same dialogue
-     * through the preserved overlay stack. Text is the
-     * maintainer's plain words in the app language, never
-     * through the translation table: it is already localized
-     * in the file. The link opens only when tapped.
-     */
-    /**
-     * The announcement body with its https links clickable
-     * (user order 2026-12-18: the channel link must be
+     * The announcement dialogue: a floating centered panel
+     * like the settings menu, CenterPanelSession with the wrap
+     * shape in both orientations, standard 450 ms motion,
+     * animators-off instant, scrim and back dismiss through
+     * the panel road. Height is adjusted to the content, not
+     * fixed: the panel grows to fit the whole message, caps
+     * at the settings menu height for the window as it stands,
+     * and only then does the content scroll, with the buttons
+     * pinned below it. Even at the cap it stays a floating
+     * window with scrim, margins and rounded corners, never
+     * fullscreen and never a sheet. Every dismissal counts as
+     * seen and is remembered, except the recreation teardown,
+     * which restores the same dialogue through the preserved
+     * overlay stack, scroll position included. Text is the
+     * maintainer's words in the app language, never through
+     * the translation table: it is already localized in the
+     * file. The title and link label are plain text. The body
+     * carries the release notes markdown-lite styling through
+     * Announcements.bodyBlocks and the shared block renderer,
+     * at body size and without the release note card, so the
+     * dialogue keeps its own shape. A bare https address in
+     * the body stays clickable, as it was before styling
+     * existed (user order 2026-12-18: the channel link must be
      * clickable in the announcement too, not only on the
-     * button). Detection and validation live in
-     * Announcements.bodyLinks: https only, no user info, plain
-     * text otherwise, no HTML ever parsed. Tapping a body link
-     * opens it and leaves the dialogue standing, the standard
-     * text-link road; the Join button remains the dismissing
-     * call to action. A link on its own line renders left to
-     * right inside a Persian body by the platform bidi road.
+     * button). Tapping a body link opens it and leaves the
+     * dialogue standing; the link button remains the
+     * dismissing call to action.
      */
-    private fun announcementBodyText(body: String): CharSequence {
-        val links = Announcements.bodyLinks(body)
-        if (links.isEmpty()) return body
-        val spanned = SpannableString(body)
-        for (link in links) {
-            spanned.setSpan(
-                object : ClickableSpan() {
-                    override fun onClick(widget: View) {
-                        openExternal(link.url)
-                    }
-
-                    override fun updateDrawState(ds: TextPaint) {
-                        ds.color = palette.primary
-                        ds.isUnderlineText = true
-                    }
-                },
-                link.start, link.end,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
+    private fun announcementContentView(
+        titleView: TextView,
+        body: String,
+        buttons: View,
+        session: CenterPanelSession,
+    ): ScrollView {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        return spanned
+        content.addView(titleView)
+        content.addView(
+            markdownBlocksView(
+                Announcements.bodyBlocks(body),
+                textSize = DesignTokens.Type.Body,
+                card = false,
+            ),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) },
+        )
+        // Title and body scroll together once the panel
+        // reaches the settings height, so a long title at a
+        // large font scale can never squeeze the pinned
+        // buttons off the panel. The scroll cap is what the
+        // settings height leaves after the panel chrome, the
+        // buttons margin and the buttons measured at their
+        // real height in this window and font scale, so a
+        // short message fits whole with no scroll and a long
+        // one stops the panel exactly at the settings height.
+        // Rotation recreates the dialogue and remeasures
+        // against the new window; a split resize remeasures
+        // against the window as it stands. Scroll position
+        // survives recreation through preservedScrollY, like
+        // the other preserved overlays.
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(
+                widthMeasureSpec: Int,
+                heightMeasureSpec: Int,
+            ) {
+                val innerWidth = MeasureSpec.getSize(widthMeasureSpec)
+                    .takeIf { it > 0 }
+                    ?: (minOf(
+                        pctW(0.90f),
+                        dp(DesignTokens.Component.MaxPanelWidthDp),
+                    ) - 2 * dp(DesignTokens.Component.SheetPaddingDp))
+                        .coerceAtLeast(0)
+                buttons.measure(
+                    MeasureSpec.makeMeasureSpec(
+                        innerWidth, MeasureSpec.AT_MOST,
+                    ),
+                    MeasureSpec.makeMeasureSpec(
+                        0, MeasureSpec.UNSPECIFIED,
+                    ),
+                )
+                val cap = session.settingsHeightCapPx() -
+                    session.chromeHeightPx() - pctH(0.014f) -
+                    buttons.measuredHeight
+                val available = if (
+                    MeasureSpec.getMode(heightMeasureSpec) ==
+                    MeasureSpec.UNSPECIFIED
+                ) {
+                    Int.MAX_VALUE
+                } else {
+                    MeasureSpec.getSize(heightMeasureSpec)
+                }
+                val capped = MeasureSpec.makeMeasureSpec(
+                    minOf(cap, available).coerceAtLeast(0),
+                    MeasureSpec.AT_MOST,
+                )
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+        }
+        scroll.addView(
+            content,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+            preservedScrollY[OverlayKind.ANNOUNCEMENT] = y
+        }
+        val restoredY = preservedScrollY[OverlayKind.ANNOUNCEMENT] ?: 0
+        if (restoredY > 0) scroll.post { scroll.scrollTo(0, restoredY) }
+        return scroll
     }
 
     private fun showAnnouncementDialog(entry: Announcement) {
@@ -5339,7 +5489,10 @@ class MainActivity : Activity() {
         announcementOpen = true
         preservedAnnouncement = entry
         registerOverlay(OverlayKind.ANNOUNCEMENT)
-        val session = CenterPanelSession(stretchMenu = false)
+        val session = CenterPanelSession(
+            stretchMenu = false,
+            capAtSettingsHeight = true,
+        )
         session.addOnDismissed {
             announcementOpen = false
             if (!preservingOverlays) {
@@ -5358,22 +5511,12 @@ class MainActivity : Activity() {
         }
         val panel = session.panel
         val title = entry.title(L10n.language).ifEmpty { L10n.t("Announcement") }
-        panel.addView(TextView(this).apply {
+        val titleView = TextView(this).apply {
             text = title
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
-        })
-        panel.addView(TextView(this).apply {
-            text = announcementBodyText(entry.body(L10n.language))
-            textSize = DesignTokens.Type.Body
-            setTextColor(palette.onSurface)
-            setLinkTextColor(palette.primary)
-            highlightColor = Color.TRANSPARENT
-            movementMethod = LinkMovementMethod.getInstance()
-            setLineSpacing(0f, 1.25f)
-            setPadding(0, dp(8), 0, 0)
-        })
+        }
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -5441,6 +5584,18 @@ class MainActivity : Activity() {
                 ).apply { marginStart = dp(DesignTokens.Space.S2) },
             )
         }
+        // Content first, buttons pinned below it outside the
+        // scroll: the panel grows with the message to the
+        // settings height, then the content scrolls and the
+        // buttons stay.
+        panel.addView(
+            announcementContentView(
+                titleView,
+                entry.body(L10n.language),
+                buttons,
+                session,
+            ),
+        )
         panel.addView(buttons, topMarginParams())
         if (!session.show()) {
             announcementOpen = false
@@ -5577,7 +5732,14 @@ class MainActivity : Activity() {
             ReleaseNotes.select(info.notes, L10n.language),
         )
         if (noteBlocks.isNotEmpty()) {
-            content.addView(releaseNotesCard(noteBlocks), topMarginParams())
+            content.addView(
+                markdownBlocksView(
+                    noteBlocks,
+                    textSize = DesignTokens.Type.Detail,
+                    card = true,
+                ),
+                topMarginParams(),
+            )
         }
         // The pair rides pinned in the sheet footer, outside
         // the scroll, so Later and Download stay reachable
@@ -5662,98 +5824,117 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The release note, styled by the app (user order,
-     * 2026-12-19): the body carries English and Persian notes,
-     * ReleaseNotes.select keeps the app language, and the
-     * markdown-lite blocks render as real headings, bullets
-     * with accent dots, bold, code and tappable https links.
-     * No raw dash or hash ever reaches the eye. The card wears
-     * the palette in every theme and accent, rajdhaniBold
-     * carries Vazirmatn in Persian, and the whole card flips
-     * direction with the language. Long notes scroll inside
-     * the sheet, whose scroll position survives rotation.
-     * The caller parses first and only builds the card when
-     * a block exists, so a blank note shows no empty card.
+     * Markdown-lite blocks, styled by the app: real headings,
+     * bullets with accent dots, numbered rows, bold, italic,
+     * code and tappable https links. No raw dash or hash ever
+     * reaches the eye. One renderer serves both readers. The
+     * release note (user order, 2026-12-19) passes [card] at
+     * detail size: the blocks sit in the palette card inside
+     * the update sheet, headings rise above the text, and
+     * long notes scroll with the sheet. The announcement
+     * passes no card at body size: the blocks sit straight in
+     * its centered dialogue, headings stay at body size under
+     * the plain dialogue title, and the body scrolls inside
+     * the dialogue. rajdhaniBold carries Vazirmatn in Persian,
+     * and the whole block stack flips direction with the
+     * language. The caller parses first; the update dialogue
+     * only builds the card when a block exists, so a blank
+     * note shows no empty card.
      */
-    private fun releaseNotesCard(
+    private fun markdownBlocksView(
         blocks: List<ReleaseNotes.Block>,
+        textSize: Float,
+        card: Boolean,
     ): LinearLayout {
-        val card = LinearLayout(this).apply {
+        val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(
-                palette.surfaceContainerLow,
-                DesignTokens.Radius.Card,
-                palette.outlineVariant,
-            )
-            val pad = dp(DesignTokens.Component.CardPaddingDp)
-            setPadding(pad, pad, pad, pad)
+            if (card) {
+                background = rounded(
+                    palette.surfaceContainerLow,
+                    DesignTokens.Radius.Card,
+                    palette.outlineVariant,
+                )
+                val pad = dp(DesignTokens.Component.CardPaddingDp)
+                setPadding(pad, pad, pad, pad)
+            }
             layoutDirection = if (L10n.isFa) {
                 View.LAYOUT_DIRECTION_RTL
             } else {
                 View.LAYOUT_DIRECTION_LTR
             }
         }
+        val lineSpacing = if (card) 1.3f else 1.25f
         var first = true
         for (block in blocks) {
             val view: View = when (block) {
                 is ReleaseNotes.Block.Heading -> TextView(this).apply {
-                    text = releaseSegments(block.segments)
-                    textSize = if (block.level <= 2) {
-                        DesignTokens.Type.SheetTitle
-                    } else {
-                        DesignTokens.Type.Status
+                    text = markdownSegments(block.segments)
+                    this.textSize = when {
+                        !card -> textSize
+                        block.level <= 2 -> DesignTokens.Type.SheetTitle
+                        else -> DesignTokens.Type.Status
                     }
                     typeface = rajdhaniBold
                     setTextColor(palette.primary)
+                    setLinkTextColor(palette.primary)
                     movementMethod = LinkMovementMethod.getInstance()
                     highlightColor = Color.TRANSPARENT
                 }
-                is ReleaseNotes.Block.Bullet -> releaseNoteRow(
+                is ReleaseNotes.Block.Bullet -> markdownRow(
                     marker = "●",
                     markerSize = 8f,
                     depth = block.depth,
                     segments = block.segments,
+                    textSize = textSize,
+                    lineSpacing = lineSpacing,
                 )
-                is ReleaseNotes.Block.Numbered -> releaseNoteRow(
+                is ReleaseNotes.Block.Numbered -> markdownRow(
                     marker = "${block.number}.",
-                    markerSize = DesignTokens.Type.Detail,
+                    markerSize = textSize,
                     depth = 0,
                     segments = block.segments,
+                    textSize = textSize,
+                    lineSpacing = lineSpacing,
                 )
                 is ReleaseNotes.Block.Paragraph -> TextView(this).apply {
-                    text = releaseSegments(block.segments)
-                    textSize = DesignTokens.Type.Detail
+                    text = markdownSegments(block.segments)
+                    this.textSize = textSize
                     setTextColor(palette.onSurface)
-                    setLineSpacing(0f, 1.3f)
+                    setLinkTextColor(palette.primary)
+                    setLineSpacing(0f, lineSpacing)
                     movementMethod = LinkMovementMethod.getInstance()
                     highlightColor = Color.TRANSPARENT
                 }
             }
-            card.addView(
+            container.addView(
                 view,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { if (!first) topMargin = dp(10) },
+                ).apply {
+                    if (!first) topMargin = dp(if (card) 10 else 8)
+                },
             )
             first = false
         }
-        return card
+        return container
     }
 
     /** One bullet or numbered row: accent marker, hanging text. */
-    private fun releaseNoteRow(
+    private fun markdownRow(
         marker: String,
         markerSize: Float,
         depth: Int,
         segments: List<ReleaseNotes.Segment>,
+        textSize: Float,
+        lineSpacing: Float,
     ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
         row.addView(TextView(this).apply {
             text = marker
-            textSize = markerSize
+            this.textSize = markerSize
             typeface = rajdhaniBold
             setTextColor(palette.primary)
             gravity = Gravity.CENTER_HORIZONTAL
@@ -5762,10 +5943,11 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(dp(20), LinearLayout.LayoutParams.WRAP_CONTENT))
         row.addView(
             TextView(this).apply {
-                text = releaseSegments(segments)
-                textSize = DesignTokens.Type.Detail
+                text = markdownSegments(segments)
+                this.textSize = textSize
                 setTextColor(palette.onSurface)
-                setLineSpacing(0f, 1.3f)
+                setLinkTextColor(palette.primary)
+                setLineSpacing(0f, lineSpacing)
                 movementMethod = LinkMovementMethod.getInstance()
                 highlightColor = Color.TRANSPARENT
             },
@@ -5775,8 +5957,8 @@ class MainActivity : Activity() {
         return row
     }
 
-    /** Inline segments to spans: bold, code chip, https link. */
-    private fun releaseSegments(
+    /** Inline segments to spans: bold, italic, code chip, https link. */
+    private fun markdownSegments(
         segments: List<ReleaseNotes.Segment>,
     ): CharSequence {
         val out = SpannableStringBuilder()
@@ -5788,6 +5970,13 @@ class MainActivity : Activity() {
                     out.append(segment.text)
                     out.setSpan(
                         StyleSpan(Typeface.BOLD), start, out.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+                is ReleaseNotes.Segment.Italic -> {
+                    out.append(segment.text)
+                    out.setSpan(
+                        StyleSpan(Typeface.ITALIC), start, out.length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }

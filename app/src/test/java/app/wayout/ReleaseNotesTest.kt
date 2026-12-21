@@ -93,6 +93,203 @@ class ReleaseNotesTest {
         assertTrue(segments.none { it is ReleaseNotes.Segment.Link })
     }
 
+    private fun plainText(segments: List<ReleaseNotes.Segment>): String =
+        segments.joinToString("") {
+            when (it) {
+                is ReleaseNotes.Segment.Text -> it.text
+                is ReleaseNotes.Segment.Bold -> it.text
+                is ReleaseNotes.Segment.Italic -> it.text
+                is ReleaseNotes.Segment.Code -> it.text
+                is ReleaseNotes.Segment.Link -> it.label
+            }
+        }
+
+    @Test
+    fun italicParsesWithoutEatingSnakeCaseOrMath() {
+        val segments = ReleaseNotes.inline(
+            "A *soft* word, _another_, and _hello_world_ here.",
+        )
+        assertEquals(
+            listOf("soft", "another", "hello_world"),
+            segments.filterIsInstance<ReleaseNotes.Segment.Italic>()
+                .map { it.text },
+        )
+        val plain = "Set min_successful_connections and a_b_c, 2 * 3 * 4."
+        val untouched = ReleaseNotes.inline(plain)
+        assertTrue(untouched.none { it is ReleaseNotes.Segment.Italic })
+        assertEquals(plain, plainText(untouched))
+        // A star bullet needs its space: a line opening with
+        // *italic* is a paragraph, and the marked bullets
+        // beside it still read as bullets.
+        val blocks = ReleaseNotes.parse(
+            "*italic* opening\n\n* star item\n- dash item\n+ plus item",
+        )
+        assertTrue(blocks[0] is ReleaseNotes.Block.Paragraph)
+        assertTrue(
+            (blocks[0] as ReleaseNotes.Block.Paragraph).segments
+                .any { it is ReleaseNotes.Segment.Italic },
+        )
+        assertTrue(blocks.drop(1).all { it is ReleaseNotes.Block.Bullet })
+        // Marks inside code and bold stay literal words.
+        val nested = ReleaseNotes.inline(
+            "`**not bold**` and **bold _not italic_**",
+        )
+        assertEquals(
+            "**not bold**",
+            nested.filterIsInstance<ReleaseNotes.Segment.Code>()
+                .single().text,
+        )
+        assertEquals(
+            "bold _not italic_",
+            nested.filterIsInstance<ReleaseNotes.Segment.Bold>()
+                .single().text,
+        )
+        assertTrue(nested.none { it is ReleaseNotes.Segment.Italic })
+    }
+
+    @Test
+    fun bareHttpsLinksOnlyWhenAsked() {
+        val body = "See https://example.com/page."
+        val plain = ReleaseNotes.inline(body)
+        assertTrue(plain.none { it is ReleaseNotes.Segment.Link })
+        assertEquals(body, plainText(plain))
+
+        val linked = ReleaseNotes.inline(body, bareHttpsLinks = true)
+        assertEquals(
+            "https://example.com/page",
+            linked.filterIsInstance<ReleaseNotes.Segment.Link>()
+                .single().url,
+        )
+        assertEquals(body, plainText(linked))
+
+        val wrapped = ReleaseNotes.inline(
+            "Join (https://t.me/WayOut_Proxy), then _later_.",
+            bareHttpsLinks = true,
+        )
+        assertEquals(
+            "https://t.me/WayOut_Proxy",
+            wrapped.filterIsInstance<ReleaseNotes.Segment.Link>()
+                .single().url,
+        )
+        assertEquals(
+            listOf("later"),
+            wrapped.filterIsInstance<ReleaseNotes.Segment.Italic>()
+                .map { it.text },
+        )
+
+        val unsafe = "http://example.com https://user@example.com/x " +
+            "https://localhost/x"
+        val rejected = ReleaseNotes.inline(unsafe, bareHttpsLinks = true)
+        assertTrue(rejected.none { it is ReleaseNotes.Segment.Link })
+        assertEquals(unsafe, plainText(rejected))
+    }
+
+    @Test
+    fun bracketAutolinkAndImageShapesStaySafe() {
+        val segments = ReleaseNotes.inline(
+            "[page](https://example.com/a_(b)) " +
+                "<https://example.org> ![alt words](https://example.net)",
+            bareHttpsLinks = true,
+        )
+        assertEquals(
+            listOf("https://example.com/a_(b)", "https://example.org"),
+            segments.filterIsInstance<ReleaseNotes.Segment.Link>()
+                .map { it.url },
+        )
+        assertTrue(plainText(segments).contains("alt words"))
+        val unsafe = ReleaseNotes.inline(
+            "<http://example.com> [tap](javascript:alert(1))",
+            bareHttpsLinks = true,
+        )
+        assertTrue(unsafe.none { it is ReleaseNotes.Segment.Link })
+        assertEquals("http://example.com tap", plainText(unsafe))
+    }
+
+    @Test
+    fun htmlAndMalformedMarksStayLiteral() {
+        val body = "<b>bold</b> " +
+            "<a href=\"https://example.com\">tap</a> " +
+            "**open *soft _also `code [x](https://example.com"
+        val segments = ReleaseNotes.inline(body, bareHttpsLinks = true)
+        assertTrue(segments.none { it is ReleaseNotes.Segment.Bold })
+        assertTrue(segments.none { it is ReleaseNotes.Segment.Italic })
+        assertTrue(segments.none { it is ReleaseNotes.Segment.Code })
+        assertTrue(segments.none { it is ReleaseNotes.Segment.Link })
+        assertEquals(body, plainText(segments))
+
+        val spaced = "* spaced * and ** spaced ** and __double__"
+        val untouched = ReleaseNotes.inline(spaced)
+        assertTrue(untouched.none { it is ReleaseNotes.Segment.Italic })
+        assertTrue(untouched.none { it is ReleaseNotes.Segment.Bold })
+        assertEquals(spaced, plainText(untouched))
+    }
+
+    @Test
+    fun preservedLineBreaksKeepPlainShape() {
+        val body = "First line\nsecond https://example.com\n\nNew para."
+        val blocks = ReleaseNotes.parse(
+            body, bareHttpsLinks = true, preserveLineBreaks = true,
+        )
+        assertEquals(2, blocks.size)
+        val first = blocks[0] as ReleaseNotes.Block.Paragraph
+        assertEquals(
+            "First line\nsecond https://example.com",
+            plainText(first.segments),
+        )
+        assertEquals(
+            1,
+            first.segments.count { it is ReleaseNotes.Segment.Link },
+        )
+        // Release notes keep the markdown road: wrapped lines
+        // join with a space and a bare address stays plain.
+        val joined = ReleaseNotes.parse(body)
+        val joinedFirst = joined[0] as ReleaseNotes.Block.Paragraph
+        assertEquals(
+            "First line second https://example.com",
+            plainText(joinedFirst.segments),
+        )
+        assertTrue(
+            joinedFirst.segments.none { it is ReleaseNotes.Segment.Link },
+        )
+    }
+
+    @Test
+    fun linkCapsBoundTheWholeBody() {
+        val body = "- [one](https://example.com)\n" +
+            "- https://example.org\n" +
+            "- [three](https://example.net)"
+        val blocks = ReleaseNotes.parse(
+            body, bareHttpsLinks = true, maxLinks = 2,
+        )
+        val links = blocks.flatMap {
+            when (it) {
+                is ReleaseNotes.Block.Bullet -> it.segments
+                else -> emptyList()
+            }
+        }.filterIsInstance<ReleaseNotes.Segment.Link>()
+        assertEquals(2, links.size)
+        val long = ReleaseNotes.inline(
+            "[x](https://example.com/" + "a".repeat(600) + ")",
+            maxLinkLength = 512,
+        )
+        assertTrue(long.none { it is ReleaseNotes.Segment.Link })
+        assertEquals("x", plainText(long))
+        // A wrapped bullet reparses whole without spending
+        // its first link against the cap twice.
+        val wrapped = ReleaseNotes.parse(
+            "- [one](https://example.com)\n" +
+                "  wrapped [two](https://example.org)",
+            bareHttpsLinks = true, maxLinks = 1,
+        )
+        val bullet = wrapped.single() as ReleaseNotes.Block.Bullet
+        assertEquals(
+            listOf("one"),
+            bullet.segments.filterIsInstance<ReleaseNotes.Segment.Link>()
+                .map { it.label },
+        )
+        assertTrue(plainText(bullet.segments).contains("wrapped two"))
+    }
+
     @Test
     fun wrappedBulletContinuationJoins() {
         val blocks = ReleaseNotes.parse("- A long item\n  wrapped here.\n- Next.")

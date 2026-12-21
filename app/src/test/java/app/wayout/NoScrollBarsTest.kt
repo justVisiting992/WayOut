@@ -52,17 +52,18 @@ class NoScrollBarsTest {
     @Test
     fun everyScrollViewSitePinsBarsOff() {
         val main = source("java/app/wayout/MainActivity.kt")
-        // Five sites: main portrait stack, landscape right
+        // Six sites: main portrait stack, landscape right
         // column, SheetScrollView init (every sheet),
-        // settings scroll, center panel scroll. A new
+        // settings scroll, center panel scroll, announcement
+        // body scroll. A new
         // ScrollView site must raise this count with its
         // own pin, or the theme alone carries it.
         assertEquals(
-            5,
+            6,
             Regex("isVerticalScrollBarEnabled = false").findAll(main).count(),
         )
         assertEquals(
-            5,
+            6,
             Regex("isHorizontalScrollBarEnabled = false").findAll(main).count(),
         )
         // No site turns a bar back on.

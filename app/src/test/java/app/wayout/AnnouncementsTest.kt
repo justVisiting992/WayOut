@@ -5,6 +5,7 @@ package app.wayout
 import app.wayout.engine.Announcement
 import app.wayout.engine.AnnouncementPrefs
 import app.wayout.engine.Announcements
+import app.wayout.engine.ReleaseNotes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -20,10 +21,13 @@ import org.junit.Test
  * time, version targeting includes both bounds, and an entry
  * gated on min_successful_connections waits for the phone's
  * proven-connection count while ungated entries behind it
- * still show. Body
- * links: https links are found in both languages, unsafe
- * schemes and userinfo are rejected, sentence punctuation is
- * trimmed, and a missing language falls back to the other.
+ * still show. Body blocks: the markdown-lite styling parses
+ * through the release notes road, bare https links are found
+ * in both languages with their plain line breaks kept,
+ * unsafe schemes and userinfo are rejected, sentence
+ * punctuation is trimmed, HTML and malformed marks fall back
+ * to plain words, the title and label stay plain, link caps
+ * hold, and a missing language falls back to the other.
  */
 class AnnouncementsTest {
     private fun entry(
@@ -194,46 +198,166 @@ class AnnouncementsTest {
         )
     }
 
+    private fun segments(
+        blocks: List<ReleaseNotes.Block>,
+    ): List<ReleaseNotes.Segment> = blocks.flatMap {
+        when (it) {
+            is ReleaseNotes.Block.Heading -> it.segments
+            is ReleaseNotes.Block.Bullet -> it.segments
+            is ReleaseNotes.Block.Numbered -> it.segments
+            is ReleaseNotes.Block.Paragraph -> it.segments
+        }
+    }
+
+    private fun plainText(blocks: List<ReleaseNotes.Block>): String =
+        segments(blocks).joinToString("") {
+            when (it) {
+                is ReleaseNotes.Segment.Text -> it.text
+                is ReleaseNotes.Segment.Bold -> it.text
+                is ReleaseNotes.Segment.Italic -> it.text
+                is ReleaseNotes.Segment.Code -> it.text
+                is ReleaseNotes.Segment.Link -> it.label
+            }
+        }
+
+    private fun links(
+        blocks: List<ReleaseNotes.Block>,
+    ): List<ReleaseNotes.Segment.Link> =
+        segments(blocks).filterIsInstance<ReleaseNotes.Segment.Link>()
+
     @Test
-    fun bodyLinksFindHttpsInBothLanguages() {
+    fun bodyBlocksFindHttpsInBothLanguages() {
+        // The standing plain announcement keeps its shape:
+        // one paragraph, its line breaks where they were, and
+        // the bare channel address clickable.
         val en = "Join us.\nThank you ♥️\nhttps://t.me/WayOut_Proxy"
-        val enLinks = Announcements.bodyLinks(en)
-        assertEquals(1, enLinks.size)
-        assertEquals("https://t.me/WayOut_Proxy", enLinks[0].url)
+        val enBlocks = Announcements.bodyBlocks(en)
+        assertEquals(1, enBlocks.size)
+        assertEquals(en, plainText(enBlocks))
         assertEquals(
-            enLinks[0].url,
-            en.substring(enLinks[0].start, enLinks[0].end),
+            listOf("https://t.me/WayOut_Proxy"),
+            links(enBlocks).map { it.url },
         )
         val fa = "ممنون ♥️\nhttps://t.me/WayOut_Proxy"
-        val faLinks = Announcements.bodyLinks(fa)
-        assertEquals(1, faLinks.size)
-        assertEquals("https://t.me/WayOut_Proxy", faLinks[0].url)
+        val faBlocks = Announcements.bodyBlocks(fa)
+        assertEquals(fa, plainText(faBlocks))
         assertEquals(
-            faLinks[0].url,
-            fa.substring(faLinks[0].start, faLinks[0].end),
+            listOf("https://t.me/WayOut_Proxy"),
+            links(faBlocks).map { it.url },
         )
     }
 
     @Test
-    fun bodyLinksRejectUnsafeSchemesAndUserInfo() {
+    fun bodyBlocksRejectUnsafeSchemesAndUserInfo() {
         val body = "http://example.com javascript:alert(1) " +
             "file:///etc/passwd https://user@example.com/x " +
-            "https://localhost/x ftp://example.com"
-        assertTrue(Announcements.bodyLinks(body).isEmpty())
+            "https://localhost/x ftp://example.com " +
+            "[tap](http://example.com)"
+        val blocks = Announcements.bodyBlocks(body)
+        assertTrue(links(blocks).isEmpty())
+        // The unsafe bracket link keeps only its label; the
+        // bare unsafe addresses stay as plain words.
+        assertTrue(plainText(blocks).endsWith("tap"))
+        assertTrue(!plainText(blocks).contains("[tap]"))
     }
 
     @Test
-    fun bodyLinksTrimSentencePunctuation() {
+    fun bodyBlocksTrimSentencePunctuation() {
         val body = "See (https://example.com/page), then " +
             "https://example.com/other."
-        val links = Announcements.bodyLinks(body)
         assertEquals(
             listOf(
                 "https://example.com/page",
                 "https://example.com/other",
             ),
-            links.map { it.url },
+            links(Announcements.bodyBlocks(body)).map { it.url },
         )
+    }
+
+    @Test
+    fun bodyBlocksParseMarkdownStyling() {
+        val body = "## Thank you\n\n" +
+            "WayOut is **free** and *open source*, _for everyone_.\n\n" +
+            "- **Share it** with someone who needs it.\n" +
+            "- Donate with the `link_url` button.\n\n" +
+            "1. Read the note.\n" +
+            "2. See [the channel](https://t.me/WayOut_Proxy) " +
+            "or https://example.com."
+        val blocks = Announcements.bodyBlocks(body)
+        val heading = blocks[0] as ReleaseNotes.Block.Heading
+        assertEquals(2, heading.level)
+        assertEquals("Thank you", plainText(listOf(heading)))
+        assertEquals(
+            2, blocks.count { it is ReleaseNotes.Block.Bullet },
+        )
+        assertEquals(
+            2, blocks.count { it is ReleaseNotes.Block.Numbered },
+        )
+        val all = segments(blocks)
+        assertTrue(all.any { it is ReleaseNotes.Segment.Bold })
+        assertEquals(
+            listOf("open source", "for everyone"),
+            all.filterIsInstance<ReleaseNotes.Segment.Italic>()
+                .map { it.text },
+        )
+        assertEquals(
+            listOf("link_url"),
+            all.filterIsInstance<ReleaseNotes.Segment.Code>()
+                .map { it.text },
+        )
+        assertEquals(
+            listOf("https://t.me/WayOut_Proxy", "https://example.com"),
+            links(blocks).map { it.url },
+        )
+    }
+
+    @Test
+    fun bodyBlocksFallBackToPlainWords() {
+        val body = "<b>bold</b> **open and *soft"
+        val blocks = Announcements.bodyBlocks(body)
+        assertTrue(links(blocks).isEmpty())
+        assertTrue(
+            segments(blocks).none { it is ReleaseNotes.Segment.Bold },
+        )
+        assertTrue(
+            segments(blocks).none { it is ReleaseNotes.Segment.Italic },
+        )
+        assertEquals(body, plainText(blocks))
+        // A body that is only a rule still shows its words.
+        assertEquals(
+            "---",
+            plainText(Announcements.bodyBlocks("---")),
+        )
+        assertTrue(Announcements.bodyBlocks("").isEmpty())
+    }
+
+    @Test
+    fun titleAndLabelStayPlainAndCapsHold() {
+        val parsed = Announcements.parse(
+            "{\"announcements\":[{\"id\":\"styled\"," +
+                "\"title_en\":\"**Title**\"," +
+                "\"body_en\":\"" + "x".repeat(5000) + "\"," +
+                "\"link_url\":\"https://example.com\"," +
+                "\"link_label_en\":\"*Donate*\"}]}",
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("**Title**", parsed[0].titleEn)
+        assertEquals("*Donate*", parsed[0].linkLabelEn)
+        assertEquals(2000, parsed[0].bodyEn.length)
+    }
+
+    @Test
+    fun bodyLinkCapsHold() {
+        val body = (1..12).joinToString(" ") {
+            "https://example.com/$it"
+        }
+        val blocks = Announcements.bodyBlocks(body)
+        assertEquals(10, links(blocks).size)
+        assertTrue(plainText(blocks).contains("https://example.com/12"))
+        val long = Announcements.bodyBlocks(
+            "https://example.com/" + "a".repeat(600),
+        )
+        assertTrue(links(long).isEmpty())
     }
 
     @Test

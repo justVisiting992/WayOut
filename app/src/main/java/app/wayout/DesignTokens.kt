@@ -617,7 +617,10 @@ object DesignTokens {
         const val SheetDefaultFraction = 0.55f
         const val SheetFullscreenFraction = 1f
         // The centered settings panel's scroll cap. It is not a
-        // bottom sheet and does not grow.
+        // bottom sheet and does not grow. The announcement
+        // dialogue derives its height cap from the settings
+        // panel height built on this fraction, grows with its
+        // content to that cap, and scrolls past it.
         const val SheetMaxFraction = 0.78f
         // Tablet cap: sheets and centered panels stop growing at
         // this width and center, instead of stretching edge to edge.

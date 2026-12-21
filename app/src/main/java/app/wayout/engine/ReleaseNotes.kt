@@ -18,13 +18,14 @@ package app.wayout.engine
  * standing notes cannot ship missing by accident.
  *
  * The parser is markdown-lite and safe by construction: it
- * understands headings, dash, star or plus bullets, numbered items,
- * paragraphs, **bold**, `code` and [label](https://...) links,
- * and nothing else. No HTML is ever parsed; anything unknown
- * renders as plain text with its markdown marks removed where
- * they are unambiguous. Links are https only, no user info,
- * the announcements road. Pure Kotlin, no Android, so the
- * unit tests pin every rule.
+ * understands headings, dash, star or plus bullets, numbered
+ * items, paragraphs, **bold**, *italic*, _italic_, `code` and
+ * [label](https://...) links, and nothing else. Announcements
+ * reuse the same parser with bare https links and their plain
+ * text line breaks preserved. No HTML is ever parsed; HTML
+ * and anything unknown or malformed render as plain text.
+ * Links are https only, with a dotted host and no user info.
+ * Pure Kotlin, no Android, so the unit tests pin every rule.
  *
  * The body is remote text and is treated as untrusted even
  * though the maintainer wrote it: caps run before rendering,
@@ -57,6 +58,7 @@ object ReleaseNotes {
     sealed interface Segment {
         data class Text(val text: String) : Segment
         data class Bold(val text: String) : Segment
+        data class Italic(val text: String) : Segment
         data class Code(val text: String) : Segment
         data class Link(val label: String, val url: String) : Segment
     }
@@ -189,17 +191,45 @@ object ReleaseNotes {
         return capped
     }
 
-    /** Markdown-lite blocks. Blank lines separate; wrapped lines join. */
-    fun parse(text: String): List<Block> {
+    /**
+     * Markdown-lite blocks. Blank lines separate paragraphs.
+     * Release notes join wrapped paragraph lines with a space,
+     * as markdown does. Announcements pass [preserveLineBreaks]
+     * so a body written as plain text keeps the line breaks it
+     * always had, and [bareHttpsLinks] so a bare https address
+     * stays tappable without link syntax. [maxLinks] and
+     * [maxLinkLength] bound tappable links across the whole
+     * body; a link past either cap renders as plain text.
+     */
+    fun parse(
+        text: String,
+        bareHttpsLinks: Boolean = false,
+        preserveLineBreaks: Boolean = false,
+        maxLinks: Int = Int.MAX_VALUE,
+        maxLinkLength: Int = Int.MAX_VALUE,
+    ): List<Block> {
         val blocks = ArrayList<Block>()
         var paragraph: StringBuilder? = null
+        var linksUsed = 0
+        val linkCap = maxLinks.coerceAtLeast(0)
+        fun inlineBounded(value: String): List<Segment> {
+            val parsed = inlineInternal(
+                value, bareHttpsLinks,
+                (linkCap - linksUsed).coerceAtLeast(0),
+                maxLinkLength.coerceAtLeast(0),
+            )
+            linksUsed += parsed.second
+            return parsed.first
+        }
         fun flush() {
             val p = paragraph ?: return
             val joined = p.toString().trim()
-            if (joined.isNotEmpty()) blocks.add(Block.Paragraph(inline(joined)))
+            if (joined.isNotEmpty()) {
+                blocks.add(Block.Paragraph(inlineBounded(joined)))
+            }
             paragraph = null
         }
-        for (raw in text.replace("\r\n", "\n").lines()) {
+        for (raw in text.replace("\r\n", "\n").replace('\r', '\n').lines()) {
             val line = raw.trimEnd()
             val trimmed = line.trim()
             if (trimmed.isEmpty()) {
@@ -217,16 +247,24 @@ object ReleaseNotes {
                 blocks.add(
                     Block.Heading(
                         heading.groupValues[1].length,
-                        inline(heading.groupValues[2].trim()),
+                        inlineBounded(heading.groupValues[2].trim()),
                     ),
                 )
                 continue
             }
+            // A bullet marker needs a space after it, so a line
+            // opening with *italic* stays a paragraph and the
+            // star is read as emphasis, never as a bullet.
             val bullet = Regex("^(\\s*)[-*+]\\s+(.*)$").find(line)
             if (bullet != null) {
                 flush()
                 val depth = (bullet.groupValues[1].length / 2).coerceIn(0, 2)
-                blocks.add(Block.Bullet(depth, inline(bullet.groupValues[2].trim())))
+                blocks.add(
+                    Block.Bullet(
+                        depth,
+                        inlineBounded(bullet.groupValues[2].trim()),
+                    ),
+                )
                 continue
             }
             val numbered = Regex("^\\s*(\\d{1,3})[.)]\\s+(.*)$").find(line)
@@ -235,32 +273,41 @@ object ReleaseNotes {
                 blocks.add(
                     Block.Numbered(
                         numbered.groupValues[1],
-                        inline(numbered.groupValues[2].trim()),
+                        inlineBounded(numbered.groupValues[2].trim()),
                     ),
                 )
                 continue
             }
             // A wrapped continuation line joins the open
             // paragraph, or the last bullet when the paragraph
-            // is closed and the line is indented under it.
+            // is closed and the line is indented under it. The
+            // merged bullet is reparsed from its markdown shape
+            // so a mark wrapped across the two lines still
+            // reads whole; its links are refunded first so the
+            // reparse cannot spend the link cap twice.
             val last = blocks.lastOrNull()
             if (paragraph == null && line.startsWith("  ") &&
                 (last is Block.Bullet || last is Block.Numbered)
             ) {
-                val merged = when (last) {
-                    is Block.Bullet -> last.copy(
-                        segments = inline(plain(last.segments) + " " + trimmed),
-                    )
-                    is Block.Numbered -> last.copy(
-                        segments = inline(plain(last.segments) + " " + trimmed),
-                    )
+                val lastSegments = when (last) {
+                    is Block.Bullet -> last.segments
+                    is Block.Numbered -> last.segments
+                    else -> emptyList()
+                }
+                linksUsed -= lastSegments.count { it is Segment.Link }
+                val mergedSegments =
+                    inlineBounded(plain(lastSegments) + " " + trimmed)
+                blocks[blocks.lastIndex] = when (last) {
+                    is Block.Bullet -> last.copy(segments = mergedSegments)
+                    is Block.Numbered -> last.copy(segments = mergedSegments)
                     else -> last
                 }
-                blocks[blocks.lastIndex] = merged
                 continue
             }
             val p = paragraph ?: StringBuilder().also { paragraph = it }
-            if (p.isNotEmpty()) p.append(' ')
+            if (p.isNotEmpty()) {
+                p.append(if (preserveLineBreaks) '\n' else ' ')
+            }
             p.append(trimmed)
         }
         flush()
@@ -271,64 +318,200 @@ object ReleaseNotes {
         when (it) {
             is Segment.Text -> it.text
             is Segment.Bold -> "**" + it.text + "**"
+            is Segment.Italic -> "*" + it.text + "*"
             is Segment.Code -> "`" + it.text + "`"
             is Segment.Link -> "[" + it.label + "](" + it.url + ")"
         }
     }
 
     /**
-     * Inline marks: **bold**, `code`, [label](https://url).
-     * Anything malformed stays literal text; a non-https or
-     * user-info link renders as its label only, never tappable.
+     * Inline marks: **bold**, *italic*, _italic_, `code`,
+     * [label](https://url), and a bare https address when
+     * [bareHttpsLinks] is set. Anything malformed stays literal
+     * text; HTML stays literal; an unsafe link renders as its
+     * label only, or as the plain address for a bare link,
+     * never tappable. Marks never span a line break.
      */
-    fun inline(text: String): List<Segment> {
+    fun inline(
+        text: String,
+        bareHttpsLinks: Boolean = false,
+        maxLinks: Int = Int.MAX_VALUE,
+        maxLinkLength: Int = Int.MAX_VALUE,
+    ): List<Segment> = inlineInternal(
+        text, bareHttpsLinks, maxLinks.coerceAtLeast(0),
+        maxLinkLength.coerceAtLeast(0),
+    ).first
+
+    /** Inline segments plus how many tappable links they spent. */
+    private fun inlineInternal(
+        text: String,
+        bareHttpsLinks: Boolean,
+        maxLinks: Int,
+        maxLinkLength: Int,
+    ): Pair<List<Segment>, Int> {
         val out = ArrayList<Segment>()
         val plain = StringBuilder()
+        var links = 0
         fun flush() {
             if (plain.isNotEmpty()) {
                 out.add(Segment.Text(plain.toString()))
                 plain.setLength(0)
             }
         }
+        fun addLinkOrText(label: String, url: String) {
+            flush()
+            if (links < maxLinks && url.length <= maxLinkLength &&
+                isSafeHttps(url)
+            ) {
+                links++
+                out.add(Segment.Link(label, url))
+            } else {
+                out.add(Segment.Text(label))
+            }
+        }
         var i = 0
         while (i < text.length) {
+            val bracket = when {
+                text.startsWith("![", i) -> bracketLink(text, i + 1)
+                text[i] == '[' -> bracketLink(text, i)
+                else -> null
+            }
+            val malformedBracket = when {
+                bracket != null -> null
+                text.startsWith("![", i) -> malformedBracketEnd(text, i + 1)
+                text[i] == '[' -> malformedBracketEnd(text, i)
+                else -> null
+            }
             when {
-                text.startsWith("**", i) -> {
-                    val end = text.indexOf("**", i + 2)
-                    if (end > i + 2) {
+                malformedBracket != null -> {
+                    // A bracket link with no closing parenthesis
+                    // is malformed and stays literal, address
+                    // included, instead of linkifying the bare
+                    // address inside the broken shape.
+                    plain.append(text, i, malformedBracket)
+                    i = malformedBracket
+                }
+                bracket != null -> {
+                    if (text.startsWith("![", i)) {
+                        // Images are not rendered. The alt text
+                        // stands as plain words, never a link.
                         flush()
-                        out.add(Segment.Bold(text.substring(i + 2, end)))
-                        i = end + 2
+                        out.add(Segment.Text(bracket.label))
                     } else {
-                        plain.append(text[i]); i++
+                        addLinkOrText(bracket.label, bracket.url)
+                    }
+                    i = bracket.end
+                }
+                text[i] == '<' -> {
+                    val close = text.indexOf('>', i + 1)
+                    val inner = if (close > i + 1) {
+                        text.substring(i + 1, close)
+                    } else {
+                        ""
+                    }
+                    when {
+                        close > i + 1 && '\n' !in inner &&
+                            (inner.startsWith("https://", true) ||
+                                inner.startsWith("http://", true)) &&
+                            inner.none { it.isWhitespace() } -> {
+                            // An autolink is markdown, not HTML.
+                            // Unsafe schemes keep the plain
+                            // address, without the brackets.
+                            addLinkOrText(inner, inner)
+                            i = close + 1
+                        }
+                        i + 1 < text.length &&
+                            (text[i + 1].isLetter() ||
+                                text[i + 1] in "/!?") -> {
+                            // HTML is literal text here, tags and
+                            // attributes whole, so nothing inside
+                            // a tag can turn into a mark or link.
+                            // An unclosed tag stays literal to
+                            // the end of its line for the same
+                            // reason.
+                            val lineEnd = text.indexOf('\n', i)
+                                .takeIf { it >= 0 } ?: text.length
+                            val tagEnd = if (close > i && close < lineEnd) {
+                                close + 1
+                            } else {
+                                lineEnd
+                            }
+                            plain.append(text, i, tagEnd)
+                            i = tagEnd
+                        }
+                        else -> {
+                            plain.append(text[i]); i++
+                        }
                     }
                 }
                 text[i] == '`' -> {
                     val end = text.indexOf('`', i + 1)
-                    if (end > i + 1) {
+                    val content = if (end > i + 1) {
+                        text.substring(i + 1, end)
+                    } else {
+                        ""
+                    }
+                    if (content.isNotBlank() && '\n' !in content) {
                         flush()
-                        out.add(Segment.Code(text.substring(i + 1, end)))
+                        out.add(Segment.Code(content))
                         i = end + 1
                     } else {
                         plain.append(text[i]); i++
                     }
                 }
-                text[i] == '[' -> {
-                    val close = text.indexOf("](", i + 1)
-                    val end = if (close > i) text.indexOf(')', close + 2) else -1
-                    if (close > i + 1 && end > close + 2) {
-                        val label = text.substring(i + 1, close)
-                        val url = text.substring(close + 2, end).trim()
+                text.startsWith("**", i) -> {
+                    val end = text.indexOf("**", i + 2)
+                    val content = if (end > i + 2) {
+                        text.substring(i + 2, end)
+                    } else {
+                        ""
+                    }
+                    if (content.isNotBlank() && '\n' !in content &&
+                        !content.first().isWhitespace() &&
+                        !content.last().isWhitespace() &&
+                        !content.startsWith("*") &&
+                        !content.endsWith("*")
+                    ) {
                         flush()
-                        if (isSafeHttps(url)) {
-                            out.add(Segment.Link(label, url))
-                        } else {
-                            out.add(Segment.Text(label))
-                        }
+                        out.add(Segment.Bold(content))
+                        i = end + 2
+                    } else {
+                        // A malformed bold mark stays literal as
+                        // a pair, so its second star cannot pair
+                        // with a later star by accident.
+                        plain.append("**"); i += 2
+                    }
+                }
+                text[i] == '*' || text[i] == '_' -> {
+                    val end = italicEnd(text, i)
+                    if (end != null) {
+                        flush()
+                        out.add(Segment.Italic(text.substring(i + 1, end)))
                         i = end + 1
                     } else {
                         plain.append(text[i]); i++
                     }
+                }
+                text.startsWith("https://", i, true) ||
+                    text.startsWith("http://", i, true) -> {
+                    // A bare address is consumed whole even
+                    // when it stays plain, so underscores or
+                    // stars inside it can never read as marks.
+                    // It becomes tappable only where bare links
+                    // are allowed, at a word boundary, and only
+                    // when the https gate passes.
+                    val ends = bareAddressEnds(text, i)
+                    val url = text.substring(i, ends.first)
+                    val boundary = i == 0 || text[i - 1].isWhitespace() ||
+                        text[i - 1] in "([{\"'“‘«:;,"
+                    if (bareHttpsLinks && boundary &&
+                        url.startsWith("https://", true)
+                    ) {
+                        addLinkOrText(url, url)
+                    } else {
+                        plain.append(url)
+                    }
+                    i = ends.first
                 }
                 else -> {
                     plain.append(text[i]); i++
@@ -336,14 +519,189 @@ object ReleaseNotes {
             }
         }
         flush()
-        return out
+        return out to links
     }
 
+    /** One [label](url) shape: its label, address, and end index. */
+    private data class BracketLink(
+        val label: String,
+        val url: String,
+        val end: Int,
+    )
+
+    /**
+     * The bracket link opening at [start], or null when the
+     * shape is malformed and must stay literal. Parentheses in
+     * the address balance, so an address carrying its own pair
+     * is read whole. A shaped but unsafe address still parses
+     * here; the caller renders its label as plain text.
+     */
+    private fun bracketLink(text: String, start: Int): BracketLink? {
+        val close = text.indexOf("](", start + 1)
+        if (close <= start + 1) return null
+        val label = text.substring(start + 1, close)
+        if (label.isBlank() || '\n' in label) return null
+        var depth = 1
+        var j = close + 2
+        while (j < text.length) {
+            when (text[j]) {
+                '\n' -> return null
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) {
+                        val url = text.substring(close + 2, j).trim()
+                        if (url.isEmpty()) return null
+                        return BracketLink(label, url, j + 1)
+                    }
+                }
+            }
+            j++
+        }
+        return null
+    }
+
+    /**
+     * The end of a malformed bracket link opening at [start],
+     * or null when the shape is not bracket-link-like at all.
+     * Malformed means a label and the ]( opening are present
+     * but no closing parenthesis balances on the line. The
+     * literal span runs through the destination token, so the
+     * address inside cannot turn clickable on its own, while
+     * words after the token still parse normally.
+     */
+    private fun malformedBracketEnd(text: String, start: Int): Int? {
+        val close = text.indexOf("](", start + 1)
+        if (close <= start + 1) return null
+        val label = text.substring(start + 1, close)
+        if (label.isBlank() || '\n' in label) return null
+        var depth = 1
+        var j = close + 2
+        while (j < text.length && text[j] != '\n') {
+            when (text[j]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) return null
+                }
+            }
+            j++
+        }
+        var end = close + 2
+        while (end < text.length && !text[end].isWhitespace()) end++
+        return end
+    }
+
+    /**
+     * The closing index of the italic mark opening at [start],
+     * or null when it is not emphasis. The opening mark must
+     * sit at a word boundary with a non-space after it, and
+     * the closing mark needs a non-space before it and no word
+     * character after it. That is what keeps snake_case names
+     * and multiplication plain: an underscore between word
+     * characters never opens, and one inside _hello_world_
+     * never closes, so the pair around the whole name still
+     * reads as emphasis. A star inside the content ends the
+     * search, since star emphasis cannot nest here.
+     */
+    private fun italicEnd(text: String, start: Int): Int? {
+        val marker = text[start]
+        if (start > 0 &&
+            (text[start - 1].isLetterOrDigit() || text[start - 1] == '_')
+        ) {
+            return null
+        }
+        if (start + 1 >= text.length ||
+            text[start + 1].isWhitespace() ||
+            text[start + 1] == marker
+        ) {
+            return null
+        }
+        var j = start + 1
+        while (j < text.length) {
+            val c = text[j]
+            if (c == '\n') return null
+            if (c == marker) {
+                val content = text.substring(start + 1, j)
+                val after = text.getOrNull(j + 1)
+                if (content.isNotBlank() &&
+                    !content.last().isWhitespace() &&
+                    !content.endsWith("_") &&
+                    (after == null ||
+                        !(after.isLetterOrDigit() || after == '_' ||
+                            after == '*'))
+                ) {
+                    return j
+                }
+                if (marker == '*') return null
+            }
+            j++
+        }
+        return null
+    }
+
+    /**
+     * The end of the bare address opening at [start], as the
+     * link end to the token end. Sentence punctuation stuck to
+     * the end of an address in prose, and a closing bracket
+     * the address never opened, stay outside the link and
+     * render as the plain punctuation they are.
+     */
+    private fun bareAddressEnds(text: String, start: Int): Pair<Int, Int> {
+        var tokenEnd = start
+        while (tokenEnd < text.length &&
+            !text[tokenEnd].isWhitespace() &&
+            text[tokenEnd] !in "<>\"'`"
+        ) {
+            tokenEnd++
+        }
+        var linkEnd = tokenEnd
+        while (linkEnd > start) {
+            val last = text[linkEnd - 1]
+            val slice = text.substring(start, linkEnd)
+            val unbalanced = last in ")]}" &&
+                slice.count { it == '(' || it == '[' || it == '{' } <
+                slice.count { it == ')' || it == ']' || it == '}' }
+            if (last in ".,;:!?؟،…" || unbalanced) {
+                linkEnd--
+            } else {
+                break
+            }
+        }
+        return linkEnd to tokenEnd
+    }
+
+    /**
+     * The link gate: https only, no user info, no whitespace
+     * or quote characters anywhere, a dotted host of plain
+     * labels, and a sane port when one is written. Anything
+     * else renders as plain text, never tappable.
+     */
     private fun isSafeHttps(url: String): Boolean {
-        if (!url.startsWith("https://")) return false
-        val rest = url.removePrefix("https://")
-        val host = rest.substringBefore('/').substringBefore('?')
-        if (host.isEmpty() || host.contains('@') || host.contains(' ')) return false
-        return host.contains('.')
+        if (!url.startsWith("https://", true)) return false
+        if (url.any { it <= ' ' || it in "<>\"'`\\" }) return false
+        val authority = url.substring(8)
+            .substringBefore('/').substringBefore('?')
+            .substringBefore('#')
+        if (authority.isEmpty() || '@' in authority) return false
+        val host: String
+        if (':' in authority) {
+            host = authority.substringBefore(':')
+            val port = authority.substringAfter(':')
+            val portNumber = port.toIntOrNull()
+            if (port.isEmpty() || !port.all { it.isDigit() } ||
+                portNumber == null || portNumber !in 1..65535
+            ) {
+                return false
+            }
+        } else {
+            host = authority
+        }
+        if ('.' !in host) return false
+        return host.split('.').all { label ->
+            label.isNotEmpty() &&
+                !label.startsWith("-") && !label.endsWith("-") &&
+                label.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+        }
     }
 }

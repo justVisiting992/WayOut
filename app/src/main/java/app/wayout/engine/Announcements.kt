@@ -32,10 +32,14 @@ import java.time.ZoneOffset
  *   failed fetch, so reconnects never hammer GitHub and the
  *   background stays subordinate to live traffic.
  * - The remote file is untrusted input even though only the
- *   owner pushes it: plain text only, length caps, id shape
- *   validated, links https only, broken entries skipped and a
- *   broken file ignored silently. A typo can never break
- *   connecting or trap the user in a dialogue.
+ *   owner pushes it: length caps, id shape validated, links
+ *   https only, broken entries skipped and a broken file
+ *   ignored silently. A typo can never break connecting or
+ *   trap the user in a dialogue. The body may carry the same
+ *   markdown-lite styling as release notes, through the one
+ *   ReleaseNotes parser; the title and link label stay plain
+ *   text, HTML stays literal, and unsafe or malformed marks
+ *   degrade to plain words.
  * - Shown once per id: dismissal by button, link, scrim or
  *   back all remember the id. Expiry and version targeting are
  *   honored before anything shows. Several eligible entries
@@ -59,7 +63,7 @@ import java.time.ZoneOffset
  *
  * Sections: the Announcement value and its language fallback,
  * Announcements.check and eligibility, the pure parse and
- * bodyLinks roads, then AnnouncementPrefs dismissal and
+ * bodyBlocks roads, then AnnouncementPrefs dismissal and
  * throttle storage. Invariants: check is blocking and
  * single-flight on its lock and returns at most one entry. A
  * throttled check, or a fetch the server refused, still offers
@@ -120,13 +124,6 @@ data class Announcement(
     fun linkLabel(isFa: Boolean): String = linkLabel(if (isFa) "fa" else "en")
 }
 
-/** One https link found in an announcement body, by character range. */
-data class AnnouncementBodyLink(
-    val start: Int,
-    val end: Int,
-    val url: String,
-)
-
 object Announcements {
     private const val HOST = "raw.githubusercontent.com"
     private const val PATH = "/justVisiting992/WayOut/main/announcements.json"
@@ -138,9 +135,6 @@ object Announcements {
     private const val CHECK_INTERVAL_MS = 60 * 60 * 1000L
     private const val RETRY_INTERVAL_MS = 15 * 60 * 1000L
     private val ID_SHAPE = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-    private val BODY_LINK = Regex(
-        "https://[^\\s<>\"'`]+", RegexOption.IGNORE_CASE,
-    )
     private const val MAX_BODY_LINKS = 10
     private const val MAX_LINK_LENGTH = 512
     // A threshold above this is a typo, not a gate: no honest
@@ -348,49 +342,37 @@ object Announcements {
     }
 
     /**
-     * Pure link detection for the dialogue body, unit-tested.
-     * Only https URLs become clickable, never http, javascript,
-     * file or any other scheme, and never a URL carrying user
-     * info. Sentence punctuation stuck to the end of a link in
-     * prose is trimmed back out of the clickable range. The
-     * body itself stays plain text: no HTML is ever parsed.
+     * The dialogue body as markdown-lite blocks, through the
+     * release notes parser: headings, bullets, numbered items,
+     * bold, italic, code and https links, bare https addresses
+     * included, since a plain announcement has always carried
+     * its link bare in the text. Line breaks stay where the
+     * body put them, so an announcement written before styling
+     * existed renders with its old shape. At most
+     * [MAX_BODY_LINKS] links of at most [MAX_LINK_LENGTH]
+     * characters turn tappable; the rest stay plain. A body
+     * that parses to no block at all, a lone horizontal rule
+     * for example, falls back to its plain words rather than
+     * showing an empty dialogue.
      */
-    fun bodyLinks(body: String): List<AnnouncementBodyLink> {
-        val links = ArrayList<AnnouncementBodyLink>()
-        for (match in BODY_LINK.findAll(body)) {
-            if (links.size >= MAX_BODY_LINKS) break
-            var end = match.range.last + 1
-            while (end > match.range.first &&
-                body[end - 1] in ".,;:!?؟،…"
-            ) {
-                end--
-            }
-            // A closing bracket that the link never opened is
-            // prose punctuation, not part of the address.
-            while (end > match.range.first &&
-                body[end - 1] in ")]}" &&
-                body.substring(match.range.first, end)
-                    .count { it == '(' || it == '[' || it == '{' } <
-                body.substring(match.range.first, end)
-                    .count { it == ')' || it == ']' || it == '}' }
-            ) {
-                end--
-            }
-            val url = body.substring(match.range.first, end)
-            if (url.length <= MAX_LINK_LENGTH && isHttps(url) &&
-                runCatching { URL(url).host.contains('.') }
-                    .getOrDefault(false)
-            ) {
-                links.add(
-                    AnnouncementBodyLink(match.range.first, end, url),
-                )
-            }
-        }
-        return links
+    fun bodyBlocks(body: String): List<ReleaseNotes.Block> {
+        val blocks = ReleaseNotes.parse(
+            body,
+            bareHttpsLinks = true,
+            preserveLineBreaks = true,
+            maxLinks = MAX_BODY_LINKS,
+            maxLinkLength = MAX_LINK_LENGTH,
+        )
+        if (blocks.isNotEmpty() || body.isBlank()) return blocks
+        return listOf(
+            ReleaseNotes.Block.Paragraph(
+                listOf(ReleaseNotes.Segment.Text(body.trim())),
+            ),
+        )
     }
 
     /**
-     * Plain text only: format controls stripped, capped. ZWNJ and
+     * Format controls stripped, capped. ZWNJ and
      * ZWJ survive, as in UpdateChecker: Persian words are built
      * with ZWNJ (قابلیت‌های), and stripping it fuses the word into
      * a shape no Persian reader wrote. Every other format control
