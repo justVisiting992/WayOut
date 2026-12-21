@@ -7661,6 +7661,36 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * The selected check at the beginning of the line
+     * (user order 2026-12-21, exact shape): the chosen
+     * country or entry is indented forward so space opens
+     * at the line's start, and the check stands in that
+     * space, first child of its row. Layout direction
+     * mirrors the start edge: right in Persian, left in
+     * the other languages. An unchosen row carries no
+     * indent at all, its name flush at the start edge;
+     * GONE, not INVISIBLE, is what hands the width back.
+     * 24dp floor, wrap above it: at a large font scale
+     * the glyph outgrows 24dp and the slot grows with it
+     * instead of clipping the check itself.
+     */
+    private fun selectedCheckSlot(selected: Boolean): TextView =
+        TextView(this).apply {
+            text = "\u2713"
+            gravity = Gravity.CENTER
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.primary)
+            visibility = if (selected) View.VISIBLE else View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            minWidth = dp(24)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
     // ---------------------------------------------------------- country, saved exits, subscriptions
     // One sheet, three pools: Automatic, a chosen country, or
     // Saved. Selection is staged in the preserved country state
@@ -7931,6 +7961,9 @@ class MainActivity : Activity() {
                 val flag = Countries.flagOf(entry.country)
                 val countryName = if (entry.country.isNotEmpty()) Countries.nameOf(entry.country) else ""
                 row.addView(
+                    selectedCheckSlot(SavedExits.exactPick(this) == entry.raw),
+                )
+                row.addView(
                     TextView(this).apply {
                         text = listOf(flag, countryName, entry.exitIp)
                             .filter { it.isNotEmpty() }.joinToString("  ")
@@ -7939,15 +7972,6 @@ class MainActivity : Activity() {
                     },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
-                if (SavedExits.exactPick(this) == entry.raw) {
-                    row.addView(TextView(this).apply {
-                        text = "\u2713"
-                        textSize = DesignTokens.Type.Body
-                        typeface = rajdhaniBold
-                        setTextColor(palette.primary)
-                        setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
-                    })
-                }
                 row.addView(TextView(this).apply {
                     text = "\u2715"
                     textSize = DesignTokens.Type.Body
@@ -8015,16 +8039,10 @@ class MainActivity : Activity() {
             session.dismiss()
             refresh()
         }
+        header.addView(
+            selectedCheckSlot(Engine.selectedCountryCode == Engine.SAVED_CODE),
+        )
         header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        if (Engine.selectedCountryCode == Engine.SAVED_CODE) {
-            header.addView(TextView(this).apply {
-                text = "\u2713"
-                textSize = DesignTokens.Type.Body
-                typeface = rajdhaniBold
-                setTextColor(palette.primary)
-                setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
-            })
-        }
         chevron.setOnClickListener {
             val opening = submenuOpen[body] != true &&
                 body.visibility != View.VISIBLE || submenuOpen[body] == false
@@ -8094,26 +8112,31 @@ class MainActivity : Activity() {
 
     /**
      * Subscriptions, between Saved exits and Automatic: an openable
-     * entry in the Saved exits shape (header, chevron, indented
-     * rows with X removal and a check on the selected one), holding
-     * the user's own subscription links and single configs. The
-     * plus before the chevron opens the add dialog; the header text
-     * and the chevron both open and close the list, since there is
-     * no one Subscriptions pool for a header tap to select. A
-     * subscription row selects that subscription as the pool, a
-     * single config row picks exactly that config (PattNG's
-     * SubSetting list rows, adapted: name over detail, remove at
-     * the end). Each subscription and pasted list also opens:
-     * its chevron expands the contained configs as detail rows
-     * in this same sheet, phone and tablet alike, no layout
-     * fork, and tapping one contained config picks exactly
-     * that config solely, PattNG's server row inside its group.
-     * A URL subscription keeps its link beside the rows with
-     * refresh and the 12 hour auto update switch; a pasted
-     * list says plainly it has no link to update. One detail
-     * stands open at a time and its rows render a page at a
-     * time, every config reachable by Show more, so a list of
-     * thousands never builds thousands of views at once.
+     * entry holding the user's own subscription links, pasted
+     * lists and single configs. The plus before the chevron opens
+     * the add dialog; the header text and the chevron both open
+     * and close the list, since there is no one Subscriptions
+     * pool for a header tap to select. Each subscription and
+     * pasted list is its own card in the settings sections'
+     * shape (user order 2026-12-21, after the old row crowded
+     * check, chevron, refresh, switch and X beside the name and
+     * clipped the name out of view in Persian): first line the
+     * name over its count and host, the selected check and the
+     * open chevron; second line three chips, refresh, the auto
+     * update toggle and remove. The card header tap selects
+     * that subscription as the pool, the chevron expands the
+     * contained configs inside the card in this same sheet,
+     * phone and tablet alike, no layout fork, and tapping one
+     * contained config picks exactly that config solely,
+     * PattNG's server row inside its group. A single config
+     * keeps its plain row and picks exactly that config. A URL
+     * subscription refreshes by hand and auto updates every 12
+     * hours while its toggle stands on; a pasted list keeps
+     * both chips dimmed and says plainly it has no link to
+     * update. One detail stands open at a time and its rows
+     * render a page at a time, every config reachable by Show
+     * more, so a list of thousands never builds thousands of
+     * views at once.
      */
     private fun subscriptionsEntry(session: SheetSession): View {
         var armedRemoveId: String? = preservedCountry?.armedRemoveId
@@ -8125,16 +8148,13 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPaddingRelative(dp(DesignTokens.Space.S2), 0, 0, dp(DesignTokens.Space.S1))
+            // No start indent: the subscription cards stand
+            // flush at the sheet's content edge like the
+            // settings cards in their panel, and the width
+            // the indent took goes to the name and the chips.
+            setPaddingRelative(0, 0, 0, dp(DesignTokens.Space.S1))
         }
-        val headerCheck = TextView(this).apply {
-            text = "\u2713"
-            textSize = DesignTokens.Type.Body
-            typeface = rajdhaniBold
-            setTextColor(palette.primary)
-            setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
-            visibility = View.GONE
-        }
+        val headerCheck = selectedCheckSlot(false)
         fun renderBody(): LinearLayout? {
             body.removeAllViews()
             openDetailView = null
@@ -8155,241 +8175,445 @@ class MainActivity : Activity() {
                 })
                 return null
             }
+            // One removal road for the single row's X and the
+            // subscription card's Remove chip: first tap arms,
+            // second tap removes, exactly as before.
+            fun removeEntry(entry: Subscriptions.Entry, entryCode: String) {
+                if (armedRemoveId != entry.id) {
+                    armedRemoveId = entry.id
+                    preservedCountry = preservedCountry?.copy(
+                        armedRemoveId = entry.id,
+                    )
+                    renderBody()
+                    return
+                }
+                armedRemoveId = null
+                preservedCountry = preservedCountry?.copy(
+                    armedRemoveId = null,
+                )
+                val wasSelected = Engine.selectedCountryCode == entryCode
+                if (openSubscriptionId == entry.id) {
+                    openSubscriptionId = null
+                    preservedCountry = preservedCountry?.copy(
+                        openSubscriptionId = null,
+                    )
+                }
+                Subscriptions.remove(this@MainActivity, entry.id)
+                // Founded safe fallback, kept and named:
+                // removing the selected pool falls back to
+                // Automatic instead of leaving a dangling
+                // pool code pointing at a deleted entry.
+                if (wasSelected &&
+                    Engine.selectedCountryCode == entryCode
+                ) {
+                    Engine.setCountry(this@MainActivity, null)
+                }
+                subLabelCode = null
+                renderBody()
+                refresh()
+            }
+            // One action chip in the speed sheet's chip shape:
+            // Detail bold centered on a full-round fill, the
+            // 48dp touch floor, press scale. The label wraps
+            // instead of clipping, so a narrow phone and a
+            // large font grow the chip row's height and never
+            // cut a word off. The icon rides at the label's
+            // start edge, which mirrors in Persian.
+            fun actionChip(
+                label: String,
+                iconRes: Int?,
+                textColor: Int,
+                normalColor: Int,
+                pressedColor: Int,
+                description: String,
+                onClick: () -> Unit,
+            ): TextView {
+                val chip = TextView(this).apply {
+                    text = label
+                    textSize = DesignTokens.Type.Detail
+                    typeface = rajdhaniBold
+                    gravity = Gravity.CENTER
+                    minHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setPadding(
+                        dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
+                        dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
+                    )
+                    setTextColor(textColor)
+                    val states = StateListDrawable()
+                    states.addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        rounded(pressedColor, DesignTokens.Radius.Full),
+                    )
+                    states.addState(
+                        intArrayOf(),
+                        rounded(normalColor, DesignTokens.Radius.Full),
+                    )
+                    background = states
+                    contentDescription = description
+                    if (iconRes != null) {
+                        val icon = getDrawable(iconRes)?.mutate()?.apply {
+                            setTint(textColor)
+                            setBounds(0, 0, dp(18), dp(18))
+                        }
+                        if (icon != null) {
+                            setCompoundDrawablesRelative(icon, null, null, null)
+                            compoundDrawablePadding = dp(4)
+                        }
+                    }
+                    setOnClickListener { onClick() }
+                }
+                addPressScale(chip)
+                return chip
+            }
             for (entry in entries) {
                 val entryCode = when (entry.kind) {
                     Subscriptions.Kind.SUB -> "SUB:${entry.id}"
                     Subscriptions.Kind.SINGLE -> "ONE:${entry.id}"
                 }
-                val row = LinearLayout(this).apply {
+                if (entry.kind == Subscriptions.Kind.SINGLE) {
+                    // A single config keeps its plain row: name,
+                    // detail, check and X never crowded it.
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                        setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                        val states = StateListDrawable()
+                        states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                        states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                        background = states
+                        contentDescription = L10n.t("Use this config") +
+                            " " + entry.name +
+                            if (code == entryCode) L10n.t(", selected") else ""
+                        setOnClickListener {
+                            Engine.pickSubscriptionConfig(this@MainActivity, entry.id)
+                            subLabelCode = null
+                            session.dismiss()
+                            refresh()
+                        }
+                    }
+                    addPressScale(row)
+                    val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    texts.addView(TextView(this).apply {
+                        text = entry.name
+                        textSize = DesignTokens.Type.Body
+                        setTextColor(palette.onSurface)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    if (entry.detail.isNotEmpty()) {
+                        texts.addView(TextView(this).apply {
+                            text = entry.detail
+                            textSize = DesignTokens.Type.Small
+                            setTextColor(palette.onSurfaceVariant)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                    }
+                    row.addView(selectedCheckSlot(code == entryCode))
+                    row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    val armed = armedRemoveId == entry.id
+                    row.addView(TextView(this).apply {
+                        text = if (armed) L10n.t("Remove?") else "\u2715"
+                        textSize = DesignTokens.Type.Body
+                        typeface = if (armed) rajdhaniBold else null
+                        gravity = Gravity.CENTER
+                        minWidth = dp(DesignTokens.Component.MinTouchDp)
+                        minHeight = dp(DesignTokens.Component.MinTouchDp)
+                        setTextColor(if (armed) palette.error else palette.onSurfaceVariant)
+                        contentDescription = L10n.t(
+                            if (armed) "Confirm removing " + entry.name
+                            else "Remove " + entry.name
+                        )
+                        setOnClickListener { removeEntry(entry, entryCode) }
+                    })
+                    body.addView(row)
+                    continue
+                }
+                // Each subscription is its own card in the
+                // settings sections' exact shape: filled
+                // surface, hairline border, large radius, a
+                // 56dp header and the chevron in its circle.
+                // The selected card's border turns primary, so
+                // the state reads even before the check. First
+                // line: the name with its count and host under
+                // it, the check at the line's beginning when chosen,
+                // and the open button. Second
+                // line: three chips, refresh, the auto update
+                // toggle and remove. The old single row packed
+                // all of that beside the name and clipped the
+                // name out of view in Persian (user screenshot
+                // 2026-12-21); the name now owns its line and
+                // wraps to a second line before it ellipsizes.
+                val selected = code == entryCode
+                val entryContainer = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = rounded(
+                        palette.surfaceContainer, DesignTokens.Radius.Card,
+                        if (selected) palette.primary else palette.outlineVariant,
+                    )
+                }
+                val headerRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                    setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
+                    minimumHeight = dp(56)
+                    setPadding(
+                        dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1),
+                        dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S1),
+                    )
                     val states = StateListDrawable()
                     states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
                     states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                     background = states
-                    contentDescription = L10n.t(when (entry.kind) {
-                        Subscriptions.Kind.SUB -> "Use this subscription"
-                        Subscriptions.Kind.SINGLE -> "Use this config"
-                    })
+                    contentDescription = L10n.t("Use this subscription") +
+                        " " + entry.name +
+                        if (selected) L10n.t(", selected") else ""
+                    // The header tap still selects the whole
+                    // pool, as the row tap did; the chevron and
+                    // the chips consume their own taps.
                     setOnClickListener {
-                        when (entry.kind) {
-                            Subscriptions.Kind.SUB ->
-                                Engine.selectSubscription(this@MainActivity, entry.id)
-                            Subscriptions.Kind.SINGLE ->
-                                Engine.pickSubscriptionConfig(this@MainActivity, entry.id)
-                        }
+                        Engine.selectSubscription(this@MainActivity, entry.id)
                         subLabelCode = null
                         session.dismiss()
                         refresh()
                     }
                 }
-                addPressScale(row)
+                addPressScale(headerRow)
                 val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                 texts.addView(TextView(this).apply {
                     text = entry.name
                     textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniBold
                     setTextColor(palette.onSurface)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                // Count first, so it can never be the part
+                // that ellipsizes away; the host, or the
+                // pasted list wording, follows. Both halves
+                // are translated on their own: joined first,
+                // neither matched a table entry and Persian
+                // read this line in English.
+                val detail = listOf(
+                    L10n.t(
+                        if (entry.count == 1) "1 config"
+                        else "${entry.count} configs"
+                    ),
+                    L10n.t(entry.detail),
+                ).filter { it.isNotEmpty() }.joinToString(" \u00b7 ")
+                texts.addView(TextView(this).apply {
+                    text = detail
+                    textSize = DesignTokens.Type.Small
+                    setTextColor(palette.onSurfaceVariant)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 })
-                val detail = when (entry.kind) {
-                    Subscriptions.Kind.SUB -> listOf(
-                        entry.detail,
-                        L10n.t(if (entry.count == 1) "1 config" else "${entry.count} configs"),
-                    ).filter { it.isNotEmpty() }.joinToString(" \u00b7 ")
-                    Subscriptions.Kind.SINGLE -> entry.detail
+                headerRow.addView(selectedCheckSlot(selected))
+                headerRow.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                // Open this subscription or pasted list: the
+                // chevron expands its contained configs inside
+                // the card, below the chips.
+                val open = openSubscriptionId == entry.id
+                val detailChevron = ImageView(this).apply {
+                    setImageResource(R.drawable.ic_chevron)
+                    setColorFilter(palette.onSurfaceVariant)
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
+                    background = rounded(
+                        palette.surfaceContainerHigh, DesignTokens.Radius.Full,
+                    )
+                    rotation = if (open) 180f else 0f
+                    contentDescription = L10n.t(
+                        if (open) "Hide configs" else "Show configs"
+                    ) + " " + entry.name
                 }
-                if (detail.isNotEmpty()) {
-                    texts.addView(TextView(this).apply {
-                        text = detail
-                        textSize = DesignTokens.Type.Small
-                        setTextColor(palette.onSurfaceVariant)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                }
-                row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                if (code == entryCode) {
-                    row.addView(TextView(this).apply {
-                        text = "\u2713"
-                        textSize = DesignTokens.Type.Body
-                        typeface = rajdhaniBold
-                        setTextColor(palette.primary)
-                        setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
-                    })
-                }
-                if (entry.kind == Subscriptions.Kind.SUB) {
-                    // Open this subscription or pasted list:
-                    // the chevron expands its contained configs
-                    // below the row, the row tap itself still
-                    // selects the whole pool.
-                    val open = openSubscriptionId == entry.id
-                    val detailChevron = ImageView(this).apply {
-                        setImageResource(R.drawable.ic_chevron)
-                        setColorFilter(palette.onSurfaceVariant)
-                        setPadding(dp(14), dp(14), dp(14), dp(14))
-                        background = rounded(
-                            palette.surfaceContainerHigh, DesignTokens.Radius.Full,
+                detailChevron.setOnClickListener {
+                    if (openSubscriptionId == entry.id) {
+                        openSubscriptionId = null
+                        preservedCountry = preservedCountry?.copy(
+                            openSubscriptionId = null,
                         )
-                        rotation = if (open) 180f else 0f
-                        contentDescription = L10n.t(
-                            if (open) "Hide configs" else "Show configs"
-                        ) + " " + entry.name
+                        openDetailView?.let { animateSubmenuBody(it, false) }
+                        detailChevron.contentDescription =
+                            L10n.t("Show configs") + " " + entry.name
+                        detailChevron.animate().rotation(0f)
+                            .setDuration(DesignTokens.Motion.CollapseMs)
+                            .setInterpolator(DesignTokens.Motion.emphasized())
+                            .start()
+                    } else {
+                        openSubscriptionId = entry.id
+                        openSubscriptionShown = 200
+                        preservedCountry = preservedCountry?.copy(
+                            openSubscriptionId = entry.id,
+                            openSubscriptionShown = 200,
+                        )
+                        val detailView = renderBody()
+                        if (detailView != null) animateSubmenuBody(detailView, true)
                     }
-                    detailChevron.setOnClickListener {
-                        if (openSubscriptionId == entry.id) {
-                            openSubscriptionId = null
-                            preservedCountry = preservedCountry?.copy(
-                                openSubscriptionId = null,
-                            )
-                            openDetailView?.let { animateSubmenuBody(it, false) }
-                            detailChevron.contentDescription =
-                                L10n.t("Show configs") + " " + entry.name
-                            detailChevron.animate().rotation(0f)
-                                .setDuration(DesignTokens.Motion.CollapseMs)
-                                .setInterpolator(DesignTokens.Motion.emphasized())
-                                .start()
-                        } else {
-                            openSubscriptionId = entry.id
-                            openSubscriptionShown = 200
-                            preservedCountry = preservedCountry?.copy(
-                                openSubscriptionId = entry.id,
-                                openSubscriptionShown = 200,
-                            )
-                            val detail = renderBody()
-                            if (detail != null) animateSubmenuBody(detail, true)
-                        }
-                    }
-                    addPressScale(detailChevron)
-                    row.addView(
-                        detailChevron,
-                        LinearLayout.LayoutParams(
-                            dp(DesignTokens.Component.MinTouchDp),
-                            dp(DesignTokens.Component.MinTouchDp),
-                        ),
+                }
+                addPressScale(detailChevron)
+                headerRow.addView(
+                    detailChevron,
+                    LinearLayout.LayoutParams(
+                        dp(DesignTokens.Component.MinTouchDp),
+                        dp(DesignTokens.Component.MinTouchDp),
+                    ),
+                )
+                entryContainer.addView(headerRow)
+                // The three chips share the card's width
+                // equally and stretch to one height, so the
+                // auto chip's second line never leaves the
+                // other two floating short. A pasted list has
+                // no link: its refresh and auto chips stay in
+                // place, dimmed, and a tap says why instead
+                // of pretending either can work.
+                val chipsRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.FILL_VERTICAL
+                    setPaddingRelative(
+                        dp(DesignTokens.Space.S2), 0,
+                        dp(DesignTokens.Space.S2), dp(DesignTokens.Space.S2),
                     )
                 }
-                if (entry.hasUrl) {
-                    // PattNG SubSetting row: a refresh button in
-                    // front of each subscription, then its
-                    // auto-update switch, remove last. The row
-                    // tap still selects; these controls consume
-                    // their own taps.
-                    val busy = entry.refreshing ||
-                        entry.id in refreshingSubscriptionIds
-                    row.addView(ImageView(this).apply {
-                        setImageResource(R.drawable.ic_autorenew)
-                        setColorFilter(
-                            if (busy) palette.outline else palette.onSurfaceVariant,
-                        )
-                        setPadding(dp(14), dp(14), dp(14), dp(14))
-                        alpha = if (busy) 0.45f else 1f
-                        isEnabled = !busy
-                        contentDescription = L10n.t("Update subscription") +
-                            " " + entry.name
-                        setOnClickListener {
-                            if (!refreshingSubscriptionIds.add(entry.id)) {
-                                return@setOnClickListener
-                            }
-                            renderBody()
-                            val appContext = applicationContext
-                            thread(name = "wayout-sub-manual-refresh", isDaemon = true) {
-                                val message = runCatching {
-                                    Subscriptions.refreshManual(appContext, entry.id)
-                                }.getOrElse {
-                                    it.message ?: "Update failed, cache kept"
-                                }
-                                runOnUiThread {
-                                    refreshingSubscriptionIds.remove(entry.id)
-                                    subLabelCode = null
-                                    toast(message)
-                                    renderBody()
-                                    refresh()
-                                }
-                            }
+                val busy = entry.refreshing ||
+                    entry.id in refreshingSubscriptionIds
+                val refreshChip = actionChip(
+                    label = L10n.t("Refresh"),
+                    iconRes = R.drawable.ic_autorenew,
+                    textColor = palette.onSurfaceVariant,
+                    normalColor = palette.surfaceContainerHigh,
+                    pressedColor = palette.primaryContainer,
+                    description = if (entry.hasUrl) {
+                        L10n.t("Update subscription") + " " + entry.name
+                    } else {
+                        L10n.t("That subscription has no link to update")
+                    },
+                ) {
+                    if (!entry.hasUrl) {
+                        toast("That subscription has no link to update")
+                        return@actionChip
+                    }
+                    if (!refreshingSubscriptionIds.add(entry.id)) {
+                        return@actionChip
+                    }
+                    renderBody()
+                    val appContext = applicationContext
+                    thread(name = "wayout-sub-manual-refresh", isDaemon = true) {
+                        val message = runCatching {
+                            Subscriptions.refreshManual(appContext, entry.id)
+                        }.getOrElse {
+                            it.message ?: "Update failed, cache kept"
                         }
-                    }, LinearLayout.LayoutParams(
-                        dp(DesignTokens.Component.MinTouchDp),
-                        dp(DesignTokens.Component.MinTouchDp),
-                    ))
-                    val autoSwitch = paletteSwitch(entry.autoUpdate) { isChecked ->
-                        if (!Subscriptions.setAutoUpdate(
-                                this@MainActivity, entry.id, isChecked,
-                            )
-                        ) {
-                            toast("Auto update could not be saved")
+                        runOnUiThread {
+                            refreshingSubscriptionIds.remove(entry.id)
+                            subLabelCode = null
+                            toast(message)
                             renderBody()
+                            refresh()
                         }
                     }
-                    autoSwitch.contentDescription =
-                        L10n.t("Auto update every 12 hours") + " " + entry.name
-                    // Compact seat, PattNG's scaled row switch:
-                    // the settings switch at row scale.
-                    autoSwitch.scaleX = 0.7f
-                    autoSwitch.scaleY = 0.7f
-                    row.addView(autoSwitch)
                 }
-                row.addView(TextView(this).apply {
-                    val armed = armedRemoveId == entry.id
-                    text = if (armed) L10n.t("Remove?") else "\u2715"
-                    textSize = DesignTokens.Type.Body
-                    typeface = if (armed) rajdhaniBold else null
-                    gravity = Gravity.CENTER
-                    minWidth = dp(DesignTokens.Component.MinTouchDp)
-                    minHeight = dp(DesignTokens.Component.MinTouchDp)
-                    setTextColor(if (armed) palette.error else palette.onSurfaceVariant)
-                    contentDescription = L10n.t(
+                refreshChip.alpha = if (busy || !entry.hasUrl) 0.45f else 1f
+                refreshChip.isEnabled = !busy
+                chipsRow.addView(
+                    refreshChip,
+                    LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                    ),
+                )
+                // The auto update toggle chip: filled primary
+                // with a check and its On line while the 12
+                // hour update stands, plain with its Off line
+                // while it does not. Same stored switch state
+                // and same save road as the row switch had.
+                val autoOn = entry.hasUrl && entry.autoUpdate
+                val autoChip = actionChip(
+                    label = L10n.t("Auto update") + "\n" +
+                        L10n.t(if (autoOn) "On" else "Off"),
+                    iconRes = if (autoOn) R.drawable.ic_check else null,
+                    textColor = if (autoOn) {
+                        palette.onPrimary
+                    } else {
+                        palette.onSurfaceVariant
+                    },
+                    normalColor = if (autoOn) {
+                        palette.primary
+                    } else {
+                        palette.surfaceContainerHigh
+                    },
+                    pressedColor = if (autoOn) {
+                        palette.primaryPressed
+                    } else {
+                        palette.primaryContainer
+                    },
+                    description = if (entry.hasUrl) {
+                        L10n.t("Auto update every 12 hours") + " " +
+                            entry.name +
+                            L10n.t(if (autoOn) ", on" else ", off")
+                    } else {
+                        L10n.t("That subscription has no link to update")
+                    },
+                ) {
+                    if (!entry.hasUrl) {
+                        toast("That subscription has no link to update")
+                        return@actionChip
+                    }
+                    if (!Subscriptions.setAutoUpdate(
+                            this@MainActivity, entry.id, !entry.autoUpdate,
+                        )
+                    ) {
+                        toast("Auto update could not be saved")
+                    }
+                    renderBody()
+                }
+                autoChip.alpha = if (entry.hasUrl) 1f else 0.45f
+                chipsRow.addView(
+                    autoChip,
+                    LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                    ).apply { marginStart = dp(DesignTokens.Space.S1) },
+                )
+                val armed = armedRemoveId == entry.id
+                val removeChip = actionChip(
+                    label = L10n.t(if (armed) "Remove?" else "Remove"),
+                    iconRes = if (armed) null else R.drawable.ic_close,
+                    textColor = if (armed) {
+                        palette.error
+                    } else {
+                        palette.onSurfaceVariant
+                    },
+                    normalColor = if (armed) {
+                        palette.errorContainer
+                    } else {
+                        palette.surfaceContainerHigh
+                    },
+                    pressedColor = if (armed) {
+                        palette.errorContainer
+                    } else {
+                        palette.primaryContainer
+                    },
+                    description = L10n.t(
                         if (armed) "Confirm removing " + entry.name
                         else "Remove " + entry.name
-                    )
-                    setOnClickListener {
-                        if (armedRemoveId != entry.id) {
-                            armedRemoveId = entry.id
-                            preservedCountry = preservedCountry?.copy(
-                                armedRemoveId = entry.id,
-                            )
-                            renderBody()
-                            return@setOnClickListener
-                        }
-                        armedRemoveId = null
-                        preservedCountry = preservedCountry?.copy(
-                            armedRemoveId = null,
-                        )
-                        val wasSelected = Engine.selectedCountryCode == entryCode
-                        if (openSubscriptionId == entry.id) {
-                            openSubscriptionId = null
-                            preservedCountry = preservedCountry?.copy(
-                                openSubscriptionId = null,
-                            )
-                        }
-                        Subscriptions.remove(this@MainActivity, entry.id)
-                        // Founded safe fallback, kept and named:
-                        // removing the selected pool falls back to
-                        // Automatic instead of leaving a dangling
-                        // pool code pointing at a deleted entry.
-                        if (wasSelected &&
-                            Engine.selectedCountryCode == entryCode
-                        ) {
-                            Engine.setCountry(this@MainActivity, null)
-                        }
-                        subLabelCode = null
-                        renderBody()
-                        refresh()
-                    }
-                })
-                val entryContainer = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                entryContainer.addView(row)
+                    ),
+                ) { removeEntry(entry, entryCode) }
+                chipsRow.addView(
+                    removeChip,
+                    LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                    ).apply { marginStart = dp(DesignTokens.Space.S1) },
+                )
+                entryContainer.addView(chipsRow)
                 if (entry.kind == Subscriptions.Kind.SUB &&
                     openSubscriptionId == entry.id
                 ) {
                     val detail = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
+                        // Inside the card now: a small inset on
+                        // both sides, so config names keep the
+                        // width the old row indent took.
                         setPaddingRelative(
-                            dp(DesignTokens.Space.S2), 0, 0,
+                            dp(DesignTokens.Space.S1), 0,
+                            dp(DesignTokens.Space.S1),
                             dp(DesignTokens.Space.S1),
                         )
                     }
@@ -8446,6 +8670,7 @@ class MainActivity : Activity() {
                         }
                     }
                     addPressScale(wholeRow)
+                    wholeRow.addView(selectedCheckSlot(wholeSelected))
                     wholeRow.addView(
                         TextView(this).apply {
                             text = L10n.t("Use whole subscription")
@@ -8457,14 +8682,6 @@ class MainActivity : Activity() {
                             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                         ),
                     )
-                    if (wholeSelected) {
-                        wholeRow.addView(TextView(this).apply {
-                            text = "\u2713"
-                            textSize = DesignTokens.Type.Body
-                            typeface = rajdhaniBold
-                            setTextColor(palette.primary)
-                        })
-                    }
                     detail.addView(wholeRow)
                     val configs = Subscriptions.configsOf(this, entry.id)
                     if (configs.isEmpty()) {
@@ -8533,22 +8750,16 @@ class MainActivity : Activity() {
                             ellipsize = TextUtils.TruncateAt.END
                         })
                         configRow.addView(
+                            selectedCheckSlot(
+                                code == entryCode && exactRaw == config.raw,
+                            ),
+                        )
+                        configRow.addView(
                             configTexts,
                             LinearLayout.LayoutParams(
                                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                             ),
                         )
-                        if (code == entryCode && exactRaw == config.raw) {
-                            configRow.addView(TextView(this).apply {
-                                text = "\u2713"
-                                textSize = DesignTokens.Type.Body
-                                typeface = rajdhaniBold
-                                setTextColor(palette.primary)
-                                setPaddingRelative(
-                                    0, 0, dp(DesignTokens.Space.S1), 0,
-                                )
-                            })
-                        }
                         detail.addView(configRow)
                     }
                     if (configs.size > openSubscriptionShown) {
@@ -8572,7 +8783,14 @@ class MainActivity : Activity() {
                     }
                     entryContainer.addView(detail)
                 }
-                body.addView(entryContainer)
+                // The settings cards' gap: one S1 above each.
+                body.addView(
+                    entryContainer,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = dp(DesignTokens.Space.S1) },
+                )
             }
             return openDetailView
         }
@@ -8646,8 +8864,8 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
         })
         texts.setOnClickListener { toggle() }
-        header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(headerCheck)
+        header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(
             plus,
             LinearLayout.LayoutParams(
@@ -8995,19 +9213,10 @@ class MainActivity : Activity() {
                 setTextColor(palette.onSurfaceVariant)
             })
         }
+        row.addView(
+            selectedCheckSlot(Engine.selectedCountryCode == code),
+        )
         row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        if (Engine.selectedCountryCode == code) {
-            row.addView(
-                TextView(this).apply {
-                    text = "\u2713"
-                    gravity = Gravity.CENTER
-                    textSize = DesignTokens.Type.Body
-                    typeface = rajdhaniBold
-                    setTextColor(palette.primary)
-                },
-                LinearLayout.LayoutParams(dp(24), LinearLayout.LayoutParams.WRAP_CONTENT),
-            )
-        }
         return row
     }
 
