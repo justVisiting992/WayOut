@@ -8234,9 +8234,15 @@ class MainActivity : Activity() {
                     typeface = rajdhaniBold
                     gravity = Gravity.CENTER
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
+                    // Wrap to at most two lines, never clip a
+                    // word and never grow into a tall circle:
+                    // the row gives wider labels wider chips
+                    // (chipWeight below), so two lines is the
+                    // worst case even at large font.
+                    maxLines = 2
                     setPadding(
-                        dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
-                        dp(DesignTokens.Space.S1), dp(DesignTokens.Space.S1),
+                        dp(DesignTokens.Space.S1), dp(6),
+                        dp(DesignTokens.Space.S1), dp(6),
                     )
                     setTextColor(textColor)
                     val states = StateListDrawable()
@@ -8264,6 +8270,26 @@ class MainActivity : Activity() {
                 }
                 addPressScale(chip)
                 return chip
+            }
+            // Intelligent chip widths (user screenshot
+            // 2026-12-21: equal thirds plus an On line made
+            // the auto chip a giant blue circle). Each
+            // chip's share of the row is proportional to
+            // its measured label, icon and padding, in
+            // the active language and font scale, clamped
+            // so a short Remove never starves and a long
+            // Auto update never swallows the row. The
+            // label then wraps inside a width that fits
+            // its words instead of stacking three lines
+            // in a narrow third.
+            fun chipWeight(chip: TextView): Float {
+                val labelWidth = chip.paint.measureText(chip.text.toString())
+                val iconWidth = chip.compoundDrawablesRelative
+                    .filterNotNull()
+                    .sumOf { it.bounds.width() + chip.compoundDrawablePadding }
+                val desired = labelWidth + iconWidth +
+                    chip.paddingStart + chip.paddingEnd
+                return desired.coerceIn(dp(76).toFloat(), dp(240).toFloat())
             }
             for (entry in entries) {
                 val entryCode = when (entry.kind) {
@@ -8460,9 +8486,9 @@ class MainActivity : Activity() {
                 )
                 entryContainer.addView(headerRow)
                 // The three chips share the card's width
-                // equally and stretch to one height, so the
-                // auto chip's second line never leaves the
-                // other two floating short. A pasted list has
+                // in proportion to their measured labels
+                // and stretch to one height, so no chip
+                // floats short and none balloons. A pasted list has
                 // no link: its refresh and auto chips stay in
                 // place, dimmed, and a tap says why instead
                 // of pretending either can work.
@@ -8517,19 +8543,22 @@ class MainActivity : Activity() {
                 chipsRow.addView(
                     refreshChip,
                     LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT,
+                        chipWeight(refreshChip),
                     ),
                 )
-                // The auto update toggle chip: filled primary
-                // with a check and its On line while the 12
-                // hour update stands, plain with its Off line
-                // while it does not. Same stored switch state
-                // and same save road as the row switch had.
+                // The auto update toggle chip: the fill
+                // itself is the state, filled primary while
+                // the 12 hour update stands, plain while it
+                // does not. No On or Off word and no check
+                // sign (user order 2026-12-21); the spoken
+                // description still names the state. Same
+                // stored switch state and save road as the
+                // row switch had.
                 val autoOn = entry.hasUrl && entry.autoUpdate
                 val autoChip = actionChip(
-                    label = L10n.t("Auto update") + "\n" +
-                        L10n.t(if (autoOn) "On" else "Off"),
-                    iconRes = if (autoOn) R.drawable.ic_check else null,
+                    label = L10n.t("Auto update"),
+                    iconRes = null,
                     textColor = if (autoOn) {
                         palette.onPrimary
                     } else {
@@ -8569,7 +8598,8 @@ class MainActivity : Activity() {
                 chipsRow.addView(
                     autoChip,
                     LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT,
+                        chipWeight(autoChip),
                     ).apply { marginStart = dp(DesignTokens.Space.S1) },
                 )
                 val armed = armedRemoveId == entry.id
@@ -8599,7 +8629,8 @@ class MainActivity : Activity() {
                 chipsRow.addView(
                     removeChip,
                     LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT,
+                        chipWeight(removeChip),
                     ).apply { marginStart = dp(DesignTokens.Space.S1) },
                 )
                 entryContainer.addView(chipsRow)

@@ -66,8 +66,16 @@ class SubscriptionCardTest {
         val autoAt = entry.indexOf("label = L10n.t(\"Auto update\")")
         val removeAt = entry.indexOf("L10n.t(if (armed) \"Remove?\" else \"Remove\")")
         assertTrue(refreshAt >= 0 && autoAt > refreshAt && removeAt > autoAt)
-        // Equal shares of the card width, one shared height.
+        // Proportional shares of the card width, measured
+        // from each label, one shared height. Equal thirds
+        // plus an On line made the auto chip a giant
+        // circle in the 2026-12-21 screenshot.
         assertTrue(entry.contains("gravity = Gravity.FILL_VERTICAL"))
+        assertTrue(entry.contains("chipWeight(refreshChip)"))
+        assertTrue(entry.contains("chipWeight(autoChip)"))
+        assertTrue(entry.contains("chipWeight(removeChip)"))
+        assertTrue(entry.contains("chip.paint.measureText"))
+        assertTrue(entry.contains("maxLines = 2"))
     }
 
     @Test
@@ -92,5 +100,21 @@ class SubscriptionCardTest {
         assertTrue(entry.contains("Subscriptions.refreshManual(appContext, entry.id)"))
         assertTrue(entry.contains("Subscriptions.setAutoUpdate("))
         assertTrue(entry.contains("Subscriptions.remove(this@MainActivity, entry.id)"))
+    }
+
+    @Test
+    fun autoChipStateIsColorAlone() {
+        val entry = subscriptionsEntry()
+        // No On or Off word, no check sign on the middle
+        // chip: the fill itself is the state (user order
+        // 2026-12-21). The spoken description may still
+        // name the state.
+        assertTrue(!entry.contains("L10n.t(if (autoOn) \"On\" else \"Off\")"))
+        val autoAt = entry.indexOf("val autoChip = actionChip(")
+        val autoBlock = entry.substring(autoAt, autoAt + 400)
+        assertTrue(autoBlock.contains("label = L10n.t(\"Auto update\")"))
+        assertTrue(autoBlock.contains("iconRes = null"))
+        assertTrue(!autoBlock.contains("ic_check"))
+        assertTrue(entry.contains("palette.primary"))
     }
 }
