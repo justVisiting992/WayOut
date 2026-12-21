@@ -5,10 +5,13 @@ name: Build WayOut
 # in android.yml and windows.yml, each on its own path
 # triggers, so one platform's red run never blocks the
 # other's artifact. A version release still lands as one
-# bot-authored release carrying both platforms: this
-# workflow resolves the version, calls both platform
-# workflows at the same commit, and publishes only when
-# both are green.
+# bot-authored release: this workflow resolves the
+# version, calls the chosen platform workflows at the
+# same commit, and publishes only when every chosen
+# platform is green. Platforms input (2026-12-21):
+# android publishes the two APKs alone, Windows later;
+# both is the full same-release road. A tag push has no
+# input and keeps the full both-platforms road.
 on:
   push:
     tags: ['v*']
@@ -18,6 +21,12 @@ on:
         description: "Release version, for example v0.9.15-beta."
         required: true
         type: string
+      platforms:
+        description: "android publishes APKs only; both adds Windows."
+        required: true
+        default: android
+        type: choice
+        options: [android, both]
 
 permissions:
   contents: read
@@ -35,6 +44,7 @@ jobs:
     outputs:
       release: ${{ steps.mode.outputs.release }}
       version: ${{ steps.mode.outputs.version }}
+      platforms: ${{ steps.mode.outputs.platforms }}
     steps:
       # This repo uses SHA-256 object IDs, which actions/checkout cannot
       # fetch (it initializes a SHA-1 repo). Check out by hand instead.
@@ -68,6 +78,7 @@ jobs:
         id: mode
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
         run: |
           set -euo pipefail
           VERSION=""
@@ -80,9 +91,18 @@ jobs:
             fi
             VERSION="${INPUT_VERSION}"
           fi
+          PLATFORMS="${INPUT_PLATFORMS:-both}"
+          case "$PLATFORMS" in
+            android|both) ;;
+            *)
+              echo "::error::Platforms must be android or both, got: $PLATFORMS"
+              exit 1
+              ;;
+          esac
           if [ -z "$VERSION" ]; then
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "version=" >> "$GITHUB_OUTPUT"
+            echo "platforms=$PLATFORMS" >> "$GITHUB_OUTPUT"
             echo "Debug build, no release."
             exit 0
           fi
@@ -106,7 +126,8 @@ jobs:
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "release=true" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Release build: $VERSION, notes from $NOTES"
+          echo "platforms=$PLATFORMS" >> "$GITHUB_OUTPUT"
+          echo "Release build: $VERSION ($PLATFORMS), notes from $NOTES"
 
   android:
     needs: mode
@@ -118,6 +139,7 @@ jobs:
 
   windows:
     needs: mode
+    if: needs.mode.outputs.platforms == 'both'
     uses: ./.github/workflows/windows.yml
     with:
       release: true
@@ -126,13 +148,21 @@ jobs:
 
   publish:
     needs: [mode, android, windows]
-    if: needs.mode.outputs.release == 'true'
+    # Android-only road: windows is skipped, never failed.
+    # Publish still refuses unless Android is green and,
+    # on the both road, Windows is green too.
+    if: >-
+      always() && needs.mode.outputs.release == 'true' &&
+      needs.android.result == 'success' &&
+      (needs.mode.outputs.platforms == 'android' ||
+       needs.windows.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     env:
       RELEASE_VERSION: ${{ needs.mode.outputs.version }}
+      PLATFORMS: ${{ needs.mode.outputs.platforms }}
     steps:
       # Same hand checkout as the build job: SHA-256 object
       # IDs, exact github.sha. The publish step needs the
@@ -154,6 +184,7 @@ jobs:
       # Same release ruling: Windows assets ride the same version
       # release as the APKs, never a separate Windows release.
       - name: Download Windows assets
+        if: needs.mode.outputs.platforms == 'both'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: wayout-windows
@@ -206,6 +237,7 @@ jobs:
           # rebuilt sums,
           # and --strict makes a malformed line fail instead
           # of being skipped with a warning.
+          if [ "$PLATFORMS" = "both" ]; then
           expected_sums="$(printf '%s\n' \
             "WayOut-${RELEASE_VERSION}-win-arm64-setup.exe" \
             "WayOut-${RELEASE_VERSION}-win-arm64.zip" \
@@ -217,23 +249,31 @@ jobs:
             exit 1
           fi
           (cd dist-win && sha256sum --strict -c SHA256SUMS.txt)
+          fi
           cp dist-in/app-arm64-v8a-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           cp dist-in/app-armeabi-v7a-release.apk "dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
-          cp dist-win/WayOut-${RELEASE_VERSION}-win-x64.zip dist/
-          cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64.zip dist/
-          cp dist-win/WayOut-${RELEASE_VERSION}-win-x64-setup.exe dist/
-          cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe dist/
-          # Release sums cover every asset, APKs included, as
-          # the README promises; the Windows-only sums file is
-          # rebuilt here over all six release assets.
+          if [ "$PLATFORMS" = "both" ]; then
+            cp dist-win/WayOut-${RELEASE_VERSION}-win-x64.zip dist/
+            cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64.zip dist/
+            cp dist-win/WayOut-${RELEASE_VERSION}-win-x64-setup.exe dist/
+            cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe dist/
+          fi
+          # Release sums cover every asset in this release,
+          # APKs included, as the README promises.
           (cd dist && sha256sum WayOut-${RELEASE_VERSION}-* | sort -k2) > dist/SHA256SUMS.txt
           APK_ARM64="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
           APK_ARMV7="dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
-          WIN_X64="dist/WayOut-${RELEASE_VERSION}-win-x64.zip"
-          WIN_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64.zip"
-          WIN_SETUP_X64="dist/WayOut-${RELEASE_VERSION}-win-x64-setup.exe"
-          WIN_SETUP_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe"
           SUMS="dist/SHA256SUMS.txt"
+          ASSETS=("$APK_ARM64" "$APK_ARMV7")
+          if [ "$PLATFORMS" = "both" ]; then
+            ASSETS+=(
+              "dist/WayOut-${RELEASE_VERSION}-win-x64.zip"
+              "dist/WayOut-${RELEASE_VERSION}-win-arm64.zip"
+              "dist/WayOut-${RELEASE_VERSION}-win-x64-setup.exe"
+              "dist/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe"
+            )
+          fi
+          ASSETS+=("$SUMS")
           NOTES="docs/releases/${RELEASE_VERSION}.md"
           PRE=""
           case "${RELEASE_VERSION}" in *-*) PRE="--prerelease" ;; esac
@@ -243,7 +283,7 @@ jobs:
               exit 1
             fi
             echo "Bot-created release already exists, refreshing asset and notes."
-            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" "$WIN_X64" "$WIN_ARM64" "$WIN_SETUP_X64" "$WIN_SETUP_ARM64" "$SUMS" --clobber
+            gh release upload "${RELEASE_VERSION}" "${ASSETS[@]}" --clobber
             if [ -n "$PRE" ]; then
               gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease
             else
@@ -263,11 +303,6 @@ jobs:
               --notes-file "$NOTES" \
               $PRE \
               $TARGET \
-              "$APK_ARM64" \
-              "$APK_ARMV7" \
-              "$WIN_X64" \
-              "$WIN_ARM64" \
-              "$WIN_SETUP_X64" "$WIN_SETUP_ARM64" \
-              "$SUMS"
+              "${ASSETS[@]}"
           fi
           gh release view "${RELEASE_VERSION}" --json author,tagName,isPrerelease,url
