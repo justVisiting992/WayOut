@@ -184,7 +184,7 @@ public sealed class XrayStatsClient : IDisposable
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
             Content = new ByteArrayContent(
-                Frame(EncodeQueryStatsRequest("inbound>>>", reset: false))),
+                Frame(EncodeQueryStatsRequest("", reset: false))),
         };
         request.Headers.TryAddWithoutValidation("TE", "trailers");
         request.Content.Headers.ContentType =
