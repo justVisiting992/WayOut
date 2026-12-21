@@ -1,6 +1,6 @@
 <div align="center">
 
-| [English](README.md) | [<img src="docs/lion-and-sun-flag.svg" width="22" alt="Lion and sun flag"> پارسی](README.fa.md) |
+| [English](README.md) | [<img src="docs/lion-and-sun-flag.svg" width="22" alt="Lion and sun flag"> پارسی](README.fa.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) |
 | :---: | :---: |
 
 <img src="docs/icon.png" width="128" alt="WayOut icon">
@@ -24,7 +24,7 @@ the entry first.
 ![Languages](https://img.shields.io/badge/LANGUAGES-ENGLISH_%C2%B7_PARSI_%C2%B7_ZH_%C2%B7_RU-1E88E5?style=for-the-badge&labelColor=404040)
 ![Updates](https://img.shields.io/badge/UPDATES-VIA_GITHUB-FF9800?style=for-the-badge&labelColor=404040)
 
-**[⬇️ Download](#download) · [📸 Screenshots](#screenshots) · [✨ Features](#features) · [🔗 How it works](#how-it-works) · [⚠️ Good to know](#good-to-know) · [🙏 Built on](#built-on)**
+**[⬇️ Download](#download) · [📸 Screenshots](#screenshots) · [✨ Features](#features) · [🔗 How it works](#how-it-works) · [⚠️ Good to know](#good-to-know) · [❤️ Support](#support) · [🙏 Built on](#built-on)**
 
 </div>
 
@@ -74,7 +74,7 @@ release.
 ## <a id="screenshots"></a>📸 Screenshots
 
 | Dark | Light | AMOLED | پارسی |
-|:---:|:---:|:---:|:---:|
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | <img src="docs/screenshots/01-main-dark.png" width="200"> | <img src="docs/screenshots/02-main-light.png" width="200"> | <img src="docs/screenshots/03-main-amoled.png" width="200"> | <img src="docs/screenshots/04-main-persian.png" width="200"> |
 
 | Exit country | IP cleanness | Speed test | Session steps |
@@ -165,6 +165,21 @@ background.
   Everything else is resolved and carried through the chain.
 
 </details>
+
+## <a id="support"></a>❤️ Support Me
+
+WayOut is free and independent, made by one developer. Keeping it
+alive takes a lot of time and effort. If it helped you, please
+consider a donation.
+
+| Coin | Network | Address |
+|---|---|---|
+| USDT | TRC20 | `TM1af8sE86r61wqwpuicD46EK622FWDnut` |
+| USDT | BEP20 | `0xfbd156D521455C7438BB13112dDaEF7dD172a3e2` |
+| TON (GRAM) | TON | `UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5` |
+
+Check the network before sending. Crypto sent on the wrong network
+can be lost for good.
 
 ## <a id="built-on"></a>🙏 Built on
 

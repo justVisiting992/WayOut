@@ -6,6 +6,8 @@
 <tr>
 <td align="center"><a href="README.fa.md"><img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی</a></td>
 <td align="center"><a href="README.md">English</a></td>
+<td align="center"><a href="README.zh-CN.md">简体中文</a></td>
+<td align="center"><a href="README.ru.md">Русский</a></td>
 </tr>
 </table>
 
@@ -34,7 +36,7 @@
 
 <div align="center">
 
-**[⬇️ دانلود](#download) · [📸 عکس‌ها](#screenshots) · [✨ امکانات](#features) · [🔗 چطور کار می‌کند](#how-it-works) · [⚠️ دانستنی‌ها](#good-to-know) · [🙏 ساخته‌شده بر پایهٔ](#built-on)**
+**[⬇️ دانلود](#download) · [📸 عکس‌ها](#screenshots) · [✨ امکانات](#features) · [🔗 چطور کار می‌کند](#how-it-works) · [⚠️ دانستنی‌ها](#good-to-know) · [❤️ حمایت](#support) · [🙏 ساخته‌شده بر پایهٔ](#built-on)**
 
 </div>
 
@@ -274,6 +276,22 @@ HTTP/2 و HTTP/3 با STUN opener برابر امتحان می‌شوند و ه�
   بقیه از داخل زنجیره حل و حمل می‌شوند.
 
 </details>
+
+## <a id="support"></a>❤️ از من حمایت کنید
+
+WayOut رایگان و مستقل است و یک توسعه‌دهنده آن را می‌سازد. زنده نگه
+داشتنش وقت و تلاش زیادی می‌خواهد. اگر به کارتان آمده، لطفاً کمک
+مالی را در نظر بگیرید.
+
+<table dir="rtl" width="100%">
+<tr><th align="right">ارز</th><th align="right">شبکه</th><th align="right">نشانی</th></tr>
+<tr><td align="right">USDT</td><td align="right">TRC20</td><td align="left" dir="ltr"><code>TM1af8sE86r61wqwpuicD46EK622FWDnut</code></td></tr>
+<tr><td align="right">USDT</td><td align="right">BEP20</td><td align="left" dir="ltr"><code>0xfbd156D521455C7438BB13112dDaEF7dD172a3e2</code></td></tr>
+<tr><td align="right">TON (GRAM)</td><td align="right">TON</td><td align="left" dir="ltr"><code>UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5</code></td></tr>
+</table>
+
+پیش از ارسال، شبکه را بررسی کنید. ارز دیجیتال ارسالی روی شبکهٔ اشتباه
+ممکن است برای همیشه از دست برود.
 
 ## <a id="built-on"></a>🙏 ساخته‌شده بر پایهٔ
 
