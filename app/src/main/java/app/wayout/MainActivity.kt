@@ -82,6 +82,7 @@ import app.wayout.engine.Cleanness
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
+import app.wayout.engine.LanSharingPolicy
 import app.wayout.engine.LivingLog
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.SavedExits
@@ -100,6 +101,7 @@ import app.wayout.proxy.ListSeed
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -4663,7 +4665,10 @@ class MainActivity : Activity() {
      * chrome, animation and dismissal), not a bottom sheet. The
      * top button opens the local network QR at once, with a plain
      * guide. Settings keeps the sharing switch, credentials and
-     * port.
+     * port. Sharing off, the default since 2026-12-21, the panel
+     * is only the enable-first message under the title: no QR,
+     * address, credentials or selectable text, and no poll
+     * behind it.
      */
     private fun showShareProxyPanel() {
         if (sharePanelOpen) return
@@ -4676,15 +4681,49 @@ class MainActivity : Activity() {
         var qrBitmapUri: String? = null
         var qrBitmap: android.graphics.Bitmap? = null
 
+        // One guide card shape for every state, phone and tablet
+        // alike: the same card the enabled panel always wore.
+        fun guideCard(guide: String): LinearLayout {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
+                setPadding(dp(18), dp(16), dp(18), dp(16))
+            }
+            card.addView(TextView(this).apply {
+                text = L10n.t(guide)
+                textSize = DesignTokens.Type.Body
+                setTextColor(palette.onSurface)
+                setLineSpacing(0f, 1.3f)
+            })
+            return card
+        }
+
         // The panel is live, not a snapshot: phase, network address,
         // port and credentials are re-read on the refresh cadence
         // while it is open, and the content rebuilds only when one
         // of them actually changed. A QR made for a hotspot the
         // phone has left, or for a session that has since
         // disconnected, must not sit there looking ready.
+        // Sharing off renders once and stops there: only the
+        // enable-first message, no address, port or credential
+        // read at all, and the poll below does not repost, so a
+        // disabled share page shows nothing a guest could dial
+        // and costs no wakeups behind the message.
         fun render() {
             if (session.isDismissed || !alive()) return
-            val sharing = Engine.lanSharing(this)
+            if (!Engine.lanSharing(this)) {
+                if (lastSnapshot == "sharing-off") return
+                lastSnapshot = "sharing-off"
+                content.removeAllViews()
+                content.addView(
+                    guideCard(
+                        "Sharing is off.\n" +
+                            "Turn on Share on local network in Settings, then reconnect.",
+                    ),
+                    topMarginParams(),
+                )
+                return
+            }
             val address = Engine.lanShareAddress(this)
             val phase = Engine.phase
             val port = Engine.lanPort(this)
@@ -4692,17 +4731,24 @@ class MainActivity : Activity() {
             val username = Engine.lanUsername(this)
             val password = Engine.lanPassword(this)
             val snapshot = listOf(
-                sharing.toString(), address?.ip ?: "", address?.hotspot.toString(),
+                address?.ip ?: "", address?.hotspot.toString(),
                 phase.name, port.toString(), auth.toString(), username, password,
             ).joinToString("|")
             if (snapshot == lastSnapshot) return
             lastSnapshot = snapshot
             content.removeAllViews()
+            // Enabled with no Wi-Fi, hotspot or other LAN road
+            // stands as its own honest state, distinct from
+            // sharing off above and from disconnected below:
+            // the guide names the missing network, the status
+            // names the connection, and no QR, address or URI
+            // is shown, because there is no address a guest
+            // could dial. The poll is live, so joining Wi-Fi
+            // or starting the hotspot lands the QR here
+            // without reopening the panel.
             val guide = when {
-                !sharing -> "Sharing is off.\n" +
-                    "Turn on Share on local network in Settings, then reconnect."
                 address == null -> "No local network found.\n" +
-                    "Join Wi-Fi or start your hotspot, then reopen this panel."
+                    "Join Wi-Fi or start your hotspot."
                 address.hotspot -> "1. Join this phone's hotspot.\n" +
                     "2. Scan the QR with a proxy app.\n" +
                     "3. Connect in that app."
@@ -4710,38 +4756,35 @@ class MainActivity : Activity() {
                     "2. Scan the QR with a proxy app.\n" +
                     "3. Connect in that app."
             }
-            val guideCard = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = rounded(palette.surfaceContainer, DesignTokens.Radius.Card + 8)
-                setPadding(dp(18), dp(16), dp(18), dp(16))
+            val guideCard = guideCard(guide)
+            val status = when {
+                address == null && phase == Engine.Phase.CONNECTED ->
+                    "WayOut is connected."
+                address == null &&
+                    (phase == Engine.Phase.OFF || phase == Engine.Phase.FAILED) ->
+                    "WayOut is not connected. Connect first."
+                address == null -> "WayOut is connecting."
+                phase == Engine.Phase.CONNECTED -> "Ready to scan."
+                phase == Engine.Phase.OFF || phase == Engine.Phase.FAILED ->
+                    "WayOut is not connected. Connect first, then scan."
+                else -> "WayOut is connecting. Wait for Connected, then scan."
             }
             guideCard.addView(TextView(this).apply {
-                text = L10n.t(guide)
-                textSize = DesignTokens.Type.Body
-                setTextColor(palette.onSurface)
-                setLineSpacing(0f, 1.3f)
+                text = L10n.t(status)
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniSemiBold
+                setTextColor(
+                    if (address != null && phase == Engine.Phase.CONNECTED) {
+                        palette.primary
+                    } else {
+                        palette.onSurfaceVariant
+                    },
+                )
+                setPadding(0, dp(10), 0, 0)
             })
-            if (sharing && address != null) {
-                val status = when (phase) {
-                    Engine.Phase.CONNECTED -> "Ready to scan."
-                    Engine.Phase.OFF, Engine.Phase.FAILED ->
-                        "WayOut is not connected. Connect first, then scan."
-                    else -> "WayOut is connecting. Wait for Connected, then scan."
-                }
-                guideCard.addView(TextView(this).apply {
-                    text = L10n.t(status)
-                    textSize = DesignTokens.Type.Detail
-                    typeface = rajdhaniSemiBold
-                    setTextColor(
-                        if (phase == Engine.Phase.CONNECTED) palette.primary
-                        else palette.onSurfaceVariant,
-                    )
-                    setPadding(0, dp(10), 0, 0)
-                })
-            }
             content.addView(guideCard, topMarginParams())
 
-            if (sharing && address != null) {
+            if (address != null) {
                 val uri = Engine.lanShareUri(address.ip, port, auth, username, password)
                 val qrSize = minOf(pctW(0.62f), pctH(0.32f))
                 val qrView = ImageView(this).apply {
@@ -4829,7 +4872,15 @@ class MainActivity : Activity() {
                 // see. onStart reposts this poll on return.
                 if (!activityStarted) return
                 render()
-                handler.postDelayed(this, 700)
+                // Sharing off, the message above is static and
+                // the poll stops: no guest poll behind a page
+                // that shows nothing to dial. Enabling happens
+                // in Settings, which cannot open over this
+                // panel, so reopening the panel is the road
+                // back to the live QR.
+                if (Engine.lanSharing(this@MainActivity)) {
+                    handler.postDelayed(this, 700)
+                }
             }
         }
         sharePoll = poll
@@ -4843,7 +4894,9 @@ class MainActivity : Activity() {
         }
         render()
         finishCenterPanel(session, "Share proxy", content, OverlayKind.SHARE)
-        if (!session.isDismissed && activityStarted) {
+        // The live poll exists only for the enabled panel; a
+        // disabled panel never starts it.
+        if (!session.isDismissed && activityStarted && Engine.lanSharing(this)) {
             handler.postDelayed(poll, 700)
         }
     }
@@ -6397,6 +6450,25 @@ class MainActivity : Activity() {
                         it != AetherSupervisor.PORT
                 } ?: Engine.lanPort(this@MainActivity)
             }
+            // Only a real LAN edit writes the LAN keys. Writing
+            // them on any save materialized the old implicit on
+            // into a stored true for users who never chose
+            // sharing, and a stored value must keep meaning the
+            // user chose it now that absent resolves off
+            // (LanSharingPolicy). An unrelated save leaves the
+            // sharing key exactly as it stood, absent included.
+            val lanSettingsChanged = LanSharingPolicy.settingsChanged(
+                stagedSharing = stagedLanSharing,
+                stagedAuth = stagedLanAuth,
+                stagedUsername = stagedLanUsername.trim(),
+                stagedPassword = stagedLanPassword,
+                stagedPort = lanPortValue,
+                savedSharing = Engine.lanSharing(this@MainActivity),
+                savedAuth = Engine.lanAuthEnabled(this@MainActivity),
+                savedUsername = Engine.lanUsername(this@MainActivity),
+                savedPassword = Engine.lanPassword(this@MainActivity),
+                savedPort = Engine.lanPort(this@MainActivity),
+            )
             val networkSettingsChanged =
                 stagedRoutingEnabled != Engine.routingEnabled(this@MainActivity) ||
                     stagedBypassLan != Engine.bypassLan(this@MainActivity) ||
@@ -6406,19 +6478,17 @@ class MainActivity : Activity() {
                     stagedPerAppSet.toSet() != Engine.perAppSet(this@MainActivity) ||
                     stagedVpnMode != Engine.isVpnMode(this@MainActivity) ||
                     stagedKillSwitch != Engine.killSwitch(this@MainActivity) ||
-                    stagedLanSharing != Engine.lanSharing(this@MainActivity) ||
-                    stagedLanAuth != Engine.lanAuthEnabled(this@MainActivity) ||
-                    stagedLanUsername != Engine.lanUsername(this@MainActivity) ||
-                    stagedLanPassword != Engine.lanPassword(this@MainActivity) ||
-                    lanPortValue != Engine.lanPort(this@MainActivity)
+                    lanSettingsChanged
             Engine.setRoutingEnabled(this@MainActivity, stagedRoutingEnabled)
             Engine.setBypassLan(this@MainActivity, stagedBypassLan)
             Engine.setVpnMode(this@MainActivity, stagedVpnMode)
             Engine.setKillSwitch(this@MainActivity, stagedKillSwitch)
-            Engine.setLanProxy(
-                this@MainActivity, stagedLanSharing, stagedLanAuth,
-                stagedLanUsername.trim(), stagedLanPassword, lanPortValue,
-            )
+            if (lanSettingsChanged) {
+                Engine.setLanProxy(
+                    this@MainActivity, stagedLanSharing, stagedLanAuth,
+                    stagedLanUsername.trim(), stagedLanPassword, lanPortValue,
+                )
+            }
             Engine.setGeoSource(this@MainActivity, stagedGeoSource)
             Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
             Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
@@ -7570,9 +7640,10 @@ class MainActivity : Activity() {
 
     /**
      * The routing data status line, honest about source and
-     * age (slice 3): there is no built-in geo data, files are
-     * downloaded through the tunnel at connect or by this
-     * update, and a source change alone replaces nothing.
+     * age: the bundled set extracts from the APK at connect,
+     * background refresh brings the saved source over it on
+     * the proven road, and a source change alone replaces
+     * nothing.
      */
     private fun geoStatusLine(failed: Boolean): String {
         val updatedAt = Engine.geoUpdatedAt(this)
@@ -7580,13 +7651,13 @@ class MainActivity : Activity() {
         val source = GeoAssets.SOURCES.firstOrNull { it.id == Engine.geoSource(this) }?.displayName?.let { L10n.t(it) }
             ?: Engine.geoSource(this)
         return when {
-            failed && updatedAt == 0L -> "Update failed. Data downloads at connect. Saved source: $source, latest release."
+            failed && updatedAt == 0L -> "Update failed. Bundled data stands, refreshes in background. Saved source: $source, latest release."
             failed -> "Update failed. Last update $date. Saved source: $source, latest release."
-            updatedAt == 0L -> "Downloads at connect. Saved source: $source, latest release."
+            updatedAt == 0L -> "Bundled with the app, refreshes in background. Saved source: $source, latest release."
             // The saved source and the files on disk can differ
             // after a source change until an update or a connect
             // replaces them; the line does not claim otherwise.
-            else -> "Updated $date. Saved source: $source, latest release. Files change on update or at connect."
+            else -> "Updated $date. Saved source: $source, latest release. Files refresh in background."
         }
     }
 
@@ -7988,6 +8059,9 @@ class MainActivity : Activity() {
     // (PattNG's SCAN_RESULT contract). Cleared when filled.
     private var pendingScanTarget: EditText? = null
     private var addSubscriptionBlank: EditText? = null
+    // Subscription ids with a manual refresh running, so the
+    // row button dims and cannot double-fire across re-renders.
+    private val refreshingSubscriptionIds = HashSet<String>()
     private val reqQrScan = 43
 
     // Display name of the selected SUB:/ONE: pool, cached by code:
@@ -8029,10 +8103,24 @@ class MainActivity : Activity() {
      * subscription row selects that subscription as the pool, a
      * single config row picks exactly that config (PattNG's
      * SubSetting list rows, adapted: name over detail, remove at
-     * the end).
+     * the end). Each subscription and pasted list also opens:
+     * its chevron expands the contained configs as detail rows
+     * in this same sheet, phone and tablet alike, no layout
+     * fork, and tapping one contained config picks exactly
+     * that config solely, PattNG's server row inside its group.
+     * A URL subscription keeps its link beside the rows with
+     * refresh and the 12 hour auto update switch; a pasted
+     * list says plainly it has no link to update. One detail
+     * stands open at a time and its rows render a page at a
+     * time, every config reachable by Show more, so a list of
+     * thousands never builds thousands of views at once.
      */
     private fun subscriptionsEntry(session: SheetSession): View {
         var armedRemoveId: String? = preservedCountry?.armedRemoveId
+        var openSubscriptionId: String? = preservedCountry?.openSubscriptionId
+        var openSubscriptionShown: Int =
+            (preservedCountry?.openSubscriptionShown ?: 200).coerceAtLeast(200)
+        var openDetailView: LinearLayout? = null
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -8047,8 +8135,9 @@ class MainActivity : Activity() {
             setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
             visibility = View.GONE
         }
-        fun renderBody() {
+        fun renderBody(): LinearLayout? {
             body.removeAllViews()
+            openDetailView = null
             val entries = Subscriptions.all(this)
             val code = Engine.selectedCountryCode
             headerCheck.visibility =
@@ -8059,12 +8148,12 @@ class MainActivity : Activity() {
                 }
             if (entries.isEmpty()) {
                 body.addView(TextView(this).apply {
-                    text = L10n.t("Nothing here yet. Tap + to add a subscription link or a single config.")
+                    text = L10n.t("Nothing here yet. Tap + to add a subscription link, a list of configs, or a single config.")
                     textSize = DesignTokens.Type.Detail
                     setTextColor(palette.onSurfaceVariant)
                     setPadding(dp(DesignTokens.Space.S1), dp(8), dp(DesignTokens.Space.S1), dp(8))
                 })
-                return
+                return null
             }
             for (entry in entries) {
                 val entryCode = when (entry.kind) {
@@ -8131,6 +8220,117 @@ class MainActivity : Activity() {
                         setPaddingRelative(0, 0, dp(DesignTokens.Space.S1), 0)
                     })
                 }
+                if (entry.kind == Subscriptions.Kind.SUB) {
+                    // Open this subscription or pasted list:
+                    // the chevron expands its contained configs
+                    // below the row, the row tap itself still
+                    // selects the whole pool.
+                    val open = openSubscriptionId == entry.id
+                    val detailChevron = ImageView(this).apply {
+                        setImageResource(R.drawable.ic_chevron)
+                        setColorFilter(palette.onSurfaceVariant)
+                        setPadding(dp(14), dp(14), dp(14), dp(14))
+                        background = rounded(
+                            palette.surfaceContainerHigh, DesignTokens.Radius.Full,
+                        )
+                        rotation = if (open) 180f else 0f
+                        contentDescription = L10n.t(
+                            if (open) "Hide configs" else "Show configs"
+                        ) + " " + entry.name
+                    }
+                    detailChevron.setOnClickListener {
+                        if (openSubscriptionId == entry.id) {
+                            openSubscriptionId = null
+                            preservedCountry = preservedCountry?.copy(
+                                openSubscriptionId = null,
+                            )
+                            openDetailView?.let { animateSubmenuBody(it, false) }
+                            detailChevron.contentDescription =
+                                L10n.t("Show configs") + " " + entry.name
+                            detailChevron.animate().rotation(0f)
+                                .setDuration(DesignTokens.Motion.CollapseMs)
+                                .setInterpolator(DesignTokens.Motion.emphasized())
+                                .start()
+                        } else {
+                            openSubscriptionId = entry.id
+                            openSubscriptionShown = 200
+                            preservedCountry = preservedCountry?.copy(
+                                openSubscriptionId = entry.id,
+                                openSubscriptionShown = 200,
+                            )
+                            val detail = renderBody()
+                            if (detail != null) animateSubmenuBody(detail, true)
+                        }
+                    }
+                    addPressScale(detailChevron)
+                    row.addView(
+                        detailChevron,
+                        LinearLayout.LayoutParams(
+                            dp(DesignTokens.Component.MinTouchDp),
+                            dp(DesignTokens.Component.MinTouchDp),
+                        ),
+                    )
+                }
+                if (entry.hasUrl) {
+                    // PattNG SubSetting row: a refresh button in
+                    // front of each subscription, then its
+                    // auto-update switch, remove last. The row
+                    // tap still selects; these controls consume
+                    // their own taps.
+                    val busy = entry.refreshing ||
+                        entry.id in refreshingSubscriptionIds
+                    row.addView(ImageView(this).apply {
+                        setImageResource(R.drawable.ic_autorenew)
+                        setColorFilter(
+                            if (busy) palette.outline else palette.onSurfaceVariant,
+                        )
+                        setPadding(dp(14), dp(14), dp(14), dp(14))
+                        alpha = if (busy) 0.45f else 1f
+                        isEnabled = !busy
+                        contentDescription = L10n.t("Update subscription") +
+                            " " + entry.name
+                        setOnClickListener {
+                            if (!refreshingSubscriptionIds.add(entry.id)) {
+                                return@setOnClickListener
+                            }
+                            renderBody()
+                            val appContext = applicationContext
+                            thread(name = "wayout-sub-manual-refresh", isDaemon = true) {
+                                val message = runCatching {
+                                    Subscriptions.refreshManual(appContext, entry.id)
+                                }.getOrElse {
+                                    it.message ?: "Update failed, cache kept"
+                                }
+                                runOnUiThread {
+                                    refreshingSubscriptionIds.remove(entry.id)
+                                    subLabelCode = null
+                                    toast(message)
+                                    renderBody()
+                                    refresh()
+                                }
+                            }
+                        }
+                    }, LinearLayout.LayoutParams(
+                        dp(DesignTokens.Component.MinTouchDp),
+                        dp(DesignTokens.Component.MinTouchDp),
+                    ))
+                    val autoSwitch = paletteSwitch(entry.autoUpdate) { isChecked ->
+                        if (!Subscriptions.setAutoUpdate(
+                                this@MainActivity, entry.id, isChecked,
+                            )
+                        ) {
+                            toast("Auto update could not be saved")
+                            renderBody()
+                        }
+                    }
+                    autoSwitch.contentDescription =
+                        L10n.t("Auto update every 12 hours") + " " + entry.name
+                    // Compact seat, PattNG's scaled row switch:
+                    // the settings switch at row scale.
+                    autoSwitch.scaleX = 0.7f
+                    autoSwitch.scaleY = 0.7f
+                    row.addView(autoSwitch)
+                }
                 row.addView(TextView(this).apply {
                     val armed = armedRemoveId == entry.id
                     text = if (armed) L10n.t("Remove?") else "\u2715"
@@ -8158,6 +8358,12 @@ class MainActivity : Activity() {
                             armedRemoveId = null,
                         )
                         val wasSelected = Engine.selectedCountryCode == entryCode
+                        if (openSubscriptionId == entry.id) {
+                            openSubscriptionId = null
+                            preservedCountry = preservedCountry?.copy(
+                                openSubscriptionId = null,
+                            )
+                        }
                         Subscriptions.remove(this@MainActivity, entry.id)
                         // Founded safe fallback, kept and named:
                         // removing the selected pool falls back to
@@ -8173,8 +8379,202 @@ class MainActivity : Activity() {
                         refresh()
                     }
                 })
-                body.addView(row)
+                val entryContainer = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                entryContainer.addView(row)
+                if (entry.kind == Subscriptions.Kind.SUB &&
+                    openSubscriptionId == entry.id
+                ) {
+                    val detail = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPaddingRelative(
+                            dp(DesignTokens.Space.S2), 0, 0,
+                            dp(DesignTokens.Space.S1),
+                        )
+                    }
+                    openDetailView = detail
+                    detail.addView(TextView(this).apply {
+                        text = L10n.t(
+                            if (entry.hasUrl) {
+                                "Link kept. Auto update every 12 hours when on. " +
+                                    "Tap a config to use only that config."
+                            } else {
+                                "Pasted list. No link to update. " +
+                                    "Tap a config to use only that config."
+                            }
+                        )
+                        textSize = DesignTokens.Type.Small
+                        setTextColor(palette.onSurfaceVariant)
+                        setPadding(
+                            dp(DesignTokens.Space.S1), dp(8),
+                            dp(DesignTokens.Space.S1), dp(8),
+                        )
+                    })
+                    val exactRaw = SavedExits.exactPick(this)
+                    val wholeSelected = code == entryCode && exactRaw == null
+                    val wholeRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                        setPadding(
+                            dp(DesignTokens.Space.S1), dp(8),
+                            dp(DesignTokens.Space.S1), dp(8),
+                        )
+                        val states = StateListDrawable()
+                        states.addState(
+                            intArrayOf(android.R.attr.state_pressed),
+                            rounded(
+                                palette.surfaceContainerHigh,
+                                DesignTokens.Radius.Chip,
+                            ),
+                        )
+                        states.addState(
+                            intArrayOf(),
+                            rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip),
+                        )
+                        background = states
+                        contentDescription = L10n.t("Use whole subscription") +
+                            " " + entry.name
+                        setOnClickListener {
+                            Engine.selectSubscription(
+                                this@MainActivity, entry.id,
+                            )
+                            subLabelCode = null
+                            session.dismiss()
+                            refresh()
+                        }
+                    }
+                    addPressScale(wholeRow)
+                    wholeRow.addView(
+                        TextView(this).apply {
+                            text = L10n.t("Use whole subscription")
+                            textSize = DesignTokens.Type.Body
+                            typeface = rajdhaniBold
+                            setTextColor(palette.primary)
+                        },
+                        LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                        ),
+                    )
+                    if (wholeSelected) {
+                        wholeRow.addView(TextView(this).apply {
+                            text = "\u2713"
+                            textSize = DesignTokens.Type.Body
+                            typeface = rajdhaniBold
+                            setTextColor(palette.primary)
+                        })
+                    }
+                    detail.addView(wholeRow)
+                    val configs = Subscriptions.configsOf(this, entry.id)
+                    if (configs.isEmpty()) {
+                        detail.addView(TextView(this).apply {
+                            text = L10n.t("No configs in this subscription.")
+                            textSize = DesignTokens.Type.Detail
+                            setTextColor(palette.onSurfaceVariant)
+                            setPadding(
+                                dp(DesignTokens.Space.S1), dp(8),
+                                dp(DesignTokens.Space.S1), dp(8),
+                            )
+                        })
+                    }
+                    for (config in configs.take(openSubscriptionShown)) {
+                        val configRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                            setPadding(
+                                dp(DesignTokens.Space.S1), dp(8),
+                                dp(DesignTokens.Space.S1), dp(8),
+                            )
+                            val states = StateListDrawable()
+                            states.addState(
+                                intArrayOf(android.R.attr.state_pressed),
+                                rounded(
+                                    palette.surfaceContainerHigh,
+                                    DesignTokens.Radius.Chip,
+                                ),
+                            )
+                            states.addState(
+                                intArrayOf(),
+                                rounded(
+                                    Color.TRANSPARENT,
+                                    DesignTokens.Radius.Chip,
+                                ),
+                            )
+                            background = states
+                            contentDescription = L10n.t("Use only this config") +
+                                " " + config.name
+                            setOnClickListener {
+                                Engine.pickSubscriptionExact(
+                                    this@MainActivity, entry.id, config.raw,
+                                )
+                                subLabelCode = null
+                                session.dismiss()
+                                refresh()
+                            }
+                        }
+                        addPressScale(configRow)
+                        val configTexts = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                        }
+                        configTexts.addView(TextView(this).apply {
+                            text = config.name
+                            textSize = DesignTokens.Type.Body
+                            setTextColor(palette.onSurface)
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                        configTexts.addView(TextView(this).apply {
+                            text = config.detail
+                            textSize = DesignTokens.Type.Small
+                            setTextColor(palette.onSurfaceVariant)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                        configRow.addView(
+                            configTexts,
+                            LinearLayout.LayoutParams(
+                                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                            ),
+                        )
+                        if (code == entryCode && exactRaw == config.raw) {
+                            configRow.addView(TextView(this).apply {
+                                text = "\u2713"
+                                textSize = DesignTokens.Type.Body
+                                typeface = rajdhaniBold
+                                setTextColor(palette.primary)
+                                setPaddingRelative(
+                                    0, 0, dp(DesignTokens.Space.S1), 0,
+                                )
+                            })
+                        }
+                        detail.addView(configRow)
+                    }
+                    if (configs.size > openSubscriptionShown) {
+                        val remaining = configs.size - openSubscriptionShown
+                        detail.addView(TextView(this).apply {
+                            text = L10n.t("Show more configs") + " ($remaining)"
+                            textSize = DesignTokens.Type.Body
+                            typeface = rajdhaniBold
+                            gravity = Gravity.CENTER
+                            minHeight = dp(DesignTokens.Component.MinTouchDp)
+                            setTextColor(palette.primary)
+                            contentDescription = L10n.t("Show more configs")
+                            setOnClickListener {
+                                openSubscriptionShown += 200
+                                preservedCountry = preservedCountry?.copy(
+                                    openSubscriptionShown = openSubscriptionShown,
+                                )
+                                renderBody()
+                            }
+                        })
+                    }
+                    entryContainer.addView(detail)
+                }
+                body.addView(entryContainer)
             }
+            return openDetailView
         }
         val chevron = ImageView(this).apply {
             setImageResource(R.drawable.ic_chevron)
@@ -8330,7 +8730,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
         })
         sheet.addView(TextView(this).apply {
-            text = L10n.t("Paste or scan a subscription link, or a single config link.")
+            text = L10n.t("Paste or scan a subscription link, a list of configs, or a single config.")
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S1 / 2), 0, dp(DesignTokens.Space.S2))
@@ -8599,7 +8999,7 @@ class MainActivity : Activity() {
         if (Engine.selectedCountryCode == code) {
             row.addView(
                 TextView(this).apply {
-                    text = "✓"
+                    text = "\u2713"
                     gravity = Gravity.CENTER
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniBold
@@ -11486,6 +11886,10 @@ class MainActivity : Activity() {
             val subscriptionsExpanded: Boolean,
             val lastRemovedSaved: SavedExits.Saved?,
             val armedRemoveId: String?,
+            // The one open subscription detail and how many of
+            // its config rows stand rendered, across rotation.
+            val openSubscriptionId: String? = null,
+            val openSubscriptionShown: Int = 200,
         )
 
         private data class PreservedAddSubscription(

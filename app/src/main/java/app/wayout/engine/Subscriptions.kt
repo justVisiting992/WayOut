@@ -119,6 +119,28 @@ object Subscriptions {
         val name: String,
         val detail: String,
         val count: Int,
+        // PattNG SubscriptionItem seats: a URL subscription keeps
+        // its link, its auto-update switch and its interval; a
+        // pasted list and a single config have no link to update.
+        val hasUrl: Boolean = false,
+        val autoUpdate: Boolean = false,
+        val updateIntervalMinutes: Long = DEFAULT_UPDATE_INTERVAL_MINUTES,
+        val fetchedAt: Long = 0L,
+        val refreshing: Boolean = false,
+    )
+
+    /**
+     * One contained config as a detail row, PattNG's server row
+     * in its subscription group (remarks over type and masked
+     * endpoint, tap selects exactly that server). [raw] is the
+     * identity the exact pick stores; it is never displayed and
+     * never logged, and this is a plain class so no generated
+     * toString can print it.
+     */
+    class ConfigEntry(
+        val raw: String,
+        val name: String,
+        val detail: String,
     )
 
     /** Stored shape: PattNG SubscriptionItem fields this app keeps, plus the cached raws. */
@@ -131,6 +153,8 @@ object Subscriptions {
         var configs: List<String>,
         var fetchedAt: Long,
         val addedAt: Long,
+        var autoUpdate: Boolean = true,
+        var updateIntervalMinutes: Long = DEFAULT_UPDATE_INTERVAL_MINUTES,
     ) {
         /** Parsed single detail, computed once: all() runs on menu open. */
         var detailCache: String? = null
@@ -155,6 +179,11 @@ object Subscriptions {
     private const val MAX_HEADER_BYTES = 256 * 1024
     private const val MAX_LINE_BYTES = 64 * 1024
     private const val USER_AGENT = "v2rayNG/WayOut"
+    // PattNG SubscriptionItem.updateInterval seat with WayOut's
+    // standing 12 hour cadence, the internal list's own age.
+    const val DEFAULT_UPDATE_INTERVAL_MINUTES = 720L
+    // PattNG AppConfig.SUBSCRIPTION_MIN_INTERVAL_MINUTES, copied.
+    private const val MIN_UPDATE_INTERVAL_MINUTES = 15L
 
     private val lock = Any()
     private var loaded = false
@@ -191,12 +220,15 @@ object Subscriptions {
         subCache.clear()
     }
     private val refreshing = HashSet<String>()
+    // One auto-update sweep thread at a time; it lives while a
+    // tunnel runs so a session past 12 hours still updates.
+    private var autoSweepRunning = false
 
     // ------------------------------------------------------------ public
 
     fun all(context: Context): List<Entry> = synchronized(lock) {
         ensureLoaded(context)
-        entries.map { it.toEntry() }
+        entries.map { it.toEntry().copy(refreshing = it.id in refreshing) }
     }
 
     /**
@@ -356,35 +388,192 @@ object Subscriptions {
         return parsed
     }
 
+    /**
+     * Every config a subscription or pasted list contains, in
+     * stored order, for its openable detail rows. A single
+     * config entry and an unknown id hold no detail list.
+     * Parsing rides the same cached candidates the pool serves
+     * from, so a row shown here is a config the pool can check.
+     */
+    fun configsOf(context: Context, id: String): List<ConfigEntry> =
+        configRowsOf(subCandidates(context, id))
+
+    /** Detail rows from raws, pure for tests: distinct, parseable only, name cleaned, endpoint masked. */
+    internal fun configRows(raws: List<String>): List<ConfigEntry> =
+        configRowsOf(raws.mapNotNull { ProxyLink.parse(it) })
+
+    private fun configRowsOf(candidates: List<ProxyCandidate>): List<ConfigEntry> {
+        val seen = HashSet<String>()
+        val rows = ArrayList<ConfigEntry>()
+        for (candidate in candidates) {
+            if (!seen.add(candidate.raw)) continue
+            rows.add(
+                ConfigEntry(
+                    raw = candidate.raw,
+                    name = cleanName(candidate.name) ?: defaultSingleName(candidate),
+                    detail = "${candidate.protocol.name} · ${maskedEndpoint(candidate)}",
+                ),
+            )
+        }
+        return rows
+    }
+
     internal fun subRawSet(context: Context, id: String): Set<String> = synchronized(lock) {
         ensureLoaded(context)
         entries.firstOrNull { it.id == id && it.kind == Kind.SUB }
             ?.configs?.toHashSet() ?: emptySet()
     }
 
-    /** True when a URL subscription cache is older than [maxAgeMs]. Pasted lists never refresh. */
+    /**
+     * True when a URL subscription with auto update on is due:
+     * PattNG SubscriptionUpdater's lastUpdated plus interval
+     * arithmetic, per subscription. Pasted lists never refresh,
+     * and a subscription whose auto update is off is never due.
+     * [maxAgeMs] caps the interval so the standing 12 hour
+     * cadence binds even a longer stored interval.
+     */
     internal fun isStale(context: Context, id: String, maxAgeMs: Long): Boolean = synchronized(lock) {
         ensureLoaded(context)
-        val entry = entries.firstOrNull { it.id == id && it.kind == Kind.SUB && it.url != null }
-            ?: return false
-        val now = System.currentTimeMillis()
-        entry.fetchedAt <= 0L || entry.fetchedAt > now || now - entry.fetchedAt > maxAgeMs
+        val entry = entries.firstOrNull {
+            it.id == id && it.kind == Kind.SUB && it.url != null && it.autoUpdate
+        } ?: return false
+        isDue(entry, maxAgeMs, System.currentTimeMillis())
+    }
+
+    private fun isDue(entry: Stored, maxAgeMs: Long, now: Long): Boolean =
+        isDue(entry.fetchedAt, entry.updateIntervalMinutes, maxAgeMs, now)
+
+    /** PattNG lastUpdated plus interval due arithmetic, pure for tests. */
+    internal fun isDue(
+        fetchedAt: Long,
+        updateIntervalMinutes: Long,
+        maxAgeMs: Long,
+        now: Long,
+    ): Boolean {
+        val intervalMs = minOf(
+            maxAgeMs,
+            maxOf(MIN_UPDATE_INTERVAL_MINUTES, updateIntervalMinutes) * 60_000L,
+        )
+        return fetchedAt <= 0L || fetchedAt > now ||
+            now - fetchedAt >= intervalMs
+    }
+
+    /** Ids of every URL subscription due for auto update now, PattNG sync's filter. */
+    internal fun dueAutoUpdateIds(context: Context, maxAgeMs: Long): List<String> =
+        synchronized(lock) {
+            ensureLoaded(context)
+            val now = System.currentTimeMillis()
+            entries.filter {
+                it.kind == Kind.SUB && it.url != null && it.autoUpdate &&
+                    isDue(it, maxAgeMs, now)
+            }.map { it.id }
+        }
+
+    /**
+     * PattNG SubEdit auto-update switch, stored on the entry as
+     * stored now so a refresh landing meanwhile keeps its cache
+     * and stamp. False when the entry is gone or not a URL
+     * subscription, or the write failed and the old value stands.
+     */
+    fun setAutoUpdate(context: Context, id: String, enabled: Boolean): Boolean =
+        synchronized(lock) {
+            ensureLoaded(context)
+            val entry = entries.firstOrNull {
+                it.id == id && it.kind == Kind.SUB && it.url != null
+            } ?: return false
+            if (entry.autoUpdate == enabled) return true
+            val old = entry.autoUpdate
+            entry.autoUpdate = enabled
+            bumpVersion()
+            if (!persist(context)) {
+                entry.autoUpdate = old
+                bumpVersion()
+                LivingLog.log("SUB", "auto update switch not saved, old value kept")
+                return false
+            }
+            LivingLog.log(
+                "SUB", "subscription auto update switched",
+                mapOf("name" to entry.name, "on" to enabled.toString()),
+            )
+            true
+        }
+
+    /**
+     * PattNG per-row refresh button: update this subscription
+     * now, whatever its auto-update switch and age say. The
+     * tunnel roads go first; direct is allowed only as the
+     * explicit user road while no tunnel runs, the same road
+     * re-pasting the link takes. Blocks on the network; call
+     * off the main thread. Returns the user message.
+     */
+    fun refreshManual(context: Context, id: String): String {
+        val entry = synchronized(lock) {
+            ensureLoaded(context)
+            entries.firstOrNull { it.id == id && it.kind == Kind.SUB && it.url != null }
+                ?.let { it.name to it.configs.size }
+        } ?: throw IllegalArgumentException("That subscription has no link to update")
+        val refreshed = runCatching {
+            refreshNow(context, id, allowDirect = true)
+        }.getOrDefault(false)
+        val after = synchronized(lock) {
+            entries.firstOrNull { it.id == id }?.let { it.name to it.configs.size }
+        }
+        return when {
+            after == null -> "Subscription removed while updating"
+            refreshed -> "Subscription updated: ${after.first} (${after.second} configs)"
+            else -> "Update failed, cache kept: ${entry.first} (${entry.second} configs)"
+        }
     }
 
     /**
-     * Background refresh through the tunnel only, never blocking the
-     * caller and never going direct. No tunnel running: the refresh
-     * is deferred and logged; connect re-asks after TUN up.
+     * Auto update every due URL subscription, PattNG
+     * SubscriptionUpdater.sync plus its worker, adapted: no
+     * WorkManager and never direct beside Iran filtering, so
+     * the sweep rides the tunnel roads after connect and on
+     * selection, staggered so panels are not hit at once and
+     * live traffic keeps the road. Cached configs serve
+     * meanwhile; a failure keeps the old cache and stays due.
      */
-    internal fun refreshIfStaleAsync(context: Context, id: String, maxAgeMs: Long) {
-        if (!isStale(context, id, maxAgeMs)) return
+    internal fun refreshDueAsync(context: Context, maxAgeMs: Long) {
+        val due = dueAutoUpdateIds(context, maxAgeMs)
         if (!AetherSupervisor.isRunning() && !CoreManager.isServingRunning()) {
-            LivingLog.log("SUB", "subscription refresh deferred, no tunnel running")
+            if (due.isEmpty()) return
+            LivingLog.log(
+                "SUB", "subscription auto update deferred, no tunnel running",
+                mapOf("due" to due.size.toString()),
+            )
             return
         }
+        synchronized(lock) {
+            if (autoSweepRunning) return
+            autoSweepRunning = true
+        }
         val appContext = context.applicationContext
-        thread(name = "wayout-sub-refresh", isDaemon = true) {
-            refreshNow(appContext, id)
+        thread(name = "wayout-sub-auto-update", isDaemon = true) {
+            try {
+                while (AetherSupervisor.isRunning() ||
+                    CoreManager.isServingRunning()
+                ) {
+                    val dueNow = dueAutoUpdateIds(appContext, maxAgeMs)
+                    for ((index, id) in dueNow.withIndex()) {
+                        if (index > 0) Thread.sleep(5_000)
+                        // Re-ask due per entry: a manual refresh
+                        // or a switch off landing meanwhile is
+                        // honored.
+                        if (isStale(appContext, id, maxAgeMs)) {
+                            refreshNow(appContext, id)
+                        }
+                    }
+                    // Light clock: wake half-hourly while the
+                    // tunnel stands, so crossing 12 hours in a
+                    // long session updates without a reconnect.
+                    Thread.sleep(30L * 60 * 1000)
+                }
+            } catch (e: InterruptedException) {
+                // Process going away; cache stands.
+            } finally {
+                synchronized(lock) { autoSweepRunning = false }
+            }
         }
     }
 
@@ -846,12 +1035,19 @@ object Subscriptions {
                     detailCache = computed
                     computed
                 }
-                Entry(id = id, kind = kind, name = name, detail = detail, count = 1)
+                Entry(
+                    id = id, kind = kind, name = name, detail = detail, count = 1,
+                    fetchedAt = fetchedAt,
+                )
             }
             Kind.SUB -> Entry(
                 id = id, kind = kind, name = name,
                 detail = url?.let { hostOf(it) } ?: "Pasted list",
                 count = configs.size,
+                hasUrl = url != null,
+                autoUpdate = url != null && autoUpdate,
+                updateIntervalMinutes = updateIntervalMinutes,
+                fetchedAt = fetchedAt,
             )
         }
     }
@@ -1030,6 +1226,20 @@ object Subscriptions {
                         configs = if (kind == Kind.SUB) configs else emptyList(),
                         fetchedAt = fetchedAt,
                         addedAt = item.optLong("addedAt", 0L),
+                        // Entries stored before the PattNG seats
+                        // existed migrate to auto update on at
+                        // the standing 12 hour cadence.
+                        autoUpdate = if (item.has("autoUpdate")) {
+                            item.optBoolean("autoUpdate", true)
+                        } else {
+                            true
+                        },
+                        updateIntervalMinutes = item
+                            .optLong(
+                                "updateIntervalMinutes",
+                                DEFAULT_UPDATE_INTERVAL_MINUTES,
+                            )
+                            .coerceAtLeast(MIN_UPDATE_INTERVAL_MINUTES),
                     ),
                 )
             }
@@ -1082,6 +1292,8 @@ object Subscriptions {
                 .put("raw", entry.raw ?: "")
                 .put("fetchedAt", entry.fetchedAt)
                 .put("addedAt", entry.addedAt)
+                .put("autoUpdate", entry.autoUpdate)
+                .put("updateIntervalMinutes", entry.updateIntervalMinutes)
             val configs = JSONArray()
             for (config in entry.configs) configs.put(config)
             item.put("configs", configs)

@@ -99,6 +99,13 @@ object GeoAssets {
 
     private const val JOURNAL = "geo-apply.journal"
 
+    /**
+     * Origin stamp of the standing set: bundled generation
+     * extracted from the APK, or downloaded. GeoRoadPolicy
+     * reads it; extraction and background refresh obey it.
+     */
+    private const val STAMP_FILE = "geo-generation.stamp"
+
     val FILE_NAMES: List<String> = listOf("geosite.dat", "geoip.dat", SMALL_FILE)
 
     private fun isPresent(file: File): Boolean = file.isFile && file.length() > 0L
@@ -414,8 +421,10 @@ object GeoAssets {
     /**
      * Makes sure the three geo files are present in filesDir, for the
      * connect flow. Missing or corrupt files are downloaded through
-     * the running Aether entry (this runs after the entry is up and
-     * before any serving build), each to its own staged file,
+     * the running Aether entry by Engine's background geo worker,
+     * beside the list download and later beside the proven road;
+     * serving and TUN never wait on this. Each file lands in its
+     * own staged file,
      * validated, and the fetched set is applied atomically under
      * the geo lock: every download lands and validates before any
      * live file is replaced, and a failed apply rolls the previous
@@ -477,7 +486,128 @@ object GeoAssets {
             staged.values.forEach { it.delete() }
             return EnsureResult(emptyList(), allValid(dir))
         }
+        if (applied.isNotEmpty()) stampDownloaded(dir)
         return EnsureResult(applied, allValid(dir))
+    }
+
+    /** The standing set's origin stamp, or null when none stands. */
+    fun stamp(context: Context): String? =
+        runCatching {
+            File(context.applicationContext.filesDir, STAMP_FILE)
+                .takeIf { it.isFile }?.readText()?.trim()
+        }.getOrNull()
+
+    private fun writeStamp(dir: File, value: String) {
+        runCatching {
+            val temp = File(dir, "$STAMP_FILE.tmp")
+            temp.writeText(value + "\n")
+            syncFile(temp)
+            if (!temp.renameTo(File(dir, STAMP_FILE))) {
+                temp.delete()
+                File(dir, STAMP_FILE).writeText(value + "\n")
+            }
+            syncDir(dir)
+        }
+    }
+
+    /** A downloaded set stands now; extraction keeps hands off it. */
+    private fun stampDownloaded(dir: File) {
+        writeStamp(dir, "downloaded:" + System.currentTimeMillis())
+    }
+
+    /**
+     * Extracts the geo set already bundled in the APK, PattNG
+     * initAssets shape with the generation stamp its Psiphon
+     * list carries. The AndroidLibXrayLite AAR ships all three
+     * files as assets, about 9.2 MB compressed in every APK,
+     * and until now nothing extracted them: first connect
+     * downloaded 30 MB through the entry for data already on
+     * the phone. Zero APK growth, routing ready beside the
+     * list download, background refresh then brings the
+     * chosen source over the bundled set on the proven road.
+     * The whole set stages, validates and applies through the
+     * same journal as a download, so the live set is always
+     * one generation. Synchronous on the caller's background
+     * thread; true when a valid set stands afterwards.
+     */
+    fun extractBundled(context: Context): Boolean {
+        val appContext = context.applicationContext
+        val dir = appContext.filesDir
+        synchronized(geoLock) { recoverLocked(dir) }
+        val generation = app.wayout.BuildConfig.GEO_BUNDLED_GENERATION
+        when (
+            GeoRoadPolicy.stampDecision(
+                standingValid = allValid(dir),
+                stamp = stamp(appContext),
+                bundledGeneration = generation,
+            )
+        ) {
+            GeoRoadPolicy.StampDecision.KEEP -> return allValid(dir)
+            GeoRoadPolicy.StampDecision.KEEP_STAMP_LEGACY -> {
+                writeStamp(dir, "downloaded:legacy")
+                LivingLog.log(
+                    "APP",
+                    "geo standing set predates stamp, recorded downloaded, extraction stands down",
+                )
+                return true
+            }
+            GeoRoadPolicy.StampDecision.EXTRACT -> Unit
+        }
+        val tag = "bundled-" + operationSeq.incrementAndGet()
+        val staged = LinkedHashMap<String, File>()
+        for (name in FILE_NAMES) {
+            val temp = File(dir, "$name.$tag.download")
+            temp.delete()
+            val copied = runCatching {
+                appContext.assets.open(name).use { input ->
+                    temp.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                isValid(temp)
+            }.getOrDefault(false)
+            if (!copied) {
+                LivingLog.log(
+                    "APP",
+                    "bundled geo extract failed or invalid, keeping what is on disk",
+                    mapOf("file" to name, "generation" to generation),
+                )
+                temp.delete()
+                staged.values.forEach { it.delete() }
+                return allValid(dir)
+            }
+            staged[name] = temp
+        }
+        val applied = synchronized(geoLock) {
+            recoverLocked(dir)
+            // A download may have landed while extraction
+            // copied: a downloaded set is never overwritten.
+            val nowStamp = stamp(appContext)
+            if (nowStamp?.startsWith("downloaded") == true &&
+                allValid(dir)
+            ) {
+                staged.values.forEach { it.delete() }
+                false
+            } else if (applySetLocked(dir, staged)) {
+                writeStamp(
+                    dir,
+                    "bundled:" + generation + ":" +
+                        System.currentTimeMillis(),
+                )
+                true
+            } else {
+                staged.values.forEach { it.delete() }
+                false
+            }
+        }
+        if (applied) {
+            LivingLog.log(
+                "APP",
+                "bundled geo extracted from apk assets",
+                mapOf("generation" to generation),
+            )
+        }
+        return allValid(dir)
     }
 
     /**
@@ -501,7 +631,11 @@ object GeoAssets {
      * one direct request already in flight; closing that window
      * needs the engine to gate connects against a running update.
      */
-    fun update(context: Context, onDone: (Boolean) -> Unit) {
+    fun update(
+        context: Context,
+        tunnelOnly: Boolean = false,
+        onDone: (Boolean) -> Unit,
+    ) {
         val appContext = context.applicationContext
         synchronized(updateGate) {
             if (updateRunning) {
@@ -515,7 +649,7 @@ object GeoAssets {
         Thread({
             var ok = false
             try {
-                ok = updateDownload(appContext)
+                ok = updateDownload(appContext, tunnelOnly)
             } catch (e: Throwable) {
                 LivingLog.log(
                     "APP", "routing data update error",
@@ -549,7 +683,10 @@ object GeoAssets {
     }
 
     /** The update download set, outside the geo lock; only the apply takes it. */
-    private fun updateDownload(appContext: Context): Boolean {
+    private fun updateDownload(
+        appContext: Context,
+        tunnelOnly: Boolean = false,
+    ): Boolean {
         val source = Engine.geoSource(appContext)
         val dir = appContext.filesDir
         synchronized(geoLock) { recoverLocked(dir) }
@@ -570,7 +707,7 @@ object GeoAssets {
                 continue
             }
             dest.delete()
-            if (!directAllowedNow()) {
+            if (tunnelOnly || !directAllowedNow()) {
                 LivingLog.log(
                     "APP",
                     "geo update tunnel download failed while connected, no direct fallback",
@@ -610,6 +747,7 @@ object GeoAssets {
             LivingLog.log("APP", "routing data update failed", mapOf("source" to source))
             return false
         }
+        stampDownloaded(dir)
         Engine.setGeoUpdatedAt(appContext, System.currentTimeMillis())
         LivingLog.log(
             "APP", "routing data updated",

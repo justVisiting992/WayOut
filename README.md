@@ -142,11 +142,12 @@ background.
 ## <a id="good-to-know"></a>⚠️ Good to know
 
 > [!WARNING]
-> Local network sharing is on by default while connected, port
-> 11080, no password until you set one. Anyone on the same Wi-Fi or
-> hotspot who knows the address can use the connection. Turn it off
-> or set credentials in Settings. Blank username and password means
-> open, so set a password on networks you do not trust.
+> Local network sharing is off by default. Turn it on in Settings
+> when other devices should use the connection; it then listens on
+> port 11080 while connected, with no password until you set one.
+> Anyone on the same Wi-Fi or hotspot who knows the address can use
+> it. Blank username and password means open, so set a password on
+> networks you do not trust.
 
 <details>
 <summary><b>Ports and routing, the fine print</b></summary>

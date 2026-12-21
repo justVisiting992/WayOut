@@ -54,6 +54,15 @@ android {
             "\"" + (System.getenv("WAYOUT_BUILD_COMMIT")
                 ?: System.getenv("GITHUB_SHA") ?: "local") + "\"",
         )
+        // Generation stamp for the geo files bundled inside
+        // the AndroidLibXrayLite AAR assets: extraction compares
+        // it against the standing set's stamp so an app update
+        // carrying newer bundled geo replaces an extracted set,
+        // never a downloaded one.
+        buildConfigField(
+            "String", "GEO_BUNDLED_GENERATION",
+            "\"" + (pins["LIBV2RAY_VERSION"] ?: "?") + "\"",
+        )
         buildConfigField(
             "String", "CORE_VERSIONS",
             "\"aether " + (pins["AETHER_VERSION"] ?: "?") +

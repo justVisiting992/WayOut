@@ -2446,17 +2446,268 @@ object Engine {
     private var listRefreshPendingContext: Context? = null
 
     /**
-     * Routing as this session really runs it, snapshotted at
-     * connect: the preference on and the geo data present. A
-     * geo failure narrates routing off for the session, and
-     * every serving rebuild in the session then builds with
-     * this value, so narration and config never disagree and
-     * routing never silently returns on a switch or handover.
-     * Preference changes apply on the next connection, as the
-     * settings narration already says.
+     * Routing preference snapshotted at connect; preference
+     * changes apply on the next connection, as the settings
+     * narration already says. Whether routing actually rides
+     * a serving build is decided per build by
+     * [routingForServing]: wanted and geo data ready. Geo
+     * readiness is deliberately not snapshotted. The
+     * 2026-12-21 armv7 log sat in TESTING on a serial geo
+     * ensure after a working exit already answered, so geo
+     * downloads in background now and routing joins at the
+     * next serving rebuild once the files land, never by
+     * blocking serving or TUN and never by rebuilding solely
+     * for geo beside live traffic.
      */
     @Volatile
+    private var sessionRoutingWanted = false
+
+    /** Routing as the last serving build really ran it. */
+    @Volatile
     private var sessionRouting = false
+
+    // One background geo worker at a time, claimed by session
+    // generation so a dying session's worker never blocks or
+    // clears the next session's claim.
+    private val geoWorkerClaim =
+        java.util.concurrent.atomic.AtomicReference<Int?>(null)
+
+    /**
+     * Routing for the serving build about to start: the
+     * connect-time preference and geo files valid on disk
+     * right now. A geo set that landed in background since
+     * the last build joins here, at a switch, recovery or
+     * handover rebuild that was happening anyway.
+     */
+    private fun routingForServing(): Boolean {
+        val ctx = appContext
+        val applies = ctx != null && GeoRoadPolicy.routingApplies(
+            sessionRoutingWanted,
+            GeoAssets.allValid(ctx.filesDir),
+        )
+        if (applies != sessionRouting) {
+            LivingLog.log(
+                "APP",
+                if (applies) {
+                    "routing joins serving build, geo data ready"
+                } else {
+                    "routing leaves serving build, geo data not ready"
+                },
+            )
+            sessionRouting = applies
+        }
+        return applies
+    }
+
+    /**
+     * Background geo download for this session, GeoRoadPolicy
+     * shaped: one fetch beside the list download, retry beside
+     * a working entry when the spawn it died on is replaced or
+     * the road proves itself, bounded rounds on the proven
+     * road, then honest give-up. Never blocks serving or TUN;
+     * the files landing is enough, routing joins at the next
+     * serving rebuild. Started at entry-up during connect and
+     * again at TUN up; the claim makes the second start a
+     * no-op while the first worker still stands, and that
+     * worker's own loop carries it onto the proven road.
+     */
+    private fun startGeoWorker(context: Context, gen: Int) {
+        if (!sessionRoutingWanted) return
+        if (!geoWorkerClaim.compareAndSet(null, gen)) return
+        val appCtx = context.applicationContext
+        thread(name = "wayout-geo-worker", isDaemon = true) {
+            var attempted = false
+            var attemptedSpawn = -1
+            var lastAttemptOnProvenRoad = false
+            var provenAttempts = 0
+            var refreshAttempted = false
+            var readyNarrated = false
+            try {
+                // Bundled set first, PattNG extraction shape:
+                // geo already rides the APK, so routing is
+                // ready beside the list download at zero growth
+                // instead of after a download through ghosts.
+                runCatching { GeoAssets.extractBundled(appCtx) }
+                while (sessionAlive(gen) && sessionRoutingWanted) {
+                    if (GeoAssets.allValid(appCtx.filesDir)) {
+                        if (!readyNarrated) {
+                            readyNarrated = true
+                            // sessionRouting still names the last
+                            // build; routingForServing flips it at
+                            // the rebuild that really carries geo.
+                            LivingLog.log("APP", "geo data ready")
+                            if (servingPhase() && !sessionRouting) {
+                                narrate(
+                                    "Routing data ready, applies on next exit switch",
+                                    StepKind.LIST,
+                                )
+                            }
+                        }
+                        // Background refresh: bundled or stale
+                        // downloaded data refreshes from the
+                        // chosen source on the proven road,
+                        // staggered behind first traffic, once
+                        // per session, tunnel only. Fresh
+                        // downloaded data is left alone.
+                        if (refreshAttempted ||
+                            !GeoRoadPolicy.refreshDue(
+                                GeoAssets.stamp(appCtx),
+                                System.currentTimeMillis(),
+                            )
+                        ) {
+                            return@thread
+                        }
+                        if (!tunUp || exitIp.isEmpty() || networkDown) {
+                            try {
+                                Thread.sleep(2_000)
+                            } catch (e: InterruptedException) {
+                                return@thread
+                            }
+                            continue
+                        }
+                        val sinceConnected =
+                            System.currentTimeMillis() - connectedSinceMs
+                        if (connectedSinceMs > 0 && sinceConnected < 20_000) {
+                            try {
+                                Thread.sleep(20_000 - sinceConnected)
+                            } catch (e: InterruptedException) {
+                                return@thread
+                            }
+                            if (!sessionAlive(gen)) return@thread
+                        }
+                        refreshAttempted = true
+                        LivingLog.log(
+                            "APP",
+                            "geo background refresh on proven road",
+                            mapOf(
+                                "stamp" to
+                                    (GeoAssets.stamp(appCtx) ?: "none"),
+                            ),
+                        )
+                        val done = java.util.concurrent.CountDownLatch(1)
+                        var refreshed = false
+                        GeoAssets.update(appCtx, tunnelOnly = true) { ok ->
+                            refreshed = ok
+                            done.countDown()
+                        }
+                        while (!done.await(
+                                2, java.util.concurrent.TimeUnit.SECONDS,
+                            )
+                        ) {
+                            if (!sessionAlive(gen)) return@thread
+                        }
+                        LivingLog.log(
+                            "APP",
+                            if (refreshed) {
+                                "geo background refresh landed, applies on next serving rebuild"
+                            } else {
+                                "geo background refresh failed, standing set kept"
+                            },
+                        )
+                        return@thread
+                    }
+                    val provenRoad = tunUp && exitIp.isNotEmpty()
+                    val action = GeoRoadPolicy.nextAction(
+                        geoReady = false,
+                        entryUp = entryRunning(),
+                        networkDown = networkDown,
+                        attempted = attempted,
+                        spawnChanged = attempted &&
+                            entrySpawnGen.get() != attemptedSpawn,
+                        selectionRunning = phase == Phase.TESTING,
+                        provenRoad = provenRoad,
+                        lastAttemptOnProvenRoad = lastAttemptOnProvenRoad,
+                        provenAttempts = provenAttempts,
+                    )
+                    when (action) {
+                        GeoRoadPolicy.Action.DONE -> return@thread
+                        GeoRoadPolicy.Action.GIVE_UP -> {
+                            LivingLog.log(
+                                "APP",
+                                "geo data ensure gave up on proven road, routing off this session",
+                                mapOf(
+                                    "provenAttempts" to
+                                        provenAttempts.toString(),
+                                ),
+                            )
+                            narrate(
+                                "Routing data unavailable, routing off",
+                                StepKind.LIST, StepTone.WARN,
+                            )
+                            return@thread
+                        }
+                        GeoRoadPolicy.Action.WAIT -> {
+                            try {
+                                Thread.sleep(2_000)
+                            } catch (e: InterruptedException) {
+                                return@thread
+                            }
+                        }
+                        GeoRoadPolicy.Action.FETCH -> {
+                            if (provenRoad) {
+                                // Behind the first live traffic,
+                                // and spaced between rounds: a
+                                // bulk download must not be the
+                                // first load on a fresh road or
+                                // hammer a road that just refused
+                                // it. The connect-time overlap
+                                // fetch needs no such stagger.
+                                val staggerMs = if (provenAttempts == 0) {
+                                    val sinceConnected =
+                                        System.currentTimeMillis() -
+                                            connectedSinceMs
+                                    if (connectedSinceMs > 0 &&
+                                        sinceConnected < 20_000
+                                    ) {
+                                        20_000 - sinceConnected
+                                    } else {
+                                        0L
+                                    }
+                                } else {
+                                    60_000L
+                                }
+                                if (staggerMs > 0) {
+                                    try {
+                                        Thread.sleep(staggerMs)
+                                    } catch (e: InterruptedException) {
+                                        return@thread
+                                    }
+                                    if (!sessionAlive(gen)) return@thread
+                                }
+                                provenAttempts++
+                            }
+                            attempted = true
+                            attemptedSpawn = entrySpawnGen.get()
+                            lastAttemptOnProvenRoad = provenRoad
+                            val result = runCatching {
+                                GeoAssets.ensure(appCtx) { name ->
+                                    narrate(
+                                        "Downloading routing data: $name",
+                                        StepKind.LIST,
+                                    )
+                                }
+                            }.getOrNull()
+                            LivingLog.log(
+                                "APP",
+                                if (result?.allPresent == true) {
+                                    "geo data ready"
+                                } else {
+                                    "geo data fetch failed, background retry stands"
+                                },
+                                mapOf(
+                                    "provenRoad" to provenRoad.toString(),
+                                    "provenAttempts" to
+                                        provenAttempts.toString(),
+                                ),
+                            )
+                        }
+                    }
+                }
+            } finally {
+                geoWorkerClaim.compareAndSet(gen, null)
+            }
+        }
+    }
 
     private fun servingPhase(): Boolean =
         phase == Phase.CONNECTED || phase == Phase.PROVING
@@ -2682,7 +2933,9 @@ object Engine {
             return
         }
         selectPool(context, SUB_CODE_PREFIX + id)
-        Subscriptions.refreshIfStaleAsync(context, id, SUB_REFRESH_MAX_AGE_MS)
+        // PattNG auto update is per subscription, not per
+        // selection: every due link refreshes, selected or not.
+        Subscriptions.refreshDueAsync(context, SUB_REFRESH_MAX_AGE_MS)
     }
 
     /**
@@ -2733,6 +2986,75 @@ object Engine {
     }
 
     /**
+     * Exact sole pick of one config contained in a subscription
+     * or pasted list, PattNG's server-row tap inside its group
+     * (setSelectServer on that guid alone) on WayOut's founded
+     * exact road: the pool becomes that subscription, the exact
+     * pick is the sole checked candidate, dead fails honest
+     * with no silent fallback to a sibling, and consumption on
+     * exit proof leaves rotation inside the same subscription,
+     * never trapped on the one config and never spilled into
+     * Automatic. A config no longer contained, or unreadable,
+     * is refused plainly; membership is judged here, never
+     * trusted from the row that was tapped. Tapping the
+     * subscription itself afterwards is the pool choice and
+     * clears the sole pick, the escape from a dead exact.
+     */
+    fun pickSubscriptionExact(context: Context, id: String, raw: String) {
+        appContext = context.applicationContext
+        if (Subscriptions.kindOf(context, id) != Subscriptions.Kind.SUB ||
+            raw !in Subscriptions.subRawSet(context, id)
+        ) {
+            LivingLog.log("POOL", "contained config pick refused, not in subscription")
+            narrate("Config not found", StepKind.POOL, StepTone.WARN)
+            return
+        }
+        val candidate = ProxyLink.parse(raw)
+        if (candidate == null) {
+            LivingLog.log("POOL", "contained config pick refused, unreadable")
+            narrate("Picked config unreadable", StepKind.POOL, StepTone.WARN)
+            return
+        }
+        val code = SUB_CODE_PREFIX + id
+        val poolChanged = selectedCountryCode != code
+        selectionGen.incrementAndGet()
+        selectedCountryCode = code
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_COUNTRY, code).apply()
+        if (SavedExits.pinned(context) != null && SavedExits.pinned(context) != raw) {
+            SavedExits.setPinned(context, null)
+            LivingLog.log("POOL", "pin cleared by exact contained config pick")
+        }
+        if (poolChanged) retainSparesForPool()
+        LivingLog.log(
+            "POOL", "exact contained config picked",
+            mapOf(
+                "subscription" to (Subscriptions.entryName(context, id) ?: "subscription"),
+                "protocol" to candidate.protocol.name,
+                "phase" to phase.name,
+                "live" to (phase != Phase.OFF && phase != Phase.FAILED).toString(),
+            ),
+        )
+        // A URL subscription keeps its link and its 12 hour
+        // auto update armed; a pasted list has no link and the
+        // due filter passes it by, honestly.
+        Subscriptions.refreshDueAsync(context, SUB_REFRESH_MAX_AGE_MS)
+        if (activeCandidate?.raw == raw && servingPhase()) {
+            // Already serving it proven: no exact pick to spend,
+            // the subscription pool alone is the new order.
+            SavedExits.setExactPick(context, null)
+            narrate("Already on this config", StepKind.POOL)
+            return
+        }
+        SavedExits.setExactPick(context, raw)
+        if (phase == Phase.OFF || phase == Phase.FAILED) {
+            narrate("Config picked for next connection", StepKind.POOL)
+            return
+        }
+        switchFromPool(reason = "exact contained config pick", differentDataCenter = false, exactRaw = raw)
+    }
+
+    /**
      * A subscription entry was removed in storage. Selection or an
      * exact pick pointing at it clears to Automatic, switching live
      * through the one intent road; spares holding removed configs
@@ -2759,6 +3081,16 @@ object Engine {
     fun onSubscriptionRefreshed(context: Context, id: String) {
         appContext = context.applicationContext
         subPoolCacheId = null
+        // A sole pick whose config the refresh removed is
+        // spent, never served from a stale raw the panel no
+        // longer lists; rotation stays in the subscription.
+        if (selectedCountryCode == SUB_CODE_PREFIX + id) {
+            val exact = SavedExits.exactPick(context)
+            if (exact != null && exact !in Subscriptions.subRawSet(context, id)) {
+                SavedExits.setExactPick(context, null)
+                LivingLog.log("POOL", "exact pick cleared, refresh removed its config")
+            }
+        }
         if (selectedCountryCode == null || oneIdOf(selectedCountryCode) != null ||
             selectedCountryCode == SUB_CODE_PREFIX + id
         ) {
@@ -3130,14 +3462,30 @@ object Engine {
     // PREF_SOCKS_PASSWORD carry the shared inbound's port and
     // credentials, SettingsManager trims credentials and treats
     // empty as absent. Named adaptations: SharedPreferences store
-    // instead of MMKV, sharing defaults on per user order (PattNG
-    // defaults off), a credentials switch of its own (off means no
-    // auth whatever the fields hold), and the LAN inbound is its
-    // own inbound beside the loopback one, so credentials never
-    // lock the TUN bridge and the internal proofs out of the
-    // serving SOCKS they dial without auth.
-    fun lanSharing(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_LAN_SHARING, true)
+    // instead of MMKV, a credentials switch of its own (off means
+    // no auth whatever the fields hold), and the LAN inbound is
+    // its own inbound beside the loopback one, so credentials
+    // never lock the TUN bridge and the internal proofs out of
+    // the serving SOCKS they dial without auth. Sharing defaults
+    // off, PattNG's own default, per user order 2026-12-21: the
+    // guest inbound and its screen-off wake lock kept the CPU
+    // awake on fresh installs that never asked to share, and
+    // Android battery use showed it. The stored value is read
+    // as a choice, not a default: an explicitly stored on or off
+    // stands, an absent key resolves off, so fresh installs and
+    // existing implicit-on installs land off together and only a
+    // deliberate Settings choice turns sharing on. Disabled, no
+    // socks-lan inbound is built and no LAN wake lock is taken;
+    // both roads read this one fact (LanSharingPolicy).
+    fun lanSharing(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val stored = if (prefs.contains(KEY_LAN_SHARING)) {
+            prefs.getBoolean(KEY_LAN_SHARING, false)
+        } else {
+            null
+        }
+        return LanSharingPolicy.resolve(stored)
+    }
 
     fun lanAuthEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_LAN_AUTH, false)
@@ -3158,8 +3506,8 @@ object Engine {
             lanPassword(context).trim().isNotEmpty()
 
     /**
-     * Plain LAN posture log at every serving start and settings
-     * save: sharing defaults on and auth defaults off (user
+     * Plain LAN posture log at every serving start and LAN
+     * settings save: sharing and auth both default off (user
      * order), so an open LAN proxy is said out loud, and auth
      * requested with blank credentials runs as no-auth
      * sharing, named plainly, never refused and never silent.
@@ -3236,9 +3584,15 @@ object Engine {
      * gateway address guests see as their default gateway, usually
      * the .1 of its subnet, so a tethering interface address wins
      * over the Wi-Fi client address. Then the active non-VPN
-     * network's own link address, then any site-local address.
-     * Named limit: Android publishes no hotspot address API, the
-     * interface name and gateway shape are the evidence.
+     * Wi-Fi or Ethernet network's own link address, then a
+     * Wi-Fi, Ethernet or Wi-Fi Direct interface address. No
+     * such road, no address: the TUN and cellular interfaces
+     * carry site-local addresses no guest can dial, and
+     * dressing one as the share QR would be a fake address,
+     * so null stands and the panel says no local network
+     * (LanSharingPolicy). Named limit: Android publishes no
+     * hotspot address API, the interface name and gateway
+     * shape are the evidence.
      */
     fun lanShareAddress(context: Context): LanShareAddress? {
         val interfaces = runCatching {
@@ -3254,11 +3608,7 @@ object Engine {
                 }
             }
         }
-        fun isTethering(name: String): Boolean =
-            name.startsWith("ap") || name.startsWith("softap") || name.startsWith("swlan") ||
-                name.startsWith("rndis") || name.startsWith("ncm") || name.startsWith("bt-pan") ||
-                (name.startsWith("wlan") && name != "wlan0")
-        val tethering = candidates.filter { isTethering(it.name) }
+        val tethering = candidates.filter { LanSharingPolicy.isTetheringInterface(it.name) }
         if (tethering.isNotEmpty()) {
             val gateway = tethering.firstOrNull { it.ip.endsWith(".1") } ?: tethering.first()
             return LanShareAddress(gateway.ip, hotspot = true)
@@ -3280,9 +3630,8 @@ object Engine {
                 }
             }
         }
-        val any = candidates.firstOrNull { it.name.startsWith("wlan") || it.name.startsWith("eth") }
-            ?: candidates.firstOrNull()
-        return any?.let { LanShareAddress(it.ip, hotspot = false) }
+        val lan = candidates.firstOrNull { LanSharingPolicy.isLanInterface(it.name) }
+        return lan?.let { LanShareAddress(it.ip, hotspot = false) }
     }
 
     /**
@@ -3529,6 +3878,7 @@ object Engine {
                 spares.clear()
             }
             staleListRefreshPending = false
+            sessionRoutingWanted = false
             sessionRouting = false
             watcherSuspicion = false
             lastVerdictWasEntry = null
@@ -3634,6 +3984,10 @@ object Engine {
 
     private fun prepareBody(context: Context, gen: Int): Boolean {
         CoreManager.init(context)
+        // Routing preference snapshot for this session; geo
+        // readiness is judged per serving build, never here.
+        sessionRoutingWanted = routingEnabled(context)
+        sessionRouting = false
         AetherSupervisor.stageListener = { stage ->
             // Honest narration in every entry restart, not
             // only first connect: recovery and handover
@@ -3666,16 +4020,16 @@ object Engine {
         // remembered ghost.
         var listRounds = 0
         var listForgetPending = false
-        // Geo overlap: routing data downloads beside list and
-        // selection, not serially after a config already
-        // answered. Fresh install log 2026-12-16: exit found
-        // in 775 ms, then 100 s of serial geo before serving.
-        // Two bulk flows through the entry (list, geo) is the
-        // founded shape; candidate measures still run after
-        // the list, and a geo round that died with a flipped
-        // entry is re-ensured serially at the join below.
-        var geoThread: Thread? = null
-        var geoResult: GeoAssets.EnsureResult? = null
+        // Geo overlap: routing data downloads beside the list,
+        // never serially after a config already answered.
+        // Fresh install log 2026-12-16: exit found in 775 ms,
+        // then 100 s of serial geo before serving. The
+        // 2026-12-21 armv7 log showed the overlap alone was
+        // not enough: the fetch died on ghost entries, the
+        // fourth entry carried list and exit, and the join
+        // plus serial re-ensure still held TUN. The worker
+        // now retries beside the working entry in background
+        // and nothing in this connect waits on it.
         while (body == null) {
             if (!waitForNetwork(gen)) return false
             setPhase(Phase.ENTRY, "Connecting entry")
@@ -3705,15 +4059,7 @@ object Engine {
             }
             noteConnectFloor(30)
             if (!sessionAlive(gen)) return false
-            if (routingEnabled(context) && geoThread == null && geoResult?.allPresent != true) {
-                geoThread = thread(name = "wayout-geo-overlap", isDaemon = true) {
-                    geoResult = runCatching {
-                        GeoAssets.ensure(context) { name ->
-                            narrate("Downloading routing data: $name", StepKind.LIST)
-                        }
-                    }.getOrNull()
-                }
-            }
+            startGeoWorker(context, gen)
             setPhase(Phase.LIST, "Fetching list")
             val (listDeathBase, _) = AetherSupervisor.tunnelDeathEvidence()
             // Bound before the list phase runs: a fetch that
@@ -3942,7 +4288,7 @@ object Engine {
         var ghostEscapeStartedAtMs = 0L
         lastFailureWasGhost = false
         var poorRoadRescanned = false
-        var geoChecked = false
+        var geoNarrated = false
         var staleListRecovered = false
         fun rescanGateway(reason: String, forget: Boolean = false): Boolean {
             if (!sessionAlive(gen) || networkDown) return false
@@ -4271,54 +4617,30 @@ object Engine {
                 }
                 break
             }
-            if (routingEnabled(context) && !geoChecked) {
-                geoChecked = true
-                // Geo wait hook: offline during the geo ensure
-                // waits quietly and retries on return with the
-                // entry restarted, exactly like every other
-                // connect phase, instead of downloading into a
-                // dead network and silently losing routing.
-                // Honest narration while geo downloads (slice
-                // 3): the phase stays TESTING, the line names
-                // the wait and each file.
-                geoThread?.join()
-                geoThread = null
-                var geo: GeoAssets.EnsureResult? =
-                    geoResult?.takeIf { it.allPresent }
-                while (geo == null || (!geo.allPresent && networkDown)) {
-                    if (!waitForNetwork(gen)) return false
-                    if (!ensureEntryUp(gen, context)) {
-                        if (networkDown) continue
-                        if (sessionAlive(gen)) setPhase(Phase.FAILED, "Entry down")
-                        return false
-                    }
-                    geo = GeoAssets.ensure(context) { name ->
-                        narrate("Downloading routing data: $name", StepKind.LIST)
-                    }
-                    if (!sessionAlive(gen)) return false
-                    if (!geo.allPresent && networkDown) {
-                        narrate("Network down, waiting", StepKind.NET, StepTone.WARN)
-                    }
+            if (sessionRoutingWanted && !geoNarrated) {
+                geoNarrated = true
+                // Geo never blocks this serve. Ready files ride
+                // the build through routingForServing; missing
+                // files download in background beside the
+                // working entry and routing joins at the next
+                // serving rebuild. Said once, plainly, instead
+                // of the old serial ensure that held TUN after
+                // a working exit already answered.
+                if (!GeoAssets.allValid(context.filesDir)) {
+                    LivingLog.log(
+                        "APP",
+                        "geo data not ready at serve, routing off for now, background download stands",
+                    )
+                    narrate(
+                        "Routing data downloading in background, routing off for now",
+                        StepKind.LIST, StepTone.WARN,
+                    )
+                    startGeoWorker(context, gen)
                 }
-                LivingLog.log(
-                    "APP",
-                    if (geo.allPresent) "geo data ready" else "geo data ensure failed, routing off this session",
-                    mapOf("fetched" to geo.fetched.joinToString(",")),
-                )
-                // Session routing snapshot: narration and
-                // every serving rebuild this session read the
-                // same value, so routing never silently
-                // returns after a geo failure narration.
-                sessionRouting = geo.allPresent
-                if (!geo.allPresent) {
-                    narrate("Routing data unavailable, routing off", StepKind.LIST, StepTone.WARN)
-                }
-            } else if (!routingEnabled(context)) {
-                sessionRouting = false
             }
             if (!sessionAlive(gen)) return false
             // Pool snapshot recheck at the serve moment: a
-            // pool change during checking or the geo wait
+            // pool change during checking
             // means this pick may belong to the old pool.
             // Re-pick from the new pool inside the same scan
             // budget instead of serving stale and switching
@@ -4352,7 +4674,8 @@ object Engine {
                         lastFailureWasGhost -> "Entry road not carrying data"
                         emptyFavorites -> "No saved exits"
                         emptySubscription -> "Subscription has no configs"
-                        exactDead && oneIdOf(selectedCountryCode) != null ->
+                        exactDead && (oneIdOf(selectedCountryCode) != null ||
+                            subIdOf(selectedCountryCode) != null) ->
                             "Picked config not answering"
                         exactDead -> "Saved exit not answering"
                         pinnedDead -> "Pinned exit not answering"
@@ -4388,7 +4711,7 @@ object Engine {
         )
         logLanPosture(context, "connect serve")
         lastServeEvidence = ServeEvidence(captureSpawn(gen), lastFillEvidence, proofFailed = false)
-        val servingStarted = startServingForPrepare(gen, listOf(first), sessionRouting)
+        val servingStarted = startServingForPrepare(gen, listOf(first), routingForServing())
         if (!servingStarted) {
             if (sessionAlive(gen)) {
                 setPhase(Phase.FAILED, "Core failed")
@@ -4412,7 +4735,7 @@ object Engine {
             noteNetworkKey(context)
             if (startEntryForPrepare(gen, context)) {
                 if (!sessionAlive(gen)) return false
-                startServingForPrepare(gen, listOf(first), sessionRouting)
+                startServingForPrepare(gen, listOf(first), routingForServing())
             }
         }
         val proofEpoch = ownershipEpoch.get()
@@ -4428,7 +4751,7 @@ object Engine {
                     if (sessionAlive(gen)) setPhase(Phase.FAILED, "Entry down")
                     return false
                 }
-                if (!startServingForPrepare(gen, listOf(first), sessionRouting)) {
+                if (!startServingForPrepare(gen, listOf(first), routingForServing())) {
                     if (sessionAlive(gen) && !networkDown) setPhase(Phase.FAILED, "Core failed")
                     return false
                 }
@@ -4514,24 +4837,28 @@ object Engine {
             noteStep("Bypass LAN on, local traffic direct", StepKind.NET)
         }
         markConnectedIfProven(gen)
+        // Geo download beside the proven road if the connect
+        // overlap died on ghost entries; no-op while that
+        // worker still stands, its loop retries on proof.
+        startGeoWorker(context, gen)
         if (staleListRefreshPending && startListRefresh(context, gen)) {
             staleListRefreshPending = false
         }
-        // Selected subscription cache stale past the refresh age:
-        // refresh in background through the tunnel after TUN up,
-        // delayed like the stale list refresh so it never competes
-        // with the first traffic; the cached configs serve connect.
-        subIdOf(selectedCountryCode)?.let { subId ->
-            if (Subscriptions.isStale(context, subId, SUB_REFRESH_MAX_AGE_MS)) {
-                thread(name = "wayout-sub-refresh-delay", isDaemon = true) {
-                    try {
-                        Thread.sleep(30_000)
-                    } catch (e: InterruptedException) {
-                        return@thread
-                    }
-                    if (!sessionAlive(gen) || networkDown) return@thread
-                    Subscriptions.refreshIfStaleAsync(context, subId, SUB_REFRESH_MAX_AGE_MS)
+        // Every due auto-update subscription refreshes in
+        // background through the tunnel after TUN up, delayed
+        // like the stale list refresh so it never competes
+        // with the first traffic; cached configs serve connect.
+        // PattNG schedules each link on its own interval; here
+        // the sweep is tunnel-bound, so connect is its clock.
+        run {
+            thread(name = "wayout-sub-refresh-delay", isDaemon = true) {
+                try {
+                    Thread.sleep(30_000)
+                } catch (e: InterruptedException) {
+                    return@thread
                 }
+                if (!sessionAlive(gen) || networkDown) return@thread
+                Subscriptions.refreshDueAsync(context, SUB_REFRESH_MAX_AGE_MS)
             }
         }
         // Work owed from before TUN up lands now, in order:
@@ -5651,14 +5978,17 @@ object Engine {
         // Dead exact fails honestly, no silent pool fallback.
         val exact = exactRaw ?: if (
             exclude == null &&
-            (selectedCountryCode == SAVED_CODE || oneIdOf(selectedCountryCode) != null)
+            (selectedCountryCode == SAVED_CODE ||
+                oneIdOf(selectedCountryCode) != null ||
+                subIdOf(selectedCountryCode) != null)
         ) {
             appContext?.let { SavedExits.exactPick(it) }
         } else {
             null
         }
         if (exact != null) {
-            val pickedSingle = oneIdOf(selectedCountryCode) != null
+            val pickedSingle = oneIdOf(selectedCountryCode) != null ||
+                subIdOf(selectedCountryCode) != null
             val candidate = pool.firstOrNull { it.raw == exact }
                 ?: ProxyLink.parseAll(exact).firstOrNull()
             if (candidate != null) {
@@ -6461,7 +6791,9 @@ object Engine {
             val context = appContext
             if (context != null && SavedExits.pinned(context) != null) return 1
             if (context != null &&
-                (selectedCountryCode == SAVED_CODE || oneIdOf(selectedCountryCode) != null) &&
+                (selectedCountryCode == SAVED_CODE ||
+                    oneIdOf(selectedCountryCode) != null ||
+                    subIdOf(selectedCountryCode) != null) &&
                 SavedExits.exactPick(context) != null
             ) return 1
         }
@@ -9036,7 +9368,7 @@ object Engine {
             if (!sessionAlive(gen)) return@withRebuildLock false
             cancelInFlightProbesBeforeServing("restore after teardown batch")
             val restored = startServingOwned(
-                gen, listOf(previous), sessionRouting,
+                gen, listOf(previous), routingForServing(),
                 "restore previous exit after teardown batch found nothing",
             )
             if (restored) {
@@ -9462,7 +9794,7 @@ object Engine {
             captureSpawn(gen), lastFillEvidence, proofFailed = false,
         )
         cancelInFlightProbesBeforeServing("serve checked switch candidate")
-        if (!startServingOwned(gen, listOf(next), sessionRouting, "serve checked switch candidate")) {
+        if (!startServingOwned(gen, listOf(next), routingForServing(), "serve checked switch candidate")) {
             LivingLog.log("NET", "switch serving start failed", mapOf("name" to next.name))
             if (!sessionAlive(gen) || epochAtStart != ownershipEpoch.get()) {
                 // Stopped meanwhile: no restore resurrection.
@@ -9471,7 +9803,7 @@ object Engine {
             }
             // Audit H2: restore the previous serving config.
             if (previous != null && previous.raw != next.raw &&
-                startServingOwned(gen, listOf(previous), sessionRouting, "restore previous exit after switch start failure")
+                startServingOwned(gen, listOf(previous), routingForServing(), "restore previous exit after switch start failure")
             ) {
                 // The restore proves the core itself works, so
                 // the failed candidate is remembered dead; a
@@ -9694,7 +10026,7 @@ object Engine {
             stopServingIfOwned(gen, "failed switch restore skipped after session ended")
             return false
         }
-        if (startServingOwned(gen, listOf(previous), sessionRouting, "restore previous exit after failed switch")) {
+        if (startServingOwned(gen, listOf(previous), routingForServing(), "restore previous exit after failed switch")) {
             if (!sessionAlive(gen)) {
                 stopServingIfOwned(gen, "previous exit restored after session ended")
                 return false
@@ -10048,7 +10380,8 @@ object Engine {
                 narrate(
                     when {
                         exactRaw == null -> "Finding next exit"
-                        oneIdOf(selectedCountryCode) != null -> "Finding picked config"
+                        (oneIdOf(selectedCountryCode) != null ||
+                            subIdOf(selectedCountryCode) != null) -> "Finding picked config"
                         else -> "Finding saved exit"
                     },
                     StepKind.POOL,
@@ -10092,7 +10425,8 @@ object Engine {
                             exactRaw = exactRaw, guardPin = false,
                             findingText = when {
                                 exactRaw == null -> "Finding next exit"
-                                oneIdOf(selectedCountryCode) != null ->
+                                oneIdOf(selectedCountryCode) != null ||
+                                    subIdOf(selectedCountryCode) != null ->
                                     "Finding picked config"
                                 else -> "Finding saved exit"
                             },
@@ -10124,7 +10458,8 @@ object Engine {
                                 when {
                                     evidence.gateBusy -> "Checking busy, staying"
                                     exactRaw == null -> "No answering config, staying"
-                                    oneIdOf(selectedCountryCode) != null ->
+                                    oneIdOf(selectedCountryCode) != null ||
+                                        subIdOf(selectedCountryCode) != null ->
                                         "Picked config not answering, staying"
                                     else -> "Saved exit not answering, staying"
                                 },
@@ -10204,7 +10539,9 @@ object Engine {
                     }
                     if (exactRaw != null) {
                         narrate(
-                            if (oneIdOf(selectedCountryCode) != null) {
+                            if (oneIdOf(selectedCountryCode) != null ||
+                                subIdOf(selectedCountryCode) != null
+                            ) {
                                 "Picked config not proven, staying"
                             } else {
                                 "Saved exit not proven, staying"
@@ -11376,6 +11713,7 @@ object Engine {
             tunUp = false
             narrationGen.incrementAndGet()
             staleListRefreshPending = false
+            sessionRoutingWanted = false
             sessionRouting = false
             if (failedReason != null) {
                 setPhase(Phase.FAILED, failedReason)

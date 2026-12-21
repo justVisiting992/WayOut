@@ -264,17 +264,17 @@ object L10n {
         Regex("""Version (.+) is available""") to { m -> "نسخهٔ ${m.groupValues[1]} آمده است" },
         Regex("""You have (.+)\.""") to { m -> "نسخهٔ شما ${m.groupValues[1]} است." },
         Regex("""WayOut (.+) is on GitHub\. ?""") to { m -> "WayOut ${m.groupValues[1]} روی GitHub منتشر شده است. " },
-        Regex("""Downloads at connect\. Saved source: (.+), latest release\.""") to { m ->
-            "هنگام اتصال دانلود می‌شود. منبع ذخیره‌شده: ${m.groupValues[1]}، آخرین نسخه."
+        Regex("""Bundled with the app, refreshes in background\. Saved source: (.+), latest release\.""") to { m ->
+            "همراه برنامه است و در پس‌زمینه به‌روز می‌شود. منبع ذخیره‌شده: ${m.groupValues[1]}، آخرین نسخه."
         },
-        Regex("""Update failed\. Data downloads at connect\. Saved source: (.+), latest release\.""") to { m ->
-            "به‌روزرسانی نشد. داده‌ها هنگام اتصال دانلود می‌شوند. منبع ذخیره‌شده: ${m.groupValues[1]}، آخرین نسخه."
+        Regex("""Update failed\. Bundled data stands, refreshes in background\. Saved source: (.+), latest release\.""") to { m ->
+            "به‌روزرسانی نشد. دادهٔ همراه برنامه سر جایش است و در پس‌زمینه به‌روز می‌شود. منبع ذخیره‌شده: ${m.groupValues[1]}، آخرین نسخه."
         },
         Regex("""Update failed\. Last update (.+)\. Saved source: (.+), latest release\.""") to { m ->
             "به‌روزرسانی نشد. آخرین به‌روزرسانی ${m.groupValues[1]} بود. منبع ذخیره‌شده: ${m.groupValues[2]}، آخرین نسخه."
         },
-        Regex("""Updated (.+)\. Saved source: (.+), latest release\. Files change on update or at connect\.""") to { m ->
-            "${m.groupValues[1]} به‌روز شد. منبع ذخیره‌شده: ${m.groupValues[2]}، آخرین نسخه. فایل‌ها با به‌روزرسانی یا هنگام اتصال عوض می‌شوند."
+        Regex("""Updated (.+)\. Saved source: (.+), latest release\. Files refresh in background\.""") to { m ->
+            "${m.groupValues[1]} به‌روز شد. منبع ذخیره‌شده: ${m.groupValues[2]}، آخرین نسخه. فایل‌ها در پس‌زمینه به‌روز می‌شوند."
         },
         Regex("""Confirm removing (.+)""") to { m -> "«${m.groupValues[1]}» حذف شود؟" },
         Regex("""Remove (.+)""") to { m -> "حذف «${m.groupValues[1]}»" },
@@ -329,6 +329,9 @@ object L10n {
         Regex("""Subscription updated: (.+) \((\d+) configs\)""") to { m ->
             "اشتراک «${m.groupValues[1]}» به‌روز شد (${m.groupValues[2]} کانفیگ)"
         },
+        Regex("""Update failed, cache kept: (.+) \((\d+) configs\)""") to { m ->
+            "اشتراک «${m.groupValues[1]}» به‌روز نشد، نسخه ذخیره‌شده ماند (${m.groupValues[2]} کانفیگ)"
+        },
         Regex("""Could not fetch subscription: (.+)""") to { m -> "اشتراک گرفته نشد: ${m.groupValues[1]}" },
         Regex("""One link failed: (.+)""") to { m -> "یک لینک نشد: ${m.groupValues[1]}" },
         Regex("""Only the first (\d+) links were added""") to { m ->
@@ -353,17 +356,17 @@ object L10n {
         Regex("""Version (.+) is available""") to { m -> "${m.groupValues[1]} 版已发布" },
         Regex("""You have (.+)\.""") to { m -> "你当前是 ${m.groupValues[1]} 版。" },
         Regex("""WayOut (.+) is on GitHub\. ?""") to { m -> "WayOut ${m.groupValues[1]} 已发布到 GitHub。" },
-        Regex("""Downloads at connect\. Saved source: (.+), latest release\.""") to { m ->
-            "连接时下载。已保存的来源：${m.groupValues[1]}，最新版本。"
+        Regex("""Bundled with the app, refreshes in background\. Saved source: (.+), latest release\.""") to { m ->
+            "随应用内置，后台刷新。已保存的来源：${m.groupValues[1]}，最新版本。"
         },
-        Regex("""Update failed\. Data downloads at connect\. Saved source: (.+), latest release\.""") to { m ->
-            "更新失败。数据将在连接时下载。已保存的来源：${m.groupValues[1]}，最新版本。"
+        Regex("""Update failed\. Bundled data stands, refreshes in background\. Saved source: (.+), latest release\.""") to { m ->
+            "更新失败。内置数据仍在，后台刷新。已保存的来源：${m.groupValues[1]}，最新版本。"
         },
         Regex("""Update failed\. Last update (.+)\. Saved source: (.+), latest release\.""") to { m ->
             "更新失败。上次更新：${m.groupValues[1]}。已保存的来源：${m.groupValues[2]}，最新版本。"
         },
-        Regex("""Updated (.+)\. Saved source: (.+), latest release\. Files change on update or at connect\.""") to { m ->
-            "已于 ${m.groupValues[1]} 更新。已保存的来源：${m.groupValues[2]}，最新版本。文件会在更新或连接时变化。"
+        Regex("""Updated (.+)\. Saved source: (.+), latest release\. Files refresh in background\.""") to { m ->
+            "已于 ${m.groupValues[1]} 更新。已保存的来源：${m.groupValues[2]}，最新版本。文件会在后台刷新。"
         },
         Regex("""Confirm removing (.+)""") to { m -> "确定要删除“${m.groupValues[1]}”吗？" },
         Regex("""Remove (.+)""") to { m -> "删除“${m.groupValues[1]}”" },
@@ -415,6 +418,9 @@ object L10n {
         Regex("""Subscription updated: (.+) \((\d+) configs\)""") to { m ->
             "已更新订阅“${m.groupValues[1]}”（${m.groupValues[2]} 个配置）"
         },
+        Regex("""Update failed, cache kept: (.+) \((\d+) configs\)""") to { m ->
+            "订阅“${m.groupValues[1]}”更新失败，已保留缓存（${m.groupValues[2]} 个配置）"
+        },
         Regex("""Could not fetch subscription: (.+)""") to { m -> "订阅拉取失败：${m.groupValues[1]}" },
         Regex("""One link failed: (.+)""") to { m -> "有一条链接失败：${m.groupValues[1]}" },
         Regex("""Only the first (\d+) links were added""") to { m ->
@@ -460,17 +466,17 @@ object L10n {
         Regex("""Version (.+) is available""") to { m -> "Доступна версия ${m.groupValues[1]}" },
         Regex("""You have (.+)\.""") to { m -> "У вас ${m.groupValues[1]}." },
         Regex("""WayOut (.+) is on GitHub\. ?""") to { m -> "WayOut ${m.groupValues[1]} уже на GitHub. " },
-        Regex("""Downloads at connect\. Saved source: (.+), latest release\.""") to { m ->
-            "Скачается при подключении. Сохранённый источник: ${m.groupValues[1]}, последний релиз."
+        Regex("""Bundled with the app, refreshes in background\. Saved source: (.+), latest release\.""") to { m ->
+            "Встроено в приложение, обновляется в фоне. Сохранённый источник: ${m.groupValues[1]}, последний релиз."
         },
-        Regex("""Update failed\. Data downloads at connect\. Saved source: (.+), latest release\.""") to { m ->
-            "Обновить не удалось. Данные скачаются при подключении. Сохранённый источник: ${m.groupValues[1]}, последний релиз."
+        Regex("""Update failed\. Bundled data stands, refreshes in background\. Saved source: (.+), latest release\.""") to { m ->
+            "Обновить не удалось. Встроенные данные на месте, обновляются в фоне. Сохранённый источник: ${m.groupValues[1]}, последний релиз."
         },
         Regex("""Update failed\. Last update (.+)\. Saved source: (.+), latest release\.""") to { m ->
             "Обновить не удалось. Последнее обновление: ${m.groupValues[1]}. Сохранённый источник: ${m.groupValues[2]}, последний релиз."
         },
-        Regex("""Updated (.+)\. Saved source: (.+), latest release\. Files change on update or at connect\.""") to { m ->
-            "Обновлено: ${m.groupValues[1]}. Сохранённый источник: ${m.groupValues[2]}, последний релиз. Файлы меняются при обновлении или подключении."
+        Regex("""Updated (.+)\. Saved source: (.+), latest release\. Files refresh in background\.""") to { m ->
+            "Обновлено: ${m.groupValues[1]}. Сохранённый источник: ${m.groupValues[2]}, последний релиз. Файлы обновляются в фоне."
         },
         Regex("""Confirm removing (.+)""") to { m -> "Удалить «${m.groupValues[1]}»?" },
         Regex("""Remove (.+)""") to { m -> "Удалить «${m.groupValues[1]}»" },
@@ -522,6 +528,9 @@ object L10n {
         },
         Regex("""Subscription updated: (.+) \((\d+) configs\)""") to { m ->
             "Подписка «${m.groupValues[1]}» обновлена (${ruConfigs(m.groupValues[2])})"
+        },
+        Regex("""Update failed, cache kept: (.+) \((\d+) configs\)""") to { m ->
+            "Подписка «${m.groupValues[1]}» не обновилась, кэш сохранён (${ruConfigs(m.groupValues[2])})"
         },
         Regex("""Could not fetch subscription: (.+)""") to { m -> "Не удалось получить подписку: ${m.groupValues[1]}" },
         Regex("""One link failed: (.+)""") to { m -> "Одна ссылка не сработала: ${m.groupValues[1]}" },
@@ -601,8 +610,8 @@ object L10n {
         ", not selected" to "، انتخاب‌نشده",
         "Sharing is off.\nTurn on Share on local network in Settings, then reconnect." to
             "اشتراک‌گذاری خاموش است.\n«اشتراک‌گذاری در شبکهٔ محلی» را در تنظیمات روشن کنید و دوباره وصل شوید.",
-        "No local network found.\nJoin Wi-Fi or start your hotspot, then reopen this panel." to
-            "شبکهٔ محلی پیدا نشد.\nبه Wi-Fi وصل شوید یا هات‌اسپات را روشن کنید و این صفحه را دوباره باز کنید.",
+        "No local network found.\nJoin Wi-Fi or start your hotspot." to
+            "شبکهٔ محلی پیدا نشد.\nبه Wi-Fi وصل شوید یا هات‌اسپات را روشن کنید.",
         "1. Join this phone's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app." to
             "۱. به هات‌اسپات این گوشی وصل شوید.\n۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n۳. در همان برنامه وصل شوید.",
         "1. Join the same Wi-Fi as this phone.\n2. Scan the QR with a proxy app.\n3. Connect in that app." to
@@ -642,17 +651,32 @@ object L10n {
         "Your links and single configs, checked first" to "لینک‌ها و کانفیگ‌های خودتان، اول بررسی می‌شوند",
         "Show subscriptions" to "نمایش اشتراک‌ها",
         "Hide subscriptions" to "پنهان کردن اشتراک‌ها",
-        "Nothing here yet. Tap + to add a subscription link or a single config." to
-            "هنوز چیزی اینجا نیست. + را بزنید و لینک اشتراک یا یک کانفیگ اضافه کنید.",
+        "Nothing here yet. Tap + to add a subscription link, a list of configs, or a single config." to
+            "هنوز چیزی اینجا نیست. + را بزنید و لینک اشتراک، فهرستی از کانفیگ‌ها یا یک کانفیگ اضافه کنید.",
         "Use this subscription" to "استفاده از این اشتراک",
+        "Update subscription" to "به‌روزرسانی اشتراک",
+        "Auto update every 12 hours" to "به‌روزرسانی خودکار هر ۱۲ ساعت",
+        "Auto update could not be saved" to "تنظیم به‌روزرسانی خودکار ذخیره نشد",
+        "Update failed, cache kept" to "به‌روزرسانی نشد، نسخه ذخیره‌شده ماند",
+        "That subscription has no link to update" to "این اشتراک لینکی برای به‌روزرسانی ندارد",
         "Use this config" to "استفاده از این کانفیگ",
+        "Show configs" to "نمایش کانفیگ‌ها",
+        "Hide configs" to "پنهان کردن کانفیگ‌ها",
+        "Use whole subscription" to "استفاده از همهٔ این اشتراک",
+        "Use only this config" to "استفاده فقط از همین کانفیگ",
+        "Link kept. Auto update every 12 hours when on. Tap a config to use only that config." to
+            "لینک نگه داشته شده است. اگر به‌روزرسانی خودکار روشن باشد، هر ۱۲ ساعت به‌روز می‌شود. روی یک کانفیگ بزنید تا فقط همان استفاده شود.",
+        "Pasted list. No link to update. Tap a config to use only that config." to
+            "فهرست چسبانده‌شده است و لینکی برای به‌روزرسانی ندارد. روی یک کانفیگ بزنید تا فقط همان استفاده شود.",
+        "No configs in this subscription." to "در این اشتراک کانفیگی نیست.",
+        "Show more configs" to "کانفیگ‌های بیشتر",
         "Removed subscription" to "اشتراک حذف شد",
         "Removed config" to "کانفیگ حذف شد",
         "Add subscription" to "افزودن اشتراک",
         "Add subscription or config" to "افزودن اشتراک یا کانفیگ",
         "Subscription link or config link" to "لینک اشتراک یا لینک کانفیگ",
-        "Paste or scan a subscription link, or a single config link." to
-            "لینک اشتراک یا یک کانفیگ را بچسبانید یا اسکن کنید.",
+        "Paste or scan a subscription link, a list of configs, or a single config." to
+            "لینک اشتراک، فهرستی از کانفیگ‌ها یا یک کانفیگ را بچسبانید یا اسکن کنید.",
         "Paste" to "چسباندن",
         "Scan" to "اسکن",
         "Paste or scan a link first." to "اول یک لینک بچسبانید یا اسکن کنید.",
@@ -798,9 +822,13 @@ object L10n {
             "WayOut وصل نیست. اول وصل شوید، بعد اسکن کنید.",
         "WayOut is connecting. Wait for Connected, then scan." to
             "WayOut در حال وصل شدن است. صبر کنید تا وصل شود، بعد اسکن کنید.",
+        "WayOut is connected." to "WayOut وصل است.",
+        "WayOut is not connected. Connect first." to
+            "WayOut وصل نیست. اول وصل شوید.",
+        "WayOut is connecting." to "WayOut در حال وصل شدن است.",
         "No local network found.\n" to "شبکهٔ محلی پیدا نشد.\n",
-        "Join Wi-Fi or start your hotspot, then reopen this panel." to
-            "به Wi-Fi وصل شوید یا هات‌اسپات را روشن کنید و این صفحه را دوباره باز کنید.",
+        "Join Wi-Fi or start your hotspot." to
+            "به Wi-Fi وصل شوید یا هات‌اسپات را روشن کنید.",
         "1. Join the same Wi-Fi as this phone.\n" to "۱. به همان Wi-Fi این گوشی وصل شوید.\n",
         "1. Join this phone's hotspot.\n" to "۱. به هات‌اسپات این گوشی وصل شوید.\n",
         "2. Scan the QR with a proxy app.\n" to "۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n",
@@ -985,6 +1013,8 @@ object L10n {
         "Reading cached list" to "در حال خواندن فهرست ذخیره‌شده",
         "Reconnect timed out" to "اتصال دوباره به سرانجام نرسید",
         "Routing data unavailable, routing off" to "داده‌های مسیریابی در دسترس نیست؛ مسیریابی خاموش است",
+        "Routing data downloading in background, routing off for now" to "داده‌های مسیریابی در پس‌زمینه دانلود می‌شود؛ فعلا مسیریابی خاموش است",
+        "Routing data ready, applies on next exit switch" to "داده‌های مسیریابی آماده است؛ از تعویض بعدی خروجی اعمال می‌شود",
         "Saved exit not answering" to "خروجی ذخیره‌شده جواب نمی‌دهد",
         "Saved exit not answering, staying" to "خروجی ذخیره‌شده جواب نمی‌دهد؛ همین‌جا می‌مانیم",
         "Saved exit not proven, staying" to "خروجی ذخیره‌شده ثابت نشد؛ همین‌جا می‌مانیم",
@@ -1083,7 +1113,7 @@ object L10n {
         ", selected" to "，已选中",
         ", not selected" to "，未选中",
         "Sharing is off.\nTurn on Share on local network in Settings, then reconnect." to "分享未开启。\n请在“设置”中开启“在局域网中分享”，然后重新连接。",
-        "No local network found.\nJoin Wi-Fi or start your hotspot, then reopen this panel." to "未找到局域网。\n请连接 Wi-Fi 或开启热点，然后重新打开此面板。",
+        "No local network found.\nJoin Wi-Fi or start your hotspot." to "未找到局域网。\n请连接 Wi-Fi 或开启热点。",
         "1. Join this phone's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app." to "1. 连接到本机热点。\n2. 用代理应用扫描 QR 码。\n3. 在该应用中连接。",
         "1. Join the same Wi-Fi as this phone.\n2. Scan the QR with a proxy app.\n3. Connect in that app." to "1. 连接到与本机相同的 Wi-Fi。\n2. 用代理应用扫描 QR 码。\n3. 在该应用中连接。",
         ", expanded" to "，已展开",
@@ -1115,15 +1145,30 @@ object L10n {
         "Your links and single configs, checked first" to "你的链接和单个配置，先检测",
         "Show subscriptions" to "显示订阅",
         "Hide subscriptions" to "隐藏订阅",
-        "Nothing here yet. Tap + to add a subscription link or a single config." to "这里还什么都没有。点按 + 添加订阅链接或单个配置。",
+        "Nothing here yet. Tap + to add a subscription link, a list of configs, or a single config." to "这里还什么都没有。点按 + 添加订阅链接、配置列表或单个配置。",
         "Use this subscription" to "使用此订阅",
+        "Update subscription" to "更新订阅",
+        "Auto update every 12 hours" to "每 12 小时自动更新",
+        "Auto update could not be saved" to "自动更新设置未能保存",
+        "Update failed, cache kept" to "更新失败，已保留缓存",
+        "That subscription has no link to update" to "此订阅没有可更新的链接",
         "Use this config" to "使用此配置",
+        "Show configs" to "显示配置",
+        "Hide configs" to "隐藏配置",
+        "Use whole subscription" to "使用整个订阅",
+        "Use only this config" to "只使用此配置",
+        "Link kept. Auto update every 12 hours when on. Tap a config to use only that config." to
+            "链接已保留。开启自动更新时，每 12 小时更新一次。点按一个配置，只使用该配置。",
+        "Pasted list. No link to update. Tap a config to use only that config." to
+            "这是粘贴的列表，没有可更新的链接。点按一个配置，只使用该配置。",
+        "No configs in this subscription." to "此订阅中没有配置。",
+        "Show more configs" to "显示更多配置",
         "Removed subscription" to "已移除订阅",
         "Removed config" to "已移除配置",
         "Add subscription" to "添加订阅",
         "Add subscription or config" to "添加订阅或配置",
         "Subscription link or config link" to "订阅链接或配置链接",
-        "Paste or scan a subscription link, or a single config link." to "粘贴或扫描订阅链接，或单个配置链接。",
+        "Paste or scan a subscription link, a list of configs, or a single config." to "粘贴或扫描订阅链接、配置列表或单个配置。",
         "Paste" to "粘贴",
         "Scan" to "扫描",
         "Paste or scan a link first." to "请先粘贴或扫描链接。",
@@ -1242,8 +1287,11 @@ object L10n {
         "Turn on Share on local network in Settings, then reconnect." to "请在“设置”中开启“在局域网中分享”，然后重新连接。",
         "WayOut is not connected. Connect first, then scan." to "WayOut 未连接。请先连接，再扫描。",
         "WayOut is connecting. Wait for Connected, then scan." to "WayOut 正在连接。请等到显示“已连接”后再扫描。",
+        "WayOut is connected." to "WayOut 已连接。",
+        "WayOut is not connected. Connect first." to "WayOut 未连接。请先连接。",
+        "WayOut is connecting." to "WayOut 正在连接。",
         "No local network found.\n" to "未找到局域网。\n",
-        "Join Wi-Fi or start your hotspot, then reopen this panel." to "请连接 Wi-Fi 或开启热点，然后重新打开此面板。",
+        "Join Wi-Fi or start your hotspot." to "请连接 Wi-Fi 或开启热点。",
         "1. Join the same Wi-Fi as this phone.\n" to "1. 连接到与本机相同的 Wi-Fi。\n",
         "1. Join this phone's hotspot.\n" to "1. 连接到本机热点。\n",
         "2. Scan the QR with a proxy app.\n" to "2. 用代理应用扫描 QR 码。\n",
@@ -1406,6 +1454,8 @@ object L10n {
         "Reading cached list" to "正在读取缓存列表",
         "Reconnect timed out" to "重新连接超时",
         "Routing data unavailable, routing off" to "分流数据不可用，分流已关闭",
+        "Routing data downloading in background, routing off for now" to "分流数据正在后台下载，分流暂时关闭",
+        "Routing data ready, applies on next exit switch" to "分流数据已就绪，下次切换出口时生效",
         "Saved exit not answering" to "已保存出口无响应",
         "Saved exit not answering, staying" to "已保存出口无响应，保持当前出口",
         "Saved exit not proven, staying" to "已保存出口未经验证，保持当前出口",
@@ -1502,7 +1552,7 @@ object L10n {
         ", selected" to ", выбрано",
         ", not selected" to ", не выбрано",
         "Sharing is off.\nTurn on Share on local network in Settings, then reconnect." to "Общий доступ выключен.\nВключите «Доступ по локальной сети» в настройках и переподключитесь.",
-        "No local network found.\nJoin Wi-Fi or start your hotspot, then reopen this panel." to "Локальная сеть не найдена.\nПодключитесь к Wi-Fi или включите точку доступа, затем снова откройте эту панель.",
+        "No local network found.\nJoin Wi-Fi or start your hotspot." to "Локальная сеть не найдена.\nПодключитесь к Wi-Fi или включите точку доступа.",
         "1. Join this phone's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app." to "1. Подключитесь к точке доступа этого телефона.\n2. Отсканируйте QR-код в прокси-приложении.\n3. Подключитесь в этом приложении.",
         "1. Join the same Wi-Fi as this phone.\n2. Scan the QR with a proxy app.\n3. Connect in that app." to "1. Подключитесь к той же сети Wi-Fi, что и этот телефон.\n2. Отсканируйте QR-код в прокси-приложении.\n3. Подключитесь в этом приложении.",
         ", expanded" to ", развёрнуто",
@@ -1534,15 +1584,30 @@ object L10n {
         "Your links and single configs, checked first" to "Ваши ссылки и отдельные конфиги, сначала проверяются",
         "Show subscriptions" to "Показать подписки",
         "Hide subscriptions" to "Скрыть подписки",
-        "Nothing here yet. Tap + to add a subscription link or a single config." to "Здесь пока пусто. Нажмите +, чтобы добавить ссылку подписки или отдельный конфиг.",
+        "Nothing here yet. Tap + to add a subscription link, a list of configs, or a single config." to "Здесь пока пусто. Нажмите +, чтобы добавить ссылку подписки, список конфигов или отдельный конфиг.",
         "Use this subscription" to "Использовать эту подписку",
+        "Update subscription" to "Обновить подписку",
+        "Auto update every 12 hours" to "Автообновление каждые 12 часов",
+        "Auto update could not be saved" to "Не удалось сохранить автообновление",
+        "Update failed, cache kept" to "Обновление не удалось, кэш сохранён",
+        "That subscription has no link to update" to "У этой подписки нет ссылки для обновления",
         "Use this config" to "Использовать этот конфиг",
+        "Show configs" to "Показать конфиги",
+        "Hide configs" to "Скрыть конфиги",
+        "Use whole subscription" to "Использовать всю подписку",
+        "Use only this config" to "Использовать только этот конфиг",
+        "Link kept. Auto update every 12 hours when on. Tap a config to use only that config." to
+            "Ссылка сохранена. При включённом автообновлении подписка обновляется каждые 12 часов. Нажмите на конфиг, чтобы использовать только его.",
+        "Pasted list. No link to update. Tap a config to use only that config." to
+            "Вставленный список. Ссылки для обновления нет. Нажмите на конфиг, чтобы использовать только его.",
+        "No configs in this subscription." to "В этой подписке нет конфигов.",
+        "Show more configs" to "Показать ещё конфиги",
         "Removed subscription" to "Подписка удалена",
         "Removed config" to "Конфиг удалён",
         "Add subscription" to "Добавить подписку",
         "Add subscription or config" to "Добавить подписку или конфиг",
         "Subscription link or config link" to "Ссылка подписки или конфига",
-        "Paste or scan a subscription link, or a single config link." to "Вставьте или отсканируйте ссылку подписки или отдельного конфига.",
+        "Paste or scan a subscription link, a list of configs, or a single config." to "Вставьте или отсканируйте ссылку подписки, список конфигов или отдельный конфиг.",
         "Paste" to "Вставить",
         "Scan" to "Сканировать",
         "Paste or scan a link first." to "Сначала вставьте или отсканируйте ссылку.",
@@ -1661,8 +1726,11 @@ object L10n {
         "Turn on Share on local network in Settings, then reconnect." to "Включите «Доступ по локальной сети» в настройках и переподключитесь.",
         "WayOut is not connected. Connect first, then scan." to "WayOut не подключён. Сначала подключитесь, затем сканируйте.",
         "WayOut is connecting. Wait for Connected, then scan." to "WayOut подключается. Дождитесь подключения, затем сканируйте.",
+        "WayOut is connected." to "WayOut подключён.",
+        "WayOut is not connected. Connect first." to "WayOut не подключён. Сначала подключитесь.",
+        "WayOut is connecting." to "WayOut подключается.",
         "No local network found.\n" to "Локальная сеть не найдена.\n",
-        "Join Wi-Fi or start your hotspot, then reopen this panel." to "Подключитесь к Wi-Fi или включите точку доступа, затем снова откройте эту панель.",
+        "Join Wi-Fi or start your hotspot." to "Подключитесь к Wi-Fi или включите точку доступа.",
         "1. Join the same Wi-Fi as this phone.\n" to "1. Подключитесь к той же сети Wi-Fi, что и этот телефон.\n",
         "1. Join this phone's hotspot.\n" to "1. Подключитесь к точке доступа этого телефона.\n",
         "2. Scan the QR with a proxy app.\n" to "2. Отсканируйте QR-код в прокси-приложении.\n",
@@ -1825,6 +1893,8 @@ object L10n {
         "Reading cached list" to "Чтение кэшированного списка",
         "Reconnect timed out" to "Время переподключения истекло",
         "Routing data unavailable, routing off" to "Данные маршрутизации недоступны, маршрутизация выключена",
+        "Routing data downloading in background, routing off for now" to "Данные маршрутизации скачиваются в фоне, маршрутизация пока выключена",
+        "Routing data ready, applies on next exit switch" to "Данные маршрутизации готовы, применятся при следующей смене выхода",
         "Saved exit not answering" to "Сохранённый выход не отвечает",
         "Saved exit not answering, staying" to "Сохранённый выход не отвечает, остаёмся",
         "Saved exit not proven, staying" to "Сохранённый выход не подтверждён, остаёмся",
