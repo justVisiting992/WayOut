@@ -1,0 +1,273 @@
+name: Build WayOut
+
+# Release coordinator only (user ruling 2026-12-21):
+# ordinary pushes build Android and Windows separately
+# in android.yml and windows.yml, each on its own path
+# triggers, so one platform's red run never blocks the
+# other's artifact. A version release still lands as one
+# bot-authored release carrying both platforms: this
+# workflow resolves the version, calls both platform
+# workflows at the same commit, and publishes only when
+# both are green.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example v0.9.15-beta."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wayout-release
+  cancel-in-progress: false
+
+jobs:
+  mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.mode.outputs.release }}
+      version: ${{ steps.mode.outputs.version }}
+    steps:
+      # This repo uses SHA-256 object IDs, which actions/checkout cannot
+      # fetch (it initializes a SHA-1 repo). Check out by hand instead.
+      # Fetch the exact commit that triggered the run, never the ref:
+      # a branch or tag that moves between jobs, or before a re-run,
+      # must not change the tree under a run already in flight, and
+      # every job below fetches the same github.sha so Android,
+      # Windows and publish all build and read one commit.
+      - name: Checkout
+        run: |
+          git init -b main --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
+          chmod +x gradlew scripts/*.sh
+
+      # Release road, and why it exists: a release created by hand
+      # in the web UI is authored by the user account, even when
+      # this workflow later uploads the APK into it. A release
+      # created here with the built-in GITHUB_TOKEN is authored by
+      # github-actions[bot], which is the public proof that GitHub
+      # Actions built and published it. So the release is never
+      # created by hand. Either push a v* tag, or run this workflow
+      # manually from the Actions tab and type the version; the
+      # workflow then creates the tag and the release itself.
+      # The release notes are read from docs/releases/<version>.md,
+      # committed with the version bump, so the plain-facts notes
+      # survive without anyone creating the release by hand. A
+      # release run without that file fails here, before any build.
+      - name: Resolve release mode
+        id: mode
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "::error::Manual release runs must start from main, not ${GITHUB_REF}. A release built from a side branch would publish unreviewed code under a version name."
+              exit 1
+            fi
+            VERSION="${INPUT_VERSION}"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "Debug build, no release."
+            exit 0
+          fi
+          if ! printf '%s' "$VERSION" |
+              grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Version must look like v0.9.15-beta, got: $VERSION"
+            exit 1
+          fi
+          case "$VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::Version must look like v0.9.15-beta, got: $VERSION"
+              exit 1
+              ;;
+          esac
+          NOTES="docs/releases/${VERSION}.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "::error::Release notes file $NOTES is missing or empty. Commit it with the version bump, then run again."
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release build: $VERSION, notes from $NOTES"
+
+  android:
+    needs: mode
+    uses: ./.github/workflows/android.yml
+    with:
+      release: true
+      version: ${{ needs.mode.outputs.version }}
+    secrets: inherit
+
+  windows:
+    needs: mode
+    uses: ./.github/workflows/windows.yml
+    with:
+      release: true
+      version: ${{ needs.mode.outputs.version }}
+    secrets: inherit
+
+  publish:
+    needs: [mode, android, windows]
+    if: needs.mode.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.mode.outputs.version }}
+    steps:
+      # Same hand checkout as the build job: SHA-256 object
+      # IDs, exact github.sha. The publish step needs the
+      # committed release notes and a git remote for the tag
+      # check, from the same commit the assets were built from.
+      - name: Checkout
+        run: |
+          git init -b main --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}.git
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD
+
+      - name: Download release APKs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wayout-release
+          path: dist-in
+
+      # Same release ruling: Windows assets ride the same version
+      # release as the APKs, never a separate Windows release.
+      - name: Download Windows assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wayout-windows
+          path: dist-win
+
+      # The release is created here, with the built-in
+      # GITHUB_TOKEN, so its author is github-actions[bot]. That
+      # is the whole point: public proof the build and publish
+      # happened in GitHub Actions, not on a personal machine.
+      # Never create the release by hand in the web UI first; a
+      # hand-created release keeps the user as author forever,
+      # and this step refuses to upload into one instead of
+      # silently keeping that author. Delete such a release
+      # (keep the tag) and re-run this workflow to fix it.
+      # A hyphenated tag such as v0.9.15-beta is a prerelease.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Tag provenance: every job built github.sha, but
+          # gh release create and upload name the tag, so a
+          # tag moved or deleted between trigger and publish
+          # would attach these assets to a commit they were
+          # not built from. When the tag stands, it must peel
+          # to exactly github.sha; a tag-triggered run whose
+          # tag vanished refuses instead of recreating it at
+          # the default branch head.
+          if git ls-remote --exit-code origin "refs/tags/${RELEASE_VERSION}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "refs/tags/${RELEASE_VERSION}:refs/tags/${RELEASE_VERSION}"
+            TAG_COMMIT="$(git rev-parse "${RELEASE_VERSION}^{commit}")"
+            if [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag ${RELEASE_VERSION} points at $TAG_COMMIT, not the built commit $GITHUB_SHA. Refusing to publish assets under a moved tag."
+              exit 1
+            fi
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "::error::Tag ${RELEASE_VERSION} triggered this run but no longer stands on the remote. Refusing to recreate it."
+            exit 1
+          fi
+          # Windows assets must match the sums file the Windows
+          # job produced before anything is copied or published:
+          # a corrupted artifact download must fail here, never
+          # ride into the release under a fresh sums file. The
+          # sums file must name exactly the four expected
+          # assets, compared as a set so the check never
+          # depends on the sort culture packaging wrote them
+          # in: a sums file that silently omits one asset
+          # would let that asset ride unverified under the
+          # rebuilt sums,
+          # and --strict makes a malformed line fail instead
+          # of being skipped with a warning.
+          expected_sums="$(printf '%s\n' \
+            "WayOut-${RELEASE_VERSION}-win-arm64-setup.exe" \
+            "WayOut-${RELEASE_VERSION}-win-arm64.zip" \
+            "WayOut-${RELEASE_VERSION}-win-x64-setup.exe" \
+            "WayOut-${RELEASE_VERSION}-win-x64.zip")"
+          actual_sums="$(cut -c67- dist-win/SHA256SUMS.txt | LC_ALL=C sort)"
+          if [ "$actual_sums" != "$expected_sums" ]; then
+            echo "::error::Windows SHA256SUMS.txt does not name exactly the four expected assets for ${RELEASE_VERSION}."
+            exit 1
+          fi
+          (cd dist-win && sha256sum --strict -c SHA256SUMS.txt)
+          cp dist-in/app-arm64-v8a-release.apk "dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          cp dist-in/app-armeabi-v7a-release.apk "dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-x64.zip dist/
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64.zip dist/
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-x64-setup.exe dist/
+          cp dist-win/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe dist/
+          # Release sums cover every asset, APKs included, as
+          # the README promises; the Windows-only sums file is
+          # rebuilt here over all six release assets.
+          (cd dist && sha256sum WayOut-${RELEASE_VERSION}-* | sort -k2) > dist/SHA256SUMS.txt
+          APK_ARM64="dist/WayOut-${RELEASE_VERSION}-arm64-v8a.apk"
+          APK_ARMV7="dist/WayOut-${RELEASE_VERSION}-armeabi-v7a.apk"
+          WIN_X64="dist/WayOut-${RELEASE_VERSION}-win-x64.zip"
+          WIN_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64.zip"
+          WIN_SETUP_X64="dist/WayOut-${RELEASE_VERSION}-win-x64-setup.exe"
+          WIN_SETUP_ARM64="dist/WayOut-${RELEASE_VERSION}-win-arm64-setup.exe"
+          SUMS="dist/SHA256SUMS.txt"
+          NOTES="docs/releases/${RELEASE_VERSION}.md"
+          PRE=""
+          case "${RELEASE_VERSION}" in *-*) PRE="--prerelease" ;; esac
+          if AUTHOR="$(gh release view "${RELEASE_VERSION}" --json author --jq .author.login 2>/dev/null)"; then
+            if [ "$AUTHOR" != "github-actions[bot]" ]; then
+              echo "::error::Release ${RELEASE_VERSION} already exists and was created by $AUTHOR, not github-actions[bot]. Delete the release only (keep the tag), then re-run this workflow."
+              exit 1
+            fi
+            echo "Bot-created release already exists, refreshing asset and notes."
+            gh release upload "${RELEASE_VERSION}" "$APK_ARM64" "$APK_ARMV7" "$WIN_X64" "$WIN_ARM64" "$WIN_SETUP_X64" "$WIN_SETUP_ARM64" "$SUMS" --clobber
+            if [ -n "$PRE" ]; then
+              gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease
+            else
+              gh release edit "${RELEASE_VERSION}" --title "WayOut ${RELEASE_VERSION}" --notes-file "$NOTES" --prerelease=false
+            fi
+          else
+            TARGET=""
+            if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+              if git ls-remote --exit-code origin "refs/tags/${RELEASE_VERSION}" >/dev/null 2>&1; then
+                echo "::error::Tag ${RELEASE_VERSION} already exists but no release does. Push that tag again is not possible; delete the tag, or create the release by re-running the tag workflow run."
+                exit 1
+              fi
+              TARGET="--target ${GITHUB_SHA}"
+            fi
+            gh release create "${RELEASE_VERSION}" \
+              --title "WayOut ${RELEASE_VERSION}" \
+              --notes-file "$NOTES" \
+              $PRE \
+              $TARGET \
+              "$APK_ARM64" \
+              "$APK_ARMV7" \
+              "$WIN_X64" \
+              "$WIN_ARM64" \
+              "$WIN_SETUP_X64" "$WIN_SETUP_ARM64" \
+              "$SUMS"
+          fi
+          gh release view "${RELEASE_VERSION}" --json author,tagName,isPrerelease,url
