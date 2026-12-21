@@ -24,6 +24,12 @@ object Provenance {
     const val SOURCE_URL = "https://github.com/justVisiting992/WayOut"
     const val LICENSE_ID = "AGPL-3.0-only"
 
+    // Donations live in Donations.kt (user order 2026-12-21):
+    // the About card is always visible and opens the crypto
+    // dialogue, whose entries stay empty until Arman supplies
+    // the real addresses. Nothing donation-shaped belongs in
+    // the passport.
+
     // Official release signing certificate, SHA-256. The same
     // pin scripts/pins.env enforces before publishing and both
     // READMEs publish, so the three can be checked against

@@ -38,6 +38,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
+import android.text.Layout
 import android.text.SpannableStringBuilder
 import android.text.style.BackgroundColorSpan
 import android.text.style.StyleSpan
@@ -88,6 +89,7 @@ import app.wayout.engine.SavedExits
 import app.wayout.engine.SpeedTest
 import app.wayout.engine.Subscriptions
 import app.wayout.engine.UpdateCheckResult
+import app.wayout.engine.UpdateCheckPolicy
 import app.wayout.engine.UpdateChecker
 import app.wayout.engine.UpdateInfo
 import app.wayout.engine.ReleaseNotes
@@ -358,6 +360,11 @@ class MainActivity : Activity() {
     private val batteryRechecks = ArrayList<Runnable>()
     private var sharePanelOpen = false
     private var aboutPanelOpen = false
+    private var donationDialogOpen = false
+    // The About donation card while About stands, so the
+    // donation dialogue can freeze its glow while it covers
+    // the card and resume it after, recreation included.
+    private var aboutDonationCard: DonationCardView? = null
     private var countrySheetOpen = false
     private var historySheetOpen = false
     private var speedSheetOpen = false
@@ -392,6 +399,7 @@ class MainActivity : Activity() {
             when (kind) {
                 OverlayKind.SHARE -> showShareProxyPanel()
                 OverlayKind.ABOUT -> showAboutPanel()
+                OverlayKind.DONATION -> showDonationDialog()
                 OverlayKind.FIRST_RUN -> maybeShowFirstRunNotice(forceRestore = true)
                 OverlayKind.UPDATE -> preservedUpdateInfo?.let { showUpdateDialog(it) }
                 OverlayKind.ANNOUNCEMENT ->
@@ -1659,10 +1667,14 @@ class MainActivity : Activity() {
         }
         maybeAutoUpdateCheck()
         // Already connected when the screen opens (returning to
-        // a live session): the entering edge below will not
-        // fire again, so ask here. The throttle inside keeps
-        // this from ever hammering GitHub.
+        // a live session, or recreation): the entering edge
+        // below will not fire again, so ask here. The session
+        // flags inside keep recreation from duplicating the
+        // launch check, its one connected retry, or the
+        // announcement ask, and the announcement throttle
+        // keeps this from ever hammering GitHub.
         if (Engine.phase == Engine.Phase.CONNECTED) {
+            scheduleUpdateRetryIfConnected()
             handler.post { maybeCheckAnnouncements() }
         }
     }
@@ -1746,12 +1758,26 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // The retry timer rides this activity's handler and
+        // dies with it below; clearing the scheduled flag is
+        // the truth that lets the next activity re-schedule
+        // the still-armed retry instead of trusting a timer
+        // that no longer stands.
+        updateRetryScheduled = false
         if (isChangingConfigurations) {
             preservingOverlays = true
             for (capture in overlayCaptures.values.toList()) {
                 runCatching { capture() }
             }
         } else {
+            // Not a recreation: the next open is a new
+            // session, so its launch check runs again and a
+            // failure there may arm its own one retry. An
+            // armed retry and a pending offer carry over:
+            // both are already-earned facts, and the next
+            // launch check ending well clears them.
+            updateAutoCheckStarted = false
+            updateRetrySpent = false
             preservedOverlayStack.clear()
             preservedSettings = null
             preservedCountry = null
@@ -1845,7 +1871,10 @@ class MainActivity : Activity() {
             fireBurst()
             // Connected and proven: the announcement check rides
             // the tunnel now, behind live traffic, never in the
-            // connect path itself.
+            // connect path itself. The one update retry a
+            // failed launch check armed rides the same moment,
+            // staggered further behind live traffic inside.
+            scheduleUpdateRetryIfConnected()
             handler.post { maybeCheckAnnouncements() }
         }
         startPulse()
@@ -2712,6 +2741,16 @@ class MainActivity : Activity() {
         ) {
             preservedUpdateInfo?.let { showUpdateDialog(it) }
         }
+        // Session update work re-drives from the standing
+        // refresh instead of trusting one timer: a pending
+        // offer lands when the overlay over it closes, and
+        // an armed retry re-schedules after recreation or a
+        // check collision killed its timer. Both are cheap
+        // flag reads while nothing stands, and neither runs
+        // a check here: the offer only opens its dialogue
+        // and the retry only sets its staggered timer.
+        offerPendingUpdate()
+        scheduleUpdateRetryIfConnected()
         speedSheetSync?.invoke()
         cleannessSheetSync?.invoke()
         updateRings(displayPhase = displayPhase)
@@ -5050,9 +5089,11 @@ class MainActivity : Activity() {
      * About screen (user order 2026-12-12), HWA Converter About
      * copied and adapted to a floating centered panel like
      * Settings (CenterPanelSession, same chrome, animation and
-     * dismissal), not a bottom sheet: explanation section, then
-     * GitHub, Releases, Check for updates and the automatic
-     * update check switch. Share log stays in settings.
+     * dismissal), not a bottom sheet: explanation section, the
+     * glowing donation card under it (user order 2026-12-21),
+     * then GitHub, Releases, Check for updates and the
+     * automatic update check switch. Share log stays in
+     * settings.
      */
     private fun showAboutPanel() {
         if (aboutPanelOpen) return
@@ -5117,6 +5158,22 @@ class MainActivity : Activity() {
         })
         content.addView(explanation, topMarginParams())
 
+        // The donation card (user order 2026-12-21): always
+        // visible, directly under the explanation and above
+        // Project and Updates, the one saturated flowing card
+        // in the panel. Its glow freezes the moment About
+        // starts leaving and while the donation dialogue
+        // covers it; detach freezes it too (DonationCardView).
+        val donation = donationCard { showDonationDialog() }
+        aboutDonationCard = donation
+        session.addOnDismissStarted { donation.stopGlow() }
+        session.addOnDismissed {
+            if (aboutDonationCard === donation) {
+                aboutDonationCard = null
+            }
+        }
+        content.addView(donation, topMarginParams())
+
         val links = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = sectionBackground(
@@ -5163,20 +5220,36 @@ class MainActivity : Activity() {
         checkRow.setOnClickListener { checkForUpdates(builtSubtitle) }
         links.addView(checkRow)
 
+        // The legacy network-off memory gates nothing: one
+        // direct failure in Iran, where GitHub is filtered
+        // direct, used to disable this switch and silence
+        // the launch check forever. The switch shows the
+        // user's own choice and stays flippable; a failed
+        // launch check retries once through the tunnel.
         val networkOff = UpdatePrefs.networkOff(this)
         val autoSwitch = paletteSwitch(
-            UpdatePrefs.autoCheck(this) && !networkOff,
-        ) { enabled -> UpdatePrefs.setAutoCheck(this, enabled) }
-        autoSwitch.isEnabled = !networkOff
+            UpdateCheckPolicy.autoToggleChecked(
+                UpdatePrefs.autoCheck(this), networkOff,
+            ),
+        ) { enabled ->
+            UpdatePrefs.setAutoCheck(this, enabled)
+            if (enabled) {
+                // Turning it on is a launch moment of its own:
+                // a check that never started starts now, an
+                // armed retry schedules, and a pending offer
+                // waits for this panel to close. All bounded
+                // and behind the panel, never in its way.
+                maybeAutoUpdateCheck()
+                scheduleUpdateRetryIfConnected()
+                offerPendingUpdate()
+            }
+        }
+        autoSwitch.isEnabled = UpdateCheckPolicy.autoToggleEnabled(networkOff)
         autoSwitch.contentDescription = L10n.t("Automatic update check")
         links.addView(
             aboutRow(
                 R.drawable.ic_autorenew, "Automatic update check",
-                if (networkOff) {
-                    "Off. GitHub could not be reached."
-                } else {
-                    "Check on launch for a newer version"
-                },
+                "Check on launch for a newer version",
                 autoSwitch,
             ),
         )
@@ -5238,11 +5311,372 @@ class MainActivity : Activity() {
         finishCenterPanel(session, "About", content, OverlayKind.ABOUT)
     }
 
+    /**
+     * The donation card's face: heart badge, title and
+     * subtitle standing perfectly still on DonationCardView's
+     * flowing gradient, all in the palette's onPrimary, the
+     * one color pair every theme guarantees against the flow
+     * (see DonationCardView for the contrast budget). Bigger
+     * heart and bolder title than the rows around it, because
+     * this card is meant to be found first. The heart stands
+     * on the physical left in every language, Persian
+     * included (user order 2026-12-21), spanning both lines,
+     * and the two lines start beside it: the card face reads
+     * the same whichever language the app wears.
+     */
+    private fun donationCard(onTap: () -> Unit): DonationCardView {
+        val card = DonationCardView(
+            this, palette,
+            dp(DesignTokens.Radius.Card + 8).toFloat(),
+        )
+        card.elevation = dp(4).toFloat()
+        card.contentDescription = L10n.t("Support Me") +
+            ". " + L10n.t("WayOut needs your love")
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            // Physical left for the heart, even in the RTL
+            // layout: this row does not mirror.
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        // The heart badge spans the full height of the two
+        // lines beside it, heart centered inside.
+        val heartBadge = FrameLayout(this).apply {
+            background = rounded(
+                alphaOf(card.onCardColor, 0.22f),
+                DesignTokens.Radius.Card,
+            )
+        }
+        heartBadge.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_favorite)
+                setColorFilter(card.onCardColor)
+                contentDescription = null
+            },
+            FrameLayout.LayoutParams(dp(34), dp(34)).apply {
+                gravity = Gravity.CENTER
+            },
+        )
+        row.addView(
+            heartBadge,
+            LinearLayout.LayoutParams(
+                dp(60), LinearLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        texts.addView(TextView(this).apply {
+            text = L10n.t("Support Me")
+            gravity = Gravity.START
+            textSize = DesignTokens.Type.SheetTitle
+            typeface = rajdhaniBold
+            setTextColor(card.onCardColor)
+        })
+        texts.addView(TextView(this).apply {
+            text = L10n.t("WayOut needs your love")
+            gravity = Gravity.START
+            textSize = DesignTokens.Type.Detail
+            setTextColor(card.onCardColor)
+        })
+        row.addView(
+            texts,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+            ).apply { marginStart = dp(14) },
+        )
+        card.addView(
+            row,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        card.setOnClickListener { onTap() }
+        return card
+    }
+
+    /**
+     * The donation dialogue (user order 2026-12-21): a
+     * floating centered panel like the announcement dialogue,
+     * wrap height capped at the settings menu height, content
+     * scrolling only past the cap, never fullscreen. It lists
+     * Donations.validEntries, one card per coin and network
+     * with QR and copy button, under the wrong-network
+     * warning. A half-written entry never renders; if none
+     * stands whole, the dialogue says honestly that the
+     * addresses are coming soon, no dead button.
+     * Opening it freezes the About card's glow behind it;
+     * closing resumes the flow where it froze.
+     */
+    private fun showDonationDialog() {
+        if (!alive() || donationDialogOpen) return
+        donationDialogOpen = true
+        registerOverlay(OverlayKind.DONATION)
+        val card = aboutDonationCard
+        card?.stopGlow()
+        val session = CenterPanelSession(
+            stretchMenu = false,
+            capAtSettingsHeight = true,
+        )
+        session.addOnDismissed {
+            donationDialogOpen = false
+            unregisterOverlay(OverlayKind.DONATION)
+            if (aboutPanelOpen) card?.startGlow()
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(TextView(this).apply {
+            text = L10n.t(
+                "WayOut is free and independent. If it helps " +
+                    "you, you can support it with crypto.",
+            )
+            gravity = Gravity.START
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setLineSpacing(0f, 1.25f)
+        })
+        val entries = Donations.validEntries()
+        if (entries.isEmpty()) {
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(
+                        palette.secondaryContainer,
+                        palette.surfaceContainerLow,
+                    ),
+                ).apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius =
+                        dp(DesignTokens.Radius.Card + 8).toFloat()
+                    setStroke(dp(1), palette.outlineVariant)
+                }
+                setPadding(dp(18), dp(20), dp(18), dp(20))
+            }
+            empty.addView(
+                ImageView(this).apply {
+                    setImageResource(R.drawable.ic_favorite)
+                    setColorFilter(palette.primary)
+                    contentDescription = null
+                },
+                LinearLayout.LayoutParams(dp(36), dp(36)),
+            )
+            empty.addView(
+                TextView(this).apply {
+                    text = L10n.t("Donation addresses are coming soon.")
+                    gravity = Gravity.CENTER
+                    textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniSemiBold
+                    setTextColor(palette.onSecondaryContainer)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(10) },
+            )
+            content.addView(empty, topMarginParams())
+        } else {
+            content.addView(
+                TextView(this).apply {
+                    text = L10n.t(
+                        "Check the network before sending. " +
+                            "Crypto sent on the wrong network " +
+                            "can be lost for good.",
+                    )
+                    gravity = Gravity.START
+                    textSize = DesignTokens.Type.Detail
+                    setTextColor(palette.onSurfaceVariant)
+                    setLineSpacing(0f, 1.25f)
+                },
+                topMarginParams(),
+            )
+            for (entry in entries) {
+                content.addView(
+                    donationEntryView(entry, session),
+                    topMarginParams(),
+                )
+            }
+        }
+        finishCenterPanel(
+            session, "Support Me", content, OverlayKind.DONATION,
+        )
+    }
+
+    /**
+     * One donation destination: coin and network exactly as
+     * Donations names them (wallet words, never translated),
+     * the address as a QR a wallet can scan and as selectable
+     * monospace text, and one copy button. The QR encodes the
+     * bare address, the shape every wallet scanner accepts;
+     * no payment URI scheme is invented per coin. Encoding
+     * runs off the UI thread like the share panel's QR, and a
+     * failed encode simply leaves the address and copy button
+     * standing.
+     */
+    private fun donationEntryView(
+        entry: DonationEntry,
+        session: CenterPanelSession,
+    ): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    palette.secondaryContainer,
+                    palette.surfaceContainerLow,
+                ),
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius =
+                    dp(DesignTokens.Radius.Card + 8).toFloat()
+                setStroke(dp(1), palette.outlineVariant)
+            }
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            TextView(this).apply {
+                text = entry.coin
+                gravity = Gravity.START
+                textSize = DesignTokens.Type.Body
+                typeface = rajdhaniBold
+                setTextColor(palette.onSurface)
+            },
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+            ),
+        )
+        header.addView(TextView(this).apply {
+            text = entry.network
+            gravity = Gravity.CENTER
+            textSize = DesignTokens.Type.Detail
+            typeface = rajdhaniSemiBold
+            setTextColor(palette.onPrimaryContainer)
+            background = rounded(
+                palette.primaryContainer, DesignTokens.Radius.Full,
+            )
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        })
+        card.addView(header)
+        val qrView = ImageView(this).apply {
+            contentDescription =
+                L10n.t("QR code for the donation address")
+            // White quiet zone in every theme, or dark-mode
+            // scanners struggle with the code.
+            background = rounded(Color.WHITE, DesignTokens.Radius.Card)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        card.addView(
+            qrView,
+            LinearLayout.LayoutParams(dp(208), dp(208)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(14)
+            },
+        )
+        Thread({
+            val bitmap = createQrBitmap(
+                entry.address, dp(416).coerceIn(256, 512),
+            )
+            handler.post {
+                if (session.isDismissed || !alive()) return@post
+                if (bitmap != null) {
+                    qrView.setImageBitmap(bitmap)
+                } else {
+                    qrView.visibility = View.GONE
+                }
+            }
+        }, "wayout-donation-qr").apply { isDaemon = true }.start()
+        card.addView(
+            TextView(this).apply {
+                text = entry.address
+                gravity = Gravity.CENTER
+                // An address is left-to-right data even in the
+                // Persian layout, and a long one wraps instead
+                // of running off the card.
+                textDirection = View.TEXT_DIRECTION_LTR
+                breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+                textSize = DesignTokens.Type.Detail
+                typeface = Typeface.MONOSPACE
+                setTextColor(palette.onSurface)
+                setTextIsSelectable(true)
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14) },
+        )
+        val copyButton = Button(this).apply {
+            text = L10n.t("Copy address")
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            isAllCaps = false
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            minWidth = 0
+            setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
+            setTextColor(palette.onPrimary)
+            val states = StateListDrawable()
+            states.addState(
+                intArrayOf(android.R.attr.state_pressed),
+                rounded(palette.primaryPressed, DesignTokens.Radius.Full),
+            )
+            states.addState(
+                intArrayOf(),
+                rounded(palette.primary, DesignTokens.Radius.Full),
+            )
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleOf(palette.onPrimary)),
+                states,
+                rounded(palette.onPrimary, DesignTokens.Radius.Full),
+            )
+            setOnClickListener {
+                val clipboard = getSystemService(
+                    Context.CLIPBOARD_SERVICE,
+                ) as ClipboardManager
+                clipboard.setPrimaryClip(
+                    ClipData.newPlainText(
+                        entry.coin + " " + entry.network,
+                        entry.address,
+                    ),
+                )
+                toast("Address copied")
+            }
+        }
+        addPressScale(copyButton)
+        card.addView(
+            copyButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(14)
+            },
+        )
+        return card
+    }
+
     // ---------------------------------------------------------- updates, announcements, first run
-    // Checks ride the tunnel when connected and never stack a
-    // dialogue over an open panel uninvited; a result landing
-    // across recreation waits in the preserved store. The update
-    // dialogue is bilingual by construction: subtitle sentences
+    // Checks ride the tunnel when connected, direct only
+    // while off or failed, bounded by UpdateCheckPolicy on a
+    // background thread, so checking never jams the main
+    // connect. Opening the app with no connection still
+    // shows the dialogue when the direct road answers with
+    // a newer version; when it cannot, because GitHub is
+    // filtered direct in Iran or the engine started under
+    // the check, exactly one retry rides the tunnel behind
+    // live traffic once connected. No dialogue stacks over
+    // an open panel uninvited: a found update waits pending
+    // in the session store and lands when the panel closes,
+    // across recreation too. The update dialogue is
+    // bilingual by construction: subtitle sentences
     // translate separately and release notes select the app
     // language section, Persian RTL, version digits LTR.
     /** HWA checkManually adapted: always runs, always reports back in the row. */
@@ -5260,6 +5694,11 @@ class MainActivity : Activity() {
                 when (result) {
                     is UpdateCheckResult.Available -> {
                         UpdatePrefs.setNetworkOff(applicationContext, false)
+                        // A manual answer ends the owed retry and
+                        // supersedes any pending auto offer: the
+                        // user is looking at this version now.
+                        endUpdateRetry()
+                        pendingUpdateOffer = null
                         updateStatus = "Version ${result.info.version} is available"
                         preservedUpdateInfo = result.info
                         if (OverlayKind.UPDATE !in preservedOverlayStack) {
@@ -5271,15 +5710,19 @@ class MainActivity : Activity() {
                     }
                     UpdateCheckResult.UpToDate -> {
                         UpdatePrefs.setNetworkOff(applicationContext, false)
+                        endUpdateRetry()
+                        pendingUpdateOffer = null
                         updateStatus = "You have the latest version"
                         if (alive() && subtitle.isAttachedToWindow) {
                             subtitle.text = L10n.t(updateStatus ?: "")
                         }
                     }
                     is UpdateCheckResult.Failed -> {
-                        if (result.noNetwork) {
-                            UpdatePrefs.setNetworkOff(applicationContext, true)
-                        }
+                        // A manual failure arms nothing and spends
+                        // nothing: an owed connected retry from
+                        // the launch check still stands, and no
+                        // failure writes the legacy network-off
+                        // memory ever again.
                         updateStatus = result.message
                         if (alive() && subtitle.isAttachedToWindow) {
                             subtitle.text = L10n.t(result.message)
@@ -5290,11 +5733,33 @@ class MainActivity : Activity() {
         }, "wayout-update-check").apply { isDaemon = true }.start()
     }
 
-    /** HWA maybeAutoCheck adapted: quiet launch check, postponed version stays quiet. */
+    /**
+     * HWA maybeAutoCheck adapted: quiet launch check, once
+     * per session, postponed version stays quiet. The legacy
+     * network-off memory is passed to the policy only to be
+     * ignored there: it must never gate this check again.
+     */
     private fun maybeAutoUpdateCheck() {
-        if (!UpdatePrefs.autoCheck(this) ||
-            UpdatePrefs.networkOff(this) || updateChecking
+        if (!UpdateCheckPolicy.shouldStartAutoCheck(
+                autoCheck = UpdatePrefs.autoCheck(this),
+                networkOff = UpdatePrefs.networkOff(this),
+                alreadyStarted = updateAutoCheckStarted,
+                checking = updateChecking,
+            )
         ) return
+        updateAutoCheckStarted = true
+        runAutoUpdateCheck(isRetry = false)
+    }
+
+    /**
+     * One auto check on its background thread, launch or the
+     * one connected retry. Available and up to date end the
+     * retry; a launch failure, refusal or abort arms it; a
+     * retry failure ends it, because the retry was spent
+     * before it ran and policy refuses to re-arm.
+     */
+    private fun runAutoUpdateCheck(isRetry: Boolean) {
+        if (updateChecking) return
         updateChecking = true
         Thread({
             val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
@@ -5303,28 +5768,136 @@ class MainActivity : Activity() {
                 when (result) {
                     is UpdateCheckResult.Available -> {
                         UpdatePrefs.setNetworkOff(applicationContext, false)
-                        // Quiet means quiet: no sheet stacked over a
-                        // panel the user already has open. The next
-                        // launch asks again.
-                        if (preservedOverlayStack.isEmpty() &&
-                            UpdatePrefs.dismissedVersion(applicationContext) !=
-                            result.info.version
-                        ) {
-                            preservedUpdateInfo = result.info
-                            preservedOverlayStack.add(OverlayKind.UPDATE)
-                            if (alive()) showUpdateDialog(result.info)
-                        }
+                        endUpdateRetry()
+                        // Quiet means quiet: no sheet stacked
+                        // over a panel the user already has
+                        // open. The offer waits pending and
+                        // lands when the panel closes, instead
+                        // of being lost for the session.
+                        pendingUpdateOffer = result.info
+                        offerPendingUpdate()
                     }
-                    UpdateCheckResult.UpToDate ->
+                    UpdateCheckResult.UpToDate -> {
                         UpdatePrefs.setNetworkOff(applicationContext, false)
+                        endUpdateRetry()
+                        pendingUpdateOffer = null
+                    }
                     is UpdateCheckResult.Failed -> {
-                        if (result.noNetwork) {
-                            UpdatePrefs.setNetworkOff(applicationContext, true)
+                        if (UpdateCheckPolicy.shouldArmRetry(
+                                autoCheck = UpdatePrefs.autoCheck(applicationContext),
+                                checkFailed = !isRetry,
+                                retryArmed = updateRetryArmed,
+                                retrySpent = updateRetrySpent,
+                            )
+                        ) {
+                            updateRetryArmed = true
                         }
+                        // Already connected when the failure
+                        // lands: the entering edge will not
+                        // fire again, so stagger from here.
+                        // Not connected: entering CONNECTED
+                        // and the refresh driver schedule it.
+                        scheduleUpdateRetryIfConnected()
                     }
                 }
             }
-        }, "wayout-update-auto").apply { isDaemon = true }.start()
+        }, if (isRetry) "wayout-update-retry" else "wayout-update-auto")
+            .apply { isDaemon = true }.start()
+    }
+
+    /** Success, up to date, a manual answer or Later ends the retry. */
+    private fun endUpdateRetry() {
+        updateRetryArmed = false
+        updateRetrySpent = true
+        // The session has its answer; a later toggle-on must
+        // not spend another auto check beside it.
+        updateAutoCheckStarted = true
+    }
+
+    /**
+     * Set the one retry timer while connected, staggered
+     * behind live traffic. Cheap flag reads first, so the
+     * refresh driver can re-ask every beat: recreation, a
+     * check collision or a dead activity's timer can delay
+     * the retry, never duplicate or lose it.
+     */
+    private fun scheduleUpdateRetryIfConnected() {
+        if (!updateRetryArmed || updateRetryScheduled ||
+            Engine.phase != Engine.Phase.CONNECTED
+        ) return
+        if (!UpdateCheckPolicy.shouldScheduleRetry(
+                autoCheck = UpdatePrefs.autoCheck(applicationContext),
+                retryArmed = updateRetryArmed,
+                retrySpent = updateRetrySpent,
+                alreadyScheduled = updateRetryScheduled,
+                checking = updateChecking,
+                connected = true,
+            )
+        ) return
+        updateRetryScheduled = true
+        handler.postDelayed({
+            updateRetryScheduled = false
+            fireUpdateRetry()
+        }, UpdateCheckPolicy.RETRY_DELAY_MS)
+    }
+
+    /**
+     * Fire the owed retry on the tunnel road, or keep it
+     * armed when the moment is wrong: switch turned off,
+     * disconnected during the stagger, another check
+     * running, no SOCKS standing yet, or this activity
+     * already gone. Keeping it armed is not a loop: the
+     * refresh driver re-schedules one timer, and the check
+     * itself runs once, spent before it starts.
+     */
+    private fun fireUpdateRetry() {
+        // Backgrounded is not the moment either: the retry
+        // stays armed and the refresh driver re-schedules
+        // it when the user returns to a connected screen.
+        if (!alive() || !activityStarted) return
+        if (!UpdateCheckPolicy.shouldFireRetry(
+                autoCheck = UpdatePrefs.autoCheck(applicationContext),
+                retryArmed = updateRetryArmed,
+                retrySpent = updateRetrySpent,
+                checking = updateChecking,
+                connected = Engine.phase == Engine.Phase.CONNECTED,
+                tunnelReady = CoreManager.isServingRunning() ||
+                    AetherSupervisor.isRunning(),
+            )
+        ) return
+        updateRetryArmed = false
+        updateRetrySpent = true
+        updateAutoCheckStarted = true
+        runAutoUpdateCheck(isRetry = true)
+    }
+
+    /**
+     * Offer the pending found update when the screen can
+     * take it: activity started, no overlay open, version
+     * not dismissed, switch still on. The refresh driver
+     * re-asks on its standing beat, bounded by that beat
+     * and silent while stopped, the announcement offer's
+     * shape without a second polling timer. A dismissed
+     * version clears the offer for good.
+     */
+    private fun offerPendingUpdate() {
+        val info = pendingUpdateOffer ?: return
+        if (!alive() || !activityStarted || updateDialogOpen) return
+        val dismissed = UpdatePrefs.dismissedVersion(applicationContext)
+        if (dismissed == info.version) {
+            pendingUpdateOffer = null
+            return
+        }
+        if (!UpdateCheckPolicy.shouldShowUpdate(
+                autoCheck = UpdatePrefs.autoCheck(applicationContext),
+                version = info.version,
+                dismissedVersion = dismissed,
+                overlayOpen = preservedOverlayStack.isNotEmpty(),
+                dialogOpen = updateDialogOpen,
+            )
+        ) return
+        pendingUpdateOffer = null
+        showUpdateDialog(info)
     }
 
     /**
@@ -5775,6 +6348,11 @@ class MainActivity : Activity() {
             )
             setOnClickListener {
                 UpdatePrefs.setDismissedVersion(this@MainActivity, info.version)
+                // Later is an answer: no owed retry and no
+                // pending offer may resurrect this version
+                // later in the session.
+                endUpdateRetry()
+                pendingUpdateOffer = null
                 session.dismiss()
             }
         }
@@ -12279,7 +12857,7 @@ class MainActivity : Activity() {
         // SpeedTest: it lives with the engine session, survives
         // activity recreation, and dies with the process.
         private enum class OverlayKind {
-            SHARE, ABOUT, FIRST_RUN, UPDATE, ANNOUNCEMENT, SETTINGS,
+            SHARE, ABOUT, DONATION, FIRST_RUN, UPDATE, ANNOUNCEMENT, SETTINGS,
             COUNTRY, ADD_SUBSCRIPTION, HISTORY, SPEED, CLEANNESS,
             ALWAYS_ON,
         }
@@ -12345,6 +12923,19 @@ class MainActivity : Activity() {
         private var announcementChecking = false
         private var updateChecking = false
         private var updateStatus: String? = null
+        // Update session state, process-global like
+        // updateChecking so recreation neither duplicates
+        // the launch check nor loses its one connected
+        // retry or a pending dialogue offer. A session ends
+        // when the activity is destroyed for good, not on
+        // recreation: onDestroy resets the started and spent
+        // flags there, while an armed retry and a pending
+        // offer carry into the next open as earned facts.
+        private var updateAutoCheckStarted = false
+        private var updateRetryArmed = false
+        private var updateRetrySpent = false
+        private var updateRetryScheduled = false
+        private var pendingUpdateOffer: UpdateInfo? = null
         private val preservedScrollY = HashMap<OverlayKind, Int>()
 
         private fun clearPreservedOverlay(kind: OverlayKind) {

@@ -35,6 +35,14 @@ import java.net.URL
  *   stay empty and the caller opens the release page instead.
  *   Opening or downloading is the caller's road; no in-app
  *   installer yet.
+ * - Bounds and retry (user order, 2026-12-21): every road
+ *   is bounded by UpdateCheckPolicy, direct inside one
+ *   10 s total deadline and the tunnel inside 20 s, on a
+ *   background thread, so checking never jams the main
+ *   connect. The caller owns the session shape: a failed,
+ *   refused or aborted launch check arms one retry behind
+ *   live traffic once connected, and the legacy network-off
+ *   memory gates nothing ever again.
  * - Beta channel (user ruling, 2026-12-13): releases are tagged
  *   beta and marked prerelease on GitHub, and the checker must
  *   still see them. HWA reads /releases/latest, which by GitHub
@@ -50,8 +58,10 @@ import java.net.URL
  * and empty tags are skipped, release and asset URLs must be
  * https on a GitHub host with no user info before they are
  * handed out, and the notes pass the ReleaseNotes caps before
- * display. This file proves only that a newer version is
- * published; it does not download, verify a signature, or
+ * display. Road, timeout, retry and offer decisions live
+ * in UpdateCheckPolicy, pure and unit-tested; this file
+ * only fetches and parses. It proves only that a newer
+ * version is published; it does not download, verify a signature, or
  * install, and an empty APK url means open the release page,
  * never guess an asset. MAX_BODY_BYTES is an exact byte cap
  * on the direct road and a character-length guard on the
@@ -167,12 +177,13 @@ object UpdateChecker {
             )
         } catch (e: IOException) {
             // A tunnel road that died mid-check is not proof the
-            // phone has no network: it must not switch the
-            // feature off through the network-off memory. That
-            // holds even when the death lands the engine in
-            // FAILED, and when the phase moved at all during the
-            // check: only a failure on the same road and phase
-            // it started on reads as no network.
+            // phone has no network. That holds even when the
+            // death lands the engine in FAILED, and when the
+            // phase moved at all during the check: only a
+            // failure on the same road and phase it started on
+            // reads as no network. Either way the caller arms
+            // the one connected retry; no failure here switches
+            // the checker off.
             if (tunnelRoad || Engine.phase != phaseAtStart) {
                 UpdateCheckResult.Failed("Connect first, then check again.")
             } else {
@@ -249,18 +260,25 @@ object UpdateChecker {
      * whether a tunnel road was taken.
      */
     private fun fetchReleases(onRoad: (Boolean) -> Unit): Pair<Int, String>? {
-        val socksPort = when {
-            CoreManager.isServingRunning() -> CoreManager.SOCKS_PORT
-            AetherSupervisor.isRunning() -> AetherSupervisor.PORT
-            Engine.phase == Engine.Phase.OFF ||
-                Engine.phase == Engine.Phase.FAILED -> null
-            else -> return null
+        val road = UpdateCheckPolicy.road(
+            servingRunning = CoreManager.isServingRunning(),
+            entryRunning = AetherSupervisor.isRunning(),
+            engineOffOrFailed = Engine.phase == Engine.Phase.OFF ||
+                Engine.phase == Engine.Phase.FAILED,
+        )
+        val socksPort = when (road) {
+            UpdateCheckPolicy.Road.SERVING_SOCKS -> CoreManager.SOCKS_PORT
+            UpdateCheckPolicy.Road.ENTRY_SOCKS -> AetherSupervisor.PORT
+            UpdateCheckPolicy.Road.DIRECT -> null
+            UpdateCheckPolicy.Road.REFUSED -> return null
         }
         if (socksPort != null) {
             onRoad(true)
             val response = SocksHttp.get(
-                socksPort, "api.github.com", RELEASES_PATH, 30_000,
-                userAgent = "WayOut", connectTimeoutMs = 10_000,
+                socksPort, "api.github.com", RELEASES_PATH,
+                UpdateCheckPolicy.TUNNEL_TOTAL_TIMEOUT_MS,
+                userAgent = "WayOut",
+                connectTimeoutMs = UpdateCheckPolicy.TUNNEL_CONNECT_TIMEOUT_MS,
             )
             if (response.body.length > MAX_BODY_BYTES) throw IOException("body too large")
             return response.status to response.body
@@ -268,25 +286,45 @@ object UpdateChecker {
         onRoad(false)
         val connection = URL("https://api.github.com$RELEASES_PATH")
             .openConnection() as HttpURLConnection
+        // One total deadline over connect, head and body.
+        // The read timeout is set once, before connecting,
+        // because a connected HttpURLConnection may refuse
+        // a new one; after that the deadline is checked
+        // between reads, so a slow-drip filtered road ends
+        // at the policy bound plus at most one read wait.
+        val deadlineNanos = System.nanoTime() +
+            UpdateCheckPolicy.DIRECT_TOTAL_TIMEOUT_MS * 1_000_000L
+        fun checkDeadline() {
+            if (System.nanoTime() >= deadlineNanos) {
+                throw IOException("update check deadline exceeded")
+            }
+        }
+        fun directStillAllowed(): Boolean = UpdateCheckPolicy.directStillAllowed(
+            Engine.phase == Engine.Phase.OFF ||
+                Engine.phase == Engine.Phase.FAILED,
+        )
         try {
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 30_000
+            connection.connectTimeout = UpdateCheckPolicy.DIRECT_CONNECT_TIMEOUT_MS
+            connection.readTimeout = UpdateCheckPolicy.DIRECT_READ_TIMEOUT_MS
             connection.setRequestProperty("User-Agent", "WayOut")
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             // The engine may have started while this check was
             // being set up: re-ask before any byte goes direct.
-            if (Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED) {
-                return null
-            }
+            if (!directStillAllowed()) return null
             val status = connection.responseCode
             if (status != HttpURLConnection.HTTP_OK) return status to ""
-            if (Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED) {
-                return null
-            }
+            if (!directStillAllowed()) return null
+            checkDeadline()
             val out = ByteArrayOutputStream()
             connection.inputStream.use { input ->
                 val buffer = ByteArray(16 * 1024)
                 while (true) {
+                    // The engine starting mid-body aborts the
+                    // direct road too; the caller retries once
+                    // through the tunnel instead of finishing
+                    // a check beside it.
+                    if (!directStillAllowed()) return null
+                    checkDeadline()
                     val n = input.read(buffer)
                     if (n < 0) break
                     if (out.size() + n > MAX_BODY_BYTES) throw IOException("body too large")
@@ -339,7 +377,16 @@ object UpdateChecker {
     }
 }
 
-/** HWA UpdatePrefs copied: switch, postponed version, network-off memory. */
+/**
+ * HWA UpdatePrefs copied: switch, postponed version, and
+ * the network-off memory. That memory is legacy stored
+ * compatibility only since 2026-12-21: old versions wrote
+ * it on one direct failure and then never checked again,
+ * which in Iran, where GitHub is filtered direct, silenced
+ * the checker for good. Nothing reads it as a gate now;
+ * success clears it so a stuck true from an old version
+ * does not linger, and the switch alone decides.
+ */
 object UpdatePrefs {
     private const val PREFS = "updates"
     private const val KEY_AUTO = "auto_check"
