@@ -1,4 +1,5 @@
-// M6 pure-logic tests: helper auth and path whitelist, ordering,
+// SPDX-License-Identifier: AGPL-3.0-only
+// M6 pure-logic tests: helper identity and path whitelist, ordering,
 // WFP constants and struct layout, proxy write plan and aggregate
 // restore, recovery validation and full classify, environment
 // gate, TUN reply and DNS packet shapes, update swap guards and
@@ -9,31 +10,70 @@ using Xunit;
 
 namespace WayOut.Windows.Tests;
 
-public class HelperAuthTests
+public class HelperIdentityTests
 {
     [Fact]
-    public void ProofVerifiesOnlyForItsRoleAndChallenge()
+    public void PidEqualityIsTheProofAndFailsClosed()
     {
-        var nonce = HelperAuth.NewNonce();
-        var challenge = HelperAuth.NewChallenge();
-        var proof = HelperAuth.Proof(nonce, "client", challenge);
-        Assert.True(HelperAuth.Verify(nonce, "client", challenge, proof));
-        Assert.False(HelperAuth.Verify(nonce, "helper", challenge, proof));
-        Assert.False(HelperAuth.Verify(
-            nonce, "client", HelperAuth.NewChallenge(), proof));
-        Assert.False(HelperAuth.Verify(
-            HelperAuth.NewNonce(), "client", challenge, proof));
-        Assert.False(HelperAuth.Verify(nonce, "client", challenge, "00"));
-        Assert.False(HelperAuth.Verify(nonce, "client", challenge, null));
+        var start = new DateTime(2026, 12, 21, 1, 0, 0);
+        Assert.True(HelperIdentity.Matches(
+            4242, 4242, @"C:\WayOut\WayOut.Helper.exe",
+            @"C:\WayOut\WayOut.Helper.exe", start, start));
+        // Unreadable image and start (elevated peer) still pass
+        // on PID equality alone.
+        Assert.True(HelperIdentity.Matches(
+            4242, 4242, null, @"C:\WayOut\WayOut.Helper.exe",
+            null, null));
+        Assert.False(HelperIdentity.Matches(
+            4242, 4243, @"C:\WayOut\WayOut.Helper.exe",
+            @"C:\WayOut\WayOut.Helper.exe", start, start));
+        Assert.False(HelperIdentity.Matches(
+            0, 4242, null, @"C:\WayOut\WayOut.Helper.exe",
+            null, null));
+        Assert.False(HelperIdentity.Matches(
+            4242, 0, null, @"C:\WayOut\WayOut.Helper.exe",
+            null, null));
+        // Readable mismatches refuse: wrong image, reused PID
+        // with a different start time.
+        Assert.False(HelperIdentity.Matches(
+            4242, 4242, @"C:\Elsewhere\WayOut.Helper.exe",
+            @"C:\WayOut\WayOut.Helper.exe", start, start));
+        Assert.False(HelperIdentity.Matches(
+            4242, 4242, null, @"C:\WayOut\WayOut.Helper.exe",
+            start, start.AddSeconds(30)));
     }
 
     [Fact]
     public void PipeNameShape()
     {
-        Assert.True(HelperAuth.IsPipeName(HelperAuth.NewPipeName()));
-        Assert.False(HelperAuth.IsPipeName(HelperProtocol.PipeName));
-        Assert.False(HelperAuth.IsPipeName("WayOut.Helper.v1.xyz"));
-        Assert.False(HelperAuth.IsPipeName(null));
+        Assert.True(HelperIdentity.IsPipeName(
+            HelperIdentity.NewPipeName()));
+        Assert.False(HelperIdentity.IsPipeName(HelperProtocol.PipeName));
+        Assert.False(HelperIdentity.IsPipeName("WayOut.Helper.v1.xyz"));
+        Assert.False(HelperIdentity.IsPipeName(
+            "WayOut.Helper.v1.0123456789abcdef00"));
+        Assert.False(HelperIdentity.IsPipeName(null));
+    }
+
+    [Fact]
+    public void HandshakeShapeRefusedWhole()
+    {
+        var roots = new HelperPathRoots(
+            @"C:\WayOut", @"C:\Users\u\AppData\Local\WayOut");
+        // No secret exists anymore: the old handshake operations
+        // and fields refuse as non-whitelist, never parse.
+        Assert.False(HelperProtocol.TryParse(
+            "{\"Op\":\"Hello\",\"Challenge\":\"00\"}",
+            roots, out _, out _));
+        Assert.False(HelperProtocol.TryParse(
+            "{\"Op\":\"Authenticate\",\"Proof\":\"00\"}",
+            roots, out _, out _));
+        Assert.False(HelperProtocol.TryParse(
+            "{\"Op\":\"Ping\",\"Proof\":\"00\"}",
+            roots, out _, out _));
+        Assert.True(HelperProtocol.TryParse(
+            "{\"Op\":\"Ping\"}", roots, out var ping, out _));
+        Assert.Equal(HelperOp.Ping, ping.Op);
     }
 }
 
@@ -108,6 +148,15 @@ public class HelperPathTests
             System.Text.Encoding.UTF8.GetBytes("ok\n"));
         Assert.Equal("ok",
             await HelperProtocol.ReadBoundedLineAsync(stream));
+        // Two lines in one chunk: the leftover past the first
+        // newline is the second line, never lost.
+        using var two = new MemoryStream(
+            System.Text.Encoding.UTF8.GetBytes("one\r\ntwo\nthree"));
+        var reader = new HelperProtocol.BoundedLineReader(two);
+        Assert.Equal("one", await reader.ReadLineAsync());
+        Assert.Equal("two", await reader.ReadLineAsync());
+        Assert.Equal("three", await reader.ReadLineAsync());
+        Assert.Null(await reader.ReadLineAsync());
         using var big = new MemoryStream(
             new byte[HelperProtocol.MaxLineBytes + 10]);
         await Assert.ThrowsAsync<InvalidDataException>(
@@ -120,8 +169,22 @@ public class HelperOrderingTests
     [Fact]
     public void FiltersBeforeCoreAndFallAfter()
     {
+        // Kill switch off is a real posture: core runs with no
+        // filters, witness still refused, stop returns to Idle.
+        var noFilters = HelperOrdering.Decide(
+            HelperSessionState.Idle, HelperOp.StartTunCore);
+        Assert.True(noFilters.Allowed);
+        Assert.Equal(HelperSessionState.TunRunningNoFilters,
+            noFilters.Next);
         Assert.False(HelperOrdering.Decide(
-            HelperSessionState.Idle, HelperOp.StartTunCore).Allowed);
+            noFilters.Next, HelperOp.OutsideWitness).Allowed);
+        Assert.False(HelperOrdering.Decide(
+            noFilters.Next, HelperOp.RemoveKillSwitch).Allowed);
+        Assert.Equal(HelperSessionState.Idle,
+            HelperOrdering.Decide(
+                noFilters.Next, HelperOp.StopTunCore).Next);
+        Assert.Equal(HelperSessionState.Idle,
+            HelperOrdering.OnCoreExit(noFilters.Next));
         var up = HelperOrdering.Decide(
             HelperSessionState.Idle, HelperOp.InstallKillSwitch);
         Assert.True(up.Allowed);
@@ -149,8 +212,13 @@ public class HelperOrderingTests
     {
         Assert.True(HelperOrdering.Decide(
             HelperSessionState.Idle, HelperOp.SweepKillSwitch).Allowed);
-        Assert.False(HelperOrdering.Decide(
+        // Failed removal leaves KillSwitchUp; the same-session
+        // sweep after it is the recovery road and must stand.
+        Assert.True(HelperOrdering.Decide(
             HelperSessionState.KillSwitchUp,
+            HelperOp.SweepKillSwitch).Allowed);
+        Assert.False(HelperOrdering.Decide(
+            HelperSessionState.TunRunning,
             HelperOp.SweepKillSwitch).Allowed);
         Assert.Equal(HelperSessionState.KillSwitchUp,
             HelperOrdering.OnCoreExit(HelperSessionState.TunRunning));
@@ -313,6 +381,15 @@ public class RecoveryValidationTests
             {
                 PriorEnvironment = new EnvironmentSnapshot(
                     [new RegistryValueState("PATH", true, "x", 0)]),
+            }, out _));
+        // A partial environment snapshot would restore some
+        // variables and strand the rest applied.
+        Assert.False(RecoveryRecordValidation.IsValid(
+            valid with
+            {
+                PriorEnvironment = new EnvironmentSnapshot(
+                    [new RegistryValueState(
+                        "http_proxy", false, null, 0)]),
             }, out _));
         Assert.False(RecoveryRecordValidation.IsValid(
             valid with
@@ -500,7 +577,7 @@ public class UpdateSwapTests
             File.WriteAllText(Path.Combine(previous, "version.txt"), "old");
             // Simulate crash after install moved to previous.
             var journalPath = Path.Combine(
-                parent, VerifiedUpdate.JournalFileName);
+                parent, VerifiedUpdate.JournalFileNameFor(install));
             File.WriteAllText(journalPath,
                 System.Text.Json.JsonSerializer.Serialize(
                     new SwapJournal(SwapPhase.InstallMoved,
@@ -517,6 +594,76 @@ public class UpdateSwapTests
             {
                 Directory.Delete(parent, recursive: true);
             }
+        }
+    }
+
+    [Fact]
+    public void TwoCopiesOneParentNeverShareAJournal()
+    {
+        var parent = Path.Combine(
+            Path.GetTempPath(), Path.GetRandomFileName());
+        var first = Path.Combine(parent, "WayOut");
+        var second = Path.Combine(parent, "WayOutCopy");
+        try
+        {
+            Directory.CreateDirectory(first);
+            Directory.CreateDirectory(second);
+            Assert.NotEqual(
+                VerifiedUpdate.JournalFileNameFor(first),
+                VerifiedUpdate.JournalFileNameFor(second));
+            // A journal standing for the first copy is not the
+            // second copy's file: its launch recovery must
+            // neither read nor quarantine it.
+            var firstJournal = Path.Combine(parent,
+                VerifiedUpdate.JournalFileNameFor(first));
+            File.WriteAllText(firstJournal, "not json");
+            Assert.Equal(SwapRecovery.None,
+                VerifiedUpdate.RecoverInterruptedSwap(second));
+            Assert.True(File.Exists(firstJournal));
+            Assert.Equal("not json",
+                File.ReadAllText(firstJournal));
+        }
+        finally
+        {
+            if (Directory.Exists(parent))
+            {
+                Directory.Delete(parent, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ProtectedPayloadIsNeverAutoDeleted()
+    {
+        var parent = Path.Combine(
+            Path.GetTempPath(), Path.GetRandomFileName());
+        var install = Path.Combine(parent, "WayOut");
+        var previous = Path.Combine(parent, "WayOut-previous");
+        try
+        {
+            Directory.CreateDirectory(
+                Path.Combine(previous, "data", "aether"));
+            File.WriteAllText(Path.Combine(
+                previous, "data", "aether", "identity.bin"),
+                "identity");
+            Assert.True(VerifiedUpdate
+                .ContainsProtectedPayload(previous));
+            Assert.Throws<InvalidOperationException>(() =>
+                VerifiedUpdate.CleanPrevious(install, previous));
+            Assert.True(File.Exists(Path.Combine(
+                previous, "data", "aether", "identity.bin")));
+            Directory.CreateDirectory(install);
+            File.WriteAllText(Path.Combine(
+                install, "unins000.exe"), "uninstaller");
+            Assert.Throws<InvalidOperationException>(() =>
+                VerifiedUpdate.Rollback(install, previous));
+            Assert.True(File.Exists(Path.Combine(
+                install, "unins000.exe")));
+        }
+        finally
+        {
+            if (Directory.Exists(parent))
+                Directory.Delete(parent, recursive: true);
         }
     }
 
@@ -619,6 +766,78 @@ public class StrandedKillSwitchTests
         Assert.Equal(StrandedKillSwitch.None,
             KillSwitchMarker.Decide(markerPresent: false, null));
         Assert.False(KillSwitchMarker.MarkerIsStale(true, null));
+        // Disabled-only filters block nothing and never read as a
+        // holding stranded block; the marker stays until swept.
+        Assert.Equal(StrandedKillSwitch.DisabledOnly,
+            KillSwitchMarker.Decide(true, 0, 4));
+        Assert.False(KillSwitchMarker.MarkerIsStale(true, 0, 4));
+        Assert.True(KillSwitchMarker.MarkerIsStale(true, 0, 0));
+        Assert.Contains("block nothing",
+            KillSwitchMarker.Narration(StrandedKillSwitch.DisabledOnly));
+    }
+
+    private static TunVerificationRunner.LanAdapterCandidate Adapter(
+        string name, string description, bool uplink, bool gateway,
+        params (string, string?)[] addresses) =>
+        new(name, description, uplink, gateway, addresses);
+
+    [Fact]
+    public void LanSharePickIsHotspotFirstLikeAndroid()
+    {
+        var uplink = Adapter("Wi-Fi", "Intel Wi-Fi", true, true,
+            ("192.168.1.5", "255.255.255.0"));
+        var hotspot = Adapter("Local Area Connection* 11",
+            "Microsoft Wi-Fi Direct Virtual Adapter", false, false,
+            ("192.168.137.1", "255.255.255.0"));
+        var picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink, hotspot });
+        Assert.Equal("192.168.137.1", picked!.Ip);
+        Assert.True(picked.Hotspot);
+        // APIPA-only virtual adapter is a dead sibling, uplink wins.
+        var dead = Adapter("Local Area Connection* 12",
+            "Microsoft Wi-Fi Direct Virtual Adapter #2", false,
+            false, ("169.254.3.4", "255.255.0.0"));
+        picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink, dead });
+        Assert.Equal("192.168.1.5", picked!.Ip);
+        Assert.False(picked.Hotspot);
+        // No hotspot: uplink road unchanged, public fallback kept.
+        picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink });
+        Assert.Equal("192.168.1.5", picked!.Ip);
+        Assert.Null(TunVerificationRunner.PickLanShareAddress(
+            Array.Empty<TunVerificationRunner.LanAdapterCandidate>()));
+    }
+
+    [Fact]
+    public void LanSharePickIcsGuessExcludesVirtualization()
+    {
+        var uplink = Adapter("Wi-Fi", "Intel Wi-Fi", true, true,
+            ("192.168.1.5", "255.255.255.0"));
+        var ics = Adapter("Ethernet 2", "Realtek PCIe", false,
+            false, ("192.168.137.1", "255.255.255.0"));
+        var picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink, ics });
+        Assert.Equal("192.168.137.1", picked!.Ip);
+        Assert.True(picked.Hotspot);
+        var hyperv = Adapter("vEthernet", "Hyper-V Virtual Ethernet",
+            false, false, ("192.168.137.1", "255.255.255.0"));
+        picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink, hyperv });
+        Assert.Equal("192.168.1.5", picked!.Ip);
+        Assert.False(picked.Hotspot);
+        // 137.1 on the uplink itself is the uplink, not a hotspot.
+        var uplink137 = Adapter("Wi-Fi", "Intel Wi-Fi", true, true,
+            ("192.168.137.1", "255.255.255.0"));
+        picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink137 });
+        Assert.False(picked!.Hotspot);
+        // A gateway means it is a client road, not ICS downstream.
+        var client = Adapter("Ethernet 2", "Realtek PCIe", false,
+            true, ("192.168.137.1", "255.255.255.0"));
+        picked = TunVerificationRunner.PickLanShareAddress(
+            new[] { uplink, client });
+        Assert.Equal("192.168.1.5", picked!.Ip);
     }
 
     [Fact]
@@ -630,5 +849,296 @@ public class StrandedKillSwitchTests
             new[] { "0.0.0.0", "127.0.0.1" }));
         Assert.Null(TunVerificationRunner.PickLanAddress(
             Array.Empty<string>()));
+    }
+}
+
+public class LanListenRoadTests
+{
+    private static readonly HelperPathRoots Roots = new(
+        @"C:\WayOut", @"C:\Users\u\AppData\Local\WayOut");
+
+    private static HelperRequest Install(int? port, string? address) =>
+        new(HelperOp.InstallKillSwitch,
+            XrayPath: @"C:\WayOut\bin\xray\p-xray-p.exe",
+            AetherPath: @"C:\WayOut\bin\aether\aether.exe",
+            LanListenPort: port, LanListenAddress: address);
+
+    [Fact]
+    public void LanRoadRoundTripsOnInstallOnly()
+    {
+        Assert.True(HelperProtocol.TryParse(
+            HelperProtocol.Encode(Install(10808, "192.168.1.5")),
+            Roots, out var parsed, out _));
+        Assert.Equal(10808, parsed.LanListenPort);
+        Assert.Equal("192.168.1.5", parsed.LanListenAddress);
+        Assert.True(HelperProtocol.TryParse(
+            HelperProtocol.Encode(Install(null, null)),
+            Roots, out _, out _));
+        foreach (var op in new[]
+        {
+            HelperOp.Ping, HelperOp.RemoveKillSwitch,
+            HelperOp.Shutdown, HelperOp.StartTunCore,
+        })
+        {
+            Assert.False(HelperProtocol.TryParse(
+                HelperProtocol.Encode(new HelperRequest(op,
+                    LanListenPort: 10808,
+                    LanListenAddress: "192.168.1.5")),
+                Roots, out _, out var refusal));
+            Assert.Contains("LAN listen", refusal);
+        }
+    }
+
+    [Theory]
+    [InlineData(10808, null)]
+    [InlineData(null, "192.168.1.5")]
+    [InlineData(80, "192.168.1.5")]
+    [InlineData(65536, "192.168.1.5")]
+    [InlineData(10819, "192.168.1.5")]
+    [InlineData(10822, "192.168.1.5")]
+    [InlineData(10808, "127.0.0.1")]
+    [InlineData(10808, "224.0.0.1")]
+    [InlineData(10808, "255.255.255.255")]
+    [InlineData(10808, "192.168.1")]
+    [InlineData(10808, "192.168.01.5")]
+    [InlineData(10808, "::1")]
+    [InlineData(10808, "")]
+    public void LanRoadRefusals(int? port, string? address)
+    {
+        Assert.False(HelperProtocol.TryParse(
+            HelperProtocol.Encode(Install(port, address)),
+            Roots, out _, out _));
+    }
+
+    [Fact]
+    public void LanRoadAddressShapes()
+    {
+        Assert.True(LanListenRoad.TryCreate(
+            "x", 10808, "192.168.1.5", out var road, out _));
+        // Host byte order, first octet high: the WFP condition
+        // value for 192.168.1.5.
+        Assert.Equal(0xC0A80105u, road!.LocalAddressV4);
+        Assert.True(LanListenRoad.TryCreate(
+            "x", 10808, "0.0.0.0", out road, out _));
+        Assert.Null(road!.LocalAddressV4);
+        var spec = KillSwitchSpec.ForChain(
+            "xray", "aether", "helper", null, road);
+        Assert.Null(spec.Refusal);
+        Assert.NotNull(KillSwitchSpec.ForChain(
+            "xray", "aether", "helper", null,
+            new LanListenRoad("", 10808, null)).Refusal);
+        Assert.NotNull(KillSwitchSpec.ForChain(
+            "xray", "aether", "helper", null,
+            new LanListenRoad("x", 10819, null)).Refusal);
+    }
+
+    [Fact]
+    public void LanRemoteRangesPrivateOnly()
+    {
+        Assert.True(LanListenRoad.TryCreate(
+            "x", 10808, "192.168.1.5", out var road, out _));
+        Assert.Equal(3, road!.RemoteRanges().Count);
+        Assert.True(LanListenRoad.TryCreate(
+            "x", 10808, "100.64.3.5", out road, out _));
+        var ranges = road!.RemoteRanges();
+        Assert.Equal(4, ranges.Count);
+        Assert.Equal((0x64400300u, 0xFFFFFF00u), ranges[^1]);
+        Assert.True(LanListenRoad.TryCreate(
+            "x", 10808, "0.0.0.0", out road, out _));
+        Assert.Equal(3, road!.RemoteRanges().Count);
+    }
+}
+
+public class LanFirewallTests
+{
+    private const string App = @"C:\WayOut\bin\xray\p-xray-p.exe";
+
+    private static string Rule(
+        string action = "Allow", string protocol = "6",
+        string lport = "10808",
+        string profile = "Private|Profile=Public",
+        string remote = "LocalSubnet", string app = App,
+        string active = "TRUE", string dir = "In") =>
+        $"v2.28|Action={action}|Active={active}|Dir={dir}|" +
+        $"Protocol={protocol}|LPort={lport}|Profile={profile}|" +
+        $"RA4={remote}|App={app}|Name=WayOut LAN sharing|";
+
+    [Fact]
+    public void JudgeNeedsTcpAndUdpBoth()
+    {
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] { Rule(), Rule(protocol: "17") },
+                App, 10808));
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(new[] { Rule() }, App, 10808));
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                Array.Empty<string>(), App, 10808));
+        // Any-protocol, any-port, all-profile prompt rule covers.
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] { "v2.28|Action=Allow|Active=TRUE|Dir=In|" +
+                    $"App={App}|Name=x|" },
+                App, 10808));
+    }
+
+    [Fact]
+    public void JudgeBlockWinsAndNarrowShapesMiss()
+    {
+        Assert.Equal(LanFirewallVerdict.Blocked,
+            LanFirewall.Judge(
+                new[] { Rule(), Rule(protocol: "17"),
+                    Rule(action: "Block") },
+                App, 10808));
+        // Private-only prompt rule: public LAN still blocks.
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule(profile: "Private"),
+                    Rule(protocol: "17", profile: "Private") },
+                App, 10808));
+        // Bitmask profiles: Private 2 plus Public 4.
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] { Rule(profile: "6"),
+                    Rule(protocol: "17", profile: "7") },
+                App, 10808));
+        // Wrong port, wrong program, inactive, outbound: miss.
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule(lport: "10809"),
+                    Rule(protocol: "17", lport: "10809") },
+                App, 10808));
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] { Rule(lport: "1024-65535"),
+                    Rule(protocol: "17", lport: "80,10808") },
+                App, 10808));
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule(app: @"C:\Else\p-xray-p.exe"),
+                    Rule(protocol: "17",
+                        app: @"C:\Else\p-xray-p.exe") },
+                App, 10808));
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule(active: "FALSE"),
+                    Rule(protocol: "17", dir: "Out") },
+                App, 10808));
+        // Named subnet remote is not judged covering: the
+        // snapshot address can move under it.
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule(remote: "192.168.1.0/255.255.255.0"),
+                    Rule(protocol: "17",
+                        remote: "192.168.1.0/255.255.255.0") },
+                App, 10808));
+    }
+
+    [Fact]
+    public void FirewallOpProtocolDiscipline()
+    {
+        var roots = new HelperPathRoots(
+            @"C:\WayOut", @"C:\Users\u\AppData\Local\WayOut");
+        Assert.True(HelperProtocol.TryParse(
+            HelperProtocol.Encode(new HelperRequest(
+                HelperOp.EnsureLanFirewallRule,
+                LanListenPort: 10808,
+                LanListenAddress: "192.168.1.5")),
+            roots, out var parsed, out _));
+        Assert.Equal(10808, parsed.LanListenPort);
+        // Helper derives the program path itself: a caller
+        // supplied xray path refuses, address is required,
+        // reserved ports refuse.
+        Assert.False(HelperProtocol.TryParse(
+            HelperProtocol.Encode(new HelperRequest(
+                HelperOp.EnsureLanFirewallRule,
+                XrayPath: App, LanListenPort: 10808,
+                LanListenAddress: "192.168.1.5")),
+            roots, out _, out _));
+        Assert.False(HelperProtocol.TryParse(
+            HelperProtocol.Encode(new HelperRequest(
+                HelperOp.EnsureLanFirewallRule,
+                LanListenPort: 10808)),
+            roots, out _, out _));
+        Assert.False(HelperProtocol.TryParse(
+            HelperProtocol.Encode(new HelperRequest(
+                HelperOp.EnsureLanFirewallRule,
+                LanListenPort: 10819,
+                LanListenAddress: "192.168.1.5")),
+            roots, out _, out _));
+        Assert.False(HelperProtocol.TryParse(
+            HelperProtocol.Encode(new HelperRequest(
+                HelperOp.EnsureLanFirewallRule,
+                LanListenPort: 10808,
+                LanListenAddress: "0.0.0.0")),
+            roots, out _, out _));
+        // Ordering: every session shape, state never moves.
+        foreach (var state in Enum.GetValues<HelperSessionState>())
+        {
+            var (allowed, next, _) = HelperOrdering.Decide(
+                state, HelperOp.EnsureLanFirewallRule);
+            Assert.True(allowed);
+            Assert.Equal(state, next);
+        }
+    }
+
+    [Fact]
+    public void JudgeWildcardAndRangeShapes()
+    {
+        // Broad block, no App field, vetoes everything.
+        Assert.Equal(LanFirewallVerdict.Blocked,
+            LanFirewall.Judge(
+                new[] { Rule(), Rule(protocol: "17"),
+                    "v2.28|Action=Block|Active=TRUE|Dir=In|" +
+                    "Name=broad|" },
+                App, 10808));
+        // LPort2_10 range covers; RPort restriction misses;
+        // Svc restriction misses.
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] {
+                    "v2.28|Action=Allow|Active=TRUE|Dir=In|" +
+                    "Protocol=6|LPort2_10=10800-10810|" +
+                    $"Profile=Private|Profile=Public|App={App}|",
+                    Rule(protocol: "17") },
+                App, 10808));
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule() + "RPort=53|",
+                    Rule(protocol: "17") },
+                App, 10808));
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { Rule() + "Svc=SharedAccess|",
+                    Rule(protocol: "17") },
+                App, 10808));
+    }
+
+    [Fact]
+    public void JudgeBlockAndRemoteCoverageAreGuestScoped()
+    {
+        // Domain-only block does not veto Private and Public.
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] { Rule(), Rule(protocol: "17"),
+                    Rule(action: "Block", profile: "Domain") },
+                App, 10808));
+        // Repeated numeric profiles union: 2 plus 4 covers.
+        Assert.Equal(LanFirewallVerdict.Allowed,
+            LanFirewall.Judge(
+                new[] { Rule(profile: "2|Profile=4"),
+                    Rule(protocol: "17", profile: "2|Profile=4") },
+                App, 10808));
+        // RA6 LocalSubnet alone proves nothing for the IPv4
+        // guest bind when RA4 is narrow.
+        var ra6Only =
+            "v2.28|Action=Allow|Active=TRUE|Dir=In|Protocol=6|" +
+            "LPort=10808|Profile=Private|Profile=Public|" +
+            $"RA4=192.168.1.0/255.255.255.0|RA6=LocalSubnet|App={App}|";
+        Assert.Equal(LanFirewallVerdict.Missing,
+            LanFirewall.Judge(
+                new[] { ra6Only, Rule(protocol: "17") },
+                App, 10808));
     }
 }

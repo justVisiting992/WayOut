@@ -2,85 +2,107 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="clr-namespace:WayOut.App"
-    Title="WayOut" Width="1100" Height="700" MinWidth="760" MinHeight="560"
+    Title="WayOut" Width="1100" Height="700" MinWidth="420" MinHeight="480"
     Icon="Assets/WayOut.png"
     Background="{DynamicResource Surface}"
     Foreground="{DynamicResource OnSurface}"
     FontFamily="{StaticResource Vazir}"
     PreviewKeyDown="OnWindowPreviewKeyDown">
-  <!-- Android tablet landscape, ported shape for shape. Root
-       padding side max(24, (w-1040)/2) with the content capped
-       at 1040 is the MaxWidth plus symmetric 24 margins below;
-       top 12, bottom 16. Header full width, hero column 0.42
-       physically left in every language (the body grid is pinned
-       LeftToRight and only the right column mirrors), 16 gap,
-       right column 0.58 scrolling with the scrollbar hidden.
-       Background, Foreground and FontFamily sit on this root
-       directly: the implicit Window style in App.xaml never
-       reaches the MainWindow subclass, which is how the window
-       shipped white with dark cards and invisible text. -->
-  <Grid>
-    <Grid MaxWidth="1040" Margin="24,12,24,16">
+  <!-- Exact Android tablet landscape: content cap 1040, side 24,
+       top 12, bottom 16, header 56, body gap by height class,
+       hero 0.42 physically left, right column 0.58, gap 16.
+       Scaled-dp surfaces carry tablet effective values: card
+       radius 18.4, sheet radius 32.2, sheet width cap 736,
+       panel cap 690, sheet padding 27.6, handle 73.6x4.6.
+       Portrait or narrow windows collapse to the Android
+       one-column shape in code (ApplyMainLayout): content cap
+       600, side 16, hero above, right column below scrolling.
+       This XAML is the two-column rest shape it returns to. -->
+  <Grid x:Name="RootGrid">
+    <!-- Android ambientBackground exact: two radial washes over
+         the whole window, gradient radius 0.95 of the window
+         width, primary centered at (0.5, -0.05) and secondary
+         at (1.05, 1.05) of the window, alpha per theme in code.
+         Full-window rectangles carry the gradient so the
+         geometry is the Android fraction geometry at every
+         size, never a capped ellipse. RadiusY is set in code
+         on resize: 0.95 * width / height keeps the wash
+         circular. FlowDirection stays LeftToRight so the
+         bottom wash keeps its physical corner in Persian,
+         the Android GradientDrawable center road. -->
+    <Rectangle x:Name="AmbientTop" IsHitTestVisible="False"
+               FlowDirection="LeftToRight">
+      <Rectangle.Fill>
+        <RadialGradientBrush Center="0.5,-0.05" GradientOrigin="0.5,-0.05"
+                             RadiusX="0.95" RadiusY="1.5">
+          <GradientStop Offset="0" Color="{DynamicResource PrimaryColor}" />
+          <GradientStop Offset="1" Color="Transparent" />
+        </RadialGradientBrush>
+      </Rectangle.Fill>
+    </Rectangle>
+    <Rectangle x:Name="AmbientBottom" IsHitTestVisible="False"
+               FlowDirection="LeftToRight">
+      <Rectangle.Fill>
+        <RadialGradientBrush Center="1.05,1.05" GradientOrigin="1.05,1.05"
+                             RadiusX="0.95" RadiusY="1.5">
+          <GradientStop Offset="0" Color="{DynamicResource SecondaryColor}" />
+          <GradientStop Offset="1" Color="Transparent" />
+        </RadialGradientBrush>
+      </Rectangle.Fill>
+    </Rectangle>
+
+    <Grid x:Name="ContentGrid" MaxWidth="1040" Margin="24,12,24,16">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto" />
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
-
-      <!-- Header, min height 56: wordmark and kicker at the start,
-           share, info and settings icon buttons at the end. -->
       <Grid Grid.Row="0" MinHeight="56">
-        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Left">
-          <TextBlock Text="WayOut" FontSize="32" LineHeight="36"
-                     FontFamily="{StaticResource VazirBold}" />
-          <TextBlock x:Name="Kicker" FontSize="12" Margin="2,0,0,0"
+        <StackPanel x:Name="HeaderTitle" VerticalAlignment="Center" HorizontalAlignment="Left">
+          <TextBlock x:Name="Wordmark" Text="WayOut" FontSize="32" LineHeight="37"
+                     FontFamily="{StaticResource RajdhaniBold}" />
+          <TextBlock x:Name="Kicker" FontSize="12" Margin="0,2,0,0"
                      Foreground="{DynamicResource OnSurfaceVariant}" />
         </StackPanel>
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right"
+        <StackPanel x:Name="HeaderButtons" Orientation="Horizontal" HorizontalAlignment="Right"
                     VerticalAlignment="Center">
-          <Button x:Name="ShareButton" Click="OnShare"
-                  Style="{StaticResource IconButton}" Margin="4,0,4,0">
-            <TextBlock Text="&#xE72D;" FontSize="19"
-                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+          <Button x:Name="ShareButton" Click="OnShare" Margin="0,0,8,0"
+                  Style="{StaticResource IconButton}">
+            <Viewbox x:Name="ShareIcon" Width="24" Height="24" RenderTransformOrigin="0.5,0.5">
+              <Canvas Width="24" Height="24">
+                <Path Fill="{DynamicResource OnSurface}" Data="M18,16.08c-0.76,0 -1.44,0.3 -1.96,0.77L8.91,12.7c0.05,-0.23 0.09,-0.46 0.09,-0.7s-0.04,-0.47 -0.09,-0.7l7.05,-4.11c0.54,0.5 1.25,0.81 2.04,0.81 1.66,0 3,-1.34 3,-3s-1.34,-3 -3,-3 -3,1.34 -3,3c0,0.24 0.04,0.47 0.09,0.7L8.04,9.81C7.5,9.31 6.79,9 6,9c-1.66,0 -3,1.34 -3,3s1.34,3 3,3c0.79,0 1.5,-0.31 2.04,-0.81l7.12,4.16c-0.05,0.21 -0.08,0.43 -0.08,0.65 0,1.61 1.31,2.92 2.92,2.92s2.92,-1.31 2.92,-2.92 -1.31,-2.92 -2.92,-2.92z" />
+              </Canvas>
+            </Viewbox>
           </Button>
-          <Button x:Name="InfoButton" Click="OnInfo"
-                  Style="{StaticResource IconButton}" Margin="4,0,4,0">
-            <TextBlock Text="&#xE946;" FontSize="19"
-                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+          <Button x:Name="InfoButton" Click="OnInfo" Margin="0,0,8,0"
+                  Style="{StaticResource IconButton}">
+            <Viewbox Width="24" Height="24">
+              <Canvas Width="24" Height="24">
+                <Path Fill="{DynamicResource OnSurface}" Data="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2L11,7h2v2z" />
+              </Canvas>
+            </Viewbox>
           </Button>
           <Button x:Name="SettingsButton" Click="OnSettings"
-                  Style="{StaticResource IconButton}" Margin="4,0,4,0">
-            <TextBlock Text="&#xE713;" FontSize="19"
-                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                  Style="{StaticResource IconButton}">
+            <Viewbox Width="24" Height="24">
+              <Canvas Width="24" Height="24">
+                <Path Fill="{DynamicResource OnSurface}" Data="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.07 2.66,9.34 2.86,9.48l2.03,1.58c-0.05,0.3 -0.09,0.63 -0.09,0.94s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.57 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61L19.14,12.94zM12,15.6c-1.98,0 -3.6,-1.61 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6 -1.62,3.6 -3.6,3.6z" />
+              </Canvas>
+            </Viewbox>
           </Button>
         </StackPanel>
       </Grid>
 
-      <!-- Body. FlowDirection pinned: the hero stays physically
-           left in Persian, exactly like Android; the right column
-           takes the window direction from Render. -->
-      <Grid Grid.Row="1" FlowDirection="LeftToRight" Margin="0,8,0,0">
+      <Grid x:Name="BodyGrid" Grid.Row="1" FlowDirection="LeftToRight" Margin="0,12,0,0">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="42*" />
           <ColumnDefinition Width="16" />
           <ColumnDefinition Width="58*" />
         </Grid.ColumnDefinitions>
-
-        <!-- Whole hero section is the switch: transparent
-             background plus the tap handler on the section grid,
-             so the empty space around the disc toggles too.
-             The HeroKey itself is focusable for Enter/Space. -->
-        <Grid Grid.Column="0" Background="Transparent" Cursor="Hand"
-              MouseLeftButtonUp="OnHeroTap">
-          <Grid.RowDefinitions>
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-          </Grid.RowDefinitions>
-          <local:HeroKey x:Name="Hero" Grid.Row="0" Cursor="Hand"
-                         Focusable="True" KeyDown="OnHeroKeyDown" />
-          <TextBlock x:Name="KillSwitchText" Grid.Row="1"
-                     IsHitTestVisible="False"
-                     HorizontalAlignment="Center" FontSize="12"
-                     Foreground="{DynamicResource Error}" Margin="0,0,0,4" />
+        <Grid x:Name="HeroSection" Grid.Column="0" MinHeight="184">
+          <local:HeroKey x:Name="Hero" Cursor="Hand"
+                         Focusable="True" KeyDown="OnHeroKeyDown"
+                         KeyUp="OnHeroKeyUp"
+                         MouseLeftButtonUp="OnHeroTap" />
         </Grid>
 
         <ScrollViewer x:Name="RightScroll" Grid.Column="2"
@@ -90,314 +112,1051 @@
                 MinHeight="{Binding ActualHeight, ElementName=RightScroll}">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto" />
-              <RowDefinition Height="Auto" />
-              <RowDefinition Height="Auto" />
-              <RowDefinition Height="*" />
+              <RowDefinition x:Name="StatusCardRow" Height="Auto" />
+              <RowDefinition x:Name="TrafficRow" Height="Auto" />
+              <RowDefinition x:Name="SlackRow" Height="*" />
               <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- Status pill row, hidden while Off. The pill opens
-                 the session steps and log sheet; Next exit rides
-                 beside it in secondary container. -->
-            <Grid x:Name="StatusPillRow" Grid.Row="0" Margin="0,0,0,12">
+            <Grid x:Name="StatusPillRow" Grid.Row="0" MinHeight="48">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
               <Button x:Name="StatusPill" Grid.Column="0" Click="OnStatusPill"
-                      MinHeight="48" Padding="16,8"
+                      MinHeight="48" Padding="16,6"
                       Background="{DynamicResource SurfaceContainer}"
-                      Foreground="{DynamicResource OnSurfaceVariant}">
+                      Foreground="{DynamicResource OnSurfaceVariant}"
+                      BorderBrush="{DynamicResource OutlineVariant}">
                 <TextBlock x:Name="StatusText" FontSize="14"
                            HorizontalAlignment="Center" TextAlignment="Center"
                            TextTrimming="CharacterEllipsis"
                            Foreground="{DynamicResource OnSurfaceVariant}" />
               </Button>
               <Button x:Name="NextExitButton" Grid.Column="1" Click="OnNextExit"
-                      MinHeight="48" Padding="20,8" Margin="8,0,0,0"
+                      MinHeight="48" Padding="16,0" Margin="12,0,0,0"
                       Background="{DynamicResource SecondaryContainer}"
                       Foreground="{DynamicResource OnSecondaryContainer}"
-                      BorderBrush="Transparent" />
+                      BorderBrush="{DynamicResource OutlineVariant}">
+                <StackPanel Orientation="Horizontal">
+                  <Viewbox x:Name="NextExitIcon" Width="24" Height="24" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
+                    <Canvas Width="24" Height="24">
+                      <Path Stroke="{DynamicResource OnSecondaryContainer}" StrokeThickness="1.7"
+                            StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                            Data="M5,4 L15,12 L5,20 Z M19,5 L19,19" />
+                    </Canvas>
+                  </Viewbox>
+                  <TextBlock x:Name="NextExitText" FontSize="14" Margin="6,0,0,0"
+                             VerticalAlignment="Center"
+                             FontFamily="{StaticResource RajdhaniBold}" />
+                </StackPanel>
+              </Button>
             </Grid>
 
-            <!-- Status card: gradient container into the tertiary
-                 blend, country, dot plus detail, endpoint line.
-                 Windows state carries no exit IP, ping or
-                 cleanness percent, so lines two and three show
-                 the real mode and local endpoint instead of
-                 invented numbers. -->
-            <Border Grid.Row="1" MinHeight="120" CornerRadius="18"
-                    Padding="16,12" Margin="0,0,0,12"
+            <Border x:Name="StatusCard" Grid.Row="1" MinHeight="120"
+                    CornerRadius="18.4" Padding="16,12" Margin="0,12,0,0"
                     BorderBrush="{DynamicResource OutlineVariant}"
-                    BorderThickness="1">
+                    BorderThickness="1" Cursor="Hand" Focusable="True"
+                    KeyDown="OnStatusCardKey"
+                    MouseLeftButtonUp="OnStatusCard">
               <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                  <GradientStop Offset="0"
+                  <GradientStop Offset="0" Color="{DynamicResource SurfaceContainerColor}" />
+                  <GradientStop x:Name="StatusGradientEnd" Offset="1"
                                 Color="{DynamicResource SurfaceContainerColor}" />
-                  <GradientStop Offset="1"
-                                Color="{DynamicResource TertiaryContainerColor}" />
                 </LinearGradientBrush>
               </Border.Background>
               <StackPanel VerticalAlignment="Center">
-                <TextBlock x:Name="ExitText" FontSize="16"
-                           FontFamily="{StaticResource VazirBold}"
-                           TextTrimming="CharacterEllipsis" />
-                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                  <Ellipse x:Name="StatusDot" Width="8" Height="8"
-                           VerticalAlignment="Center"
-                           Fill="{DynamicResource OutlineVariant}" />
-                  <TextBlock x:Name="ExitDetailText" FontSize="14"
-                             Margin="8,0,0,0" VerticalAlignment="Center"
-                             Foreground="{DynamicResource OnSurfaceVariant}"
-                             TextTrimming="CharacterEllipsis" />
-                </StackPanel>
-                <TextBlock x:Name="ModeSummaryText" FontSize="12"
-                           Margin="16,6,0,0" FlowDirection="LeftToRight"
-                           HorizontalAlignment="Left"
-                           Foreground="{DynamicResource OnSurfaceVariant}" />
-              </StackPanel>
-            </Border>
-
-            <!-- Traffic card, connected only: SPEED and TOTAL
-                 rectangles over the graph, speed test reachable
-                 from the card like Android's traffic tap. -->
-            <Border x:Name="TrafficCard" Grid.Row="2" MinHeight="208"
-                    CornerRadius="18" Padding="16" Margin="0,0,0,12"
-                    Background="{DynamicResource SurfaceContainer}"
-                    BorderBrush="{DynamicResource OutlineVariant}"
-                    BorderThickness="1" Visibility="Collapsed">
-              <StackPanel>
                 <Grid>
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock x:Name="ExitText" FontSize="16"
+                             FontFamily="{StaticResource RajdhaniBold}"
+                             VerticalAlignment="Center"
+                             TextTrimming="CharacterEllipsis" />
+                  <Button x:Name="StarButton" Grid.Column="1"
+                          Click="OnStar" Width="48" Height="48"
+                          Padding="12" Background="Transparent"
+                          BorderBrush="Transparent" Visibility="Collapsed">
+                    <Viewbox Width="24" Height="24">
+                      <Canvas Width="24" Height="24">
+                        <Path x:Name="StarPath" Fill="{DynamicResource OnSurfaceVariant}"
+                              Data="M12,17.27L18.18,21l-1.64,-7.03L22,9.24l-7.19,-0.61L12,2 9.19,8.63 2,9.24l5.46,4.73L5.82,21z" />
+                      </Canvas>
+                    </Viewbox>
+                  </Button>
+                  <Button x:Name="PinButton" Grid.Column="2"
+                          Click="OnPin" Width="48" Height="48"
+                          Padding="12" Background="Transparent"
+                          BorderBrush="Transparent" Visibility="Collapsed">
+                    <Viewbox Width="24" Height="24">
+                      <Canvas Width="24" Height="24">
+                        <Path x:Name="PinPath" Fill="{DynamicResource OnSurfaceVariant}"
+                              Data="M16,9V4h1c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H7C6.45,2 6,2.45 6,3s0.45,1 1,1h1v5c0,1.66 -1.34,3 -3,3H4v2h7v7c0,0.55 0.45,1 1,1s1,-0.45 1,-1v-7h7v-2h-1c-1.66,0 -3,-1.34 -3,-3z" />
+                      </Canvas>
+                    </Viewbox>
+                  </Button>
+                </Grid>
+                <Grid Margin="0,4,0,0" MinHeight="24">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                   </Grid.ColumnDefinitions>
-                  <Border Grid.Column="0" CornerRadius="12" Padding="12,10"
-                          Background="{DynamicResource SurfaceContainerHigh}">
-                    <StackPanel>
-                      <TextBlock x:Name="TrafficTitle" FontSize="12"
-                                 FontFamily="{StaticResource VazirBold}"
-                                 Foreground="{DynamicResource OnSurfaceVariant}" />
-                      <TextBlock x:Name="TrafficText" FontSize="16"
-                                 Margin="0,4,0,0" LineHeight="22" />
-                    </StackPanel>
-                  </Border>
-                  <Border Grid.Column="2" CornerRadius="12" Padding="12,10"
-                          Background="{DynamicResource SurfaceContainerHigh}">
-                    <StackPanel>
-                      <TextBlock x:Name="TotalTitle" FontSize="12"
-                                 FontFamily="{StaticResource VazirBold}"
-                                 Foreground="{DynamicResource OnSurfaceVariant}" />
-                      <TextBlock x:Name="SessionText" FontSize="16"
-                                 Margin="0,4,0,0" LineHeight="22" />
-                    </StackPanel>
-                  </Border>
+                  <Ellipse x:Name="StatusDot" Width="8" Height="8"
+                           VerticalAlignment="Center" Margin="0,0,8,0"
+                           Fill="{DynamicResource Primary}" Visibility="Collapsed" />
+                  <TextBlock x:Name="ExitDetailText" Grid.Column="1" FontSize="14"
+                             VerticalAlignment="Center"
+                             Foreground="{DynamicResource OnSurfaceVariant}"
+                             TextTrimming="CharacterEllipsis" />
                 </Grid>
-                <Canvas x:Name="TrafficGraph" Height="64" Margin="0,10,0,0" />
-                <!-- Grid, not a horizontal StackPanel: a stack
-                     measures the text at infinite width, so a
-                     long result clipped off the card instead of
-                     wrapping inside it. -->
-                <Grid Margin="0,10,0,0">
+                <Grid x:Name="GaugeRow" Margin="0,6,0,0" MinHeight="28">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                   </Grid.ColumnDefinitions>
-                  <Button x:Name="SpeedButton" Grid.Column="0"
-                          Click="OnSpeedTest" Margin="0,0,8,0" />
-                  <ComboBox x:Name="SpeedSizeBox" Grid.Column="1"
-                            Margin="0,0,8,0" MinWidth="110"
-                            VerticalAlignment="Center" />
-                  <TextBlock x:Name="SpeedText" Grid.Column="2" FontSize="14"
-                             VerticalAlignment="Center" TextWrapping="Wrap" />
+                  <TextBlock x:Name="PercentText" FontSize="14"
+                             FontFamily="{StaticResource RajdhaniBold}"
+                             VerticalAlignment="Center" />
+                  <TextBlock x:Name="LevelText" Grid.Column="1" FontSize="14"
+                             Margin="8,0,0,0" VerticalAlignment="Center"
+                             Foreground="{DynamicResource OnSurfaceVariant}" />
+                  <Canvas x:Name="GaugeCanvas" Grid.Column="2" Height="18.4"
+                          Margin="12,0,0,0" VerticalAlignment="Center" />
                 </Grid>
               </StackPanel>
             </Border>
 
-            <!-- Slack: holds the country card and footer at the
-                 bottom while the traffic card is gone. -->
-            <Border Grid.Row="3" MinHeight="12" />
-
-            <Button x:Name="CountryButton" Grid.Row="4" Click="OnCountry"
-                    Style="{StaticResource CardButton}" MinHeight="64">
+            <Border x:Name="TrafficCard" Grid.Row="2" MinHeight="208"
+                    CornerRadius="18.4" Padding="16,12" Margin="0,12,0,0"
+                    BorderBrush="{DynamicResource OutlineVariant}"
+                    BorderThickness="1" Visibility="Collapsed" Cursor="Hand"
+                    Focusable="True" KeyDown="OnTrafficCardKey"
+                    MouseLeftButtonUp="OnTrafficCard">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Offset="0" Color="{DynamicResource SurfaceContainerLowColor}" />
+                  <GradientStop Offset="0.5" Color="{DynamicResource SurfaceContainerColor}" />
+                  <GradientStop Offset="1" Color="{DynamicResource SurfaceContainerHighColor}" />
+                </LinearGradientBrush>
+              </Border.Background>
               <Grid>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto" />
+                  <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid MinHeight="72">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <Border x:Name="SpeedRect" CornerRadius="13.8" Padding="6,8,12,8"
+                          BorderThickness="1">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="28" />
+                        <ColumnDefinition Width="*" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock x:Name="TrafficTitle" FontSize="13"
+                                 FontFamily="{StaticResource RajdhaniBold}"
+                                 Foreground="{DynamicResource Primary}"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock.LayoutTransform><RotateTransform Angle="270" /></TextBlock.LayoutTransform>
+                      </TextBlock>
+                      <StackPanel Grid.Column="1" VerticalAlignment="Center"
+                                  FlowDirection="LeftToRight">
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock x:Name="SpeedDownSign" Text="↓" FontSize="18" FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Primary}" />
+                          <TextBlock x:Name="SpeedDownText" FontSize="18" Margin="12,0,0,0"
+                                     FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Primary}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock x:Name="SpeedUpSign" Text="↑" FontSize="18" FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Secondary}" />
+                          <TextBlock x:Name="SpeedUpText" FontSize="18" Margin="12,0,0,0"
+                                     FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Secondary}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </StackPanel>
+                    </Grid>
+                  </Border>
+                  <Border x:Name="TotalRect" Grid.Column="2" CornerRadius="13.8"
+                          Padding="6,8,12,8" BorderThickness="1">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="28" />
+                        <ColumnDefinition Width="*" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock x:Name="TotalTitle" FontSize="13"
+                                 FontFamily="{StaticResource RajdhaniBold}"
+                                 Foreground="{DynamicResource Secondary}"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock.LayoutTransform><RotateTransform Angle="270" /></TextBlock.LayoutTransform>
+                      </TextBlock>
+                      <StackPanel Grid.Column="1" VerticalAlignment="Center"
+                                  FlowDirection="LeftToRight">
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock x:Name="TotalDownSign" Text="↓" FontSize="18" FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Primary}" />
+                          <TextBlock x:Name="TotalDownText" FontSize="18" Margin="12,0,0,0"
+                                     FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Primary}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock x:Name="TotalUpSign" Text="↑" FontSize="18" FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Secondary}" />
+                          <TextBlock x:Name="TotalUpText" FontSize="18" Margin="12,0,0,0"
+                                     FontFamily="{StaticResource RajdhaniBold}"
+                                     Foreground="{DynamicResource Secondary}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </StackPanel>
+                    </Grid>
+                  </Border>
+                </Grid>
+                <Canvas x:Name="TrafficGraph" Grid.Row="1" MinHeight="96" Margin="0,8,0,0"
+                        />
+              </Grid>
+            </Border>
+
+            <Border Grid.Row="3" />
+            <Button x:Name="CountryButton" Grid.Row="4" Click="OnCountry"
+                    Style="{StaticResource CardButton}" MinHeight="64" Margin="0,12,0,0">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
                 <StackPanel VerticalAlignment="Center">
                   <TextBlock x:Name="CountryLabelText" FontSize="12"
-                             FontFamily="{StaticResource VazirBold}"
+                             FontFamily="{StaticResource RajdhaniBold}"
                              Foreground="{DynamicResource OnSurfaceVariant}" />
                   <TextBlock x:Name="CountryValueText" FontSize="16"
                              Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
-                <TextBlock x:Name="CountryChevron" Text="&#x203A;" FontSize="22"
+                <TextBlock x:Name="CountryChevron" Grid.Column="1" Text="›" FontSize="26"
                            HorizontalAlignment="Right" VerticalAlignment="Center"
                            Foreground="{DynamicResource OnSurfaceVariant}" />
               </Grid>
             </Button>
-
-            <TextBlock x:Name="FooterText" Grid.Row="5" FontSize="12"
-                       HorizontalAlignment="Center" TextAlignment="Center"
-                       Margin="0,12,0,0"
-                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <StackPanel x:Name="FooterRow" Grid.Row="5" Orientation="Horizontal"
+                        HorizontalAlignment="Center" Margin="0,12,0,0">
+              <TextBlock x:Name="FooterText" FontSize="12"
+                         VerticalAlignment="Center"
+                         Foreground="{DynamicResource OnSurfaceVariant}" />
+              <Image x:Name="FooterFlag" Source="{StaticResource LionSunFlag}" Width="21" Height="12"
+                     Margin="6,0,0,0" VerticalAlignment="Center" Stretch="Fill" />
+            </StackPanel>
           </Grid>
         </ScrollViewer>
       </Grid>
     </Grid>
 
-    <!-- Settings sheet behind the gear: connection mode, language,
-         appearance, update check, session steps entry and every
-         persisted toggle and accent control, all wired in the
-         code-behind exactly as before. -->
     <Grid x:Name="SettingsPanel" Visibility="Collapsed">
-      <Border Background="{DynamicResource Surface}" Opacity="0.72"
-              MouseLeftButtonUp="OnSettingsClose" />
-      <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-              CornerRadius="18" Padding="20" Width="540" MaxHeight="600"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource Outline}" BorderThickness="1">
-        <ScrollViewer VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled"
-                      Padding="0,0,14,0">
-          <StackPanel>
-            <TextBlock x:Name="SettingsTitle" FontSize="16"
-                       FontFamily="{StaticResource VazirBold}" Margin="0,0,0,12" />
-            <TextBlock x:Name="ModeTitle" FontSize="12"
-                       FontFamily="{StaticResource VazirBold}"
-                       Foreground="{DynamicResource OnSurfaceVariant}"
-                       Margin="0,0,0,8" />
-            <StackPanel Orientation="Horizontal">
-              <Button x:Name="ModeTunButton" Click="OnModeTun" Margin="0,0,8,0" />
-              <Button x:Name="ModeProxyButton" Click="OnModeProxy" Margin="0,0,8,0" />
-              <Button x:Name="ModeSocksButton" Click="OnModeSocks" />
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnSettingsClose" />
+      <Border x:Name="SettingsSheet" Style="{StaticResource PanelBorder}"
+              Width="690" MaxWidth="690" HorizontalAlignment="Center"
+              VerticalAlignment="Stretch" Margin="9.2">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Grid>
+            <TextBlock x:Name="SettingsTitle" FontSize="22" VerticalAlignment="Center"
+                       FontFamily="{StaticResource RajdhaniBold}" />
+            <StackPanel x:Name="SettingsHeaderButtons" Orientation="Horizontal" HorizontalAlignment="Right">
+              <Button x:Name="SettingsCloseButton" Click="OnSettingsClose" Style="{StaticResource PanelIconButton}"
+                      Margin="0,0,9.2,0">
+                <Viewbox Width="31.2" Height="31.2"><Canvas Width="24" Height="24">
+                  <Path Stroke="{DynamicResource OnSurface}" StrokeThickness="1.7"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        Data="M6,6 L18,18 M18,6 L6,18" />
+                </Canvas></Viewbox>
+              </Button>
+              <Button x:Name="SettingsSaveButton" Click="OnSettingsSave" Style="{StaticResource PanelIconButton}">
+                <Viewbox Width="31.2" Height="31.2"><Canvas Width="24" Height="24">
+                  <Path Stroke="{DynamicResource OnSurface}" StrokeThickness="1.7"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                        Data="M5,12.5 L10,17.5 L19,6.5" />
+                </Canvas></Viewbox>
+              </Button>
             </StackPanel>
-            <WrapPanel Margin="0,16,0,0">
-              <Button x:Name="LanguageButton" Click="OnLanguage" Margin="0,0,8,8" />
-              <Button x:Name="ThemeButton" Click="OnTheme" Margin="0,0,8,8" />
-              <Button x:Name="UpdateButton" Click="OnUpdate" Margin="0,0,8,8" />
-              <Button x:Name="LogButton" Click="OnStatusPill" Margin="0,0,8,8" />
-              <Button x:Name="LogExportButton" Click="OnSettingsLogExport" Margin="0,0,8,8" />
-            </WrapPanel>
-            <CheckBox x:Name="CloseToTrayToggle" Margin="0,8,0,4"
-                      Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
-            <CheckBox x:Name="AutostartToggle" Margin="0,4,0,4"
-                      Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
-            <CheckBox x:Name="ConnectOnStartToggle" Margin="0,4,0,4"
-                      Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
-            <CheckBox x:Name="AutoUpdateToggle" Margin="0,4,0,4"
-                      Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
-            <CheckBox x:Name="PureBlackToggle" Margin="0,4,0,4"
-                      Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
-            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-              <TextBlock x:Name="AccentTitle" FontSize="14"
-                         VerticalAlignment="Center" Margin="0,0,12,0" />
-              <ComboBox x:Name="AccentBox" MinWidth="180"
-                        SelectionChanged="OnAccentChanged" />
+          </Grid>
+
+          <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" Margin="0"
+                        VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled"
+                        PreviewKeyDown="OnSettingsKeyDown">
+            <!-- Android settings-content swap: the settings view
+                 and the split app picker are two contents in
+                 this one scroll under the fixed header. The
+                 picker is not inline in the split section; its
+                 Back row returns here keeping the staged set,
+                 and the header tick alone saves either view. -->
+            <Grid>
+            <StackPanel x:Name="SettingsContent" Margin="0,9.2,0,0">
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="LanguageBody">
+                    <Grid><TextBlock x:Name="LanguageSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="LanguageBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <TextBlock x:Name="LanguageExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
+                    <StackPanel x:Name="LanguageRows" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="AppearanceBody">
+                    <Grid><TextBlock x:Name="AppearanceSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="AppearanceBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <TextBlock x:Name="AppearanceExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
+                    <StackPanel x:Name="ThemeRows" />
+                    <CheckBox x:Name="PureBlackToggle" Margin="0" Checked="OnPureBlackToggle" Unchecked="OnPureBlackToggle" />
+                    <TextBlock x:Name="AccentTitle" FontSize="14" Margin="9.2,18.4,9.2,4.6"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <StackPanel x:Name="AccentRows" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="ModeBody">
+                    <Grid><TextBlock x:Name="ModeTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="ModeBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <TextBlock x:Name="ModeExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
+                    <StackPanel x:Name="ModeRows" />
+                    <CheckBox x:Name="KillSwitchToggle" Margin="0" />
+                    <TextBlock x:Name="KillSwitchText" FontSize="14" TextWrapping="Wrap"
+                               Margin="0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <CheckBox x:Name="AlwaysOnToggle" Margin="0"
+                              Checked="OnAlwaysOnChanged" Unchecked="OnAlwaysOnChanged" />
+                    <TextBlock x:Name="AlwaysOnText" FontSize="14" TextWrapping="Wrap"
+                               Margin="0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="LanBody">
+                    <Grid><TextBlock x:Name="LanSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="LanBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <TextBlock x:Name="LanExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
+                    <CheckBox x:Name="LanToggle" Margin="0"
+                              Checked="OnLanChanged" Unchecked="OnLanChanged" />
+                    <CheckBox x:Name="LanAuthToggle" Margin="0"
+                              Checked="OnLanChanged" Unchecked="OnLanChanged" />
+                    <Grid Margin="0,9.2,0,0">
+                      <TextBox x:Name="LanUserBox" MinHeight="55.2" Padding="18.4,11.5" FontSize="16" Background="{DynamicResource SurfaceContainerHigh}" TextChanged="OnLanHintChanged" />
+                      <TextBlock x:Name="LanUserHint" FontSize="16" Margin="18.4,11.5,18.4,0" VerticalAlignment="Top" IsHitTestVisible="False" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    </Grid>
+                    <Grid Margin="0,9.2,0,0">
+                      <PasswordBox x:Name="LanPasswordBox" MinHeight="55.2" Padding="18.4,11.5" FontSize="16" Background="{DynamicResource SurfaceContainerHigh}" PasswordChanged="OnLanHintChanged" />
+                      <TextBlock x:Name="LanPasswordHint" FontSize="16" Margin="18.4,11.5,18.4,0" VerticalAlignment="Top" IsHitTestVisible="False" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    </Grid>
+                    <TextBlock x:Name="LanPortTitle" FontSize="16" Margin="0,9.2,0,4.6" />
+                    <TextBox x:Name="LanPortBox" Margin="0" MinHeight="55.2" Padding="18.4,11.5" FontSize="16" Background="{DynamicResource SurfaceContainerHigh}"
+                             TextChanged="OnLanPortChanged" />
+                    <TextBlock x:Name="LanPortError" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,9.2,0,0" Visibility="Collapsed"
+                               Foreground="{DynamicResource Error}" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="RoutingBody">
+                    <Grid><TextBlock x:Name="RoutingSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="RoutingBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <TextBlock x:Name="RoutingExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
+                    <CheckBox x:Name="RoutingToggle" Margin="0" />
+                    <CheckBox x:Name="BypassLanToggle" Margin="0" />
+                    <TextBlock x:Name="BypassLanText" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,0,0,9.2" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <TextBlock x:Name="RoutingDataTitle" FontSize="12" Margin="0,27.6,0,9.2"
+                               FontFamily="{StaticResource RajdhaniBold}"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <StackPanel x:Name="GeoSourceRows" />
+                    <Button x:Name="GeoUpdateButton" Click="OnGeoUpdate" Style="{StaticResource PrimaryButton}"
+                            Margin="0,18.4,0,0" MinHeight="59.8" HorizontalAlignment="Stretch" />
+                    <TextBlock x:Name="GeoStatusText" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,9.2,0,0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="SplitBody">
+                    <Grid><TextBlock x:Name="SplitSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="SplitBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <TextBlock x:Name="SplitExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
+                    <CheckBox x:Name="SplitToggle" Margin="0"
+                              Checked="OnSplitChanged" Unchecked="OnSplitChanged" />
+                    <CheckBox x:Name="SplitBypassToggle" Margin="0"
+                              Checked="OnSplitChanged" Unchecked="OnSplitChanged" />
+                    <TextBlock x:Name="SplitNoteText" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,9.2,0,0" LineHeight="17.5"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <!-- Android Apps row: title at the start, the
+                         staged count state at the end, one row
+                         into the picker subpage. -->
+                    <Button x:Name="SplitAppsButton" Click="OnSplitApps"
+                            Style="{StaticResource RowButton}"
+                            MinHeight="55.2" Padding="9.2,13.8"
+                            Margin="0,9.2,0,0">
+                      <Grid>
+                        <TextBlock x:Name="SplitAppsTitle" FontSize="16"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="SplitAppsState" FontSize="14"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center"
+                                   Foreground="{DynamicResource OnSurfaceVariant}" />
+                      </Grid>
+                    </Button>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource SectionCard}">
+                <StackPanel>
+                  <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="WindowsBody">
+                    <Grid><TextBlock x:Name="WindowsSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
+                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"
+                            Background="{DynamicResource SurfaceContainerHigh}"
+                            RenderTransformOrigin="0.5,0.5">
+                      <Border.RenderTransform><RotateTransform Angle="0" /></Border.RenderTransform>
+                      <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnSurfaceVariant}"
+                                Data="M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border></Grid>
+                  </Button>
+                  <StackPanel x:Name="WindowsBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
+                    <CheckBox x:Name="CloseToTrayToggle" Margin="0" />
+                    <CheckBox x:Name="AutostartToggle" Margin="0"
+                              Checked="OnAutostartChanged" Unchecked="OnAutostartChanged" />
+                    <CheckBox x:Name="ConnectOnStartToggle" Margin="0"
+                              Checked="OnAutostartChanged" Unchecked="OnAutostartChanged" />
+                    <CheckBox x:Name="TerminalEnvironmentToggle" Margin="0" />
+                    <WrapPanel Margin="0,13.8,0,0">
+                      <Button x:Name="TerminalCopyButton" Click="OnTerminalCopy" Margin="0,0,8,8" />
+                      <Button Content="PowerShell" Tag="PowerShell" Click="OnTerminalShellCopy" Margin="0,0,8,8" />
+                      <Button Content="cmd" Tag="Cmd" Click="OnTerminalShellCopy" Margin="0,0,8,8" />
+                      <Button Content="Git Bash" Tag="GitBash" Click="OnTerminalShellCopy" Margin="0,0,8,8" />
+                      <Button Content="WSL" Tag="Wsl" Click="OnTerminalShellCopy" Margin="0,0,8,8" />
+                      <Button x:Name="RestoreProxyButton" Click="OnRestoreProxy" Margin="0,0,8,8" />
+                    </WrapPanel>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+              <Border x:Name="LogExportCard" Style="{StaticResource SectionCard}" Cursor="Hand" MinHeight="64.4"
+                      Focusable="True" KeyDown="OnSettingsLogExportKey"
+                      MouseLeftButtonUp="OnSettingsLogExport">
+                <Grid Margin="18.4,9.2">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                  <Border Width="36.8" Height="36.8" VerticalAlignment="Center">
+                    <Viewbox Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center">
+                      <Canvas Width="24" Height="24">
+                        <Path Stroke="{DynamicResource OnSurface}" StrokeThickness="1.8" Fill="Transparent"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                              Data="M12,3 L12,15 M7,8 L12,3 L17,8 M5,13 L5,20 L19,20 L19,13" />
+                      </Canvas>
+                    </Viewbox>
+                  </Border>
+                  <StackPanel x:Name="LogExportTexts" Grid.Column="1" Margin="9.2,0,0,0" VerticalAlignment="Center">
+                    <TextBlock x:Name="LogExportButton" FontSize="16"
+                               FontFamily="{StaticResource RajdhaniBold}" />
+                    <TextBlock x:Name="SettingsNote" FontSize="12" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                  </StackPanel>
+                </Grid>
+              </Border>
             </StackPanel>
-            <Button x:Name="TerminalCopyButton" Click="OnTerminalCopy"
-                    Margin="0,16,0,0" HorizontalAlignment="Left" />
-            <Button x:Name="RestoreProxyButton" Click="OnRestoreProxy"
-                    Margin="0,8,0,0" HorizontalAlignment="Left" />
-            <TextBlock x:Name="SettingsNote" Margin="0,10,0,0" TextWrapping="Wrap"
-                       Foreground="{DynamicResource OnSurfaceVariant}" FontSize="12" />
-            <Button x:Name="SettingsCloseButton" Click="OnSettingsClose"
-                    Margin="0,14,0,0" HorizontalAlignment="Right" />
-          </StackPanel>
-        </ScrollViewer>
+            <!-- Android app list view: Back row, search, rows in
+                 the settings scroll itself, one scroll only.
+                 Add app is the named Windows adaptation at the
+                 end: Windows has no installed-app picker road
+                 for a program that is not running yet. -->
+            <StackPanel x:Name="SplitPickerContent" Visibility="Collapsed"
+                        Margin="0,9.2,0,0">
+              <Button x:Name="SplitBackButton" Click="OnSplitBack"
+                      Style="{StaticResource RowButton}"
+                      MinHeight="55.2" Padding="9.2,13.8">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <Viewbox x:Name="SplitBackIcon" Width="27.6" Height="27.6"
+                           VerticalAlignment="Center"
+                           RenderTransformOrigin="0.5,0.5">
+                    <Canvas Width="24" Height="24">
+                      <Path Stroke="{DynamicResource OnSurface}"
+                            StrokeThickness="1.7" Fill="Transparent"
+                            StrokeStartLineCap="Round"
+                            StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                            Data="M14.5,5.5 L8,12 L14.5,18.5" />
+                    </Canvas>
+                  </Viewbox>
+                  <TextBlock x:Name="SplitBackText" Grid.Column="1"
+                             FontSize="16" Margin="9.2,0,0,0"
+                             VerticalAlignment="Center" />
+                </Grid>
+              </Button>
+              <Grid Margin="0,9.2">
+                <TextBox x:Name="SplitSearchBox"
+                         MinHeight="55.2" Padding="18.4,11.5" FontSize="16"
+                         Background="{DynamicResource SurfaceContainerHigh}"
+                         TextChanged="OnSplitSearchChanged" />
+                <TextBlock x:Name="SplitSearchHint" FontSize="16"
+                           Margin="18.4,11.5,18.4,0" VerticalAlignment="Top"
+                           IsHitTestVisible="False"
+                           Foreground="{DynamicResource OnSurfaceVariant}" />
+              </Grid>
+              <StackPanel x:Name="SplitRows" />
+              <Button x:Name="SplitShowMoreButton" Click="OnSplitShowMore"
+                      Style="{StaticResource RowButton}"
+                      Visibility="Collapsed" />
+              <Button x:Name="SplitAddAppButton" Click="OnSplitAddApp"
+                      Style="{StaticResource RowButton}" />
+            </StackPanel>
+            </Grid>
+          </ScrollViewer>
+        </Grid>
       </Border>
     </Grid>
-
-    <!-- Share sheet behind the share icon: the LAN proxy surface,
-         bind address, auth state and credentials, same controls
-         and handler as the old always-visible card. -->
     <Grid x:Name="SharePanel" Visibility="Collapsed">
-      <Border Background="{DynamicResource Surface}" Opacity="0.72"
-              MouseLeftButtonUp="OnShareClose" />
-      <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-              CornerRadius="18" Padding="20" Width="520"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource Outline}" BorderThickness="1">
-        <StackPanel>
-          <TextBlock x:Name="LanTitle" FontSize="16"
-                     FontFamily="{StaticResource VazirBold}" Margin="0,0,0,10" />
-          <TextBlock x:Name="LanText" FontSize="14" TextWrapping="Wrap"
-                     FlowDirection="LeftToRight" HorizontalAlignment="Left" />
-          <CheckBox x:Name="LanToggle" Margin="0,14,0,4"
-                    Checked="OnLanChanged" Unchecked="OnLanChanged" />
-          <CheckBox x:Name="LanAuthToggle" Margin="0,4,0,4"
-                    Checked="OnLanChanged" Unchecked="OnLanChanged" />
-          <Button x:Name="ShareCloseButton" Click="OnShareClose"
-                  Margin="0,14,0,0" HorizontalAlignment="Right" />
-        </StackPanel>
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnShareClose" />
+      <Border x:Name="ShareSheet" Style="{StaticResource PanelBorder}"
+              Width="690" MaxWidth="690" HorizontalAlignment="Center"
+              VerticalAlignment="Stretch" Margin="9.2">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Grid>
+            <TextBlock x:Name="LanTitle" FontSize="22" VerticalAlignment="Center"
+                       FontFamily="{StaticResource RajdhaniBold}" />
+            <StackPanel x:Name="ShareHeaderButtons" Orientation="Horizontal" HorizontalAlignment="Right">
+
+              <Button x:Name="ShareCloseButton" Click="OnShareClose" Style="{StaticResource PanelIconButton}">
+                <Viewbox Width="31.2" Height="31.2"><Canvas Width="24" Height="24">
+                  <Path Stroke="{DynamicResource OnSurface}" StrokeThickness="1.7"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        Data="M6,6 L18,18 M18,6 L6,18" />
+                </Canvas></Viewbox>
+              </Button>
+            </StackPanel>
+          </Grid>
+
+          <ScrollViewer x:Name="ShareScroll" Grid.Row="1" VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+              <Button x:Name="ShareEnableButton" Click="OnShareEnable"
+                      Style="{StaticResource PrimaryButton}"
+                      Visibility="Collapsed" HorizontalAlignment="Stretch"
+                      MinHeight="59.8" />
+              <Border x:Name="ShareGuideCard" CornerRadius="27.6" Padding="20.7,18.4"
+                      Background="{DynamicResource SurfaceContainer}">
+                <StackPanel>
+                  <TextBlock x:Name="ShareGuideText" FontSize="16" TextWrapping="Wrap" LineHeight="20.8" />
+                  <TextBlock x:Name="ShareStatusText" FontSize="14" Margin="0,11.5,0,0"
+                             Foreground="{DynamicResource OnSurfaceVariant}" />
+                </StackPanel>
+              </Border>
+              <Border x:Name="ShareQrBorder" Width="260" Height="260"
+                      Padding="9.2" CornerRadius="9.2"
+                      HorizontalAlignment="Center" Background="White">
+                <Canvas x:Name="ShareQrCanvas" Width="241.6" Height="241.6" />
+              </Border>
+              <TextBlock x:Name="ShareQrStatusText" FontSize="14" Margin="0,9.2,0,0"
+                         HorizontalAlignment="Center" TextAlignment="Center"
+                         Foreground="{DynamicResource OnSurfaceVariant}" />
+              <TextBox x:Name="LanText" FontSize="16" TextWrapping="Wrap"
+                       IsReadOnly="True" BorderThickness="0" Padding="0,18.4,0,0"
+                       Background="Transparent" TextAlignment="Center"
+                       FlowDirection="LeftToRight"
+                       HorizontalAlignment="Stretch" FontFamily="Consolas" />
+              <TextBox x:Name="ShareUriText" FontSize="14" TextWrapping="Wrap"
+                       IsReadOnly="True" BorderThickness="0" Padding="9.2,4.6,9.2,9.2"
+                       Background="Transparent" TextAlignment="Center"
+                       FlowDirection="LeftToRight"
+                       HorizontalAlignment="Stretch" FontFamily="Consolas"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+              <Button x:Name="ShareCopyButton" Click="OnShareCopy"
+                      HorizontalAlignment="Center" Margin="0,16,0,0" />
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
       </Border>
     </Grid>
+    <Grid x:Name="AboutPanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnAboutClose" />
+      <Border x:Name="AboutSheet" Style="{StaticResource PanelBorder}"
+              Width="690" MaxWidth="690" HorizontalAlignment="Center"
+              VerticalAlignment="Stretch" Margin="9.2">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Grid>
+            <TextBlock x:Name="AboutPanelTitle" FontSize="22" VerticalAlignment="Center"
+                       FontFamily="{StaticResource RajdhaniBold}" />
+            <StackPanel x:Name="AboutHeaderButtons" Orientation="Horizontal" HorizontalAlignment="Right">
 
-    <!-- Session steps and log sheet behind the status pill tap,
-         Android behavior: steps and living log, autoscroll pinned
-         to the newest line, no visible scrollbar, and the log
-         export (copy and save) inside the sheet. -->
+              <Button x:Name="AboutCloseButton" Click="OnAboutClose" Style="{StaticResource PanelIconButton}">
+                <Viewbox Width="31.2" Height="31.2"><Canvas Width="24" Height="24">
+                  <Path Stroke="{DynamicResource OnSurface}" StrokeThickness="1.7"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        Data="M6,6 L18,18 M18,6 L6,18" />
+                </Canvas></Viewbox>
+              </Button>
+            </StackPanel>
+          </Grid>
+
+          <ScrollViewer x:Name="AboutScroll" Grid.Row="1" VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+              <TextBlock x:Name="AboutVersionText" FontSize="14" Margin="0,2.3,0,0"
+                         Foreground="{DynamicResource OnSurfaceVariant}" />
+              <Border x:Name="AboutExplainCard" CornerRadius="27.6" Padding="20.7"
+                      BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Offset="0" Color="{DynamicResource PrimaryContainerColor}" />
+                  <GradientStop Offset="1" Color="{DynamicResource SurfaceContainerHighColor}" />
+                </LinearGradientBrush></Border.Background>
+                <StackPanel>
+                  <TextBlock x:Name="AboutTitle" FontSize="12"
+                             FontFamily="{StaticResource RajdhaniBold}"
+                             Foreground="{DynamicResource Primary}" />
+                  <TextBlock x:Name="AboutText" FontSize="16" LineHeight="20"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+              <Border x:Name="AboutProjectCard" CornerRadius="27.6" Padding="0,16.1,0,6.9"
+                      BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Offset="0" Color="{DynamicResource SecondaryContainerColor}" />
+                  <GradientStop Offset="1" Color="{DynamicResource SurfaceContainerLowColor}" />
+                </LinearGradientBrush></Border.Background>
+                <StackPanel>
+                  <TextBlock x:Name="ProjectTitle" FontSize="12"
+                             FontFamily="{StaticResource RajdhaniBold}"
+                             Foreground="{DynamicResource Primary}" />
+                  <Button x:Name="AboutGitHubButton" Click="OnAboutGitHub" Style="{StaticResource AboutRowButton}" Padding="18.4,16.1" />
+                  <Button x:Name="AboutReleasesButton" Click="OnAboutReleases" Style="{StaticResource AboutRowButton}" Padding="18.4,16.1" />
+                  <Button x:Name="AboutTelegramButton" Click="OnAboutTelegram" Style="{StaticResource AboutRowButton}" Padding="18.4,16.1" />
+                  <Button x:Name="AboutUpdateButton" Click="OnUpdate" Style="{StaticResource AboutRowButton}" Padding="18.4,16.1" />
+                  <Grid x:Name="AboutAutoUpdateRow" Margin="18.4,16.1" />
+                </StackPanel>
+              </Border>
+              <Border x:Name="AboutProvenanceCard" CornerRadius="27.6" Padding="0,16.1,0,6.9"
+                      BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Offset="0" Color="{DynamicResource PrimaryContainerColor}" />
+                  <GradientStop Offset="1" Color="{DynamicResource SurfaceContainerHighColor}" />
+                </LinearGradientBrush></Border.Background>
+                <StackPanel>
+                  <TextBlock x:Name="ProvenanceTitle" FontSize="12"
+                             FontFamily="{StaticResource RajdhaniBold}"
+                             Foreground="{DynamicResource Primary}" />
+                  <Button x:Name="AboutUpstreamButton" Click="OnAboutUpstream" Style="{StaticResource AboutRowButton}" Padding="18.4,16.1" />
+                  <Grid x:Name="AboutSigningRow" Margin="18.4,16.1" />
+                  <Grid x:Name="AboutBuildRow" Margin="18.4,16.1" />
+                </StackPanel>
+              </Border>
+              <TextBlock x:Name="AboutNoteText" FontSize="14" TextWrapping="Wrap"
+                         Margin="4.6,16.1,4.6,9.2" Foreground="{DynamicResource OnSurfaceVariant}" />
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </Border>
+    </Grid>
+    <Grid x:Name="CountryPanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnCountryClose" />
+      <Border x:Name="CountrySheet" Style="{StaticResource SheetBorder}"
+              Width="736" MaxWidth="736" HorizontalAlignment="Center"
+              VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Background="{DynamicResource OutlineVariant}" />
+          <TextBlock x:Name="CountrySheetTitle" Grid.Row="1" FontSize="22"
+                     FontFamily="{StaticResource RajdhaniBold}" />
+
+          <Grid Grid.Row="2">
+            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+            <TextBlock x:Name="CountrySubtitle" FontSize="14" TextWrapping="Wrap" Margin="0,4.6,0,9.2"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <ScrollViewer x:Name="CountryScroll" Grid.Row="1" VerticalScrollBarVisibility="Hidden"
+                          HorizontalScrollBarVisibility="Disabled"
+                          PreviewKeyDown="OnCountryRowsKeyDown">
+              <StackPanel x:Name="CountryRows" />
+            </ScrollViewer>
+          </Grid>
+        </Grid>
+      </Border>
+    </Grid>
     <Grid x:Name="LogPanel" Visibility="Collapsed">
-      <Border Background="{DynamicResource Surface}" Opacity="0.72"
-              MouseLeftButtonUp="OnLogClose" />
-      <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-              CornerRadius="18" Padding="20" Width="680" Height="520"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource Outline}" BorderThickness="1">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnLogClose" />
+      <Border x:Name="LogSheet" Style="{StaticResource SheetBorder}"
+              Width="736" MaxWidth="736" HorizontalAlignment="Center"
+              VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Background="{DynamicResource OutlineVariant}" />
+          <TextBlock x:Name="StepsTitle" Grid.Row="1" FontSize="22"
+                     FontFamily="{StaticResource RajdhaniBold}" />
+          <ScrollViewer x:Name="LogScroll" Grid.Row="2"                         VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+              <TextBlock x:Name="LogEmptyText" FontSize="16" Margin="0,18.4,0,0"
+                         Foreground="{DynamicResource OnSurfaceVariant}"
+                         Visibility="Collapsed" />
+              <StackPanel x:Name="LogRows" />
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </Border>
+    </Grid>
+    <Grid x:Name="SpeedPanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnSpeedClose" />
+      <Border x:Name="SpeedSheet" Style="{StaticResource SheetBorder}"
+              Width="736" MaxWidth="736" HorizontalAlignment="Center"
+              VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Background="{DynamicResource OutlineVariant}" />
+          <TextBlock x:Name="SpeedSheetTitle" Grid.Row="1" FontSize="22"
+                     FontFamily="{StaticResource RajdhaniBold}" />
+          <ScrollViewer x:Name="SpeedScroll" Grid.Row="2" VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="SpeedContent">
+              <Border x:Name="SpeedExitCard" CornerRadius="23"
+                      Background="{DynamicResource SurfaceContainerHigh}"
+                      BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                  </Grid.RowDefinitions>
+                  <TextBlock x:Name="SpeedExitLabel" FontSize="14" Foreground="{DynamicResource OnSurfaceVariant}" />
+                  <TextBlock x:Name="SpeedExitValue" Grid.Column="1" FontSize="16" FontFamily="{StaticResource RajdhaniBold}"
+                             TextAlignment="Right" TextTrimming="CharacterEllipsis" />
+                  <TextBlock x:Name="SpeedConfigLabel" Grid.Row="1" FontSize="14" Foreground="{DynamicResource OnSurfaceVariant}" />
+                  <TextBlock x:Name="SpeedConfigValue" Grid.Row="1" Grid.Column="1" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" TextAlignment="Right"
+                             TextWrapping="Wrap" MaxHeight="44" TextTrimming="CharacterEllipsis" />
+                  <TextBlock x:Name="SpeedRouteLabel" Grid.Row="2" FontSize="14" Foreground="{DynamicResource OnSurfaceVariant}" />
+                  <TextBlock x:Name="SpeedRouteValue" Grid.Row="2" Grid.Column="1" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" TextAlignment="Right" TextTrimming="CharacterEllipsis" />
+                  <TextBlock x:Name="SpeedServerLabel" Grid.Row="3" FontSize="14" Foreground="{DynamicResource OnSurfaceVariant}" />
+                  <TextBlock x:Name="SpeedServerValue" Grid.Row="3" Grid.Column="1" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" TextAlignment="Right" TextTrimming="CharacterEllipsis" />
+                </Grid>
+              </Border>
+              <StackPanel x:Name="SpeedProviderRows" Orientation="Horizontal" HorizontalAlignment="Center" />
+              <Grid x:Name="SpeedSizeRows" />
+              <TextBlock x:Name="SpeedWarningText" FontSize="14" TextWrapping="Wrap" LineHeight="18.2"
+                         TextAlignment="Center" HorizontalAlignment="Center" />
+              <Border x:Name="SpeedGaugeCard" CornerRadius="23"
+                      Background="{DynamicResource SurfaceContainerHigh}"
+                      BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                <StackPanel>
+                  <local:SpeedGaugeView x:Name="SpeedGauge" Height="300"
+                                        Focusable="False" />
+                  <Grid x:Name="SpeedLegend" HorizontalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Ellipse x:Name="SpeedLegendDelayDot" Width="11.5" Height="11.5" Fill="{DynamicResource Tertiary}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="SpeedLegendDelay" Grid.Column="1" FontSize="14" Margin="6,0,18,0"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <Ellipse x:Name="SpeedLegendDownDot" Grid.Column="2" Width="11.5" Height="11.5" Fill="{DynamicResource Primary}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="SpeedLegendDown" Grid.Column="3" FontSize="14" Margin="6,0,18,0"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <Ellipse x:Name="SpeedLegendUpDot" Grid.Column="4" Width="11.5" Height="11.5" Fill="{DynamicResource Secondary}" VerticalAlignment="Center" />
+                    <TextBlock x:Name="SpeedLegendUp" Grid.Column="5" FontSize="14" Margin="6,0,0,0"
+                               Foreground="{DynamicResource OnSurfaceVariant}" />
+                  </Grid>
+                  <Button x:Name="SpeedButton" Click="OnSpeedTest" Style="{StaticResource PrimaryButton}"
+                          HorizontalAlignment="Stretch" />
+                </StackPanel>
+              </Border>
+              <Grid x:Name="SpeedTilesTop">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                <Border x:Name="SpeedDownTile" CornerRadius="23" Background="{DynamicResource SurfaceContainerHigh}"
+                        BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                  <StackPanel><TextBlock x:Name="SpeedDownTitle" FontSize="14" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Primary}" />
+                  <TextBlock x:Name="SpeedResultDown" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Primary}" /></StackPanel>
+                </Border>
+                <Border x:Name="SpeedUpTile" Grid.Column="1" CornerRadius="23" Background="{DynamicResource SurfaceContainerHigh}"
+                        BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                  <StackPanel><TextBlock x:Name="SpeedUpTitle" FontSize="14" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Secondary}" />
+                  <TextBlock x:Name="SpeedResultUp" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Secondary}" /></StackPanel>
+                </Border>
+              </Grid>
+              <Grid x:Name="SpeedTilesBottom">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                <Border x:Name="DelayTile" CornerRadius="23" Background="{DynamicResource SurfaceContainerHigh}"
+                        BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                  <StackPanel><TextBlock x:Name="DelayTitle" FontSize="14" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Tertiary}" />
+                  <TextBlock x:Name="DelayText" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Tertiary}" /></StackPanel>
+                </Border>
+                <Border x:Name="JitterTile" Grid.Column="1" CornerRadius="23" Background="{DynamicResource SurfaceContainerHigh}"
+                        BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                  <StackPanel><TextBlock x:Name="JitterTitle" FontSize="14" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Tertiary}" />
+                  <TextBlock x:Name="JitterText" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" Foreground="{DynamicResource Tertiary}" /></StackPanel>
+                </Border>
+              </Grid>
+              <TextBlock x:Name="SpeedText" FontSize="14" LineHeight="18.2"
+                         TextWrapping="Wrap" Foreground="{DynamicResource OnSurfaceVariant}" />
+              <TextBlock x:Name="SpeedNoteText" FontSize="14" TextWrapping="Wrap" LineHeight="18.2"
+                         Foreground="{DynamicResource OnSurfaceVariant}" />
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </Border>
+    </Grid>
+    <Grid x:Name="CleannessPanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnCleannessClose" />
+      <Border x:Name="CleannessSheet" Style="{StaticResource SheetBorder}"
+              Width="736" MaxWidth="736" HorizontalAlignment="Center"
+              VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Background="{DynamicResource OutlineVariant}" />
+          <TextBlock x:Name="CleannessSheetTitle" Grid.Row="1" FontSize="22"
+                     FontFamily="{StaticResource RajdhaniBold}" />
+          <ScrollViewer x:Name="CleanScroll" Grid.Row="2"                         VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="CleanContent" />
+          </ScrollViewer>
+        </Grid>
+      </Border>
+    </Grid>
+    <Grid x:Name="AddSubscriptionPanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" />
+      <Border x:Name="AddSubscriptionSheet" Style="{StaticResource SheetBorder}"
+              Width="736" MaxWidth="736" HorizontalAlignment="Center"
+              VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+          <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Background="{DynamicResource OutlineVariant}" />
+          <StackPanel Grid.Row="1">
+            <TextBlock x:Name="AddSubscriptionTitle" FontSize="22"
+                       FontFamily="{StaticResource RajdhaniBold}" />
+            <TextBlock x:Name="AddSubscriptionExplain" FontSize="14"
+                       TextWrapping="Wrap" Margin="0,4.6,0,18.4"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <Grid>
+              <TextBox x:Name="AddSubscriptionBox"
+                       Padding="18.4,13.8" FontSize="14"
+                       Background="{DynamicResource SurfaceContainer}"
+                       AcceptsReturn="True" TextWrapping="Wrap"
+                       VerticalScrollBarVisibility="Hidden"
+                       AllowDrop="True" Drop="OnAddSubscriptionDrop"
+                       DragOver="OnAddSubscriptionDragOver"
+                       TextChanged="OnAddSubscriptionTextChanged" />
+              <TextBlock x:Name="AddSubscriptionHint" FontSize="14" Margin="18.4,13.8,18.4,0"
+                         VerticalAlignment="Top" IsHitTestVisible="False"
+                         Foreground="{DynamicResource OnSurfaceVariant}" />
+            </Grid>
+            <TextBlock x:Name="AddSubscriptionStatusText" FontSize="14"
+                       TextWrapping="Wrap" Margin="0,12,0,0" Visibility="Collapsed"
+                       Foreground="{DynamicResource OnSurfaceVariant}" />
+            <Grid x:Name="AddSubscriptionButtons" Margin="0,18.4,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <Button x:Name="AddSubscriptionPasteButton" Click="OnAddSubscriptionPaste"
+                      MinHeight="55.2" Padding="4,0" FontSize="16" FontFamily="{StaticResource RajdhaniBold}"
+                      Background="{DynamicResource SurfaceContainer}" BorderBrush="{DynamicResource OutlineVariant}" />
+              <Button x:Name="AddSubscriptionFileButton" Grid.Column="1" Click="OnAddSubscriptionFile"
+                      MinHeight="55.2" Padding="4,0" FontSize="16" FontFamily="{StaticResource RajdhaniBold}"
+                      Margin="9.2,0" Background="{DynamicResource SurfaceContainer}"
+                      BorderBrush="{DynamicResource OutlineVariant}" />
+              <Button x:Name="AddSubscriptionConfirmButton" Grid.Column="2" Click="OnAddSubscriptionConfirm"
+                      Style="{StaticResource PrimaryButton}" />
+            </Grid>
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+    <Grid x:Name="DialoguePanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnDialogueClose" />
+      <Border x:Name="DialogueSheet" Style="{StaticResource PanelBorder}" Padding="27.6"
+              Width="690" MaxWidth="690" HorizontalAlignment="Center"
+              VerticalAlignment="Center" Margin="9.2">
         <Grid>
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
           </Grid.RowDefinitions>
-          <TextBlock x:Name="StepsTitle" Grid.Row="0" FontSize="16"
-                     FontFamily="{StaticResource VazirBold}" Margin="0,0,0,10" />
-          <ScrollViewer x:Name="LogScroll" Grid.Row="1"
+          <TextBlock x:Name="DialogueTitle" FontSize="22"
+                     FontFamily="{StaticResource RajdhaniBold}"
+                     TextWrapping="Wrap" />
+          <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" Margin="0,9.2,0,0"
                         VerticalScrollBarVisibility="Hidden"
                         HorizontalScrollBarVisibility="Disabled">
-            <TextBlock x:Name="LogText" FontSize="12" LineHeight="18"
+            <TextBlock x:Name="DialogueBody" FontSize="16" LineHeight="20"
                        TextWrapping="Wrap" />
           </ScrollViewer>
-          <TextBlock x:Name="LogNoteText" Grid.Row="2" FontSize="12"
-                     Margin="0,10,0,0" TextWrapping="Wrap"
-                     Foreground="{DynamicResource OnSurfaceVariant}" />
-          <StackPanel Grid.Row="3" Orientation="Horizontal"
-                      HorizontalAlignment="Right" Margin="0,12,0,0">
-            <Button x:Name="LogCopyButton" Click="OnLogCopy" Margin="0,0,8,0" />
-            <Button x:Name="LogSaveButton" Click="OnLogSave" Margin="0,0,8,0" />
-            <Button x:Name="LogCloseButton" Click="OnLogClose" />
-          </StackPanel>
+          <Grid x:Name="DialogueButtons" Grid.Row="2" HorizontalAlignment="Center">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="18.4" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <Button x:Name="DialogueCloseButton" Click="OnDialogueClose" />
+            <Button x:Name="DialogueLinkButton" Grid.Column="2" Click="OnDialogueLink" Visibility="Collapsed" />
+          </Grid>
         </Grid>
       </Border>
     </Grid>
-
-    <!-- About sheet behind the info icon. -->
-    <Grid x:Name="AboutPanel" Visibility="Collapsed">
-      <Border Background="{DynamicResource Surface}" Opacity="0.72"
-              MouseLeftButtonUp="OnAboutClose" />
-      <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-              CornerRadius="18" Padding="20" Width="520"
-              Background="{DynamicResource SurfaceContainer}"
-              BorderBrush="{DynamicResource Outline}" BorderThickness="1">
-        <StackPanel>
-          <TextBlock x:Name="AboutTitle" FontSize="16"
-                     FontFamily="{StaticResource VazirBold}" Margin="0,0,0,10" />
-          <TextBlock x:Name="AboutText" FontSize="14" LineHeight="22"
-                     TextWrapping="Wrap" />
-          <TextBlock x:Name="AboutVersionText" FontSize="14"
-                     Margin="0,12,0,0" FlowDirection="LeftToRight"
-                     HorizontalAlignment="Left"
-                     Foreground="{DynamicResource OnSurfaceVariant}" />
-          <WrapPanel Margin="0,14,0,0">
-            <Button x:Name="AboutReleasesButton" Click="OnAboutReleases"
-                    Margin="0,0,8,8" />
-            <Button x:Name="AboutTelegramButton" Click="OnAboutTelegram"
-                    Margin="0,0,8,8" />
-          </WrapPanel>
-          <Button x:Name="AboutCloseButton" Click="OnAboutClose"
-                  Margin="0,8,0,0" HorizontalAlignment="Right" />
-        </StackPanel>
+    <Grid x:Name="UpdatePanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnUpdateClose" />
+      <Border x:Name="UpdateSheet" Style="{StaticResource SheetBorder}"
+              Width="736" MaxWidth="736" HorizontalAlignment="Center"
+              VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="27.6" /><RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+          <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
+                  HorizontalAlignment="Center" VerticalAlignment="Top"
+                  Background="{DynamicResource OutlineVariant}" />
+          <!-- Android update shape: title, subtitle and notes
+               scroll as one content column, the Later and Open
+               release pair stays pinned in the footer. -->
+          <ScrollViewer x:Name="UpdateNotesScroll" Grid.Row="1" VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="UpdateTitle" FontSize="22" VerticalAlignment="Center"
+                           FontFamily="{StaticResource RajdhaniBold}" />
+                <Border x:Name="UpdateVersionChip" CornerRadius="999" Padding="13.8,4.6"
+                        Margin="18.4,0,0,0" VerticalAlignment="Center" FlowDirection="LeftToRight"
+                        Background="{DynamicResource PrimaryContainer}">
+                  <TextBlock x:Name="UpdateVersionText" FontSize="14" FontFamily="{StaticResource RajdhaniBold}"
+                             Foreground="{DynamicResource OnPrimaryContainer}" />
+                </Border>
+              </StackPanel>
+              <TextBlock x:Name="UpdateSubtitle" FontSize="16" TextWrapping="Wrap"
+                         Foreground="{DynamicResource OnSurfaceVariant}" />
+              <Border x:Name="UpdateNotesCard" CornerRadius="18.4" Padding="18.4"
+                      Background="{DynamicResource SurfaceContainerLow}"
+                      BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
+                <StackPanel x:Name="UpdateNotes" />
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+          <Grid x:Name="UpdateButtons" Grid.Row="2">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" /><ColumnDefinition Width="18.4" /><ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Button x:Name="UpdateLaterButton" Click="OnUpdateLater" Style="{StaticResource SecondaryButton}" />
+            <Button x:Name="UpdateOpenButton" Grid.Column="2" Click="OnUpdateOpen" Style="{StaticResource PrimaryButton}" />
+          </Grid>
+        </Grid>
       </Border>
     </Grid>
   </Grid>

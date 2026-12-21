@@ -12,5 +12,10 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WayOut.Engine\WayOut.Engine.csproj" />
+    <!-- Windows tests drive internal seams (WFP filter shape,
+         proxy snapshot). Declared here like every other grant,
+         never as an assembly attribute in a source file: the
+         static gate enumerates all grants from the csprojs. -->
+    <InternalsVisibleTo Include="WayOut.Windows.Tests" />
   </ItemGroup>
 </Project>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // M4 pure-logic tests: heartbeat envelope copied from Android
 // HeroKeyView, language resolution, bilingual notes selection,
 // autostart task XML, speed caps and gauge. The interface itself
@@ -84,17 +85,63 @@ public class AutostartTests
 public class SpeedTests
 {
     [Fact]
-    public void LightCapsExact()
+    public void CapsAreMiBExact()
     {
         Assert.Equal(12L * 1024 * 1024, SpeedSize.Light.DownBytes);
         Assert.Equal(6L * 1024 * 1024, SpeedSize.Light.UpBytes);
+        Assert.False(SpeedSize.Light.Explicit);
+        foreach (var size in SpeedSize.All.Skip(1))
+        {
+            Assert.True(size.Explicit);
+            Assert.Equal(size.DownBytes / 2, size.UpBytes);
+            Assert.Equal(0, size.DownBytes % (1024 * 1024));
+        }
+        Assert.Equal(500L * 1024 * 1024, SpeedSize.All[^1].DownBytes);
     }
 
     [Fact]
-    public void GaugeLogScale()
+    public void GaugePiecewiseMarksExact()
     {
         Assert.Equal(0, SpeedTestRunner.GaugeFraction(0));
-        Assert.True(SpeedTestRunner.GaugeFraction(1000) > 0.99);
-        Assert.True(SpeedTestRunner.GaugeFraction(10) < SpeedTestRunner.GaugeFraction(100));
+        Assert.Equal(1.0 / 8, SpeedTestRunner.GaugeFraction(5), 10);
+        Assert.Equal(2.0 / 8, SpeedTestRunner.GaugeFraction(10), 10);
+        Assert.Equal(3.0 / 8, SpeedTestRunner.GaugeFraction(50), 10);
+        Assert.Equal(4.0 / 8, SpeedTestRunner.GaugeFraction(100), 10);
+        Assert.Equal(5.0 / 8, SpeedTestRunner.GaugeFraction(250), 10);
+        Assert.Equal(6.0 / 8, SpeedTestRunner.GaugeFraction(500), 10);
+        Assert.Equal(7.0 / 8, SpeedTestRunner.GaugeFraction(750), 10);
+        Assert.Equal(1, SpeedTestRunner.GaugeFraction(1000));
+        Assert.Equal(1, SpeedTestRunner.GaugeFraction(4000));
+    }
+
+    [Fact]
+    public void ProviderHostsRejectPrivateAndSmuggledForms()
+    {
+        Assert.True(SpeedTestRunner.IsValidProviderHost(
+            "speedtest.example.com"));
+        Assert.True(SpeedTestRunner.IsValidProviderHost(
+            "speedtest.example.com:8080"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost("localhost"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost(
+            "host.local"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost("127.0.0.1"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost("10.0.0.5"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost(
+            "192.168.1.1:8080"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost("0x7f000001"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost("017700000001"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost(
+            "user@speedtest.example.com"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost(
+            "speedtest.example.com/path"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost(
+            "speedtest.example.com:0"));
+        Assert.False(SpeedTestRunner.IsValidProviderHost(
+            "speedtest.example.com:70000"));
+        Assert.True(SpeedTestRunner.IsPrivateProviderHost("::1"));
+        Assert.True(SpeedTestRunner.IsPrivateProviderHost(
+            "::ffff:127.0.0.1"));
+        Assert.True(SpeedTestRunner.IsPrivateProviderHost(
+            "64:ff9b::a00:1"));
     }
 }

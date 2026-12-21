@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Modified file. Fail-closed order copied from patterniha/PattN, branch
 // my-releases, v2rayN/ServiceLib/Aether/AetherCoreLoad.cs
 // (BeforeStopAsync, AfterXrayAsync, WaitForPortAsync), read 2026-12-20,
@@ -48,6 +49,24 @@ public enum ChainState
     Failed,
 }
 
+/// <summary>
+/// One Aether spawn's output evidence, Android SpawnState road:
+/// scan start, candidate-ok count, TLS, the core's own verdicts.
+/// The rotation reads this to end a refused hello in seconds
+/// instead of burning its lead budget.
+/// </summary>
+public sealed record AetherEvidence(
+    bool SawOutput, DateTimeOffset? ScanStartedAt, int CandidateCount,
+    bool TlsEstablished, bool NoGatewayVerdict, int DataPlaneDrops,
+    int TunnelEndedBeforeValidation, int ConnectIp400Count,
+    int TunnelDeathCount, int TunnelValidatedCount, bool BindFailed)
+{
+    public static readonly AetherEvidence Empty = new(
+        false, null, 0, false, false, 0, 0, 0, 0, 0, false);
+    public bool Positive => CandidateCount > 0 || TlsEstablished
+        || TunnelValidatedCount > 0;
+}
+
 public sealed class ChainStartException(string layer, string message) : Exception(message)
 {
     /// <summary>The layer that failed: preflight, xray, secondary, aether, job.</summary>
@@ -57,11 +76,25 @@ public sealed class ChainStartException(string layer, string message) : Exceptio
 public sealed class ChainSupervisor : IDisposable
 {
     private static readonly TimeSpan KillWait = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan PortPoll = TimeSpan.FromMilliseconds(100);
+    // Readiness poll: fast first, then the old 100 ms. A core
+    // that binds in tens of milliseconds is seen in tens of
+    // milliseconds, not up to a full poll later, while a port
+    // that never opens costs the same loopback connects as
+    // before once the backoff reaches its cap.
+    private static readonly TimeSpan PortPollStart = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan PortPollMax = TimeSpan.FromMilliseconds(100);
 
     private readonly EngineFolders _folders;
     private readonly DecisiveLog _log;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // Gate users counted under _gateSync, Dispose included:
+    // Dispose serializes on the gate like Start and Swap, and
+    // the gate itself is disposed only by the last user to
+    // release, so a queued stop never wakes on a disposed gate
+    // and a late start never touches one.
+    private readonly object _gateSync = new();
+    private int _gateUsers;
+    private bool _gateDisposed;
     private CoreJobObject? _job;
     private CoreProcess? _xray;
     private CoreProcess? _aether;
@@ -70,11 +103,58 @@ public sealed class ChainSupervisor : IDisposable
     private int _state = (int)ChainState.Stopped;
     private readonly object _deathLock = new();
     private (string Layer, int ExitCode, long Generation)? _pendingDeath;
+    private DeathWatch? _aetherWatch;
+    private DeathWatch? _xrayWatch;
+
+    // One death watcher per core instance. A swap re-watches
+    // the standing Aether under the new generation; that used
+    // to stack another Task.Run on the same Exited task every
+    // swap, all waking together when Aether finally died. Now
+    // the re-watch only moves the generation the one watcher
+    // judges by, so pending watchers are bounded by the two
+    // standing cores however many swaps a session survives.
+    private sealed class DeathWatch(CoreProcess core, long generation)
+    {
+        public CoreProcess Core { get; } = core;
+        public long Generation { get; set; } = generation;
+    }
 
     public ChainSupervisor(EngineFolders folders, DecisiveLog log)
     {
         _folders = folders;
         _log = log;
+    }
+
+    private bool TryAcquireGateUse()
+    {
+        lock (_gateSync)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+            _gateUsers++;
+            return true;
+        }
+    }
+
+    private void ReleaseGateUse()
+    {
+        bool disposeGate;
+        lock (_gateSync)
+        {
+            _gateUsers--;
+            disposeGate = Volatile.Read(ref _disposed) != 0 &&
+                _gateUsers == 0 && !_gateDisposed;
+            if (disposeGate)
+            {
+                _gateDisposed = true;
+            }
+        }
+        if (disposeGate)
+        {
+            _gate.Dispose();
+        }
     }
 
     public ChainState State
@@ -85,6 +165,54 @@ public sealed class ChainSupervisor : IDisposable
 
     /// <summary>The entry attempt the running Aether was spawned with, if any.</summary>
     public EntryAttempt? CurrentAttempt { get; private set; }
+
+    /// <summary>
+    /// Spawn generation of the standing pair. Learned-memory pending
+    /// winners and ghost evidence bind to it: a winner greeted by one
+    /// spawn never commits on bytes another spawn carried.
+    /// </summary>
+    public long Generation => Volatile.Read(ref _generation);
+
+    private long _aetherSpawnGeneration;
+
+    /// <summary>
+    /// Aether spawn generation alone: an Xray swap under a running
+    /// Aether does not move it, a fresh Aether does. This is the
+    /// spawn identity learned-memory and ghost evidence bind to.
+    /// </summary>
+    public long AetherSpawnGeneration =>
+        Volatile.Read(ref _aetherSpawnGeneration);
+
+    private string? _gatewayEndpoint;
+    private AetherEvidence _evidence = AetherEvidence.Empty;
+    private AetherCarrier _evidenceCarrier;
+    private readonly object _evidenceLock = new();
+
+    /// <summary>Standing spawn's output evidence snapshot.</summary>
+    public AetherEvidence Evidence
+    {
+        get { lock (_evidenceLock) return _evidence; }
+    }
+    // Identity of the standing Aether spawn for its output lines.
+    // A generation number cannot name it: an Xray swap increments
+    // the generation while the same Aether keeps speaking, and its
+    // gateway moves must still capture.
+    private object? _aetherSpawnToken;
+
+    /// <summary>
+    /// The gateway the running Aether selected, canonical endpoint
+    /// captured from its own output lines (Android gateway capture),
+    /// or the pinned peer before it speaks. Null when neither stands.
+    /// A later move to another gateway updates it; the caller judges
+    /// attribution and condemned-peer moves from the change.
+    /// </summary>
+    public string? CurrentGatewayEndpoint =>
+        Volatile.Read(ref _gatewayEndpoint) ?? CurrentAttempt?.Peer;
+
+    /// <summary>Both cores alive and the chain declared Running.</summary>
+    public bool SpawnAlive =>
+        State == ChainState.Running &&
+        _xray is { HasExited: false } && _aether is { HasExited: false };
 
     /// <summary>Secondary credentials of the running chain, for same-assembly swaps only.</summary>
     internal SecondaryCredentials? CurrentCredentials { get; private set; }
@@ -104,6 +232,26 @@ public sealed class ChainSupervisor : IDisposable
         string xrayConfigJson,
         EntryAttempt attempt,
         CancellationToken ct = default)
+    {
+        if (!TryAcquireGateUse())
+        {
+            throw new ObjectDisposedException(nameof(ChainSupervisor));
+        }
+        try
+        {
+            await StartCoreAsync(xrayConfigJson, attempt, ct)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseGateUse();
+        }
+    }
+
+    private async Task StartCoreAsync(
+        string xrayConfigJson,
+        EntryAttempt attempt,
+        CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -127,6 +275,8 @@ public sealed class ChainSupervisor : IDisposable
             }
             var generation = Interlocked.Increment(ref _generation);
             lock (_deathLock) { _pendingDeath = null; }
+            Volatile.Write(ref _gatewayEndpoint, null);
+            _evidenceCarrier = attempt.Carrier;
             State = ChainState.Starting;
             try
             {
@@ -135,6 +285,11 @@ public sealed class ChainSupervisor : IDisposable
                 ThrowIfDisposed();
                 RequirePortFree(EngineConstants.SecondaryPort, "secondary", checkUdp: true);
                 RequirePortFree(EngineConstants.AetherListenPort, "aether", checkUdp: false);
+                // Checked at the creation point too: a job born
+                // after Dispose claimed the supervisor would
+                // orphan, since Dispose tears down under the
+                // same gate and must find it here to close it.
+                ThrowIfDisposed();
                 _job ??= CoreJobObject.Create();
                 StartXrayLocked(xrayConfigJson, generation);
                 await WaitSecondaryLockedAsync(generation, ct).ConfigureAwait(false);
@@ -154,14 +309,38 @@ public sealed class ChainSupervisor : IDisposable
             {
                 State = ChainState.Failed;
                 CurrentAttempt = null;
+                Volatile.Write(ref _gatewayEndpoint, null);
                 CurrentCredentials = null;
                 await StopPairLockedAsync("start-failed").ConfigureAwait(false);
                 DeleteChainConfig();
                 throw;
             }
-            CurrentAttempt = attempt;
-            CurrentCredentials = credentials;
-            State = ChainState.Running;
+            // Publish under _gateSync against Dispose's claim:
+            // Running never appears after dispose, however late
+            // the claim lands. The losing road stops its pair
+            // here; Dispose then finds nothing to orphan.
+            bool published;
+            lock (_gateSync)
+            {
+                published = Volatile.Read(ref _disposed) == 0;
+                if (published)
+                {
+                    CurrentAttempt = attempt;
+                    CurrentCredentials = credentials;
+                    State = ChainState.Running;
+                }
+            }
+            if (!published)
+            {
+                State = ChainState.Failed;
+                CurrentAttempt = null;
+                Volatile.Write(ref _gatewayEndpoint, null);
+                CurrentCredentials = null;
+                await StopPairLockedAsync("disposed").ConfigureAwait(false);
+                DeleteChainConfig();
+                throw new ObjectDisposedException(
+                    nameof(ChainSupervisor));
+            }
             _log.Info("chain", "running: xray up, secondary listening, aether listening");
         }
         finally
@@ -200,13 +379,35 @@ public sealed class ChainSupervisor : IDisposable
     /// </summary>
     public async Task SwapXrayAsync(string xrayConfigJson, CancellationToken ct = default)
     {
+        if (!TryAcquireGateUse())
+        {
+            throw new ObjectDisposedException(nameof(ChainSupervisor));
+        }
+        try
+        {
+            await SwapXrayCoreAsync(xrayConfigJson, ct)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseGateUse();
+        }
+    }
+
+    private async Task SwapXrayCoreAsync(string xrayConfigJson, CancellationToken ct)
+    {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ThrowIfDisposed();
             if (State != ChainState.Running || _aether == null || _aether.HasExited)
             {
-                throw new ChainStartException("xray", "swap needs a running chain");
+                // Dead Aether is an entry death, never candidate
+                // poison: selection bisects on the xray layer.
+                throw new ChainStartException(
+                    _aether is null || _aether.HasExited
+                        ? "aether" : "xray",
+                    "swap needs a running chain");
             }
             SecondaryCredentials credentials;
             try
@@ -249,11 +450,17 @@ public sealed class ChainSupervisor : IDisposable
                     throw new ChainStartException("xray",
                         "a core ended during the swap; the chain is not running");
                 }
+                // Last checkpoint before success: a dispose
+                // claimed during the swap fails it and stops
+                // both, instead of reporting a swap into a
+                // supervisor already being torn down.
+                ThrowIfDisposed();
             }
             catch
             {
                 State = ChainState.Failed;
                 CurrentAttempt = null;
+                Volatile.Write(ref _gatewayEndpoint, null);
                 CurrentCredentials = null;
                 await StopPairLockedAsync("swap-failed").ConfigureAwait(false);
                 DeleteChainConfig();
@@ -269,6 +476,23 @@ public sealed class ChainSupervisor : IDisposable
 
     public async Task StopAsync(string initiator)
     {
+        if (!TryAcquireGateUse())
+        {
+            return;
+        }
+        try
+        {
+            await StopCoreAsync(initiator).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseGateUse();
+        }
+    }
+
+    private async Task StopCoreAsync(string initiator,
+        long? deathGeneration = null)
+    {
         if (Volatile.Read(ref _disposed) != 0)
         {
             return;
@@ -276,6 +500,13 @@ public sealed class ChainSupervisor : IDisposable
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                // Dispose queued behind this stop owns the
+                // teardown; a stop must not overwrite its
+                // verdict or run beside it.
+                return;
+            }
             // A death stop queued behind a failed start or swap finds
             // the pair already stopped and Failed standing; it must
             // not overwrite that verdict with Stopped.
@@ -284,11 +515,20 @@ public sealed class ChainSupervisor : IDisposable
             {
                 return;
             }
+            // A death stop delayed past a restart carries its
+            // watched generation: the new pair is not the pair
+            // that died and must not be torn down for it.
+            if (deathGeneration is { } watched
+                && watched != Volatile.Read(ref _generation))
+            {
+                return;
+            }
             Interlocked.Increment(ref _generation);
             State = ChainState.Stopping;
             await StopPairLockedAsync(initiator).ConfigureAwait(false);
             DeleteChainConfig();
             CurrentAttempt = null;
+            Volatile.Write(ref _gatewayEndpoint, null);
             CurrentCredentials = null;
             State = ChainState.Stopped;
             _log.Info("chain", $"stopped initiator={initiator}");
@@ -391,7 +631,7 @@ public sealed class ChainSupervisor : IDisposable
         {
             _xray = CoreProcess.Start(
                 CoreProcess.XrayStartInfo(_folders, _folders.XrayConfigFile),
-                line => _log.Info("xray", line));
+                line => _log.Info("xray", line), _job);
         }
         catch (Exception ex)
         {
@@ -412,11 +652,27 @@ public sealed class ChainSupervisor : IDisposable
         // The supervisor names the only upstream, proving the
         // secondary credentials; caller arguments carry none.
         var through = AetherArguments.ThroughSecondary(builtArguments, credentials);
+        var spawnToken = new object();
+        Volatile.Write(ref _aetherSpawnToken, spawnToken);
+        lock (_evidenceLock) _evidence = AetherEvidence.Empty;
+        Interlocked.Increment(ref _aetherSpawnGeneration);
         try
         {
             _aether = CoreProcess.Start(
                 CoreProcess.AetherStartInfo(_folders, through),
-                line => _log.Info("aether", line));
+                line =>
+                {
+                    _log.Info("aether", line);
+                    // Gateway capture, spawn-guarded: a replaced
+                    // spawn's late lines never name the standing
+                    // spawn's gateway, learned peer or ghost peer.
+                    if (!ReferenceEquals(
+                            Volatile.Read(ref _aetherSpawnToken), spawnToken))
+                        return;
+                    if (AetherEndpoint.FromLogLine(line) is { } gateway)
+                        Volatile.Write(ref _gatewayEndpoint, gateway);
+                    NoteEvidenceLine(line, generation);
+                }, _job);
         }
         catch (Exception ex)
         {
@@ -429,10 +685,60 @@ public sealed class ChainSupervisor : IDisposable
         _log.Info("chain", $"aether started pid={_aether.Id}");
     }
 
+    // Android reader strings, verbatim. 400 counting is h2-only
+    // (masque_h2.rs); a 200 resets it, the core's own retry road.
+    private void NoteEvidenceLine(string line, long generation)
+    {
+        lock (_evidenceLock)
+        {
+            var e = _evidence with { SawOutput = true };
+            if (line.Contains("scan mode=") && e.ScanStartedAt is null)
+                e = e with { ScanStartedAt = DateTimeOffset.UtcNow };
+            if (line.Contains("candidate ok"))
+                e = e with { CandidateCount = e.CandidateCount + 1 };
+            if (line.Contains("tls established"))
+                e = e with { TlsEstablished = true };
+            if (line.Contains("no usable MASQUE gateway found")
+                || line.Contains("scan deadline reached"))
+                e = e with { NoGatewayVerdict = true };
+            if (line.Contains("data-plane validation timed out"))
+                e = e with { DataPlaneDrops = e.DataPlaneDrops + 1 };
+            if (line.Contains("tunnel failed before validation"))
+                e = e with
+                {
+                    TunnelEndedBeforeValidation =
+                        e.TunnelEndedBeforeValidation + 1,
+                };
+            if (_evidenceCarrier == AetherCarrier.H2
+                && line.Contains("connect-ip status: 400"))
+                e = e with { ConnectIp400Count = e.ConnectIp400Count + 1 };
+            if (line.Contains("connect-ip status: 200"))
+                e = e with { ConnectIp400Count = 0 };
+            if (line.Contains("no PING response from edge")
+                || line.Contains("MASQUE tunnel ended")
+                || line.Contains("h2 keepalive timeout"))
+                e = e with { TunnelDeathCount = e.TunnelDeathCount + 1 };
+            if (line.Contains("tunnel validated"))
+                e = e with
+                {
+                    TunnelValidatedCount = e.TunnelValidatedCount + 1,
+                };
+            if (line.Contains("address already in use",
+                    StringComparison.OrdinalIgnoreCase)
+                || line.Contains("bind failed",
+                    StringComparison.OrdinalIgnoreCase))
+                e = e with { BindFailed = true };
+            _evidence = e;
+        }
+    }
+
     private void AssignJobLocked(CoreProcess core, string layer)
     {
-        if (_job == null)
+        if (_job == null || core.JobAssigned)
         {
+            // No job off Windows, or the suspended road already
+            // assigned this core before resume: either way there
+            // is no assign-after-start left to do.
             return;
         }
         try
@@ -505,6 +811,7 @@ public sealed class ChainSupervisor : IDisposable
     public static async Task<bool> WaitForPortAsync(int port, TimeSpan timeout, CancellationToken ct = default)
     {
         var deadline = DateTimeOffset.UtcNow + timeout;
+        var poll = PortPollStart;
         while (DateTimeOffset.UtcNow < deadline)
         {
             ct.ThrowIfCancellationRequested();
@@ -530,7 +837,13 @@ public sealed class ChainSupervisor : IDisposable
                     throw;
                 }
             }
-            await Task.Delay(PortPoll, ct).ConfigureAwait(false);
+            await Task.Delay(poll, ct).ConfigureAwait(false);
+            if (poll < PortPollMax)
+            {
+                poll = TimeSpan.FromMilliseconds(
+                    Math.Min(PortPollMax.TotalMilliseconds,
+                        poll.TotalMilliseconds * 2));
+            }
         }
         return false;
     }
@@ -542,6 +855,25 @@ public sealed class ChainSupervisor : IDisposable
     // stop behind whatever holds the gate.
     private void WatchDeath(CoreProcess core, string layer, long generation)
     {
+        DeathWatch watch;
+        lock (_deathLock)
+        {
+            var standing = layer == "aether" ? _aetherWatch : _xrayWatch;
+            if (standing != null && ReferenceEquals(standing.Core, core))
+            {
+                standing.Generation = generation;
+                return;
+            }
+            watch = new DeathWatch(core, generation);
+            if (layer == "aether")
+            {
+                _aetherWatch = watch;
+            }
+            else
+            {
+                _xrayWatch = watch;
+            }
+        }
         _ = Task.Run(async () =>
         {
             int exitCode;
@@ -553,20 +885,31 @@ public sealed class ChainSupervisor : IDisposable
             {
                 return;
             }
-            if (generation != Volatile.Read(ref _generation)
+            long watchedGeneration;
+            lock (_deathLock)
+            {
+                watchedGeneration = watch.Generation;
+            }
+            if (watchedGeneration != Volatile.Read(ref _generation)
                 || State is ChainState.Stopping or ChainState.Stopped or ChainState.Failed
                 || Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }
-            lock (_deathLock) { _pendingDeath = (layer, exitCode, generation); }
+            lock (_deathLock) { _pendingDeath = (layer, exitCode, watchedGeneration); }
             _log.Incident(layer,
                 ("problem", "core-died"),
                 ("state", State.ToString()),
                 ("exitCode", exitCode.ToString()),
                 ("dllNotFound", (exitCode == CoreProcess.DllNotFoundExitCode).ToString()));
             RaiseCoreDied(layer, exitCode);
-            await StopAsync($"core-died:{layer}").ConfigureAwait(false);
+            if (!TryAcquireGateUse()) return;
+            try
+            {
+                await StopCoreAsync($"core-died:{layer}",
+                    watchedGeneration).ConfigureAwait(false);
+            }
+            finally { ReleaseGateUse(); }
         });
     }
 
@@ -651,42 +994,59 @@ public sealed class ChainSupervisor : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        lock (_gateSync)
         {
-            return;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+            // Claim first, under the same lock the Running
+            // publish checks: no start can publish after this
+            // point, and no new gate user can join.
+            Volatile.Write(ref _disposed, 1);
+            _gateUsers++;
         }
-        Interlocked.Increment(ref _generation);
-        State = ChainState.Stopped;
-        // Synchronous last resort: whole-tree kill, then job close
-        // kills anything assigned that survived. A start or swap in
-        // flight sees the disposed flag at its next checkpoint and
-        // stops its pair; the gate is disposed only when free, so a
-        // racing release never throws.
-        var aether = _aether;
-        var xray = _xray;
-        _aether = null;
-        _xray = null;
-        CurrentAttempt = null;
-        CurrentCredentials = null;
-        var aetherGone = aether?.KillAsync(KillWait).GetAwaiter().GetResult() ?? true;
-        var xrayGone = xray?.KillAsync(KillWait).GetAwaiter().GetResult() ?? true;
-        if (aetherGone)
+        // Serialize with Start, Swap and Stop on the gate: a
+        // start in flight sees the claim at its next checkpoint
+        // or at publish, stops its pair and releases; only then
+        // does teardown read the core and job fields, so no
+        // core or job created mid-start is missed or orphaned.
+        _gate.Wait();
+        try
         {
-            CoreLeftovers.Delete(_folders.AetherPidFile);
+            Interlocked.Increment(ref _generation);
+            State = ChainState.Stopped;
+            // Synchronous last resort: whole-tree kill, then job
+            // close kills anything assigned that survived.
+            var aether = _aether;
+            var xray = _xray;
+            _aether = null;
+            _xray = null;
+            CurrentAttempt = null;
+            Volatile.Write(ref _gatewayEndpoint, null);
+            CurrentCredentials = null;
+            var aetherGone = aether?.KillAsync(KillWait).GetAwaiter().GetResult() ?? true;
+            var xrayGone = xray?.KillAsync(KillWait).GetAwaiter().GetResult() ?? true;
+            if (aetherGone)
+            {
+                CoreLeftovers.Delete(_folders.AetherPidFile);
+            }
+            if (xrayGone)
+            {
+                CoreLeftovers.Delete(_folders.XrayPidFile);
+            }
+            aether?.Dispose();
+            xray?.Dispose();
+            DeleteChainConfig();
+            _job?.Dispose();
+            _job = null;
         }
-        if (xrayGone)
-        {
-            CoreLeftovers.Delete(_folders.XrayPidFile);
-        }
-        aether?.Dispose();
-        xray?.Dispose();
-        DeleteChainConfig();
-        _job?.Dispose();
-        _job = null;
-        if (_gate.Wait(0))
+        finally
         {
             _gate.Release();
-            _gate.Dispose();
+            // Last user out disposes the gate; a stop still
+            // queued wakes, sees disposed, and releases last.
+            ReleaseGateUse();
         }
     }
 }

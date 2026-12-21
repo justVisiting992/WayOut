@@ -1,8 +1,8 @@
 # WayOut for Windows
 
 Windows road of WayOut: Aether chained by checked-first exit configs
-from our own subscription list, seamless connection first, Persian
-and English, native WPF. Same repo, same release: every version
+from our own subscription list, seamless connection first, Persian, English, Simplified Chinese
+and Russian, native WPF. Same repo, same release: every version
 release is meant to carry the Android APKs and the Windows assets
 together, built and published by GitHub Actions.
 
@@ -70,10 +70,18 @@ page above.
 - Uninstall asks whether to keep your data. Keeping it is the
   default and the safe choice; your saved identity is never deleted
   without your explicit say.
-- win-arm64 ships the x64 Aether and Xray cores, which Windows 11
-  on ARM runs. That is stated plainly in the release notes until a
-  real arm64 device proves it.
-- The exe icon is a ring mark for now. The exact lion-and-sun asset
-  is not in the Windows tree yet.
+- win-arm64 ships a native arm64 Xray core with its native arm64
+  Wintun driver, so TUN is native there. Only the Aether entry
+  core is the x64 build, which Windows 11 on ARM runs emulated.
+  That is stated plainly in the release notes until a real arm64
+  device proves it.
+- Upgrading or uninstalling while WayOut runs: Setup asks you to
+  close WayOut first and never force-closes it. Quit from the
+  tray so TUN, the kill switch and the system proxy come down
+  cleanly, then continue. Your settings and saved identity are
+  kept either way.
+- The exe, installer, shortcut and tray carry the designed
+  WayOut bird icon; the package gate hashes the icon resources
+  inside every shipped exe against the designed artwork.
 
 License AGPL-3.0. Plan: WINDOWS-EXECUTION-PLAN.md.

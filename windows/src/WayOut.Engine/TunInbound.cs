@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Modified file. Xray native TUN inbound copied from patterniha/PattN,
 // branch my-releases, ServiceLib/Services/CoreConfig/V2ray/
 // V2rayInboundService.cs GenInbounds plus ServiceLib/Sample/
@@ -9,7 +10,7 @@
 // gateway 172.18.0.1/30, IPv6 gateway 3fff::172:18:0:1/126 (RFC 9637
 // documentation prefix, PattN comment: ULA would demote IPv6 under
 // RFC 6724 Rule 5); autoSystemRoutingTable 0.0.0.0/0 plus ::/0 by the
-// IPv6 decision below; sniffing http/tls/quic/fakedns routeOnly true
+// IPv6 decision below; sniffing http/tls/quic routeOnly true, fakedns dropped with no fakedns server, Android shape
 // from the sample; StrictRoute becomes autoSystemWfpBlockLeak
 // ["dns","misconfigtun"] on Windows.
 // IPv6 decision copied exactly: with WFP leak block on, an IP version
@@ -83,7 +84,7 @@ public static class TunInbound
             ["sniffing"] = new JsonObject
             {
                 ["enabled"] = true,
-                ["destOverride"] = new JsonArray { "http", "tls", "quic", "fakedns" },
+                ["destOverride"] = new JsonArray { "http", "tls", "quic" },
                 ["routeOnly"] = true,
             },
         };

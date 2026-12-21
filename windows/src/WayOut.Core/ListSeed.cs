@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 namespace WayOut.Core;
 
 /// <summary>
@@ -29,12 +30,23 @@ public static class ListSeed
 
     /// <summary>
     /// A stale-cache connect that proved zero may recover once by
-    /// downloading, then falling back to seed. Sole picks and an
-    /// already-recovered incident never do.
+    /// downloading, then falling back to seed, the Android road.
+    /// Windows named adaptation: the seed serves first here, so a
+    /// dead seed traps the same way a dead stale cache does, its
+    /// refresh queued behind a connect that never lands; a
+    /// zero-proved seed connect recovers by the same download,
+    /// with the seed behind it only when the seed is not already
+    /// the list that failed. A fresh cache or a live download
+    /// proving zero is the road or the entry, not list age, and
+    /// replacing the list cannot fix it. Sole picks and an
+    /// already-recovered incident never recover, and zero-proved
+    /// means a real round tested configs and none proved, never
+    /// an empty pool that tested nothing.
     /// </summary>
     public static StaleRecovery StaleCacheRecovery(
         Source source, bool zeroProved, bool solePick, bool alreadyRecovered) =>
-        source == Source.StaleCache && zeroProved && !solePick && !alreadyRecovered
+        source is Source.StaleCache or Source.Seed
+        && zeroProved && !solePick && !alreadyRecovered
             ? StaleRecovery.DownloadThenSeed
             : StaleRecovery.None;
 
@@ -70,10 +82,14 @@ public static class ListSeed
                 FetchTimeoutMs: 0,
                 SeedFallback: false);
         }
+        // Seed-first, the shipped Windows road: a usable seed
+        // serves the connect now and the download is only the
+        // background refresh. Fetch-first stands only when no
+        // seed can serve, with the full deadline.
         return new Plan(
             UseCache: false,
             QueueRefreshAfterConnect: seedUsable,
-            TryFetchFirst: true,
+            TryFetchFirst: !seedUsable,
             FetchTimeoutMs: seedUsable
                 ? FetchTimeoutWithSeedMs
                 : FetchTimeoutWithoutSeedMs,

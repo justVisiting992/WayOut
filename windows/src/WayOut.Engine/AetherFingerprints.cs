@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Modified file. Copied from patterniha/PattN, branch my-releases,
 // v2rayN/ServiceLib/Aether/AetherOptions.cs (AetherFingerprint, read
 // 2026-12-20), GPL-3.0, for WayOut (AGPL-3.0 whole, see plan section 2).

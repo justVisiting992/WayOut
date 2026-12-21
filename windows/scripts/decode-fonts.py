@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Decode Vazirmatn TTFs from the Android base64 chunks in app/font/.
+"""Decode Vazirmatn TTFs from the Android base64 chunks in app/font/
+and copy Rajdhani from the Android res/font binaries.
 
 Same founded road as Android: fonts live in git as text chunks, the
 build materializes the binaries and verifies SHA-256 before use.
@@ -15,6 +16,8 @@ import base64, binascii, hashlib, os, pathlib, sys
 EXPECTED = {
     "regular": ("Vazirmatn-Regular.ttf",
                 "ac74c5afbeec8c8284f60e0b87c1551f8dd2720b5c3c44a0d04efbcd964e1a41"),
+    "medium": ("Vazirmatn-Medium.ttf",
+               "aefc0078da74a7f69a4bdafdf10b21ca142327e5aef13163854d59db8809eb28"),
     "bold": ("Vazirmatn-Bold.ttf",
              "547eac7cc61797e2c0598e98587072835868968ef274031b12acda12c25b6e43"),
 }
@@ -48,6 +51,26 @@ def main() -> int:
         tmp = target.with_suffix(".ttf.tmp")
         tmp.write_bytes(data)
         os.replace(tmp, target)
+        print(f"{name} ok sha256 {got}")
+    raj_src = here.parent / "app" / "src" / "main" / "res" / "font"
+    for name, want in {
+        "Rajdhani-SemiBold.ttf":
+            "94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da",
+        "Rajdhani-Bold.ttf":
+            "691470dd3286a14e9677940d0bf75796179841ba5215cbda1a2c8910a3226afd",
+    }.items():
+        target = out / name
+        source = raj_src / name.lower().replace("-", "_")
+        data = source.read_bytes() if source.exists() else (
+            target.read_bytes() if target.exists() else b"")
+        got = hashlib.sha256(data).hexdigest() if data else ""
+        if got != want:
+            print(f"hash mismatch {name}: {got} != {want}", file=sys.stderr)
+            return 1
+        if source.exists():
+            tmp = target.with_suffix(".ttf.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
         print(f"{name} ok sha256 {got}")
     return 0
 

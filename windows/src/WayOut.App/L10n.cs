@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Ported from Android L10n.kt: keyed by the English source string,
 // natural formal Persian, Simplified Chinese and Russian in the
 // Android voice (Chinese short verb-first labels, Russian plain
@@ -13,6 +14,7 @@
 // choice wins in every direction, same rule as Android. Only
 // Persian is right-to-left; Chinese and Russian are left-to-right.
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace WayOut.App;
 
@@ -23,12 +25,20 @@ public static class L10n
     public const string Chinese = "zh";
     public const string Russian = "ru";
 
-    // Every language the picker offers, in picker order.
+    // Every language the picker offers, in Android SUPPORTED
+    // order, which is also the picker order.
     public static readonly string[] Supported =
-        { English, Persian, Chinese, Russian };
+        { Persian, English, Chinese, Russian };
 
     public static string Language { get; private set; } = English;
     public static bool IsFa => Language == Persian;
+
+    // Android usesPlatformSans: Chinese and Russian wear the
+    // platform sans, whose CJK and Cyrillic faces read natively
+    // where Rajdhani has no glyphs. Persian wears Vazirmatn and
+    // English Rajdhani, the embedded faces.
+    public static bool UsesPlatformSans =>
+        Language is Chinese or Russian;
 
     // Right-to-left is Persian only; the hero stays physically
     // left in every language (the body grid pins LeftToRight).
@@ -37,7 +47,7 @@ public static class L10n
     // Each language named in its own language, picker labels.
     public static string NativeName(string lang) => lang switch
     {
-        Persian => "فارسی",
+        Persian => "پارسی",
         Chinese => "简体中文",
         Russian => "Русский",
         _ => "English",
@@ -87,19 +97,399 @@ public static class L10n
         persist(Language);
     }
 
-    public static string T(string text)
+    // Android updateSubtitle: two sentences, each translated as
+    // a sentence, never one format string bent around versions.
+    // The sentence builders are shared with the dynamic patterns
+    // in T, so the subtitle and a lone sentence can never drift.
+    private static string OnGitHubSentence(
+        string version, string lang) => lang switch
+        {
+            Persian => $"WayOut {version} روی GitHub منتشر شده است. ",
+            Chinese => $"WayOut {version} 已发布到 GitHub。",
+            Russian => $"WayOut {version} уже на GitHub. ",
+            _ => $"WayOut {version} is on GitHub. ",
+        };
+
+    private static string YouHaveSentence(
+        string version, string lang) => lang switch
+        {
+            Persian => $"نسخهٔ شما {version} است.",
+            Chinese => $"你当前是 {version} 版。",
+            Russian => $"У вас {version}.",
+            _ => $"You have {version}.",
+        };
+
+    public static string UpdateSubtitle(
+        string newVersion, string currentVersion, string? lang = null)
     {
-        if (Language == English || text.Length == 0) return text;
-        var table = Language switch
+        var language = lang ?? Language;
+        return OnGitHubSentence(newVersion, language) +
+               YouHaveSentence(currentVersion, language);
+    }
+
+    public static string VersionAvailable(
+        string version, string? lang = null) =>
+        (lang ?? Language) switch
+        {
+            Persian => $"نسخهٔ {version} آمده است",
+            Chinese => $"{version} 版已发布",
+            Russian => $"Доступна версия {version}",
+            _ => $"Version {version} is available",
+        };
+
+    public static string T(string text) => Translate(text, Language);
+
+    // Android translate, copied: fixed table first, then the
+    // whole-sentence dynamic patterns of that language, rebuilt
+    // in its own word order, never word-swapped. Persian counts
+    // in the selected and config patterns wear Persian digits
+    // (faNum); every other value rides through in Latin digits,
+    // exactly where Android leaves it. Chinese counts take 个
+    // with no plural machinery; Russian counts agree through
+    // RuCount. Unmapped text is user data and shows as-is.
+    internal static string Translate(string text, string lang)
+    {
+        if (lang == English || text.Length == 0) return text;
+        var table = lang switch
         {
             Persian => Fa,
             Chinese => Zh,
             Russian => Ru,
             _ => null,
         };
-        return table is not null && table.TryGetValue(text, out var hit)
-            ? hit : text;
+        if (table is null) return text;
+        if (table.TryGetValue(text, out var hit)) return hit;
+        var patterns = lang switch
+        {
+            Persian => PatternsFa,
+            Chinese => PatternsZh,
+            _ => PatternsRu,
+        };
+        foreach (var (pattern, build) in patterns)
+        {
+            var match = pattern.Match(text);
+            if (match.Success) return build(match);
+        }
+        return text;
     }
+
+    private static Regex Rx(string pattern) =>
+        new(@"\A(?:" + pattern + @")\z",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // Android countryNameIn: platform name in the named
+    // language, the bare code when no name exists.
+    private static string CountryNameIn(string code, string lang) =>
+        CountryNames.Of(code.ToUpperInvariant(), lang) ?? code;
+
+    // Russian count word: 1 конфиг, 3 конфига, 12 конфигов.
+    private static string RuCount(
+        int n, string one, string few, string many)
+    {
+        var mod100 = n % 100;
+        var mod10 = n % 10;
+        return mod100 is >= 11 and <= 14 ? many
+            : mod10 == 1 ? one
+            : mod10 is >= 2 and <= 4 ? few
+            : many;
+    }
+
+    private static int CountOf(string text) =>
+        int.TryParse(text, out var n) ? n : 0;
+
+    private static string RuConfigs(string n) =>
+        $"{n} {RuCount(CountOf(n), "конфиг", "конфига", "конфигов")}";
+
+    private static readonly (Regex, Func<Match, string>)[] PatternsFa =
+    {
+        (Rx(@"(\d+) selected"),
+            m => $"{FaNum(m.Groups[1].Value)} برنامه انتخاب شده"),
+        (Rx(@"(\d+) configs in list"),
+            m => $"{FaNum(m.Groups[1].Value)} کانفیگ در فهرست"),
+        (Rx(@"(\d+) configs"),
+            m => $"{FaNum(m.Groups[1].Value)} کانفیگ"),
+        (Rx(@"1 config"), _ => "۱ کانفیگ"),
+        (Rx(@"Show more apps \((\d+) more\)"),
+            m => $"نمایش برنامه‌های بیشتر ({m.Groups[1].Value} تای دیگر)"),
+        (Rx(@"Show more countries \((\d+) more\)"),
+            m => $"نمایش کشورهای بیشتر ({m.Groups[1].Value} تای دیگر)"),
+        (Rx(@"Fraud score (\d+)"),
+            m => $"امتیاز تقلب {m.Groups[1].Value}"),
+        (Rx(@"(\d+) flagged"),
+            m => $"{m.Groups[1].Value} مورد علامت خورده"),
+        (Rx(@"Port must be 1 to 65535, not (\d+) or (\d+)"),
+            m => $"پورت باید بین 1 تا 65535 باشد، به‌جز {m.Groups[1].Value} و {m.Groups[2].Value}"),
+        (Rx(@"Version (.+) is available"),
+            m => VersionAvailable(m.Groups[1].Value, Persian)),
+        (Rx(@"You have (.+)\."),
+            m => YouHaveSentence(m.Groups[1].Value, Persian)),
+        (Rx(@"WayOut (.+) is on GitHub\. ?"),
+            m => OnGitHubSentence(m.Groups[1].Value, Persian)),
+        (Rx(@"Downloads at connect\. Saved source: (.+), latest release\."),
+            m => $"هنگام اتصال دانلود می‌شود. منبع ذخیره‌شده: {m.Groups[1].Value}، آخرین نسخه."),
+        (Rx(@"Update failed\. Data downloads at connect\. Saved source: (.+), latest release\."),
+            m => $"به‌روزرسانی نشد. داده‌ها هنگام اتصال دانلود می‌شوند. منبع ذخیره‌شده: {m.Groups[1].Value}، آخرین نسخه."),
+        (Rx(@"Update failed\. Last update (.+)\. Saved source: (.+), latest release\."),
+            m => $"به‌روزرسانی نشد. آخرین به‌روزرسانی {m.Groups[1].Value} بود. منبع ذخیره‌شده: {m.Groups[2].Value}، آخرین نسخه."),
+        (Rx(@"Updated (.+)\. Saved source: (.+), latest release\. Files change on update or at connect\."),
+            m => $"{m.Groups[1].Value} به‌روز شد. منبع ذخیره‌شده: {m.Groups[2].Value}، آخرین نسخه. فایل‌ها با به‌روزرسانی یا هنگام اتصال عوض می‌شوند."),
+        (Rx(@"Confirm removing (.+)"),
+            m => $"«{m.Groups[1].Value}» حذف شود؟"),
+        (Rx(@"Remove (.+)"),
+            m => $"حذف «{m.Groups[1].Value}»"),
+        (Rx(@"(.+), selected test provider"),
+            m => $"{m.Groups[1].Value}، سرور تست انتخاب‌شده"),
+        (Rx(@"(.+), test provider"),
+            m => $"{m.Groups[1].Value}، سرور تست"),
+        (Rx(@"(.+), selected test size"),
+            m => $"{Translate(m.Groups[1].Value, Persian)}، اندازهٔ تست انتخاب‌شده"),
+        (Rx(@"(.+), test size"),
+            m => $"{Translate(m.Groups[1].Value, Persian)}، اندازهٔ تست"),
+        (Rx(@"This size uses up to (\d+) MB download and (\d+) MB upload, (\d+) MB in total\. It runs only when you tap Start\."),
+            m => $"این اندازه حداکثر {m.Groups[1].Value} MB دانلود و {m.Groups[2].Value} MB آپلود مصرف می‌کند، در مجموع {m.Groups[3].Value} MB. فقط با زدن شروع اجرا می‌شود."),
+        (Rx(@"(.+), expanded"),
+            m => $"{Translate(m.Groups[1].Value, Persian)}، باز شده"),
+        (Rx(@"(.+), collapsed"),
+            m => $"{Translate(m.Groups[1].Value, Persian)}، بسته شده"),
+        (Rx(@"(.+), selected"),
+            m => $"{Translate(m.Groups[1].Value, Persian)}، انتخاب‌شده"),
+        (Rx(@"(.+), not selected"),
+            m => $"{Translate(m.Groups[1].Value, Persian)}، انتخاب‌نشده"),
+        (Rx(@"Download (.+), upload (.+)\."),
+            m => $"دانلود {m.Groups[1].Value}، آپلود {m.Groups[2].Value}."),
+        (Rx(@"Done\. Download (.+), upload (.+)\."),
+            m => $"تمام شد. دانلود {m.Groups[1].Value}، آپلود {m.Groups[2].Value}."),
+        (Rx(@"Download (.+)\."),
+            m => $"دانلود {m.Groups[1].Value}."),
+        (Rx(@"Upload (.+)\."),
+            m => $"آپلود {m.Groups[1].Value}."),
+        (Rx(@"Speed gauge\. (.+)"),
+            m => $"نشانگر سرعت. {Translate(m.Groups[1].Value, Persian)}"),
+        (Rx(@"Traffic graph, last 60 seconds\. (.+)"),
+            m => $"نمودار ترافیک، ۶۰ ثانیهٔ گذشته. {Translate(m.Groups[1].Value, Persian)}"),
+        (Rx(@"Downloading routing data: (.+)"),
+            m => $"در حال دانلود داده‌های مسیریابی: {m.Groups[1].Value}"),
+        (Rx(@"Exit is in ([A-Z]{2}), not ([A-Z]{2})"),
+            m => $"خروجی در {CountryNameIn(m.Groups[1].Value, Persian)} است، نه {CountryNameIn(m.Groups[2].Value, Persian)}"),
+        (Rx(@"Exit is in ([A-Z]{2}), not ([A-Z]{2}), checking next"),
+            m => $"خروجی در {CountryNameIn(m.Groups[1].Value, Persian)} است، نه {CountryNameIn(m.Groups[2].Value, Persian)}؛ بعدی بررسی می‌شود"),
+        (Rx(@"Config named ([A-Z]{2}), exit is in ([A-Z]{2})"),
+            m => $"اسم کانفیگ {CountryNameIn(m.Groups[1].Value, Persian)} است، ولی خروجی در {CountryNameIn(m.Groups[2].Value, Persian)} است"),
+        (Rx(@"Already added: (.+) \((\d+) configs\)"),
+            m => $"«{m.Groups[1].Value}» از قبل هست ({m.Groups[2].Value} کانفیگ)"),
+        (Rx(@"Already added: (.+)"),
+            m => $"«{m.Groups[1].Value}» از قبل هست"),
+        (Rx(@"Config added: (.+)"),
+            m => $"کانفیگ اضافه شد: {m.Groups[1].Value}"),
+        (Rx(@"List added: (\d+) configs"),
+            m => $"فهرست اضافه شد: {m.Groups[1].Value} کانفیگ"),
+        (Rx(@"Subscription added: (.+) \((\d+) configs\)"),
+            m => $"اشتراک «{m.Groups[1].Value}» اضافه شد ({m.Groups[2].Value} کانفیگ)"),
+        (Rx(@"Subscription updated: (.+) \((\d+) configs\)"),
+            m => $"اشتراک «{m.Groups[1].Value}» به‌روز شد ({m.Groups[2].Value} کانفیگ)"),
+        (Rx(@"Update failed, cache kept: (.+) \((\d+) configs\)"),
+            m => $"اشتراک «{m.Groups[1].Value}» به‌روز نشد، نسخه ذخیره‌شده ماند ({m.Groups[2].Value} کانفیگ)"),
+        (Rx(@"Could not fetch subscription: (.+)"),
+            m => $"اشتراک گرفته نشد: {m.Groups[1].Value}"),
+        (Rx(@"One link failed: (.+)"),
+            m => $"یک لینک نشد: {m.Groups[1].Value}"),
+        (Rx(@"Only the first (\d+) links were added"),
+            m => $"فقط {m.Groups[1].Value} لینک اول اضافه شد"),
+    };
+
+    private static readonly (Regex, Func<Match, string>)[] PatternsZh =
+    {
+        (Rx(@"(\d+) selected"),
+            m => $"已选 {m.Groups[1].Value} 个应用"),
+        (Rx(@"(\d+) configs in list"),
+            m => $"列表中有 {m.Groups[1].Value} 个配置"),
+        (Rx(@"(\d+) configs"),
+            m => $"{m.Groups[1].Value} 个配置"),
+        (Rx(@"1 config"), _ => "1 个配置"),
+        (Rx(@"Show more apps \((\d+) more\)"),
+            m => $"显示更多应用（还有 {m.Groups[1].Value} 个）"),
+        (Rx(@"Show more countries \((\d+) more\)"),
+            m => $"显示更多国家（还有 {m.Groups[1].Value} 个）"),
+        (Rx(@"Fraud score (\d+)"),
+            m => $"欺诈评分 {m.Groups[1].Value}"),
+        (Rx(@"(\d+) flagged"),
+            m => $"{m.Groups[1].Value} 项被标记"),
+        (Rx(@"Port must be 1 to 65535, not (\d+) or (\d+)"),
+            m => $"端口须在 1 到 65535 之间，且不能是 {m.Groups[1].Value} 或 {m.Groups[2].Value}"),
+        (Rx(@"Version (.+) is available"),
+            m => VersionAvailable(m.Groups[1].Value, Chinese)),
+        (Rx(@"You have (.+)\."),
+            m => YouHaveSentence(m.Groups[1].Value, Chinese)),
+        (Rx(@"WayOut (.+) is on GitHub\. ?"),
+            m => OnGitHubSentence(m.Groups[1].Value, Chinese)),
+        (Rx(@"Downloads at connect\. Saved source: (.+), latest release\."),
+            m => $"连接时下载。已保存的来源：{m.Groups[1].Value}，最新版本。"),
+        (Rx(@"Update failed\. Data downloads at connect\. Saved source: (.+), latest release\."),
+            m => $"更新失败。数据将在连接时下载。已保存的来源：{m.Groups[1].Value}，最新版本。"),
+        (Rx(@"Update failed\. Last update (.+)\. Saved source: (.+), latest release\."),
+            m => $"更新失败。上次更新：{m.Groups[1].Value}。已保存的来源：{m.Groups[2].Value}，最新版本。"),
+        (Rx(@"Updated (.+)\. Saved source: (.+), latest release\. Files change on update or at connect\."),
+            m => $"已于 {m.Groups[1].Value} 更新。已保存的来源：{m.Groups[2].Value}，最新版本。文件会在更新或连接时变化。"),
+        (Rx(@"Confirm removing (.+)"),
+            m => $"确定要删除“{m.Groups[1].Value}”吗？"),
+        (Rx(@"Remove (.+)"),
+            m => $"删除“{m.Groups[1].Value}”"),
+        (Rx(@"(.+), selected test provider"),
+            m => $"{m.Groups[1].Value}，已选的测速服务器"),
+        (Rx(@"(.+), test provider"),
+            m => $"{m.Groups[1].Value}，测速服务器"),
+        (Rx(@"(.+), selected test size"),
+            m => $"{Translate(m.Groups[1].Value, Chinese)}，已选的测速大小"),
+        (Rx(@"(.+), test size"),
+            m => $"{Translate(m.Groups[1].Value, Chinese)}，测速大小"),
+        (Rx(@"This size uses up to (\d+) MB download and (\d+) MB upload, (\d+) MB in total\. It runs only when you tap Start\."),
+            m => $"这个大小最多用 {m.Groups[1].Value} MB 下载和 {m.Groups[2].Value} MB 上传，共 {m.Groups[3].Value} MB。点“开始”后才会运行。"),
+        (Rx(@"(.+), expanded"),
+            m => $"{Translate(m.Groups[1].Value, Chinese)}，已展开"),
+        (Rx(@"(.+), collapsed"),
+            m => $"{Translate(m.Groups[1].Value, Chinese)}，已收起"),
+        (Rx(@"(.+), selected"),
+            m => $"{Translate(m.Groups[1].Value, Chinese)}，已选中"),
+        (Rx(@"(.+), not selected"),
+            m => $"{Translate(m.Groups[1].Value, Chinese)}，未选中"),
+        (Rx(@"Download (.+), upload (.+)\."),
+            m => $"下载 {m.Groups[1].Value}，上传 {m.Groups[2].Value}。"),
+        (Rx(@"Done\. Download (.+), upload (.+)\."),
+            m => $"完成。下载 {m.Groups[1].Value}，上传 {m.Groups[2].Value}。"),
+        (Rx(@"Download (.+)\."),
+            m => $"下载 {m.Groups[1].Value}。"),
+        (Rx(@"Upload (.+)\."),
+            m => $"上传 {m.Groups[1].Value}。"),
+        (Rx(@"Speed gauge\. (.+)"),
+            m => $"速度表。{Translate(m.Groups[1].Value, Chinese)}"),
+        (Rx(@"Traffic graph, last 60 seconds\. (.+)"),
+            m => $"流量图，最近 60 秒。{Translate(m.Groups[1].Value, Chinese)}"),
+        (Rx(@"Downloading routing data: (.+)"),
+            m => $"正在下载路由数据：{m.Groups[1].Value}"),
+        (Rx(@"Exit is in ([A-Z]{2}), not ([A-Z]{2})"),
+            m => $"出口在{CountryNameIn(m.Groups[1].Value, Chinese)}，不在{CountryNameIn(m.Groups[2].Value, Chinese)}"),
+        (Rx(@"Exit is in ([A-Z]{2}), not ([A-Z]{2}), checking next"),
+            m => $"出口在{CountryNameIn(m.Groups[1].Value, Chinese)}，不在{CountryNameIn(m.Groups[2].Value, Chinese)}，正在检查下一个"),
+        (Rx(@"Config named ([A-Z]{2}), exit is in ([A-Z]{2})"),
+            m => $"配置名为{CountryNameIn(m.Groups[1].Value, Chinese)}，但出口在{CountryNameIn(m.Groups[2].Value, Chinese)}"),
+        (Rx(@"Already added: (.+) \((\d+) configs\)"),
+            m => $"“{m.Groups[1].Value}”已经添加过了（{m.Groups[2].Value} 个配置）"),
+        (Rx(@"Already added: (.+)"),
+            m => $"“{m.Groups[1].Value}”已经添加过了"),
+        (Rx(@"Config added: (.+)"),
+            m => $"已添加配置：{m.Groups[1].Value}"),
+        (Rx(@"List added: (\d+) configs"),
+            m => $"已添加列表：{m.Groups[1].Value} 个配置"),
+        (Rx(@"Subscription added: (.+) \((\d+) configs\)"),
+            m => $"已添加订阅“{m.Groups[1].Value}”（{m.Groups[2].Value} 个配置）"),
+        (Rx(@"Subscription updated: (.+) \((\d+) configs\)"),
+            m => $"已更新订阅“{m.Groups[1].Value}”（{m.Groups[2].Value} 个配置）"),
+        (Rx(@"Update failed, cache kept: (.+) \((\d+) configs\)"),
+            m => $"订阅“{m.Groups[1].Value}”更新失败，已保留缓存（{m.Groups[2].Value} 个配置）"),
+        (Rx(@"Could not fetch subscription: (.+)"),
+            m => $"订阅拉取失败：{m.Groups[1].Value}"),
+        (Rx(@"One link failed: (.+)"),
+            m => $"有一条链接失败：{m.Groups[1].Value}"),
+        (Rx(@"Only the first (\d+) links were added"),
+            m => $"只添加了前 {m.Groups[1].Value} 条链接"),
+    };
+
+    private static readonly (Regex, Func<Match, string>)[] PatternsRu =
+    {
+        (Rx(@"(\d+) selected"),
+            m => $"Выбрано: {m.Groups[1].Value} {RuCount(CountOf(m.Groups[1].Value), "приложение", "приложения", "приложений")}"),
+        (Rx(@"(\d+) configs in list"),
+            m => $"В списке {RuConfigs(m.Groups[1].Value)}"),
+        (Rx(@"(\d+) configs"),
+            m => RuConfigs(m.Groups[1].Value)),
+        (Rx(@"1 config"), _ => "1 конфиг"),
+        (Rx(@"Show more apps \((\d+) more\)"),
+            m => $"Показать ещё приложения (осталось {m.Groups[1].Value})"),
+        (Rx(@"Show more countries \((\d+) more\)"),
+            m => $"Показать ещё страны (осталось {m.Groups[1].Value})"),
+        (Rx(@"Fraud score (\d+)"),
+            m => $"Оценка мошенничества: {m.Groups[1].Value}"),
+        (Rx(@"(\d+) flagged"),
+            m => $"{m.Groups[1].Value} {RuCount(CountOf(m.Groups[1].Value), "отметка", "отметки", "отметок")}"),
+        (Rx(@"Port must be 1 to 65535, not (\d+) or (\d+)"),
+            m => $"Порт должен быть от 1 до 65535, кроме {m.Groups[1].Value} и {m.Groups[2].Value}"),
+        (Rx(@"Version (.+) is available"),
+            m => VersionAvailable(m.Groups[1].Value, Russian)),
+        (Rx(@"You have (.+)\."),
+            m => YouHaveSentence(m.Groups[1].Value, Russian)),
+        (Rx(@"WayOut (.+) is on GitHub\. ?"),
+            m => OnGitHubSentence(m.Groups[1].Value, Russian)),
+        (Rx(@"Downloads at connect\. Saved source: (.+), latest release\."),
+            m => $"Скачается при подключении. Сохранённый источник: {m.Groups[1].Value}, последний релиз."),
+        (Rx(@"Update failed\. Data downloads at connect\. Saved source: (.+), latest release\."),
+            m => $"Обновить не удалось. Данные скачаются при подключении. Сохранённый источник: {m.Groups[1].Value}, последний релиз."),
+        (Rx(@"Update failed\. Last update (.+)\. Saved source: (.+), latest release\."),
+            m => $"Обновить не удалось. Последнее обновление: {m.Groups[1].Value}. Сохранённый источник: {m.Groups[2].Value}, последний релиз."),
+        (Rx(@"Updated (.+)\. Saved source: (.+), latest release\. Files change on update or at connect\."),
+            m => $"Обновлено: {m.Groups[1].Value}. Сохранённый источник: {m.Groups[2].Value}, последний релиз. Файлы меняются при обновлении или подключении."),
+        (Rx(@"Confirm removing (.+)"),
+            m => $"Удалить «{m.Groups[1].Value}»?"),
+        (Rx(@"Remove (.+)"),
+            m => $"Удалить «{m.Groups[1].Value}»"),
+        (Rx(@"(.+), selected test provider"),
+            m => $"{m.Groups[1].Value}, выбранный сервер теста"),
+        (Rx(@"(.+), test provider"),
+            m => $"{m.Groups[1].Value}, сервер теста"),
+        (Rx(@"(.+), selected test size"),
+            m => $"{Translate(m.Groups[1].Value, Russian)}, выбранный размер теста"),
+        (Rx(@"(.+), test size"),
+            m => $"{Translate(m.Groups[1].Value, Russian)}, размер теста"),
+        (Rx(@"This size uses up to (\d+) MB download and (\d+) MB upload, (\d+) MB in total\. It runs only when you tap Start\."),
+            m => $"Этот размер потратит до {m.Groups[1].Value} МБ на загрузку и {m.Groups[2].Value} МБ на отдачу, всего {m.Groups[3].Value} МБ. Запуск только по кнопке «Старт»."),
+        (Rx(@"(.+), expanded"),
+            m => $"{Translate(m.Groups[1].Value, Russian)}, развёрнуто"),
+        (Rx(@"(.+), collapsed"),
+            m => $"{Translate(m.Groups[1].Value, Russian)}, свёрнуто"),
+        (Rx(@"(.+), selected"),
+            m => $"{Translate(m.Groups[1].Value, Russian)}, выбрано"),
+        (Rx(@"(.+), not selected"),
+            m => $"{Translate(m.Groups[1].Value, Russian)}, не выбрано"),
+        (Rx(@"Download (.+), upload (.+)\."),
+            m => $"Загрузка {m.Groups[1].Value}, отдача {m.Groups[2].Value}."),
+        (Rx(@"Done\. Download (.+), upload (.+)\."),
+            m => $"Готово. Загрузка {m.Groups[1].Value}, отдача {m.Groups[2].Value}."),
+        (Rx(@"Download (.+)\."),
+            m => $"Загрузка {m.Groups[1].Value}."),
+        (Rx(@"Upload (.+)\."),
+            m => $"Отдача {m.Groups[1].Value}."),
+        (Rx(@"Speed gauge\. (.+)"),
+            m => $"Спидометр. {Translate(m.Groups[1].Value, Russian)}"),
+        (Rx(@"Traffic graph, last 60 seconds\. (.+)"),
+            m => $"График трафика, последние 60 секунд. {Translate(m.Groups[1].Value, Russian)}"),
+        (Rx(@"Downloading routing data: (.+)"),
+            m => $"Скачиваю данные маршрутизации: {m.Groups[1].Value}"),
+        (Rx(@"Exit is in ([A-Z]{2}), not ([A-Z]{2})"),
+            m => $"Выход в стране {CountryNameIn(m.Groups[1].Value, Russian)}, а не {CountryNameIn(m.Groups[2].Value, Russian)}"),
+        (Rx(@"Exit is in ([A-Z]{2}), not ([A-Z]{2}), checking next"),
+            m => $"Выход в стране {CountryNameIn(m.Groups[1].Value, Russian)}, а не {CountryNameIn(m.Groups[2].Value, Russian)}, проверяю следующий"),
+        (Rx(@"Config named ([A-Z]{2}), exit is in ([A-Z]{2})"),
+            m => $"Конфиг назван {CountryNameIn(m.Groups[1].Value, Russian)}, а выход в стране {CountryNameIn(m.Groups[2].Value, Russian)}"),
+        (Rx(@"Already added: (.+) \((\d+) configs\)"),
+            m => $"«{m.Groups[1].Value}» уже добавлено ({RuConfigs(m.Groups[2].Value)})"),
+        (Rx(@"Already added: (.+)"),
+            m => $"«{m.Groups[1].Value}» уже добавлено"),
+        (Rx(@"Config added: (.+)"),
+            m => $"Конфиг добавлен: {m.Groups[1].Value}"),
+        (Rx(@"List added: (\d+) configs"),
+            m => $"Список добавлен: {RuConfigs(m.Groups[1].Value)}"),
+        (Rx(@"Subscription added: (.+) \((\d+) configs\)"),
+            m => $"Подписка «{m.Groups[1].Value}» добавлена ({RuConfigs(m.Groups[2].Value)})"),
+        (Rx(@"Subscription updated: (.+) \((\d+) configs\)"),
+            m => $"Подписка «{m.Groups[1].Value}» обновлена ({RuConfigs(m.Groups[2].Value)})"),
+        (Rx(@"Update failed, cache kept: (.+) \((\d+) configs\)"),
+            m => $"Подписка «{m.Groups[1].Value}» не обновилась, кэш сохранён ({RuConfigs(m.Groups[2].Value)})"),
+        (Rx(@"Could not fetch subscription: (.+)"),
+            m => $"Не удалось получить подписку: {m.Groups[1].Value}"),
+        (Rx(@"One link failed: (.+)"),
+            m => $"Одна ссылка не сработала: {m.Groups[1].Value}"),
+        (Rx(@"Only the first (\d+) links were added"),
+            m => $"Добавлены только первые {m.Groups[1].Value} {RuCount(CountOf(m.Groups[1].Value), "ссылка", "ссылки", "ссылок")}"),
+    };
 
     // The fixed table of one language, for the completeness
     // check: every language must carry exactly the Persian
@@ -125,12 +515,17 @@ public static class L10n
     public static string CountryName(string code, string english)
     {
         if (Language == English) return english;
-        try
-        {
-            var name = new RegionInfo(code.ToUpperInvariant()).NativeName;
-            return string.IsNullOrWhiteSpace(name) ? english : name;
-        }
-        catch { return english; }
+        return CountryNames.Of(code.ToUpperInvariant(), Language) ?? english;
+    }
+
+    // Regional-indicator flag, Android Countries.flagOf math.
+    public static string FlagOf(string code)
+    {
+        var upper = code.ToUpperInvariant();
+        if (upper.Length != 2 || upper.Any(c => c is < 'A' or > 'Z'))
+            return "";
+        return char.ConvertFromUtf32(0x1F1E6 + upper[0] - 'A') +
+               char.ConvertFromUtf32(0x1F1E6 + upper[1] - 'A');
     }
 
     private static readonly Dictionary<string, string> Fa = new()
@@ -176,12 +571,20 @@ public static class L10n
         ["Close sheet"] = "بستن منو",
         ["Clear"] = "پاک کردن",
         ["Add"] = "افزودن",
+        ["Add app"] = "افزودن برنامه",
+        ["WayOut could not start."] = "WayOut شروع نشد.",
+        ["Programs"] = "برنامه‌ها",
         ["Remove?"] = "حذف شود؟",
         ["Undo"] = "برگردان",
+        ["Remove saved exit"] = "حذف خروجی ذخیره‌شده",
+        ["Saved exit removed"] = "خروجی ذخیره‌شده حذف شد",
         ["Later"] = "بعداً",
         ["First connection"] = "اتصال اول",
         ["The first tries can take longer. WayOut tests every way to find a way out, then downloads the config list and routing rules through the tunnel. One or two slow or failed first tries are normal."] = "تلاش‌های اول ممکن است بیشتر طول بکشند. WayOut همهٔ راه‌ها را امتحان می‌کند تا راه خروج را پیدا کند؛ بعد فهرست کانفیگ‌ها و قوانین مسیریابی را از داخل تونل دانلود می‌کند. یک یا دو تلاش اول کند یا ناموفق، طبیعی است.",
         ["Got it"] = "فهمیدم",
+        ["Done"] = "انجام شد",
+        ["Fraud score"] = "امتیاز تقلب",
+        ["Unsaved settings are not in the log. Tap again to share it anyway."] = "تغییرات ذخیره‌نشده در گزارش نیستند. برای اشتراک‌گذاری دوباره بزنید.",
         ["Announcement"] = "اطلاعیه",
         ["Open link"] = "باز کردن پیوند",
         ["Download"] = "دانلود",
@@ -193,6 +596,7 @@ public static class L10n
         [", selected"] = "، انتخاب‌شده",
         [", not selected"] = "، انتخاب‌نشده",
         ["Sharing is off.\nTurn on Share on local network in Settings, then reconnect."] = "اشتراک‌گذاری خاموش است.\n«اشتراک‌گذاری در شبکهٔ محلی» را در تنظیمات روشن کنید و دوباره وصل شوید.",
+        ["Sharing is off.\nTurn on Share on local network to let other devices use this proxy."] = "اشتراک‌گذاری خاموش است.\n«اشتراک‌گذاری در شبکهٔ محلی» را روشن کنید تا دستگاه‌های دیگر از این پروکسی استفاده کنند.",
         ["No local network found.\nJoin Wi-Fi or start your hotspot, then reopen this panel."] = "شبکهٔ محلی پیدا نشد.\nبه Wi-Fi وصل شوید یا هات‌اسپات را روشن کنید و این صفحه را دوباره باز کنید.",
         ["1. Join this phone's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "۱. به هات‌اسپات این گوشی وصل شوید.\n۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n۳. در همان برنامه وصل شوید.",
         ["1. Join the same Wi-Fi as this phone.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "۱. به همان Wi-Fi این گوشی وصل شوید.\n۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n۳. در همان برنامه وصل شوید.",
@@ -228,12 +632,20 @@ public static class L10n
         ["Nothing here yet. Tap + to add a subscription link or a single config."] = "هنوز چیزی اینجا نیست. + را بزنید و لینک اشتراک یا یک کانفیگ اضافه کنید.",
         ["Use this subscription"] = "استفاده از این اشتراک",
         ["Use this config"] = "استفاده از این کانفیگ",
+        ["Update subscription"] = "به‌روزرسانی اشتراک",
+        ["Auto update every 12 hours"] = "به‌روزرسانی خودکار هر ۱۲ ساعت",
+        ["Auto update could not be saved"] = "تنظیم به‌روزرسانی خودکار ذخیره نشد",
+        ["Update failed, cache kept"] = "به‌روزرسانی نشد، نسخه ذخیره‌شده ماند",
+        ["That subscription has no link to update"] = "این اشتراک لینکی برای به‌روزرسانی ندارد",
+        ["Updating subscription..."] = "در حال به‌روزرسانی اشتراک...",
         ["Removed subscription"] = "اشتراک حذف شد",
         ["Removed config"] = "کانفیگ حذف شد",
         ["Add subscription"] = "افزودن اشتراک",
         ["Add subscription or config"] = "افزودن اشتراک یا کانفیگ",
         ["Subscription link or config link"] = "لینک اشتراک یا لینک کانفیگ",
         ["Paste or scan a subscription link, or a single config link."] = "لینک اشتراک یا یک کانفیگ را بچسبانید یا اسکن کنید.",
+        ["Paste a subscription link or a single config link, or open it from a file."] = "لینک اشتراک یا یک کانفیگ را بچسبانید، یا آن را از فایل باز کنید.",
+        ["Paste a link or open a file first."] = "اول یک لینک بچسبانید یا فایلی باز کنید.",
         ["Paste"] = "چسباندن",
         ["Scan"] = "اسکن",
         ["Paste or scan a link first."] = "اول یک لینک بچسبانید یا اسکن کنید.",
@@ -324,6 +736,7 @@ public static class L10n
         ["Source code, issues and the project page"] = "کد منبع، گزارش اشکال و صفحهٔ پروژه",
         ["Releases"] = "نسخه‌ها",
         ["Download the latest APKs"] = "دانلود آخرین APKها",
+        ["Download the latest builds"] = "دانلود تازه‌ترین نسخه‌ها",
         ["Telegram channel"] = "کانال تلگرام",
         ["Discuss the app, report issues, request features"] = "گفتگو دربارهٔ برنامه، گزارش اشکال و درخواست قابلیت تازه",
         ["Check for updates"] = "بررسی به‌روزرسانی",
@@ -335,8 +748,13 @@ public static class L10n
         ["Update checks talk only to GitHub. While connected they ride the tunnel, never beside it."] = "بررسی به‌روزرسانی فقط با GitHub حرف می‌زند. وقتی وصل هستید از داخل تونل می‌رود، نه از کنار آن.",
         ["Update available"] = "به‌روزرسانی آمده است",
         ["You have the latest version"] = "آخرین نسخه را دارید",
+        ["List proved nothing, fetching a fresh list"] = "فهرست نتیجه‌ای نداد، فهرست تازه گرفته می‌شود",
+        ["Saved exit restored"] = "خروجی ذخیره‌شده برگردانده شد",
+        ["Routing data updated"] = "داده مسیریابی به‌روز شد",
+        ["Routing data update failed"] = "به‌روزرسانی داده مسیریابی نشد",
         ["Open release"] = "باز کردن صفحهٔ نسخه",
         ["Update check failed."] = "بررسی به‌روزرسانی نشد.",
+        ["No Windows build for this computer."] = "برای این رایانه نسخه ویندوز نیست.",
         ["GitHub could not be reached."] = "به GitHub نرسیدیم.",
         ["Connect first, then check again."] = "اول وصل شوید، بعد دوباره بررسی کنید.",
         ["No tunnel running for the update"] = "برای به‌روزرسانی تونلی در کار نیست",
@@ -492,6 +910,7 @@ public static class L10n
         ["No answering config, staying"] = "کانفیگی جواب نداد؛ همین‌جا می‌مانیم",
         ["No configs for chosen country, checking all"] = "برای کشور انتخاب‌شده کانفیگی نیست؛ همه بررسی می‌شوند",
         ["No list"] = "فهرستی نیست",
+        ["No list, staying"] = "فهرستی نیست؛ همین‌جا می‌مانیم",
         ["No saved exits"] = "خروجی ذخیره‌شده‌ای نیست",
         ["Parsing list"] = "در حال خواندن فهرست",
         ["Picked config not answering"] = "کانفیگ انتخاب‌شده جواب نمی‌دهد",
@@ -509,6 +928,8 @@ public static class L10n
         ["Reading cached list"] = "در حال خواندن فهرست ذخیره‌شده",
         ["Reconnect timed out"] = "اتصال دوباره به سرانجام نرسید",
         ["Routing data unavailable, routing off"] = "داده‌های مسیریابی در دسترس نیست؛ مسیریابی خاموش است",
+        ["Routing data downloading in background, routing off for now"] = "داده‌های مسیریابی در پس‌زمینه دانلود می‌شود؛ فعلا مسیریابی خاموش است",
+        ["Routing data ready, applies on next exit switch"] = "داده‌های مسیریابی آماده است؛ از تعویض بعدی خروجی اعمال می‌شود",
         ["Saved exit not answering"] = "خروجی ذخیره‌شده جواب نمی‌دهد",
         ["Saved exit not answering, staying"] = "خروجی ذخیره‌شده جواب نمی‌دهد؛ همین‌جا می‌مانیم",
         ["Saved exit not proven, staying"] = "خروجی ذخیره‌شده ثابت نشد؛ همین‌جا می‌مانیم",
@@ -552,12 +973,17 @@ public static class L10n
         ["TUN stays off; SOCKS and system proxy keep working"] = "TUN خاموش می‌ماند؛ SOCKS و پروکسی سیستم کار می‌کنند",
         ["System proxy failed, SOCKS only"] = "پروکسی سیستم نشد، فقط SOCKS",
         ["Sharing is off"] = "اشتراک‌گذاری خاموش است",
+        ["Windows"] = "ویندوز",
         ["Close to tray"] = "بستن در سینی سیستم",
         ["Start on login"] = "شروع هنگام ورود",
         ["Connect on start"] = "اتصال هنگام شروع",
         ["Check for updates on launch"] = "بررسی به‌روزرسانی هنگام باز شدن",
         ["Restore previous proxy"] = "برگرداندن پروکسی قبلی",
         ["Copy terminal proxy"] = "کپی پروکسی ترمینال",
+        ["Terminal proxy for new terminals"] = "پروکسی ترمینال برای ترمینال‌های جدید",
+        ["Terminal proxy failed"] = "پروکسی ترمینال ناموفق بود",
+        ["Core failed, reconnecting"] = "هسته از کار افتاد، در حال اتصال دوباره",
+        ["Already-open terminals keep the old value. Open a new terminal to use the proxy."] = "ترمینال‌های باز قبلی مقدار قبلی را نگه می‌دارند. برای استفاده از پروکسی، ترمینال جدید باز کنید.",
         ["Copied"] = "کپی شد",
         ["Accent"] = "رنگ",
         ["Windows accent"] = "رنگ ویندوز",
@@ -566,14 +992,62 @@ public static class L10n
         ["No password. Anyone on the local network can connect."] = "بدون رمز، هر کسی در شبکهٔ محلی می‌تواند وصل شود.",
         ["Light size"] = "سبک",
         ["Open release page"] = "باز کردن صفحهٔ انتشار",
-        ["Version is available"] = "نسخهٔ تازه آمده است",
         ["SOCKS only"] = "فقط SOCKS",
         ["Connection status and live speeds"] = "وضعیت اتصال و سرعت لحظه‌ای",
         ["Update installed; previous version kept until connected"] = "به‌روزرسانی نصب شد؛ نسخهٔ قبلی تا اتصال نگه داشته می‌شود",
         ["Interrupted update rolled back"] = "به‌روزرسانی ناتمام برگشت",
         ["An interrupted update needs your ruling"] = "به‌روزرسانی ناتمام به تصمیم شما نیاز دارد",
         ["Copy log"] = "کپی گزارش",
+        ["Copy address"] = "کپی نشانی",
+        ["Port must be a number from 1024 to 65535."] = "پورت باید عددی بین 1024 تا 65535 باشد.",
+        ["Blocks other apps' traffic while WayOut searches or has failed, until you retry or disconnect. Split tunneling is off while this is on. Captive portal sign-in is blocked too. VPN mode only. Applies on the next connection."] = "وقتی WayOut در حال جست‌وجو است یا اتصال ناموفق بوده، ترافیک برنامه‌های دیگر را تا تلاش دوباره یا قطع اتصال مسدود می‌کند. وقتی این گزینه روشن است، تونل‌سازی تفکیکی خاموش است. ورود به صفحهٔ ورود شبکه هم مسدود می‌شود. فقط در حالت VPN. از اتصال بعدی اعمال می‌شود.",
+        ["VPN covers the whole computer. Proxy only also sets the system proxy. SOCKS only serves the SOCKS proxy alone. All can share the SOCKS proxy on your local network while connected, set below. Mode and sharing apply at once; the port applies on the next connection."] = "VPN کل رایانه را پوشش می‌دهد. «فقط پروکسی» پروکسی سیستم را هم تنظیم می‌کند. «فقط SOCKS» تنها پروکسی SOCKS را ارائه می‌دهد. همهٔ حالت‌ها می‌توانند هنگام اتصال، پروکسی SOCKS را در شبکهٔ محلی به اشتراک بگذارند؛ پایین‌تر تنظیم می‌شود. حالت و اشتراک‌گذاری همان لحظه اعمال می‌شوند؛ پورت از اتصال بعدی اعمال می‌شود.",
+        ["Other devices on this network, or on your hotspot, can use WayOut as their SOCKS proxy while connected. Tap the share button at the top for the QR. Applies at once while connected."] = "دستگاه‌های دیگر این شبکه، یا آن‌هایی که به هات‌اسپات شما وصل‌اند، وقتی وصل هستید می‌توانند از WayOut به‌عنوان پروکسی SOCKS استفاده کنند. برای QR دکمهٔ اشتراک‌گذاری بالای صفحه را بزنید. در حین اتصال، همان لحظه اعمال می‌شود.",
+        ["Port must be a number from 1024 to 65535, and not 10819 or 10822."] = "پورت باید عددی بین 1024 تا 65535 باشد و 10819 یا 10822 نباشد.",
+        ["VPN covers the whole computer. Proxy only serves the SOCKS proxy, no VPN. Both can share the SOCKS proxy on your local network while connected, set below. Applies on the next connection."] = "VPN همهٔ رایانه را پوشش می‌دهد. در حالت «فقط پروکسی» فقط پروکسی SOCKS کار می‌کند و VPNی در کار نیست. در هر دو حالت، وقتی وصل هستید می‌توانید پروکسی SOCKS را در شبکهٔ محلی به اشتراک بگذارید؛ تنظیمش پایین‌تر است. از اتصال بعدی اعمال می‌شود.",
+        ["Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and the Windows accent recolor every element."] = "حالت تیره همان سرمه‌ای عمیق Obsidian است و حالت روشن، Daylight مرواریدی. «مشکی مطلق» حالت تیره را مشکی واقعی می‌کند و دور کارت‌ها خط باریکی می‌کشد. پایین آن‌ها تم رنگی را انتخاب کنید: ظاهر فعلی پیش‌فرض می‌ماند و هفت رنگ و رنگ تأکیدی ویندوز همهٔ بخش‌ها را رنگ می‌کنند.",
         ["Save log"] = "ذخیرهٔ گزارش",
+        ["Windows starts WayOut when you sign in and connects it at once. This turns on Start on login and Connect on start together."] = "ویندوز هنگام ورود، WayOut را اجرا و همان لحظه وصل می‌کند. این گزینه «شروع هنگام ورود» و «اتصال هنگام شروع» را با هم روشن می‌کند.",
+        ["Iranian and local sites and addresses open directly, and so does BitTorrent traffic. Ads are blocked, and UDP to port 443 is blocked. The rest goes through your connection. Changes apply on the next connection or exit switch."] = "سایت‌ها و نشانی‌های ایرانی و محلی مستقیم باز می‌شوند و ترافیک BitTorrent هم مستقیم است. تبلیغات بسته می‌شوند و UDP روی پورت 443 هم بسته است. بقیه از اتصال شما می‌گذرد. تغییرها از اتصال بعدی یا تعویض خروجی اعمال می‌شوند.",
+        ["Choose which apps use WayOut. Changes apply on the next connection."] = "انتخاب کنید کدام برنامه‌ها از WayOut استفاده کنند. تغییرها از اتصال بعدی اعمال می‌شوند.",
+        ["One process name per line, like firefox.exe. Split tunneling works in VPN mode. Local SOCKS users still choose the proxy themselves."] = "در هر خط یک نام فرایند بنویسید، مثل firefox.exe. پروکسی به تفکیک برنامه در حالت VPN کار می‌کند. کاربران SOCKS محلی همچنان خودشان پروکسی را انتخاب می‌کنند.",
+        ["Downloads at connect. Saved source:"] = "هنگام اتصال دانلود می‌شود. منبع ذخیره‌شده:",
+        ["Updated"] = "به‌روزرسانی شده",
+        ["Saved source:"] = "منبع ذخیره‌شده:",
+        ["Update failed. Connect first, then try again."] = "به‌روزرسانی نشد. اول وصل شوید، بعد دوباره تلاش کنید.",
+        ["PROVENANCE"] = "منشأ و اصالت",
+        ["Upstream"] = "پروژهٔ اصلی",
+        ["Source"] = "منبع",
+        ["Build"] = "بیلد",
+        ["Signing identity"] = "هویت امضا",
+        ["Official WayOut signing identity"] = "هویت رسمی امضای WayOut",
+        ["Different signing identity"] = "هویت امضای متفاوت",
+        ["Unsigned or unreadable signing identity"] = "بدون امضا یا هویت امضا خوانا نیست",
+        ["Use saved exits"] = "استفاده از خروجی‌های ذخیره‌شده",
+        ["Refresh subscription"] = "به‌روزرسانی اشتراک",
+        ["Remove subscription"] = "حذف اشتراک",
+        ["Remove config"] = "حذف کانفیگ",
+        ["You can also drop a text file here."] = "می‌توانید یک فایل متنی را هم اینجا رها کنید.",
+        ["Open file"] = "باز کردن فایل",
+        ["Text files"] = "فایل‌های متنی",
+        ["All files"] = "همهٔ فایل‌ها",
+        ["1. Join the same Wi-Fi as this computer.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "۱. به همان Wi-Fi این رایانه وصل شوید.\n۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n۳. در آن برنامه وصل شوید.",
+        ["Scan with a proxy app"] = "با یک برنامهٔ پروکسی اسکن کنید",
+        ["Split tunneling off while kill switch is on"] = "پروکسی به تفکیک برنامه وقتی کلید قطع اضطراری روشن است خاموش می‌ماند",
+        ["Select apps for split tunneling first"] = "اول برنامه‌های پروکسی به تفکیک برنامه را انتخاب کنید",
+        ["Speed test"] = "تست سرعت",
+        ["Running"] = "در حال اجرا",
+        ["No reading yet"] = "هنوز خوانشی ثبت نشده",
+        ["percent complete"] = "درصد انجام شده",
+        ["{0}% complete"] = "{0}٪ انجام شده",
+        ["milliseconds"] = "میلی‌ثانیه",
+        ["{0} milliseconds"] = "{0} میلی‌ثانیه",
+        ["Version {0}"] = "نسخهٔ {0}",
+        ["Sharing could not start on this network"] = "اشتراک‌گذاری در این شبکه شروع نشد",
+        ["Sharing could not start on this network.\nAnother app may be using the port, or the address is gone. Turn sharing off and on to try again."] = "اشتراک‌گذاری در این شبکه شروع نشد.\nشاید برنامهٔ دیگری از این پورت استفاده می‌کند یا نشانی از بین رفته است. اشتراک‌گذاری را خاموش و روشن کنید تا دوباره تلاش شود.",
+        ["1. Join this computer's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "۱. به هات‌اسپات این رایانه وصل شوید.\n۲. کد QR را با یک برنامهٔ پروکسی اسکن کنید.\n۳. در آن برنامه وصل شوید.",
+        ["Share address changed"] = "نشانی اشتراک‌گذاری تغییر کرد",
+        ["Allow WayOut in Windows Firewall so other devices can connect"] = "در Windows Firewall به WayOut اجازه دهید تا دستگاه‌های دیگر بتوانند وصل شوند",
     };
 
     private static readonly Dictionary<string, string> Zh = new()
@@ -619,12 +1093,20 @@ public static class L10n
         ["Close sheet"] = "关闭面板",
         ["Clear"] = "清除",
         ["Add"] = "添加",
+        ["Add app"] = "添加应用",
+        ["WayOut could not start."] = "WayOut 无法启动。",
+        ["Programs"] = "程序",
         ["Remove?"] = "要移除吗？",
         ["Undo"] = "撤销",
+        ["Remove saved exit"] = "移除已保存出口",
+        ["Saved exit removed"] = "已保存出口已移除",
         ["Later"] = "稍后",
         ["First connection"] = "首次连接",
         ["The first tries can take longer. WayOut tests every way to find a way out, then downloads the config list and routing rules through the tunnel. One or two slow or failed first tries are normal."] = "首次连接可能需要更长时间。WayOut 会逐一尝试各种出路，找到可用出口后，再通过隧道下载配置列表和分流规则。前一两次尝试较慢或失败，都很正常。",
         ["Got it"] = "知道了",
+        ["Done"] = "完成",
+        ["Fraud score"] = "欺诈评分",
+        ["Unsaved settings are not in the log. Tap again to share it anyway."] = "未保存的设置不在日志中。再次点按仍要分享。",
         ["Announcement"] = "公告",
         ["Open link"] = "打开链接",
         ["Download"] = "下载",
@@ -636,6 +1118,7 @@ public static class L10n
         [", selected"] = "，已选中",
         [", not selected"] = "，未选中",
         ["Sharing is off.\nTurn on Share on local network in Settings, then reconnect."] = "分享未开启。\n请在“设置”中开启“在局域网中分享”，然后重新连接。",
+        ["Sharing is off.\nTurn on Share on local network to let other devices use this proxy."] = "分享未开启。\n开启“在局域网中分享”，让其他设备使用此代理。",
         ["No local network found.\nJoin Wi-Fi or start your hotspot, then reopen this panel."] = "未找到局域网。\n请连接 Wi-Fi 或开启热点，然后重新打开此面板。",
         ["1. Join this phone's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. 连接到本机热点。\n2. 用代理应用扫描 QR 码。\n3. 在该应用中连接。",
         ["1. Join the same Wi-Fi as this phone.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. 连接到与本机相同的 Wi-Fi。\n2. 用代理应用扫描 QR 码。\n3. 在该应用中连接。",
@@ -671,12 +1154,20 @@ public static class L10n
         ["Nothing here yet. Tap + to add a subscription link or a single config."] = "这里还什么都没有。点按 + 添加订阅链接或单个配置。",
         ["Use this subscription"] = "使用此订阅",
         ["Use this config"] = "使用此配置",
+        ["Update subscription"] = "更新订阅",
+        ["Auto update every 12 hours"] = "每 12 小时自动更新",
+        ["Auto update could not be saved"] = "自动更新设置未能保存",
+        ["Update failed, cache kept"] = "更新失败，已保留缓存",
+        ["That subscription has no link to update"] = "此订阅没有可更新的链接",
+        ["Updating subscription..."] = "正在更新订阅...",
         ["Removed subscription"] = "已移除订阅",
         ["Removed config"] = "已移除配置",
         ["Add subscription"] = "添加订阅",
         ["Add subscription or config"] = "添加订阅或配置",
         ["Subscription link or config link"] = "订阅链接或配置链接",
         ["Paste or scan a subscription link, or a single config link."] = "粘贴或扫描订阅链接，或单个配置链接。",
+        ["Paste a subscription link or a single config link, or open it from a file."] = "粘贴订阅链接或单个配置链接，或从文件打开。",
+        ["Paste a link or open a file first."] = "请先粘贴链接或打开文件。",
         ["Paste"] = "粘贴",
         ["Scan"] = "扫描",
         ["Paste or scan a link first."] = "请先粘贴或扫描链接。",
@@ -767,6 +1258,7 @@ public static class L10n
         ["Source code, issues and the project page"] = "源代码、问题反馈和项目主页",
         ["Releases"] = "版本发布",
         ["Download the latest APKs"] = "下载最新 APK",
+        ["Download the latest builds"] = "下载最新版本",
         ["Telegram channel"] = "Telegram 频道",
         ["Discuss the app, report issues, request features"] = "讨论应用、反馈问题、提出功能建议",
         ["Check for updates"] = "检查更新",
@@ -778,8 +1270,13 @@ public static class L10n
         ["Update checks talk only to GitHub. While connected they ride the tunnel, never beside it."] = "更新检查只与 GitHub 通信。连接后会走隧道，绝不绕开。",
         ["Update available"] = "有可用更新",
         ["You have the latest version"] = "已是最新版本",
+        ["List proved nothing, fetching a fresh list"] = "列表无可用配置，正在获取新列表",
+        ["Saved exit restored"] = "已恢复保存的出口",
+        ["Routing data updated"] = "路由数据已更新",
+        ["Routing data update failed"] = "路由数据更新失败",
         ["Open release"] = "打开版本发布页",
         ["Update check failed."] = "检查更新失败。",
+        ["No Windows build for this computer."] = "没有适用于此电脑的 Windows 版本。",
         ["GitHub could not be reached."] = "无法连接到 GitHub。",
         ["Connect first, then check again."] = "请先连接，再重新检查。",
         ["No tunnel running for the update"] = "没有可用于更新的隧道在运行",
@@ -935,6 +1432,7 @@ public static class L10n
         ["No answering config, staying"] = "没有有响应的配置，保持当前出口",
         ["No configs for chosen country, checking all"] = "所选国家没有配置，改为检测全部",
         ["No list"] = "没有列表",
+        ["No list, staying"] = "没有列表，保持当前出口",
         ["No saved exits"] = "没有已保存出口",
         ["Parsing list"] = "正在解析列表",
         ["Picked config not answering"] = "选定的配置无响应",
@@ -952,6 +1450,8 @@ public static class L10n
         ["Reading cached list"] = "正在读取缓存列表",
         ["Reconnect timed out"] = "重新连接超时",
         ["Routing data unavailable, routing off"] = "分流数据不可用，分流已关闭",
+        ["Routing data downloading in background, routing off for now"] = "分流数据正在后台下载，分流暂时关闭",
+        ["Routing data ready, applies on next exit switch"] = "分流数据已就绪，下次切换出口时生效",
         ["Saved exit not answering"] = "已保存出口无响应",
         ["Saved exit not answering, staying"] = "已保存出口无响应，保持当前出口",
         ["Saved exit not proven, staying"] = "已保存出口未经验证，保持当前出口",
@@ -995,12 +1495,17 @@ public static class L10n
         ["TUN stays off; SOCKS and system proxy keep working"] = "TUN 保持关闭；SOCKS 和系统代理继续工作",
         ["System proxy failed, SOCKS only"] = "系统代理失败，仅 SOCKS",
         ["Sharing is off"] = "分享未开启",
+        ["Windows"] = "Windows",
         ["Close to tray"] = "关闭到系统托盘",
         ["Start on login"] = "登录时启动",
         ["Connect on start"] = "启动时连接",
         ["Check for updates on launch"] = "启动时检查更新",
         ["Restore previous proxy"] = "恢复之前的代理",
         ["Copy terminal proxy"] = "复制终端代理",
+        ["Terminal proxy for new terminals"] = "为新终端设置终端代理",
+        ["Terminal proxy failed"] = "终端代理设置失败",
+        ["Core failed, reconnecting"] = "核心已停止，正在重新连接",
+        ["Already-open terminals keep the old value. Open a new terminal to use the proxy."] = "已打开的终端会保留旧值。请打开新终端以使用代理。",
         ["Copied"] = "已复制",
         ["Accent"] = "强调色",
         ["Windows accent"] = "Windows 强调色",
@@ -1009,14 +1514,62 @@ public static class L10n
         ["No password. Anyone on the local network can connect."] = "无密码。本地网络上的任何人都可以连接。",
         ["Light size"] = "轻量",
         ["Open release page"] = "打开发布页面",
-        ["Version is available"] = "新版本已发布",
         ["SOCKS only"] = "仅 SOCKS",
         ["Connection status and live speeds"] = "连接状态与实时速度",
         ["Update installed; previous version kept until connected"] = "更新已安装；连接成功前保留旧版本",
         ["Interrupted update rolled back"] = "中断的更新已回滚",
         ["An interrupted update needs your ruling"] = "中断的更新需要你决定",
         ["Copy log"] = "复制日志",
+        ["Copy address"] = "复制地址",
+        ["Port must be a number from 1024 to 65535."] = "端口必须是 1024 到 65535 之间的数字。",
+        ["Blocks other apps' traffic while WayOut searches or has failed, until you retry or disconnect. Split tunneling is off while this is on. Captive portal sign-in is blocked too. VPN mode only. Applies on the next connection."] = "WayOut 正在寻找连接或连接失败时，会阻止其他应用的流量，直到你重试或断开连接。开启此选项时，分应用代理关闭。门户登录页面也会被阻止。仅适用于 VPN 模式。从下次连接开始生效。",
+        ["VPN covers the whole computer. Proxy only also sets the system proxy. SOCKS only serves the SOCKS proxy alone. All can share the SOCKS proxy on your local network while connected, set below. Mode and sharing apply at once; the port applies on the next connection."] = "VPN 覆盖整台电脑。“仅代理”还会设置系统代理。“仅 SOCKS”只提供 SOCKS 代理。所有模式在连接时都可以在局域网中分享 SOCKS 代理，在下方设置。模式和分享立即生效；端口在下次连接时生效。",
+        ["Other devices on this network, or on your hotspot, can use WayOut as their SOCKS proxy while connected. Tap the share button at the top for the QR. Applies at once while connected."] = "连接后，同一网络或你的热点下的其他设备，可将 WayOut 用作 SOCKS 代理。点按顶部的分享按钮查看 QR 码。连接时立即生效。",
+        ["Port must be a number from 1024 to 65535, and not 10819 or 10822."] = "端口必须是 1024 到 65535 之间的数字，且不能是 10819 或 10822。",
+        ["VPN covers the whole computer. Proxy only serves the SOCKS proxy, no VPN. Both can share the SOCKS proxy on your local network while connected, set below. Applies on the next connection."] = "VPN 覆盖整台电脑。仅代理模式只提供 SOCKS 代理，不启用 VPN。两种模式连接后都可在局域网中分享 SOCKS 代理，见下方设置。下次连接时生效。",
+        ["Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and the Windows accent recolor every element."] = "深色是深海军蓝 Obsidian，浅色是珍珠色 Daylight。纯黑会把深色变为真正的黑色，卡片以细线描边。在此之下还可以选择配色主题：当前外观为默认，另有七种强调色和 Windows 强调色，可为每个元素重新配色。",
         ["Save log"] = "保存日志",
+        ["Windows starts WayOut when you sign in and connects it at once. This turns on Start on login and Connect on start together."] = "登录 Windows 时自动启动 WayOut 并立即连接。此选项会同时开启“登录时启动”和“启动时连接”。",
+        ["Iranian and local sites and addresses open directly, and so does BitTorrent traffic. Ads are blocked, and UDP to port 443 is blocked. The rest goes through your connection. Changes apply on the next connection or exit switch."] = "伊朗和本地网站与地址直接打开，BitTorrent 流量也直连。广告会被拦截，UDP 443 端口也会被拦截。其余流量走你的连接。更改在下次连接或切换出口时生效。",
+        ["Choose which apps use WayOut. Changes apply on the next connection."] = "选择哪些应用使用 WayOut。更改在下次连接时生效。",
+        ["One process name per line, like firefox.exe. Split tunneling works in VPN mode. Local SOCKS users still choose the proxy themselves."] = "每行写一个进程名，例如 firefox.exe。分应用代理在 VPN 模式下工作。本地 SOCKS 用户仍需自行选择代理。",
+        ["Downloads at connect. Saved source:"] = "连接时下载。已保存来源：",
+        ["Updated"] = "已更新",
+        ["Saved source:"] = "已保存来源：",
+        ["Update failed. Connect first, then try again."] = "更新失败。请先连接，再重试。",
+        ["PROVENANCE"] = "来源",
+        ["Upstream"] = "上游项目",
+        ["Source"] = "源代码",
+        ["Build"] = "构建版本",
+        ["Signing identity"] = "签名身份",
+        ["Official WayOut signing identity"] = "WayOut 官方签名身份",
+        ["Different signing identity"] = "不同的签名身份",
+        ["Unsigned or unreadable signing identity"] = "未签名或签名身份无法读取",
+        ["Use saved exits"] = "使用已保存出口",
+        ["Refresh subscription"] = "刷新订阅",
+        ["Remove subscription"] = "删除订阅",
+        ["Remove config"] = "删除配置",
+        ["You can also drop a text file here."] = "也可以把文本文件拖到这里。",
+        ["Open file"] = "打开文件",
+        ["Text files"] = "文本文件",
+        ["All files"] = "所有文件",
+        ["1. Join the same Wi-Fi as this computer.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. 连接到与这台电脑相同的 Wi-Fi。\n2. 用代理应用扫描 QR 码。\n3. 在该应用中连接。",
+        ["Scan with a proxy app"] = "用代理应用扫描",
+        ["Split tunneling off while kill switch is on"] = "Kill switch 开启时，分应用代理保持关闭",
+        ["Select apps for split tunneling first"] = "请先选择分应用代理的应用",
+        ["Speed test"] = "测速",
+        ["Running"] = "运行中",
+        ["No reading yet"] = "尚无读数",
+        ["percent complete"] = "% 已完成",
+        ["{0}% complete"] = "已完成 {0}%",
+        ["milliseconds"] = "毫秒",
+        ["{0} milliseconds"] = "{0} 毫秒",
+        ["Version {0}"] = "版本 {0}",
+        ["Sharing could not start on this network"] = "无法在此网络上开启分享",
+        ["Sharing could not start on this network.\nAnother app may be using the port, or the address is gone. Turn sharing off and on to try again."] = "无法在此网络上开启分享。\n可能有其他应用占用了端口，或地址已消失。关闭再开启分享以重试。",
+        ["1. Join this computer's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. 连接到这台电脑的热点。\n2. 用代理应用扫描 QR 码。\n3. 在该应用中连接。",
+        ["Share address changed"] = "分享地址已更改",
+        ["Allow WayOut in Windows Firewall so other devices can connect"] = "在 Windows 防火墙中允许 WayOut，其他设备才能连接",
     };
 
     private static readonly Dictionary<string, string> Ru = new()
@@ -1062,12 +1615,20 @@ public static class L10n
         ["Close sheet"] = "Закрыть панель",
         ["Clear"] = "Очистить",
         ["Add"] = "Добавить",
+        ["Add app"] = "Добавить приложение",
+        ["WayOut could not start."] = "WayOut не удалось запустить.",
+        ["Programs"] = "Программы",
         ["Remove?"] = "Удалить?",
         ["Undo"] = "Отменить",
+        ["Remove saved exit"] = "Удалить сохранённый выход",
+        ["Saved exit removed"] = "Сохранённый выход удалён",
         ["Later"] = "Позже",
         ["First connection"] = "Первое подключение",
         ["The first tries can take longer. WayOut tests every way to find a way out, then downloads the config list and routing rules through the tunnel. One or two slow or failed first tries are normal."] = "Первые попытки могут занять больше времени. WayOut проверяет все пути наружу, затем скачивает через туннель список конфигураций и правила маршрутизации. Одна-две медленные или неудачные первые попытки в начале, это нормально.",
         ["Got it"] = "Понятно",
+        ["Done"] = "Готово",
+        ["Fraud score"] = "Оценка мошенничества",
+        ["Unsaved settings are not in the log. Tap again to share it anyway."] = "Несохранённые настройки не попадут в журнал. Нажмите ещё раз, чтобы всё равно поделиться.",
         ["Announcement"] = "Объявление",
         ["Open link"] = "Открыть ссылку",
         ["Download"] = "Скачивание",
@@ -1079,6 +1640,7 @@ public static class L10n
         [", selected"] = ", выбрано",
         [", not selected"] = ", не выбрано",
         ["Sharing is off.\nTurn on Share on local network in Settings, then reconnect."] = "Общий доступ выключен.\nВключите «Доступ по локальной сети» в настройках и переподключитесь.",
+        ["Sharing is off.\nTurn on Share on local network to let other devices use this proxy."] = "Общий доступ выключен.\nВключите «Доступ по локальной сети», чтобы другие устройства могли пользоваться этим прокси.",
         ["No local network found.\nJoin Wi-Fi or start your hotspot, then reopen this panel."] = "Локальная сеть не найдена.\nПодключитесь к Wi-Fi или включите точку доступа, затем снова откройте эту панель.",
         ["1. Join this phone's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. Подключитесь к точке доступа этого телефона.\n2. Отсканируйте QR-код в прокси-приложении.\n3. Подключитесь в этом приложении.",
         ["1. Join the same Wi-Fi as this phone.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. Подключитесь к той же сети Wi-Fi, что и этот телефон.\n2. Отсканируйте QR-код в прокси-приложении.\n3. Подключитесь в этом приложении.",
@@ -1114,12 +1676,20 @@ public static class L10n
         ["Nothing here yet. Tap + to add a subscription link or a single config."] = "Здесь пока пусто. Нажмите +, чтобы добавить ссылку подписки или отдельный конфиг.",
         ["Use this subscription"] = "Использовать эту подписку",
         ["Use this config"] = "Использовать этот конфиг",
+        ["Update subscription"] = "Обновить подписку",
+        ["Auto update every 12 hours"] = "Автообновление каждые 12 часов",
+        ["Auto update could not be saved"] = "Не удалось сохранить автообновление",
+        ["Update failed, cache kept"] = "Обновление не удалось, кэш сохранён",
+        ["That subscription has no link to update"] = "У этой подписки нет ссылки для обновления",
+        ["Updating subscription..."] = "Обновление подписки...",
         ["Removed subscription"] = "Подписка удалена",
         ["Removed config"] = "Конфиг удалён",
         ["Add subscription"] = "Добавить подписку",
         ["Add subscription or config"] = "Добавить подписку или конфиг",
         ["Subscription link or config link"] = "Ссылка подписки или конфига",
         ["Paste or scan a subscription link, or a single config link."] = "Вставьте или отсканируйте ссылку подписки или отдельного конфига.",
+        ["Paste a subscription link or a single config link, or open it from a file."] = "Вставьте ссылку подписки или отдельного конфига, или откройте её из файла.",
+        ["Paste a link or open a file first."] = "Сначала вставьте ссылку или откройте файл.",
         ["Paste"] = "Вставить",
         ["Scan"] = "Сканировать",
         ["Paste or scan a link first."] = "Сначала вставьте или отсканируйте ссылку.",
@@ -1210,6 +1780,7 @@ public static class L10n
         ["Source code, issues and the project page"] = "Исходный код, вопросы и страница проекта",
         ["Releases"] = "Релизы",
         ["Download the latest APKs"] = "Скачать последние APK",
+        ["Download the latest builds"] = "Скачать последние сборки",
         ["Telegram channel"] = "Telegram-канал",
         ["Discuss the app, report issues, request features"] = "Обсуждение приложения, сообщения об ошибках, запросы функций",
         ["Check for updates"] = "Проверить обновления",
@@ -1221,8 +1792,13 @@ public static class L10n
         ["Update checks talk only to GitHub. While connected they ride the tunnel, never beside it."] = "Проверка обновлений обращается только к GitHub. При подключении она идёт через туннель, никогда мимо него.",
         ["Update available"] = "Доступно обновление",
         ["You have the latest version"] = "У вас последняя версия",
+        ["List proved nothing, fetching a fresh list"] = "Список ничего не дал, загружаем свежий список",
+        ["Saved exit restored"] = "Сохранённый выход восстановлен",
+        ["Routing data updated"] = "Данные маршрутизации обновлены",
+        ["Routing data update failed"] = "Не удалось обновить данные маршрутизации",
         ["Open release"] = "Открыть релиз",
         ["Update check failed."] = "Не удалось проверить обновления.",
+        ["No Windows build for this computer."] = "Нет версии для Windows для этого компьютера.",
         ["GitHub could not be reached."] = "Не удалось связаться с GitHub.",
         ["Connect first, then check again."] = "Сначала подключитесь, затем проверьте снова.",
         ["No tunnel running for the update"] = "Туннель для обновления не запущен",
@@ -1378,6 +1954,7 @@ public static class L10n
         ["No answering config, staying"] = "Нет отвечающего конфига, остаёмся",
         ["No configs for chosen country, checking all"] = "Нет конфигов для выбранной страны, проверяем все",
         ["No list"] = "Нет списка",
+        ["No list, staying"] = "Нет списка, остаёмся",
         ["No saved exits"] = "Нет сохранённых выходов",
         ["Parsing list"] = "Разбор списка",
         ["Picked config not answering"] = "Выбранный конфиг не отвечает",
@@ -1395,6 +1972,8 @@ public static class L10n
         ["Reading cached list"] = "Чтение кэшированного списка",
         ["Reconnect timed out"] = "Время переподключения истекло",
         ["Routing data unavailable, routing off"] = "Данные маршрутизации недоступны, маршрутизация выключена",
+        ["Routing data downloading in background, routing off for now"] = "Данные маршрутизации скачиваются в фоне, маршрутизация пока выключена",
+        ["Routing data ready, applies on next exit switch"] = "Данные маршрутизации готовы, применятся при следующей смене выхода",
         ["Saved exit not answering"] = "Сохранённый выход не отвечает",
         ["Saved exit not answering, staying"] = "Сохранённый выход не отвечает, остаёмся",
         ["Saved exit not proven, staying"] = "Сохранённый выход не подтверждён, остаёмся",
@@ -1438,12 +2017,17 @@ public static class L10n
         ["TUN stays off; SOCKS and system proxy keep working"] = "TUN остаётся выключенным; SOCKS и системный прокси продолжают работать",
         ["System proxy failed, SOCKS only"] = "Системный прокси не сработал, только SOCKS",
         ["Sharing is off"] = "Общий доступ выключен",
+        ["Windows"] = "Windows",
         ["Close to tray"] = "Сворачивать в трей",
         ["Start on login"] = "Запускать при входе",
         ["Connect on start"] = "Подключаться при запуске",
         ["Check for updates on launch"] = "Проверять обновления при запуске",
         ["Restore previous proxy"] = "Восстановить прежний прокси",
         ["Copy terminal proxy"] = "Копировать прокси для терминала",
+        ["Terminal proxy for new terminals"] = "Прокси терминала для новых терминалов",
+        ["Terminal proxy failed"] = "Не удалось настроить прокси терминала",
+        ["Core failed, reconnecting"] = "Ядро остановилось, переподключение",
+        ["Already-open terminals keep the old value. Open a new terminal to use the proxy."] = "Уже открытые терминалы сохранят старое значение. Откройте новый терминал, чтобы использовать прокси.",
         ["Copied"] = "Скопировано",
         ["Accent"] = "Акцент",
         ["Windows accent"] = "Акцент Windows",
@@ -1452,13 +2036,61 @@ public static class L10n
         ["No password. Anyone on the local network can connect."] = "Без пароля подключиться сможет любой в локальной сети.",
         ["Light size"] = "Лёгкий",
         ["Open release page"] = "Открыть страницу релиза",
-        ["Version is available"] = "Доступна новая версия",
         ["SOCKS only"] = "Только SOCKS",
         ["Connection status and live speeds"] = "Статус подключения и скорость в реальном времени",
         ["Update installed; previous version kept until connected"] = "Обновление установлено; прежняя версия сохранена до подключения",
         ["Interrupted update rolled back"] = "Прерванное обновление откачено",
         ["An interrupted update needs your ruling"] = "Прерванное обновление требует вашего решения",
         ["Copy log"] = "Копировать журнал",
+        ["Copy address"] = "Копировать адрес",
+        ["Port must be a number from 1024 to 65535."] = "Порт должен быть числом от 1024 до 65535.",
+        ["Blocks other apps' traffic while WayOut searches or has failed, until you retry or disconnect. Split tunneling is off while this is on. Captive portal sign-in is blocked too. VPN mode only. Applies on the next connection."] = "Пока WayOut ищет соединение или соединение не удалось, блокирует трафик других приложений, пока вы не повторите попытку или не отключитесь. При включённом параметре раздельное туннелирование выключено. Вход через портал авторизации тоже блокируется. Только в режиме VPN. Применяется при следующем подключении.",
+        ["VPN covers the whole computer. Proxy only also sets the system proxy. SOCKS only serves the SOCKS proxy alone. All can share the SOCKS proxy on your local network while connected, set below. Mode and sharing apply at once; the port applies on the next connection."] = "VPN охватывает весь компьютер. «Только прокси» также настраивает системный прокси. «Только SOCKS» предоставляет только SOCKS-прокси. Все режимы могут делиться SOCKS-прокси в локальной сети во время подключения, настройка ниже. Режим и общий доступ применяются сразу; порт применяется при следующем подключении.",
+        ["Other devices on this network, or on your hotspot, can use WayOut as their SOCKS proxy while connected. Tap the share button at the top for the QR. Applies at once while connected."] = "Другие устройства в этой сети или на вашей точке доступа смогут использовать WayOut как SOCKS-прокси, пока вы подключены. Нажмите кнопку общего доступа сверху, чтобы показать QR-код. Применяется сразу во время подключения.",
+        ["Port must be a number from 1024 to 65535, and not 10819 or 10822."] = "Порт должен быть числом от 1024 до 65535 и не должен быть 10819 или 10822.",
+        ["VPN covers the whole computer. Proxy only serves the SOCKS proxy, no VPN. Both can share the SOCKS proxy on your local network while connected, set below. Applies on the next connection."] = "VPN охватывает весь компьютер. В режиме «Только прокси» работает только SOCKS-прокси, без VPN. В обоих режимах при подключении можно раздавать SOCKS-прокси по локальной сети, настройка ниже. Применяется при следующем подключении.",
+        ["Dark is the deep navy Obsidian. Light is the pearl Daylight. Pure black turns dark into true black, cards outlined in hairline. Under them, pick a color theme: the current look stays the default, seven accents and the Windows accent recolor every element."] = "Тёмная тема: глубокий синий Obsidian. Светлая: жемчужный Daylight. Чисто чёрная превращает тёмную в настоящий чёрный, карточки обведены тонкой линией. Ниже выберите цветовую тему: текущий вид останется по умолчанию, семь акцентов и акцентный цвет Windows перекрасят каждый элемент.",
         ["Save log"] = "Сохранить журнал",
+        ["Windows starts WayOut when you sign in and connects it at once. This turns on Start on login and Connect on start together."] = "Windows запускает WayOut при входе и сразу подключает. Этот параметр включает запуск при входе и подключение при старте вместе.",
+        ["Iranian and local sites and addresses open directly, and so does BitTorrent traffic. Ads are blocked, and UDP to port 443 is blocked. The rest goes through your connection. Changes apply on the next connection or exit switch."] = "Иранские и локальные сайты и адреса открываются напрямую, как и трафик BitTorrent. Реклама блокируется, UDP на порт 443 тоже. Остальное идёт через ваше подключение. Изменения применяются при следующем подключении или смене выхода.",
+        ["Choose which apps use WayOut. Changes apply on the next connection."] = "Выберите, какие приложения используют WayOut. Изменения применяются при следующем подключении.",
+        ["One process name per line, like firefox.exe. Split tunneling works in VPN mode. Local SOCKS users still choose the proxy themselves."] = "Одно имя процесса в строке, например firefox.exe. Раздельное туннелирование работает в режиме VPN. Пользователи локального SOCKS по-прежнему выбирают прокси сами.",
+        ["Downloads at connect. Saved source:"] = "Скачивается при подключении. Сохранённый источник:",
+        ["Updated"] = "Обновлено",
+        ["Saved source:"] = "Сохранённый источник:",
+        ["Update failed. Connect first, then try again."] = "Обновление не удалось. Сначала подключитесь, затем попробуйте снова.",
+        ["PROVENANCE"] = "ПРОИСХОЖДЕНИЕ",
+        ["Upstream"] = "Исходный проект",
+        ["Source"] = "Источник",
+        ["Build"] = "Сборка",
+        ["Signing identity"] = "Идентичность подписи",
+        ["Official WayOut signing identity"] = "Официальная подпись WayOut",
+        ["Different signing identity"] = "Другая идентичность подписи",
+        ["Unsigned or unreadable signing identity"] = "Без подписи или подпись не читается",
+        ["Use saved exits"] = "Использовать сохранённые выходы",
+        ["Refresh subscription"] = "Обновить подписку",
+        ["Remove subscription"] = "Удалить подписку",
+        ["Remove config"] = "Удалить конфиг",
+        ["You can also drop a text file here."] = "Сюда можно также перетащить текстовый файл.",
+        ["Open file"] = "Открыть файл",
+        ["Text files"] = "Текстовые файлы",
+        ["All files"] = "Все файлы",
+        ["1. Join the same Wi-Fi as this computer.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. Подключитесь к той же сети Wi-Fi, что и этот компьютер.\n2. Отсканируйте QR-код в приложении прокси.\n3. Подключитесь в этом приложении.",
+        ["Scan with a proxy app"] = "Отсканируйте в приложении прокси",
+        ["Split tunneling off while kill switch is on"] = "Раздельное туннелирование выключено, пока включён kill switch",
+        ["Select apps for split tunneling first"] = "Сначала выберите приложения для раздельного туннелирования",
+        ["Speed test"] = "Тест скорости",
+        ["Running"] = "Выполняется",
+        ["No reading yet"] = "Пока нет показаний",
+        ["percent complete"] = "процентов завершено",
+        ["{0}% complete"] = "Завершено: {0}%",
+        ["milliseconds"] = "миллисекунд",
+        ["{0} milliseconds"] = "{0} мс",
+        ["Version {0}"] = "Версия {0}",
+        ["Sharing could not start on this network"] = "Не удалось включить общий доступ в этой сети",
+        ["Sharing could not start on this network.\nAnother app may be using the port, or the address is gone. Turn sharing off and on to try again."] = "Не удалось включить общий доступ в этой сети.\nПорт может быть занят другим приложением, или адрес исчез. Выключите и включите общий доступ, чтобы повторить.",
+        ["1. Join this computer's hotspot.\n2. Scan the QR with a proxy app.\n3. Connect in that app."] = "1. Подключитесь к точке доступа этого компьютера.\n2. Отсканируйте QR-код в приложении прокси.\n3. Подключитесь в этом приложении.",
+        ["Share address changed"] = "Адрес общего доступа изменился",
+        ["Allow WayOut in Windows Firewall so other devices can connect"] = "Разрешите WayOut в брандмауэре Windows, чтобы другие устройства могли подключаться",
     };
 }

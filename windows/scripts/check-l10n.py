@@ -71,6 +71,40 @@ for path in glob.glob(os.path.join(root, 'src/**/*.cs'), recursive=True):
         if unq(lit) not in fa:
             fails.append(f'{os.path.relpath(path, root)}: '
                          f'L10n.T({unq(lit)!r}) is not a table key')
+    # Session steps render through L10n.T(step.Text), so their
+    # literals are displayed text too and must be table keys.
+    for lit in re.findall(r'AddStep\(\s*(' + STR + r')', read(path)):
+        if unq(lit) not in fa:
+            fails.append(f'{os.path.relpath(path, root)}: '
+                         f'AddStep({unq(lit)!r}) is not a table key')
+
+# Dynamic-key roads the L10n.T scan cannot see: tray items,
+# update MessageKey, provenance signing identity and speed
+# test errors render through L10n.T(variable), so their
+# literals are displayed text too.
+dynamic = (
+    ('src/WayOut.App/Tray.cs',
+     r'\b(?:Item|AddMode)\(\s*(' + STR + r')'),
+    ('src/WayOut.App/UpdateCheck.cs',
+     r'UpdateFailure\.\w+(?:\s+or\s+UpdateFailure\.\w+)?'
+     r'\s*=>\s*(' + STR + r')'),
+    ('src/WayOut.App/Provenance.cs',
+     r'\?\s*(' + STR + r')\s*\n\s*:\s*(' + STR + r')'),
+)
+for rel, pattern in dynamic:
+    for match in re.findall(pattern,
+                            read(os.path.join(root, rel))):
+        for lit in (match if isinstance(match, tuple)
+                    else (match,)):
+            if lit and unq(lit) not in fa:
+                fails.append(f'{rel}: dynamic key '
+                             f'{unq(lit)!r} is not a table key')
+speed = read(os.path.join(root, 'src/WayOut.App/SpeedTest.cs'))
+for lit in re.findall(r'Error\s*=.*?(' + STR + r')',
+                      speed, re.S):
+    if unq(lit) and unq(lit) not in fa:
+        fails.append(f'SpeedTest.cs: error key {unq(lit)!r} '
+                     f'is not a table key')
 
 footer_key = 'Made with love ♥️ in Iran'
 footer = {
@@ -86,7 +120,7 @@ for lang, table in (('fa', fa), ('zh', zh), ('ru', ru)):
     if '\n' in footer[lang]:
         fails.append(f'footer {lang}: not one line')
 
-for native in ('"English"', '"فارسی"', '"简体中文"', '"Русский"'):
+for native in ('"English"', '"پارسی"', '"简体中文"', '"Русский"'):
     if native not in l10n:
         fails.append(f'L10n.cs: native picker name {native} missing')
 for const in ('English = "en"', 'Persian = "fa"',
@@ -94,9 +128,17 @@ for const in ('English = "en"', 'Persian = "fa"',
     if const not in l10n:
         fails.append(f'L10n.cs: language constant {const} missing')
 
-# Android cross-check, only when that tree is on this machine.
+# Android cross-check. A windows-only human run without an
+# argument skips it when that tree is absent, but an
+# explicit argument (CI passes the repo root) is a promise
+# the tree stands there: a moved L10n.kt must fail this
+# gate, never silently drop the parity check.
 kt_path = os.path.join(
     android, 'app/src/main/java/app/wayout/L10n.kt')
+if len(sys.argv) > 1 and not os.path.exists(kt_path):
+    fails.append(
+        f'Android L10n.kt missing under explicit tree '
+        f'{android}: {kt_path}')
 if os.path.exists(kt_path):
     kt = read(kt_path)
 

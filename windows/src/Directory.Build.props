@@ -1,0 +1,17 @@
+<Project>
+  <!-- One publisher identity on every shipped assembly, app,
+       helper and libraries alike: Explorer, SmartScreen and the
+       UAC prompt read the same justVisiting992 AGPL line the
+       app exe already carried. Version is stamped by
+       scripts/package-windows.ps1 from the release version. -->
+  <PropertyGroup>
+    <Product>WayOut</Product>
+    <Company>justVisiting992</Company>
+    <Authors>justVisiting992</Authors>
+    <Copyright>Copyright justVisiting992, AGPL-3.0</Copyright>
+    <!-- OS floor compile-enforced: Windows 10 1809 (17763), the
+         Inno MinVersion floor. Newer APIs must be guarded
+         explicitly; CA1416 names any unguarded use. -->
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+  </PropertyGroup>
+</Project>

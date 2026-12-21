@@ -52,6 +52,12 @@
     <Using Remove="System.Windows.Forms" />
   </ItemGroup>
   <ItemGroup>
+    <!-- App tests drive internal seams (split picker, network key
+         parity). Declared here, never injected by local tooling:
+         a missing grant must fail CI, not hide until the runner. -->
+    <InternalsVisibleTo Include="WayOut.App.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\WayOut.Core\WayOut.Core.csproj" />
     <ProjectReference Include="..\WayOut.Engine\WayOut.Engine.csproj" />
     <ProjectReference Include="..\WayOut.Windows\WayOut.Windows.csproj" />
@@ -60,7 +66,10 @@
     <!-- Fonts decoded at build time from app/font base64 chunks by
          scripts/decode-fonts.py, SHA-256 verified, never duplicated. -->
     <Resource Include="..\..\assets\fonts\Vazirmatn-Regular.ttf" Link="Assets\Vazirmatn-Regular.ttf" />
+    <Resource Include="..\..\assets\fonts\Vazirmatn-Medium.ttf" Link="Assets\Vazirmatn-Medium.ttf" />
     <Resource Include="..\..\assets\fonts\Vazirmatn-Bold.ttf" Link="Assets\Vazirmatn-Bold.ttf" />
+    <Resource Include="..\..\assets\fonts\Rajdhani-SemiBold.ttf" Link="Assets\Rajdhani-SemiBold.ttf" />
+    <Resource Include="..\..\assets\fonts\Rajdhani-Bold.ttf" Link="Assets\Rajdhani-Bold.ttf" />
     <Resource Include="Assets\WayOut.png" />
   </ItemGroup>
 </Project>

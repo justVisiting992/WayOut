@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Modified file. Chain shape copied from patterniha/PattN, branch
 // my-releases, Services/CoreConfig/V2ray/V2rayAetherService.cs
 // (BuildAetherSecondaryInbound, BuildAetherExitRule, GenAether) and
@@ -79,12 +80,20 @@ public sealed class ChainConfigException(string message) : Exception(message);
 
 public static class ChainConfig
 {
+    // One shared options instance: a fresh JsonSerializerOptions
+    // per build throws away its internal caches every chain
+    // start, test batch and reselection.
+    private static readonly JsonSerializerOptions IndentedJson =
+        new() { WriteIndented = true };
     private static readonly IReadOnlyList<string> RefusedProtocols =
         Array.AsReadOnly(new[] { "freedom", "blackhole", "dns", "loopback" });
     private static readonly IReadOnlyList<string> ReservedTags = Array.AsReadOnly(new[]
         { EngineConstants.SecondarySocksTag, EngineConstants.ExitNodeTag,
           EngineConstants.AetherEntryTag, EngineConstants.ExitOutTag,
-          EngineConstants.LocalInboundTag, TunInbound.TunTag });
+          EngineConstants.LocalInboundTag, TunInbound.TunTag,
+          RoutingRules.DirectTag, RoutingRules.BlockTag,
+          RoutingRules.LanGuestInboundTag, DnsConfig.DnsOutTag,
+          DnsConfig.ModuleTag, DnsConfig.DomesticTag });
 
     /// <summary>
     /// Serving config for SOCKS mode: local mixed inbound to the serving
@@ -131,7 +140,7 @@ public static class ChainConfig
                 },
             },
         };
-        return config.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        return config.ToJsonString(IndentedJson);
     }
 
     /// <summary>
@@ -181,7 +190,7 @@ public static class ChainConfig
                 },
             },
         };
-        return config.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        return config.ToJsonString(IndentedJson);
     }
 
     internal static string RequirePhysicalInterface(string? physicalInterface)
@@ -250,13 +259,14 @@ public static class ChainConfig
                 ["rules"] = rules,
             },
         };
-        return config.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        return config.ToJsonString(IndentedJson);
     }
 
     /// <summary>
     /// The supervisor spawn contract. A config may run only if it is
     /// exactly the built shape: loopback inbounds only, secondary
-    /// password authenticated on its fixed port, rule 0 secondary to
+    /// password authenticated (fixed port in the supervisor shape,
+    /// moved off it in the TUN shape), rule 0 secondary to
     /// exit-node, every non-secondary inbound routed only to a chained
     /// exit, every exit dialed through Aether, no other freedom,
     /// blackhole, dns or loopback outbound, and a TUN inbound only
@@ -280,7 +290,7 @@ public static class ChainConfig
         foreach (var key in config.Select(pair => pair.Key))
         {
             if (key is not ("log" or "inbounds" or "outbounds" or "routing"
-                or "stats" or "api" or "policy"))
+                or "stats" or "api" or "policy" or "dns"))
             {
                 throw new ChainConfigException($"chain config carries an unbuilt section: {key}");
             }
@@ -300,10 +310,18 @@ public static class ChainConfig
         }
 
         ValidateStatsShape(config);
+        ValidateDnsShape(config);
         var inboundTags = new HashSet<string>(StringComparer.Ordinal);
-        var ports = new HashSet<int>();
+        var ports = new HashSet<string>(StringComparer.Ordinal);
         SecondaryCredentials? credentials = null;
-        var hasTun = false;
+        // The TUN shape is decided before the inbound walk: the
+        // helper TUN config moves its secondary off the fixed
+        // supervisor port so it can never capture Aether upstream
+        // (InboundConfig.ApplyTun), while every supervisor shape
+        // keeps the secondary on the fixed port Aether proves
+        // against. One validator, two shapes, never both rules.
+        var hasTun = inbounds.Any(inbound =>
+            TextOf(inbound["tag"]) == TunInbound.TunTag);
         foreach (var inbound in inbounds)
         {
             var tag = TextOf(inbound["tag"])
@@ -320,7 +338,9 @@ public static class ChainConfig
                 var apiSettings = inbound["settings"] as JsonObject;
                 if (protocol != "dokodemo-door"
                     || TextOf(inbound["listen"]) != EngineConstants.Loopback
-                    || TextOf(apiSettings?["address"]) != EngineConstants.Loopback)
+                    || TextOf(apiSettings?["address"]) != EngineConstants.Loopback
+                    || apiSettings is null || apiSettings.Count != 1
+                    || inbound.Count != 5)
                 {
                     throw new ChainConfigException(
                         "api inbound must be dokodemo-door on loopback to loopback");
@@ -330,7 +350,7 @@ public static class ChainConfig
                 if (apiPort is < 1 or > 65535
                     || apiPort == EngineConstants.AetherListenPort
                     || apiPort == EngineConstants.SecondaryPort
-                    || !ports.Add(apiPort))
+                    || !ports.Add(EngineConstants.Loopback + ":" + apiPort))
                 {
                     throw new ChainConfigException($"api inbound port {apiPort} is not usable");
                 }
@@ -342,16 +362,19 @@ public static class ChainConfig
                 {
                     throw new ChainConfigException("tun inbound must use the tun protocol");
                 }
-                hasTun = true;
+                ValidateTunInbound(inbound);
                 continue;
             }
-            // Loopback only, except the local inbound in explicit
-            // LAN sharing shape (0.0.0.0, still routed only to a
-            // chained exit by the rule check below).
+            // Loopback only, except the separate LAN guest inbound
+            // on its interface address. Guest traffic is routed
+            // only to a chained exit or block by the rule check.
             var listen = TextOf(inbound["listen"]);
-            if (protocol != "mixed"
-                || (listen != EngineConstants.Loopback
-                    && !(tag == EngineConstants.LocalInboundTag && listen == "0.0.0.0")))
+            var isGuest = tag == RoutingRules.LanGuestInboundTag;
+            if (isGuest
+                ? protocol != "socks" || listen is null or
+                    EngineConstants.Loopback or "0.0.0.0" or "::"
+                : protocol != "mixed" ||
+                    listen != EngineConstants.Loopback)
             {
                 throw new ChainConfigException(
                     $"chain inbound {tag} must be mixed on loopback only");
@@ -359,18 +382,29 @@ public static class ChainConfig
             var port = IntOf(inbound["port"])
                 ?? throw new ChainConfigException($"chain inbound {tag} has no port");
             if (port is < 1 or > 65535 || port == EngineConstants.AetherListenPort
-                || !ports.Add(port))
+                || !ports.Add((listen ?? "") + ":" + port))
             {
                 throw new ChainConfigException($"chain inbound {tag} port {port} is not usable");
             }
             var settings = inbound["settings"] as JsonObject;
+            ValidateInboundSettings(inbound, tag, settings);
             if (tag == EngineConstants.SecondarySocksTag)
             {
-                if (port != EngineConstants.SecondaryPort
+                // Supervisor shape: fixed port, the one Aether
+                // upstream dials. TUN shape: any other port, so
+                // the helper core can never take the supervisor
+                // secondary socket and capture that upstream.
+                var portOk = hasTun
+                    ? port != EngineConstants.SecondaryPort
+                    : port == EngineConstants.SecondaryPort;
+                if (!portOk
                     || TextOf(settings?["auth"]) != "password")
                 {
-                    throw new ChainConfigException(
-                        "secondary inbound must be password authenticated on its fixed port");
+                    throw new ChainConfigException(hasTun
+                        ? "TUN secondary inbound must be password " +
+                          "authenticated off the fixed supervisor port"
+                        : "secondary inbound must be password " +
+                          "authenticated on its fixed port");
                 }
                 var accounts = settings?["accounts"] as JsonArray;
                 if (accounts is not { Count: 1 }
@@ -459,6 +493,39 @@ public static class ChainConfig
                 sawExitNode = true;
                 continue;
             }
+            if (tag == RoutingRules.DirectTag)
+            {
+                var bind = TextOf(sockopt?["interface"]);
+                if (protocol != "freedom" ||
+                    sockopt?["dialerProxy"] != null ||
+                    bind is not null &&
+                    (string.IsNullOrWhiteSpace(bind) ||
+                     string.Equals(bind.Trim(), TunInbound.AdapterName,
+                         StringComparison.OrdinalIgnoreCase)))
+                    throw new ChainConfigException(
+                        "direct outbound must be plain freedom bound " +
+                        "to a physical interface or unbound");
+                continue;
+            }
+            if (tag == RoutingRules.BlockTag)
+            {
+                if (protocol != "blackhole" ||
+                    sockopt?["dialerProxy"] != null)
+                    throw new ChainConfigException(
+                        "block outbound must be plain blackhole");
+                continue;
+            }
+            if (tag == DnsConfig.DnsOutTag)
+            {
+                var dnsSettings = outbound["settings"] as JsonObject;
+                if (protocol != "dns"
+                    || IntOf(dnsSettings?["userLevel"]) != 12
+                    || sockopt?["dialerProxy"] != null
+                    || outbound.Count != 3)
+                    throw new ChainConfigException(
+                        "dns-out must be the built DNS protocol outbound");
+                continue;
+            }
             if (RefusedProtocols.Contains(protocol, StringComparer.OrdinalIgnoreCase)
                 || protocol.Length == 0)
             {
@@ -481,40 +548,280 @@ public static class ChainConfig
         for (var i = 0; i < rules.Count; i++)
         {
             var rule = rules[i];
-            var inboundTag = (rule["inboundTag"] as JsonArray) is { Count: 1 } tags
-                ? TextOf(tags[0])
-                : null;
+            List<string>? ruleInboundTags = null;
+            if (rule["inboundTag"] is not null)
+            {
+                if (rule["inboundTag"] is not JsonArray inboundArray ||
+                    inboundArray.Any(node =>
+                        string.IsNullOrWhiteSpace(TextOf(node))))
+                    throw new ChainConfigException(
+                        $"chain routing rule {i} inboundTag is not a built tag list");
+                ruleInboundTags = inboundArray
+                    .Select(node => TextOf(node)!).ToList();
+                if (ruleInboundTags.Distinct(StringComparer.Ordinal)
+                        .Count() != ruleInboundTags.Count)
+                    throw new ChainConfigException(
+                        $"chain routing rule {i} inboundTag repeats");
+            }
             var outboundTag = TextOf(rule["outboundTag"]);
-            if (inboundTag == "api-in" && outboundTag == "api-in"
-                && TextOf(rule["type"]) == "field")
+            if (ruleInboundTags is { Count: 1 } &&
+                ruleInboundTags[0] == "api-in" && outboundTag == "api-in" &&
+                TextOf(rule["type"]) == "field" && rule.Count == 3)
             {
                 continue;
             }
-            if (TextOf(rule["type"]) != "field" || inboundTag == null || outboundTag == null
-                || !inboundTags.Contains(inboundTag) || !outboundTags.Contains(outboundTag))
+            foreach (var key in rule.Select(pair => pair.Key))
             {
-                throw new ChainConfigException($"chain routing rule {i} is not a built field rule");
+                if (key is not ("type" or "ip" or "domain" or "source"
+                    or "inboundTag" or "outboundTag" or "port"
+                    or "network" or "protocol" or "process"))
+                    throw new ChainConfigException(
+                        $"chain routing rule {i} carries an unbuilt field: {key}");
             }
-            if (i == 0
-                && (inboundTag != EngineConstants.SecondarySocksTag
-                    || outboundTag != EngineConstants.ExitNodeTag))
+            if (TextOf(rule["type"]) != "field" || outboundTag == null ||
+                !outboundTags.Contains(outboundTag) ||
+                ruleInboundTags is not null &&
+                ruleInboundTags.Any(tag => !inboundTags.Contains(tag)
+                    && tag != DnsConfig.ModuleTag
+                    && tag != DnsConfig.DomesticTag))
+            {
+                throw new ChainConfigException(
+                    $"chain routing rule {i} is not a built field rule");
+            }
+            if (i == 0 &&
+                (ruleInboundTags is not { Count: 1 } ||
+                 ruleInboundTags[0] != EngineConstants.SecondarySocksTag ||
+                 outboundTag != EngineConstants.ExitNodeTag))
             {
                 throw new ChainConfigException(
                     "chain routing rule 0 must send secondary to exit-node");
             }
-            if (inboundTag == EngineConstants.SecondarySocksTag
-                && outboundTag != EngineConstants.ExitNodeTag)
-            {
-                throw new ChainConfigException("secondary may route only to exit-node");
-            }
-            if (inboundTag != EngineConstants.SecondarySocksTag
-                && !chainedTags.Contains(outboundTag))
-            {
+            if (ruleInboundTags is not null &&
+                ruleInboundTags.Contains(EngineConstants.SecondarySocksTag) &&
+                outboundTag != EngineConstants.ExitNodeTag)
                 throw new ChainConfigException(
-                    $"inbound {inboundTag} may route only to a chained exit, never direct");
+                    "secondary may route only to exit-node");
+            if (outboundTag == EngineConstants.ExitNodeTag && i != 0)
+                throw new ChainConfigException(
+                    "only rule 0 may route to exit-node");
+            if (outboundTag == RoutingRules.DirectTag &&
+                (ruleInboundTags is null || ruleInboundTags.Count == 0 ||
+                 ruleInboundTags.Any(tag =>
+                     tag != EngineConstants.LocalInboundTag &&
+                     tag != TunInbound.TunTag &&
+                     tag != DnsConfig.DomesticTag)))
+                throw new ChainConfigException(
+                    "direct rules are internal only, never secondary " +
+                    "and never a LAN guest");
+            // Generic hijack is four keys; the only-listed
+            // listed-scoped hijack adds the process scope.
+            if (outboundTag == DnsConfig.DnsOutTag &&
+                (TextOf(rule["port"]) != "53" ||
+                 rule.Count != (rule["process"] is null ? 4 : 5) ||
+                 ruleInboundTags is null || ruleInboundTags.Count == 0 ||
+                 ruleInboundTags.Any(tag =>
+                     tag != EngineConstants.LocalInboundTag &&
+                     tag != TunInbound.TunTag)))
+                throw new ChainConfigException(
+                    $"chain routing rule {i} is not the built DNS hijack");
+            if (outboundTag != RoutingRules.DirectTag &&
+                outboundTag != RoutingRules.BlockTag &&
+                outboundTag != EngineConstants.ExitNodeTag &&
+                outboundTag != DnsConfig.DnsOutTag &&
+                !chainedTags.Contains(outboundTag))
+                throw new ChainConfigException(
+                    $"chain routing rule {i} routes to an unchained outbound");
+            if (ruleInboundTags is not null &&
+                ruleInboundTags.Contains(RoutingRules.LanGuestInboundTag) &&
+                outboundTag != RoutingRules.BlockTag &&
+                !chainedTags.Contains(outboundTag))
+                throw new ChainConfigException(
+                    "LAN guest may route only to a chained exit or block");
+            if (rule["process"] is not null)
+            {
+                if (outboundTag is not (RoutingRules.DirectTag
+                        or RoutingRules.BlockTag
+                        or EngineConstants.ExitOutTag
+                        or DnsConfig.DnsOutTag) ||
+                    rule["process"] is not JsonArray processArray ||
+                    processArray.Any(node => TextOf(node) is null))
+                    throw new ChainConfigException(
+                        $"chain routing rule {i} process scope is not a built shape");
+                var processes = processArray
+                    .Select(node => TextOf(node)!).ToList();
+                try
+                {
+                    if (!RoutingRules.ValidateSplitProcesses(processes)
+                            .SequenceEqual(processes, StringComparer.Ordinal))
+                        throw new ChainConfigException(
+                            $"chain routing rule {i} process entries are not normalized");
+                }
+                catch (RoutingRulesException ex)
+                {
+                    throw new ChainConfigException(ex.Message);
+                }
+            }
+            if (outboundTag is RoutingRules.DirectTag
+                or RoutingRules.BlockTag
+                or EngineConstants.ExitOutTag)
+            {
+                try
+                {
+                    RoutingRules.ValidateBuiltRuleValues(
+                        rule, i, outboundTag);
+                }
+                catch (RoutingRulesException ex)
+                {
+                    throw new ChainConfigException(ex.Message);
+                }
             }
         }
         return credentials;
+    }
+
+    // The helper TUN config is the one config that runs
+    // elevated, so its inbound is exact: adapter, MTU, gateway
+    // and route variants TunInbound.Build can emit, WFP leak
+    // block always, sniffing routeOnly with fakedns only as the
+    // routing-active extra. Anything else is a planted or torn
+    // config, refused before the helper core starts.
+    private static void ValidateTunInbound(JsonObject inbound)
+    {
+        var settings = inbound["settings"] as JsonObject;
+        var gateway = StringsOf(settings?["gateway"]);
+        var routes = StringsOf(settings?["autoSystemRoutingTable"]);
+        var leak = StringsOf(settings?["autoSystemWfpBlockLeak"]);
+        var ipv6 = gateway is { Count: 2 };
+        if (inbound.Count != 4 || settings is null ||
+            settings.Count != 5 ||
+            TextOf(settings["name"]) != TunInbound.AdapterName ||
+            IntOf(settings["MTU"]) != TunInbound.Mtu ||
+            gateway is null ||
+            !(gateway.Count == 1 &&
+              gateway[0] == TunInbound.Gateway4 ||
+              ipv6 && gateway[0] == TunInbound.Gateway4 &&
+              gateway[1] == TunInbound.Gateway6) ||
+            routes is null ||
+            !(routes.Count == 1 && routes[0] == "0.0.0.0/0" && !ipv6 ||
+              routes.Count == 2 && routes[0] == "0.0.0.0/0" &&
+              routes[1] == "::/0" && ipv6) ||
+            leak is not { Count: 2 } || leak[0] != "dns" ||
+            leak[1] != "misconfigtun" ||
+            !ValidSniffing(inbound["sniffing"] as JsonObject,
+                routeOnly: true))
+        {
+            throw new ChainConfigException(
+                "tun inbound is not the built TunInbound shape");
+        }
+    }
+
+    // Mixed and guest inbounds carry only the settings the app
+    // builds: noauth local and test inbounds, password guest or
+    // secondary with exactly one account, UDP on, sniffing only
+    // on local and guest in the routing shape. Extra settings
+    // keys are unbuilt, never silently honored by Xray.
+    private static void ValidateInboundSettings(
+        JsonObject inbound, string tag, JsonObject? settings)
+    {
+        var isGuest = tag == RoutingRules.LanGuestInboundTag;
+        var isSecondary = tag == EngineConstants.SecondarySocksTag;
+        var isLocal = tag == EngineConstants.LocalInboundTag;
+        var auth = TextOf(settings?["auth"]);
+        var udp = settings?["udp"] is JsonValue udpValue &&
+            udpValue.TryGetValue<bool>(out var udpOn) && udpOn;
+        var accounts = settings?["accounts"] as JsonArray;
+        var accountShape = accounts is { Count: 1 } &&
+            accounts[0] is JsonObject account && account.Count == 2 &&
+            !string.IsNullOrEmpty(TextOf(account["user"])) &&
+            !string.IsNullOrEmpty(TextOf(account["pass"]));
+        var settingsOk = settings is not null && udp && (isSecondary
+            ? auth == "password" && settings.Count == 3 && accountShape
+            : isGuest
+                ? auth == "noauth" && settings.Count == 2 ||
+                  auth == "password" && settings.Count == 3 && accountShape
+                : auth == "noauth" && settings.Count == 2);
+        var sniffing = inbound["sniffing"];
+        var sniffingOk = isLocal || isGuest
+            ? sniffing is null ||
+              ValidSniffing(sniffing as JsonObject, routeOnly: false)
+            : sniffing is null;
+        if (!settingsOk || !sniffingOk ||
+            inbound.Count != (sniffing is null ? 5 : 6))
+        {
+            throw new ChainConfigException(
+                $"chain inbound {tag} settings are not the built shape");
+        }
+    }
+
+    private static bool ValidSniffing(JsonObject? sniffing, bool routeOnly)
+    {
+        if (sniffing is null || sniffing.Count != 3)
+            return false;
+        var enabled = sniffing["enabled"] is JsonValue enabledValue &&
+            enabledValue.TryGetValue<bool>(out var on) && on;
+        var only = sniffing["routeOnly"] is JsonValue onlyValue &&
+            onlyValue.TryGetValue<bool>(out var value) &&
+            value == routeOnly;
+        var dest = StringsOf(sniffing["destOverride"]);
+        return enabled && only && dest is not null &&
+            (dest.SequenceEqual(new[] { "http", "tls", "quic" }) ||
+             dest.SequenceEqual(
+                 new[] { "http", "tls", "quic", "fakedns" }));
+    }
+
+    private static List<string>? StringsOf(JsonNode? node)
+    {
+        if (node is not JsonArray array ||
+            array.Any(item => TextOf(item) is null))
+            return null;
+        return array.Select(item => TextOf(item)!).ToList();
+    }
+
+    // The only DNS shape the app builds, DnsConfig whole: module
+    // tag, remote default last, fakedns/domestic only ahead of it,
+    // hosts map, PattNG flags. A dns section without dns-out, or
+    // dns-out without the section, is unbuilt and refused.
+    private static void ValidateDnsShape(JsonObject config)
+    {
+        var hasDnsOut = (config["outbounds"] as JsonArray)?
+            .OfType<JsonObject>()
+            .Any(o => TextOf(o["tag"]) == DnsConfig.DnsOutTag) == true;
+        if (config["dns"] is not { } dnsNode)
+        {
+            if (hasDnsOut)
+                throw new ChainConfigException(
+                    "dns-out without a dns section is unbuilt");
+            return;
+        }
+        if (!hasDnsOut)
+            throw new ChainConfigException(
+                "dns section without dns-out is unbuilt");
+        var dns = dnsNode as JsonObject
+            ?? throw new ChainConfigException("dns section is not an object");
+        bool Flag(string name, bool want) =>
+            dns[name] is JsonValue v && v.TryGetValue<bool>(out var f)
+            && f == want;
+        var servers = dns["servers"] as JsonArray;
+        if (TextOf(dns["tag"]) != DnsConfig.ModuleTag
+            || !Flag("disableFallbackIfMatch", true)
+            || !Flag("serveStale", false)
+            || !Flag("enableParallelQuery", false)
+            || dns["hosts"] is not JsonObject
+            || servers is null || servers.Count == 0
+            || TextOf(servers[^1]) != "https://8.8.8.8/dns-query")
+            throw new ChainConfigException(
+                "dns section is not the built DnsConfig shape");
+        foreach (var server in servers.Take(servers.Count - 1))
+        {
+            var obj = server as JsonObject;
+            var address = TextOf(obj?["address"]);
+            var tag = TextOf(obj?["tag"]);
+            if (address == "fakedns" && tag is null) continue;
+            if (address == "localhost" && tag == DnsConfig.DomesticTag)
+                continue;
+            throw new ChainConfigException(
+                "dns server is not a built fakedns/domestic shape");
+        }
     }
 
     // The only stats shape the app builds: empty stats, StatsService

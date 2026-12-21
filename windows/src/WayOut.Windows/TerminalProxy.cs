@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Terminal proxy, plan sections 3 and 6 (M2).
 //
 // Copied from PattN StatusBarViewModel.CopyProxyCmdToClipboard (read
@@ -133,6 +134,14 @@ public sealed class EnvironmentToggleGate
     public void NoteApplyFailed()
     {
     }
+
+    /// <summary>A restore that failed mid-write re-arms the gate:
+    /// retrying Restore is the road out, never a wedged
+    /// not-applied state with variables half restored.</summary>
+    public void NoteRestoreFailed()
+    {
+        lock (_lock) { _applied = true; }
+    }
 }
 
 [SupportedOSPlatform("windows")]
@@ -218,11 +227,20 @@ public static class EnvironmentToggle
             throw new InvalidOperationException(
                 "environment proxy is not applied in this process");
         }
-        foreach (var variable in snapshot.Variables)
+        try
         {
-            Set(variable.Name, variable.Present ? variable.Value : null);
+            foreach (var variable in snapshot.Variables)
+            {
+                Set(variable.Name,
+                    variable.Present ? variable.Value : null);
+            }
+            BroadcastSettingChange();
         }
-        BroadcastSettingChange();
+        catch
+        {
+            Gate.NoteRestoreFailed();
+            throw;
+        }
     }
 
     private static void Set(string name, string? value) =>

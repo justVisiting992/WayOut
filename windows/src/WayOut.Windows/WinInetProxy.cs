@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Copied from PattN (patterniha/PattN, branch my-releases,
 // v2rayN/ServiceLib/Handler/SysProxy/ProxySettingWindows.cs, read line
 // by line 2026-12-20), which is itself the v2rayN WinINET road: LAN
@@ -88,13 +89,34 @@ public static class WinInetProxy
     }
 
     /// <summary>Restore every connection in the snapshot verbatim.
-    /// Every connection is attempted: stopping at the first failure
-    /// would leave later connections on the WayOut proxy while the
-    /// caller believes restore was tried. The registry road then
-    /// enforces the LAN key exactly (presence and kind), which
-    /// WinINET alone normalizes away.</summary>
-    public static Result Restore(ProxySnapshot snapshot) =>
-        RestoreWith(snapshot, WriteConnection, RestoreRegistry);
+    /// Every connection that still exists is attempted: stopping
+    /// at the first failure would leave later connections on the
+    /// WayOut proxy while the caller believes restore was tried.
+    /// A RAS entry deleted since the snapshot took its proxy
+    /// settings with it; writing to its name can only fail, and
+    /// failing restore on it forever is the recovery wedge of
+    /// risk 16, so a successful enumeration skips it. When
+    /// enumeration itself fails, every connection is attempted
+    /// as before. The registry road then enforces the LAN key
+    /// exactly (presence and kind), which WinINET alone
+    /// normalizes away.</summary>
+    public static Result Restore(ProxySnapshot snapshot)
+    {
+        var (rasNames, rasResult) = EnumerateRasEntries();
+        if (!rasResult.Ok)
+        {
+            return RestoreWith(snapshot, WriteConnection, RestoreRegistry);
+        }
+        var live = rasNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var standing = snapshot with
+        {
+            Connections = snapshot.Connections
+                .Where(c => c.ConnectionName is null ||
+                    live.Contains(c.ConnectionName))
+                .ToList(),
+        };
+        return RestoreWith(standing, WriteConnection, RestoreRegistry);
+    }
 
     internal static Result RestoreWith(
         ProxySnapshot snapshot,

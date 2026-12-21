@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 namespace WayOut.Core;
 
 /// <summary>
@@ -74,10 +75,13 @@ public static class Countries
         }
         var shown = countries
             .Where(it => it.Count >= MinSelectableConfigs ||
-                         it.Country.Code == selectedCode)
+                         string.Equals(it.Country.Code, selectedCode,
+                             StringComparison.OrdinalIgnoreCase))
             .ToList();
         if (selected is null || selectedCode is null) return shown;
-        if (countries.Any(it => it.Country.Code == selectedCode)) return shown;
+        if (countries.Any(it => string.Equals(it.Country.Code,
+                selectedCode, StringComparison.OrdinalIgnoreCase)))
+            return shown;
         var resurrected = (selected with { Code = selectedCode }, 0);
         int insertAt = shown.FindIndex(it =>
             string.CompareOrdinal(it.Country.EnglishName, resurrected.Item1.EnglishName) > 0);

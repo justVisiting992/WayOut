@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Post-start TUN verification runner, plan section 5: the named
 // addition PattN lacks. Adapter present, routes installed, DNS
 // resolving through the tunnel, real data crossing, IPv6 tunneled
@@ -23,6 +24,17 @@
 // WFP v6 block filter and StrictRoute misconfigtun are the
 // fail-closed mechanism behind it.
 //
+// IPv6 demand follows the road, not the wish (risk 14): much of
+// Iran is IPv4-only at the ISP, and a TUN whose config claims an
+// IPv6 address that never materializes on such a road is a
+// working IPv4 tunnel, not a leak. The leg therefore demands a
+// global v6 address plus gateway on the TUN adapter only when a
+// v6 road actually exists to leak onto: a global address or a v6
+// gateway on a physical adapter. When that road exists and the
+// adapter does not carry v6 whole, the leg fails closed, config
+// claim or not. A half-installed adapter shape (address without
+// gateway, or gateway without address) fails on every road.
+//
 // Not yet proven: nothing here has compiled or run on Windows.
 
 using System.Net;
@@ -46,12 +58,54 @@ public static class TunVerificationRunner
     {
         var adapter = await WaitForAdapterAsync(ct);
         var adapterPresent = adapter is not null;
-        var routes = adapterPresent && DefaultRouteOnAdapter(adapter!);
+        var routesStrict = adapterPresent
+            && DefaultRouteOnAdapter(adapter!);
+        var routesTie = adapterPresent && !routesStrict
+            && DefaultRouteTiesOnAdapter(adapter!);
         var dns = await WithTimeout(
             token => DnsLegAsync(localSocksPort, token), DnsTimeout, ct);
         var data = await WithTimeout(
             token => DataCrossingAsync(localSocksPort, token), DataTimeout, ct);
-        var ipv6 = IPv6Shape(adapter, tunCarriesIPv6);
+        var ipv6 = IPv6Shape(adapter, tunCarriesIPv6, UplinkHasIPv6());
+        // Metric tie is unknown, not a win: effective metric adds
+        // the interface metric this table does not carry. A tie
+        // passes only when DNS and data legs prove OS traffic
+        // really crossed the TUN.
+        var routes = routesStrict || (routesTie && dns && data);
+        return new TunVerification(adapterPresent, routes, dns, data, ipv6);
+    }
+
+    /// <summary>Exit-switch re-proof, the data-plane road of
+    /// TunSwitchCost: the caller has already proved the adapter
+    /// returned under the standing LUID, so adapter, routes and
+    /// IPv6 shape are re-read locally (cheap table reads, and
+    /// they are the unchanged proof, not skipped), while DNS and
+    /// data keep their OS-routed legs, the proof the new exit
+    /// carries traffic inside the TUN. Only the duplicate
+    /// SOCKS-side sub-proofs drop: the supervisor exit was
+    /// already proven by selection or spare verification before
+    /// the switch, and the OS-routed legs cross that same chain
+    /// end to end. A missing adapter or a route that no longer
+    /// wins fails its leg here exactly as the full road fails
+    /// it; the caller then retries the full road once.</summary>
+    public static async Task<TunVerification> RunSwitchAsync(
+        int localSocksPort, bool tunCarriesIPv6,
+        CancellationToken ct = default)
+    {
+        var adapter = FindAdapter();
+        var adapterPresent = adapter is not null;
+        var routesStrict = adapterPresent
+            && DefaultRouteOnAdapter(adapter!);
+        var routesTie = adapterPresent && !routesStrict
+            && DefaultRouteTiesOnAdapter(adapter!);
+        var dns = await WithTimeout(
+            token => DnsLegAsync(localSocksPort, token,
+                socksProof: false), DnsTimeout, ct);
+        var data = await WithTimeout(
+            token => DataCrossingAsync(localSocksPort, token,
+                socksProof: false), DataTimeout, ct);
+        var ipv6 = IPv6Shape(adapter, tunCarriesIPv6, UplinkHasIPv6());
+        var routes = routesStrict || (routesTie && dns && data);
         return new TunVerification(adapterPresent, routes, dns, data, ipv6);
     }
 
@@ -105,10 +159,22 @@ public static class TunVerificationRunner
         {
             return null;
         }
+        int index;
+        try
+        {
+            index = adapter.GetIPProperties()
+                .GetIPv4Properties().Index;
+        }
+        catch (NetworkInformationException)
+        {
+            // Adapter without IPv4 properties: no LUID to name,
+            // null like a missing adapter, never a throw into
+            // the install road.
+            return null;
+        }
         // Interface index to LUID road is iphlpapi ConvertInterfaceIndexToLuid.
         var result = ConvertInterfaceIndexToLuid(
-            (uint)adapter.GetIPProperties().GetIPv4Properties().Index,
-            out var luid);
+            (uint)index, out var luid);
         return result == 0 ? luid : null;
     }
 
@@ -120,29 +186,207 @@ public static class TunVerificationRunner
     /// and the next default route names the uplink. Null when no
     /// such route exists: the caller refuses TUN rather than
     /// build a config whose egress loops into the tunnel.</summary>
-    public static string? PhysicalUplinkInterfaceName()
+    public static string? PhysicalUplinkInterfaceName() =>
+        UplinkNameFromSnapshots(CollectAdapterSnapshots());
+
+    // One adapter enumeration serving every uplink, guest and
+    // network-identity read. The separate roads enumerated all
+    // adapters again per question (uplink, then identity, then
+    // key material re-picking the uplink: up to six passes and
+    // two forwarding-table reads for one network key, beside
+    // live traffic on the watcher poll). A snapshot keeps the
+    // adapter, its IPv4 index and its properties object from
+    // the single pass; property collections are read only for
+    // the adapters a decision actually names. A properties
+    // failure is carried, not swallowed or thrown early: each
+    // road rethrows or skips at the same decision point the
+    // separate enumerations did.
+    private sealed record AdapterSnapshot(
+        NetworkInterface Adapter,
+        int? IPv4Index,
+        IPInterfaceProperties? Properties,
+        NetworkInformationException? PropertiesError);
+
+    private static List<AdapterSnapshot> CollectAdapterSnapshots()
     {
-        var byIndex = new Dictionary<int, string>();
+        var snapshots = new List<AdapterSnapshot>();
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (adapter.OperationalStatus != OperationalStatus.Up ||
                 adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback)
             {
+                snapshots.Add(new AdapterSnapshot(
+                    adapter, null, null, null));
                 continue;
             }
+            IPInterfaceProperties? properties = null;
+            NetworkInformationException? error = null;
+            int? index = null;
             try
             {
-                var index = adapter.GetIPProperties()
-                    .GetIPv4Properties().Index;
-                byIndex[index] = adapter.Name;
+                properties = adapter.GetIPProperties();
             }
-            catch (NetworkInformationException)
+            catch (NetworkInformationException ex)
             {
-                // No IPv4 on this adapter; it cannot carry the
-                // IPv4 default route the bind names.
+                error = ex;
+            }
+            if (properties is not null)
+            {
+                try
+                {
+                    index = properties.GetIPv4Properties().Index;
+                }
+                catch (NetworkInformationException)
+                {
+                    // No IPv4 on this adapter; it cannot carry
+                    // the IPv4 default route the bind names.
+                }
+            }
+            snapshots.Add(new AdapterSnapshot(
+                adapter, index, properties, error));
+        }
+        return snapshots;
+    }
+
+    private static string? UplinkNameFromSnapshots(
+        List<AdapterSnapshot> snapshots)
+    {
+        var byIndex = new Dictionary<int, string>();
+        foreach (var snapshot in snapshots)
+        {
+            if (snapshot.IPv4Index is { } index)
+                byIndex[index] = snapshot.Adapter.Name;
+        }
+        var picked = PickPhysicalInterface(DefaultRoutes(), byIndex);
+        if (picked is not null) return picked;
+        // IPv6-only uplink: no IPv4 default route exists to read.
+        // The adapter holding a global v6 address and a v6
+        // gateway is the road; its name is the egress bind.
+        foreach (var snapshot in snapshots)
+        {
+            var adapter = snapshot.Adapter;
+            if (adapter.OperationalStatus != OperationalStatus.Up
+                || adapter.NetworkInterfaceType
+                    == NetworkInterfaceType.Loopback
+                || string.Equals(adapter.Name, TunInbound.AdapterName,
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (snapshot.PropertiesError is { } error)
+                throw error;
+            var props = snapshot.Properties!;
+            if (props.GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily
+                        == AddressFamily.InterNetworkV6
+                    && !g.Address.Equals(IPAddress.IPv6Any))
+                && props.UnicastAddresses.Any(a =>
+                    Witnesses.UsableBind(a.Address.ToString(), v6: true)))
+                return adapter.Name;
+        }
+        return null;
+    }
+
+    /// <summary>Network identity from one adapter enumeration:
+    /// the kind word, the unhashed key material exactly as
+    /// NetworkKeyMaterial composed it (or the name-plus-gateways
+    /// fallback when no physical uplink stands), and the
+    /// identity adapter name and description for the operator
+    /// read. Null when no up non-loopback adapter stands, the
+    /// caller reads that as the other network. The caller
+    /// hashes the material; it never enters a store or log.</summary>
+    public sealed record NetworkIdentity(
+        string Kind, string Material,
+        string AdapterName, string AdapterDescription)
+    {
+        // Material is raw network identity: never print it.
+        public override string ToString() =>
+            $"NetworkIdentity({Kind})";
+    }
+
+    public static NetworkIdentity? NetworkIdentityNow()
+    {
+        var snapshots = CollectAdapterSnapshots();
+        var uplinkName = UplinkNameFromSnapshots(snapshots);
+        AdapterSnapshot? identity = null;
+        foreach (var snapshot in snapshots)
+        {
+            var adapter = snapshot.Adapter;
+            if (adapter.OperationalStatus != OperationalStatus.Up
+                || adapter.NetworkInterfaceType
+                    == NetworkInterfaceType.Loopback
+                || (uplinkName is not null
+                    && !string.Equals(
+                        adapter.Name, uplinkName,
+                        StringComparison.OrdinalIgnoreCase)))
+                continue;
+            identity = snapshot;
+            break;
+        }
+        if (identity is null) return null;
+        if (identity.PropertiesError is { } identityError)
+            throw identityError;
+        var gateways = identity.Properties!.GatewayAddresses
+            .Select(gateway => gateway.Address.ToString())
+            .OrderBy(address => address, StringComparer.Ordinal)
+            .ToList();
+        string? material = null;
+        if (uplinkName is not null)
+        {
+            // The material adapter pick, PhysicalUplinkAdapter
+            // exact: first up adapter carrying the uplink name,
+            // loopback included in the search.
+            foreach (var snapshot in snapshots)
+            {
+                var adapter = snapshot.Adapter;
+                if (adapter.OperationalStatus != OperationalStatus.Up
+                    || !string.Equals(adapter.Name, uplinkName,
+                        StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (snapshot.PropertiesError is { } error)
+                    throw error;
+                var properties = snapshot.Properties
+                    ?? adapter.GetIPProperties();
+                material = KeyMaterial(adapter, properties);
+                break;
             }
         }
-        return PickPhysicalInterface(DefaultRoutes(), byIndex);
+        var kind = identity.Adapter.NetworkInterfaceType switch
+        {
+            NetworkInterfaceType.Wwanpp
+                or NetworkInterfaceType.Wwanpp2 => "cell",
+            NetworkInterfaceType.Wireless80211 => "wifi",
+            NetworkInterfaceType.Ethernet => "ethernet",
+            _ => "other",
+        };
+        return new NetworkIdentity(
+            kind,
+            material ?? identity.Adapter.Name + "|" +
+                string.Join(",", gateways),
+            identity.Adapter.Name,
+            identity.Adapter.Description ?? "");
+    }
+
+    private static string KeyMaterial(
+        NetworkInterface adapter, IPInterfaceProperties properties)
+    {
+        var gateways = properties.GatewayAddresses
+            .Select(g => g.Address.ToString())
+            .OrderBy(g => g, StringComparer.Ordinal);
+        var dns = properties.DnsAddresses
+            .Select(d => d.ToString())
+            .OrderBy(d => d, StringComparer.Ordinal);
+        // Subnet networks distinguish two Wi-Fi networks behind
+        // one adapter sharing gateway and DNS addresses: the
+        // network part of each unicast address, never the host
+        // part, so DHCP churn inside one network keeps its key.
+        var subnets = properties.UnicastAddresses
+            .Select(u => SubnetOf(u.Address, u.IPv4Mask))
+            .Where(x => x is not null)
+            .Select(x => x!)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(x => x, StringComparer.Ordinal);
+        return adapter.Id + "|" + adapter.NetworkInterfaceType + "|" +
+            string.Join(",", gateways) + "|" + string.Join(",", dns) +
+            "|" + string.Join(",", subnets);
     }
 
     /// <summary>The real LAN IPv4 address on the physical uplink
@@ -153,20 +397,26 @@ public static class TunVerificationRunner
     /// address.</summary>
     public static string? PhysicalUplinkAddress()
     {
-        var name = PhysicalUplinkInterfaceName();
+        var snapshots = CollectAdapterSnapshots();
+        var name = UplinkNameFromSnapshots(snapshots);
         if (name is null)
         {
             return null;
         }
-        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        foreach (var snapshot in snapshots)
         {
+            var adapter = snapshot.Adapter;
             if (!string.Equals(adapter.Name, name,
                     StringComparison.OrdinalIgnoreCase) ||
                 adapter.OperationalStatus != OperationalStatus.Up)
             {
                 continue;
             }
-            var addresses = adapter.GetIPProperties().UnicastAddresses
+            if (snapshot.PropertiesError is { } error)
+                throw error;
+            var properties = snapshot.Properties
+                ?? adapter.GetIPProperties();
+            var addresses = properties.UnicastAddresses
                 .Select(a => a.Address)
                 .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
                 .Select(a => a.ToString())
@@ -176,6 +426,344 @@ public static class TunVerificationRunner
         return null;
     }
 
+    /// <summary>The physical uplink adapter itself, by the same
+    /// lowest-metric non-TUN default route road, or null.</summary>
+    private static NetworkInterface? PhysicalUplinkAdapter()
+    {
+        var snapshots = CollectAdapterSnapshots();
+        var name = UplinkNameFromSnapshots(snapshots);
+        if (name is null) return null;
+        foreach (var snapshot in snapshots)
+        {
+            var adapter = snapshot.Adapter;
+            if (string.Equals(adapter.Name, name,
+                    StringComparison.OrdinalIgnoreCase) &&
+                adapter.OperationalStatus == OperationalStatus.Up)
+                return adapter;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Bind addresses for the outside-tunnel witness, per family,
+    /// on the one physical uplink adapter, so the TUN default
+    /// route cannot carry the witness through the tunnel it
+    /// judges. Adapter pick: lowest-metric IPv4 default route
+    /// first (the standing road), else an adapter holding a
+    /// global IPv6 address and an IPv6 gateway, the IPv6-only
+    /// road the IPv4 table cannot see. HasIPv6Default reads that
+    /// gateway shape as the default-route evidence, the same
+    /// shape IPv6Shape trusts for the TUN adapter; Android reads
+    /// the route table itself, and proving the equivalence on a
+    /// real v6 road is device proof owed. One adapter only, as
+    /// Android binds one upstream network: a second adapter's
+    /// other family is not mixed in. Null binds mean the witness
+    /// verdict is Unknown, never dead.
+    /// </summary>
+    public static OutsideBinds PhysicalUplinkBinds()
+    {
+        var v4MetricByIndex = new Dictionary<int, int>();
+        foreach (var (index, metric) in DefaultRoutes())
+        {
+            if (!v4MetricByIndex.TryGetValue(index, out var known) ||
+                metric < known)
+                v4MetricByIndex[index] = metric;
+        }
+        var candidates = new List<WitnessAdapter>();
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.OperationalStatus != OperationalStatus.Up ||
+                adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                string.Equals(adapter.Name, TunInbound.AdapterName,
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            var properties = adapter.GetIPProperties();
+            int? v4Metric = null;
+            try
+            {
+                var index = properties.GetIPv4Properties().Index;
+                if (v4MetricByIndex.TryGetValue(index, out var metric))
+                    v4Metric = metric;
+            }
+            catch (NetworkInformationException)
+            {
+                // No IPv4 on this adapter; the v6 road may still stand.
+            }
+            var addresses = properties.UnicastAddresses
+                .Select(a => (Address: a.Address.ToString(),
+                    PreferredLifetime: a.AddressPreferredLifetime))
+                .ToList();
+            var hasV6Gateway = properties.GatewayAddresses.Any(g =>
+                g.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                !g.Address.Equals(IPAddress.IPv6Any));
+            candidates.Add(new WitnessAdapter(
+                adapter.Name, v4Metric, hasV6Gateway, addresses));
+        }
+        return PickWitnessBinds(candidates);
+    }
+
+    /// <summary>One uplink candidate for the witness pick, pure
+    /// data so tests pin the table without adapters.</summary>
+    internal sealed record WitnessAdapter(
+        string Name, int? IPv4DefaultMetric, bool HasIPv6Gateway,
+        IReadOnlyList<(string Address, long PreferredLifetime)> Addresses);
+
+    /// <summary>Pure witness adapter and bind pick, tests pin it.</summary>
+    internal static OutsideBinds PickWitnessBinds(
+        IReadOnlyList<WitnessAdapter> candidates)
+    {
+        var picked = candidates
+            .Where(c => c.IPv4DefaultMetric is not null)
+            .OrderBy(c => c.IPv4DefaultMetric)
+            .ThenBy(c => c.Name, StringComparer.Ordinal)
+            .FirstOrDefault()
+            ?? candidates
+                .Where(c => c.HasIPv6Gateway &&
+                    PickBindAddressV6(c.Addresses) is not null)
+                .OrderBy(c => c.Name, StringComparer.Ordinal)
+                .FirstOrDefault();
+        if (picked is null) return OutsideBinds.None;
+        var texts = picked.Addresses.Select(a => a.Address).ToList();
+        return new OutsideBinds(
+            IPv4: PickBindAddress(texts),
+            IPv6: PickBindAddressV6(picked.Addresses),
+            HasIPv4Default: picked.IPv4DefaultMetric is not null,
+            HasIPv6Default: picked.HasIPv6Gateway);
+    }
+
+    /// <summary>
+    /// Single bind address for callers that carry one string: the
+    /// IPv4 bind when it stands, else the IPv6 bind, whose family
+    /// alone selects the IPv6 witness trio. Null when the uplink
+    /// has neither: the witness verdict is Unknown, never dead.
+    /// </summary>
+    public static string? PhysicalUplinkBindAddress()
+    {
+        var binds = PhysicalUplinkBinds();
+        // Only a family holding its default route may judge: a
+        // bind without the road would manufacture a dead verdict.
+        if (binds.HasIPv4Default && binds.IPv4 is not null)
+            return binds.IPv4;
+        if (binds.HasIPv6Default && binds.IPv6 is not null)
+            return binds.IPv6;
+        return null;
+    }
+
+    /// <summary>Pure IPv4 bind pick, tests pin it. Unlike the LAN
+    /// panel pick, a public uplink address is a valid bind here;
+    /// loopback, link-local and the wildcard are not.</summary>
+    internal static string? PickBindAddress(
+        IReadOnlyList<string> addresses)
+    {
+        foreach (var text in addresses)
+        {
+            if (Witnesses.UsableBind(text, v6: false))
+                return text;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Pure IPv6 bind pick, tests pin it: global unicast only
+    /// (Witnesses.UsableBind), longest preferred lifetime first
+    /// so a rotating privacy address is the last choice, address
+    /// text as the deterministic tie-break.
+    /// </summary>
+    internal static string? PickBindAddressV6(
+        IReadOnlyList<(string Address, long PreferredLifetime)> addresses)
+    {
+        return addresses
+            .Where(a => Witnesses.UsableBind(a.Address, v6: true))
+            .OrderByDescending(a => a.PreferredLifetime)
+            .ThenBy(a => a.Address, StringComparer.Ordinal)
+            .Select(a => a.Address)
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Material for the learned-memory network key: the physical
+    /// uplink adapter identity plus its gateway addresses, the
+    /// finest network identity this tree can read without inventing
+    /// an SSID road. The caller hashes it; the raw material never
+    /// enters the store or the log. Named limit: two networks behind
+    /// the same adapter with the same gateway address read as one,
+    /// so their learned winners share a key until an SSID or
+    /// profile road is founded and device-proven. Null when no
+    /// physical uplink stands.
+    /// </summary>
+    public static string? NetworkKeyMaterial()
+    {
+        var adapter = PhysicalUplinkAdapter();
+        if (adapter is null) return null;
+        return KeyMaterial(adapter, adapter.GetIPProperties());
+    }
+
+    internal static string? SubnetOf(
+        IPAddress address, IPAddress? mask)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork
+            || mask is null)
+            return null;
+        var a = address.GetAddressBytes();
+        var m = mask.GetAddressBytes();
+        if (a.Length != 4 || m.Length != 4) return null;
+        var network = new byte[4];
+        for (var i = 0; i < 4; i++) network[i] = (byte)(a[i] & m[i]);
+        var bits = m.Sum(b => System.Numerics.BitOperations
+            .PopCount((uint)b));
+        return new IPAddress(network) + "/" + bits;
+    }
+
+    /// <summary>The address a guest device dials, and whether it
+    /// is this computer's hotspot gateway. Android
+    /// Engine.lanShareAddress copy, adapted: hotspot first, then
+    /// the physical uplink. Android binds its guest at 0.0.0.0 on
+    /// a separate port, so only its panel needs this pick;
+    /// Windows binds the guest at this one address on the socks
+    /// port (standing shape), so the pick is also the bind, and
+    /// a hotspot guest and a Wi-Fi guest cannot both be served
+    /// while the hotspot stands. That trade is Android's order,
+    /// named, not hidden.</summary>
+    public sealed record LanShareAddress(string Ip, bool Hotspot);
+
+    /// <summary>One adapter as the LAN pick sees it, pure data
+    /// so tests pin the table without adapters. Addresses carry
+    /// their IPv4 mask text; HasGateway is any IPv4 gateway.</summary>
+    internal sealed record LanAdapterCandidate(
+        string Name, string Description, bool IsUplink,
+        bool HasGateway,
+        IReadOnlyList<(string Address, string? Mask)> Addresses);
+
+    /// <summary>Resolve the guest bind snapshot from the live
+    /// adapters: up, non-loopback, never xray_tun. Null when no
+    /// private IPv4 road stands; the caller narrates no LAN
+    /// address instead of binding a wildcard.</summary>
+    public static LanShareAddress? LanShareAddressNow()
+    {
+        // Uplink and candidates from the one enumeration: the
+        // guest poll rides this beside live traffic, and the
+        // uplink read alone used to enumerate every adapter
+        // (twice on the IPv6-only road) before this loop did.
+        var snapshots = CollectAdapterSnapshots();
+        var uplink = UplinkNameFromSnapshots(snapshots);
+        var candidates = new List<LanAdapterCandidate>();
+        foreach (var snapshot in snapshots)
+        {
+            var adapter = snapshot.Adapter;
+            if (adapter.OperationalStatus != OperationalStatus.Up ||
+                adapter.NetworkInterfaceType ==
+                    NetworkInterfaceType.Loopback ||
+                string.Equals(adapter.Name, TunInbound.AdapterName,
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            // A properties failure skips the candidate here,
+            // exactly the separate enumeration's catch; the
+            // uplink road above already threw it when the
+            // IPv6 fallback scan reached this adapter first.
+            if (snapshot.Properties is not { } properties)
+                continue;
+            var addresses = properties.UnicastAddresses
+                .Where(a => a.Address.AddressFamily ==
+                    AddressFamily.InterNetwork)
+                .Select(a => (a.Address.ToString(),
+                    a.IPv4Mask?.ToString()))
+                .ToList();
+            if (addresses.Count == 0) continue;
+            candidates.Add(new LanAdapterCandidate(
+                adapter.Name, adapter.Description ?? "",
+                string.Equals(adapter.Name, uplink,
+                    StringComparison.OrdinalIgnoreCase),
+                properties.GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily ==
+                        AddressFamily.InterNetwork &&
+                    !g.Address.Equals(IPAddress.Any)),
+                addresses));
+        }
+        return PickLanShareAddress(candidates);
+    }
+
+    /// <summary>Pure hotspot-first pick, tests pin it.
+    /// Strong hotspot evidence is the virtual adapter Windows
+    /// Mobile Hotspot raises: description Microsoft Wi-Fi Direct
+    /// Virtual Adapter (connection name is localized and
+    /// renamable, never evidence), holding a private IPv4,
+    /// 192.168.137.1 preferred, then any .1 gateway shape.
+    /// Next, the ICS downstream guess: a non-uplink adapter
+    /// holding exactly 192.168.137.1/24 with no gateway is
+    /// classic Internet Connection Sharing to a wired or
+    /// Bluetooth downstream; known virtualization adapters are
+    /// excluded because a VM switch mimics the shape. Then the
+    /// uplink road, PickLanAddress unchanged. APIPA, loopback
+    /// and the wildcard never qualify anywhere.</summary>
+    internal static LanShareAddress? PickLanShareAddress(
+        IReadOnlyList<LanAdapterCandidate> candidates)
+    {
+        static bool Private(string text) =>
+            IPAddress.TryParse(text, out var address) &&
+            address.AddressFamily == AddressFamily.InterNetwork &&
+            PickLanAddress(new[] { text }) == text &&
+            IsPrivate(address);
+        static string? GatewayPick(LanAdapterCandidate c)
+        {
+            var privates = c.Addresses.Select(a => a.Address)
+                .Where(Private).ToList();
+            return privates.FirstOrDefault(a => a == "192.168.137.1")
+                ?? privates.FirstOrDefault(a =>
+                    a.EndsWith(".1", StringComparison.Ordinal))
+                ?? privates.OrderBy(a => a, StringComparer.Ordinal)
+                    .FirstOrDefault();
+        }
+        foreach (var c in candidates)
+        {
+            if (c.Description.Contains(
+                    "Microsoft Wi-Fi Direct Virtual Adapter",
+                    StringComparison.OrdinalIgnoreCase) ||
+                c.Description.Contains(
+                    "Microsoft Hosted Network Virtual Adapter",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                if (GatewayPick(c) is { } ip)
+                    return new LanShareAddress(ip, Hotspot: true);
+            }
+        }
+        foreach (var c in candidates)
+        {
+            if (c.IsUplink || c.HasGateway) continue;
+            if (c.Description.Contains("Hyper-V",
+                    StringComparison.OrdinalIgnoreCase) ||
+                c.Description.Contains("VMware",
+                    StringComparison.OrdinalIgnoreCase) ||
+                c.Description.Contains("VirtualBox",
+                    StringComparison.OrdinalIgnoreCase) ||
+                c.Description.Contains("WSL",
+                    StringComparison.OrdinalIgnoreCase) ||
+                c.Description.Contains("Docker",
+                    StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (c.Addresses.Any(a => a.Address == "192.168.137.1" &&
+                    a.Mask == "255.255.255.0"))
+                return new LanShareAddress(
+                    "192.168.137.1", Hotspot: true);
+        }
+        foreach (var c in candidates)
+        {
+            if (!c.IsUplink) continue;
+            var ip = PickLanAddress(
+                c.Addresses.Select(a => a.Address).ToList());
+            return ip is null ? null
+                : new LanShareAddress(ip, Hotspot: false);
+        }
+        return null;
+    }
+
+    private static bool IsPrivate(IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && (bytes[0] == 10 ||
+            (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) ||
+            (bytes[0] == 192 && bytes[1] == 168));
+    }
+
     /// <summary>Pure LAN address pick, tests pin it: first private
     /// IPv4 wins; loopback, link-local and the wildcard are
     /// never shown as a dialable address. The adapter itself is
@@ -183,6 +771,7 @@ public static class TunVerificationRunner
     internal static string? PickLanAddress(
         IReadOnlyList<string> addresses)
     {
+        string? fallback = null;
         foreach (var text in addresses)
         {
             if (!IPAddress.TryParse(text, out var address) ||
@@ -196,9 +785,13 @@ public static class TunVerificationRunner
             {
                 continue;
             }
-            return text;
+            var isPrivate = bytes[0] == 10 ||
+                (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) ||
+                (bytes[0] == 192 && bytes[1] == 168);
+            if (isPrivate) return text;
+            fallback ??= text;
         }
-        return null;
+        return fallback;
     }
 
     /// <summary>Pure pick, tests pin it: lowest metric first,
@@ -227,18 +820,88 @@ public static class TunVerificationRunner
             .ToList();
 
     /// <summary>Real forwarding-table leg: a default route
-    /// (0.0.0.0/0) whose interface index is the TUN adapter's.
-    /// Gateway addresses on the adapter alone proved only the shape
-    /// the config asked for.</summary>
+    /// (0.0.0.0/0) on the TUN adapter that also wins. Existence
+    /// alone proves nothing: if the physical default carries the
+    /// lower metric, OS-routing legs answer direct and TUN
+    /// verification passes while the tunnel carries nothing,
+    /// with no WFP backstop when the kill switch is off.</summary>
     private static bool DefaultRouteOnAdapter(NetworkInterface adapter)
     {
-        var index = adapter.GetIPProperties().GetIPv4Properties().Index;
-        return ForwardingTableHasDefaultRoute(index);
+        int index;
+        try
+        {
+            index = adapter.GetIPProperties()
+                .GetIPv4Properties().Index;
+        }
+        catch (NetworkInformationException)
+        {
+            return false;
+        }
+        return ForwardingTableTunDefaultWins(index);
     }
 
-    internal static bool ForwardingTableHasDefaultRoute(int interfaceIndex) =>
-        ForwardingRows().Any(r =>
-            r.Dest == 0 && r.Mask == 0 && r.InterfaceIndex == interfaceIndex);
+    internal static bool ForwardingTableTunDefaultWins(
+        int interfaceIndex) =>
+        TunDefaultWins(ForwardingRows(), interfaceIndex);
+
+    /// <summary>Pure metric verdict, tests pin it: the TUN
+    /// default must exist and every other default must carry a
+    /// strictly higher route metric. A tie is unknown (interface
+    /// metric decides), judged by TunDefaultTies plus data legs.</summary>
+    internal static bool TunDefaultWins(
+        IReadOnlyList<(int Dest, int Mask, int InterfaceIndex,
+            int Metric)> rows,
+        int interfaceIndex)
+    {
+        var defaults = rows
+            .Where(r => r.Dest == 0 && r.Mask == 0)
+            .ToList();
+        var tun = defaults
+            .Where(r => r.InterfaceIndex == interfaceIndex)
+            .Select(r => (int?)r.Metric)
+            .Min();
+        if (tun is null) return false;
+        return defaults.All(r =>
+            r.InterfaceIndex == interfaceIndex ||
+            r.Metric > tun.Value);
+    }
+
+    /// <summary>Pure tie verdict: TUN default exists, none lower,
+    /// at least one other default at the same route metric.</summary>
+    internal static bool TunDefaultTies(
+        IReadOnlyList<(int Dest, int Mask, int InterfaceIndex,
+            int Metric)> rows,
+        int interfaceIndex)
+    {
+        var defaults = rows
+            .Where(r => r.Dest == 0 && r.Mask == 0).ToList();
+        var tun = defaults
+            .Where(r => r.InterfaceIndex == interfaceIndex)
+            .Select(r => (int?)r.Metric).Min();
+        if (tun is null) return false;
+        return defaults.Any(r =>
+                r.InterfaceIndex != interfaceIndex
+                && r.Metric == tun.Value)
+            && defaults.All(r =>
+                r.InterfaceIndex == interfaceIndex
+                || r.Metric >= tun.Value);
+    }
+
+    private static bool DefaultRouteTiesOnAdapter(
+        NetworkInterface adapter)
+    {
+        int index;
+        try
+        {
+            index = adapter.GetIPProperties()
+                .GetIPv4Properties().Index;
+        }
+        catch (NetworkInformationException)
+        {
+            return false;
+        }
+        return TunDefaultTies(ForwardingRows(), index);
+    }
 
     // The real IPv4 forwarding table. MIB_IPFORWARDROW is 14
     // DWORDs: dest, mask, policy, next hop, interface index, then
@@ -261,8 +924,12 @@ public static class TunVerificationRunner
             {
                 return rows;
             }
-            var count = Marshal.ReadInt32(table);
             const int rowBytes = 14 * 4;
+            // Header count is never trusted past the allocation:
+            // a table shrinking between sizing and read must not
+            // walk reads past the buffer.
+            var count = Math.Clamp(Marshal.ReadInt32(table), 0,
+                Math.Max(0, (size - 4) / rowBytes));
             for (var i = 0; i < count; i++)
             {
                 var row = new IntPtr(table.ToInt64() + 4 + (i * rowBytes));
@@ -280,7 +947,8 @@ public static class TunVerificationRunner
         }
     }
 
-    private static bool IPv6Shape(NetworkInterface? adapter, bool tunCarriesIPv6)
+    private static bool IPv6Shape(
+        NetworkInterface? adapter, bool tunCarriesIPv6, bool uplinkHasIPv6)
     {
         if (adapter is null)
         {
@@ -290,33 +958,100 @@ public static class TunVerificationRunner
         var hasV6 = props.UnicastAddresses.Any(a =>
             a.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
             !a.Address.IsIPv6LinkLocal);
-        if (tunCarriesIPv6)
+        var hasGateway = props.GatewayAddresses.Any(g =>
+            g.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
+            !g.Address.Equals(IPAddress.IPv6Any));
+        return IPv6LegPasses(
+            tunCarriesIPv6, hasV6, hasGateway, uplinkHasIPv6);
+    }
+
+    /// <summary>
+    /// The IPv6 leg verdict, pure so tests pin the whole table.
+    /// Carried whole (global address plus gateway on the TUN
+    /// adapter) passes on any road. Half-carried fails on any
+    /// road: a half-installed v6 shape is how traffic finds the
+    /// physical interface. Not carried passes only when no v6
+    /// road exists outside the tunnel, whatever the config
+    /// claimed; when the uplink has v6, not carried is the leak
+    /// shape and fails closed even if the config never claimed
+    /// v6, because the kill switch is a user setting and this
+    /// leg must not lean on it.
+    /// </summary>
+    internal static bool IPv6LegPasses(
+        bool tunClaimsIPv6, bool adapterHasGlobalV6,
+        bool adapterHasV6Gateway, bool uplinkHasIPv6)
+    {
+        _ = tunClaimsIPv6; // The road decides; see the summary.
+        if (adapterHasGlobalV6 && adapterHasV6Gateway)
         {
-            // Carrying IPv6 needs a global address and a v6 gateway
-            // on the adapter, the shape autoSystemRoutingTable
-            // installs for the v6 default route.
-            return hasV6 && props.GatewayAddresses.Any(g =>
-                g.Address.AddressFamily == AddressFamily.InterNetworkV6);
+            return true;
         }
-        // Not carrying it is fail-closed only because the WFP v6
-        // block and StrictRoute misconfigtun stop the unrouted
-        // version; that mechanism is by construction, and the
-        // external leak proof is the device gate, named in the
-        // header. The adapter itself must not hold a global v6
-        // address that suggests a half-installed v6 road.
-        return !hasV6;
+        if (adapterHasGlobalV6 || adapterHasV6Gateway)
+        {
+            return false;
+        }
+        return !uplinkHasIPv6;
+    }
+
+    /// <summary>
+    /// A v6 road exists outside the tunnel: a global unicast
+    /// address (Witnesses.UsableBind shape, so link-local,
+    /// unique-local and documentation never count) or a v6
+    /// gateway on any up physical adapter. The gateway leg
+    /// catches the router-advertising road whose SLAAC address
+    /// has not landed yet. The TUN adapter itself never counts:
+    /// its address is the claim being judged.
+    /// </summary>
+    private static bool UplinkHasIPv6()
+    {
+        try
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up ||
+                    adapter.NetworkInterfaceType ==
+                        NetworkInterfaceType.Loopback ||
+                    string.Equals(adapter.Name, TunInbound.AdapterName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                var props = adapter.GetIPProperties();
+                if (props.GatewayAddresses.Any(g =>
+                        g.Address.AddressFamily ==
+                            AddressFamily.InterNetworkV6 &&
+                        !g.Address.Equals(IPAddress.IPv6Any)) ||
+                    props.UnicastAddresses.Any(a =>
+                        Witnesses.UsableBind(
+                            a.Address.ToString(), v6: true)))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+            // Enumeration refused: fail closed. A v6 road we
+            // cannot see is treated as a v6 road that exists, so
+            // only a TUN adapter carrying v6 whole passes.
+            return true;
+        }
+        return false;
     }
 
     private static async Task<bool> DnsLegAsync(
-        int localSocksPort, CancellationToken ct)
+        int localSocksPort, CancellationToken ct,
+        bool socksProof = true)
     {
         // Two proofs: a DNS packet over OS routing, and resolution
         // on the far side of the chain by SOCKS domain connect.
-        // Either failing fails the leg.
+        // Either failing fails the leg. The switch road keeps the
+        // OS packet, which only answers from inside the TUN, and
+        // drops the SOCKS duplicate (RunSwitchAsync).
         var packet = await DnsPacketThroughOsAsync(ct);
-        if (!packet)
+        if (!packet || !socksProof)
         {
-            return false;
+            return packet;
         }
         return await SocksConnectAsync(
             localSocksPort, "www.gstatic.com", 443, ct);
@@ -361,7 +1096,8 @@ public static class TunVerificationRunner
     }
 
     private static async Task<bool> DataCrossingAsync(
-        int localSocksPort, CancellationToken ct)
+        int localSocksPort, CancellationToken ct,
+        bool socksProof = true)
     {
         // OS-routing data first: this is the TUN data plane itself.
         if (!await HttpGenerate204Async(
@@ -369,6 +1105,7 @@ public static class TunVerificationRunner
         {
             return false;
         }
+        if (!socksProof) return true;
         // Then the chain beside it, same status check.
         return await HttpGenerate204Async(localSocksPort, localSocksPort, ct);
     }

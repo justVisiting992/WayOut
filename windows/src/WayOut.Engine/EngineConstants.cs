@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // WayOut original. Every value here is copied from brain-constants.json
 // (WayOut Android v0.9.18-beta) or scripts/pins.env, never invented in
 // this file. CI diffs the constants file against Android; this mirror is

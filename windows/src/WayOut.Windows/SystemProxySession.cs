@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // WayOut original, plan sections 3 and 6 (M2). One session object
 // owns the system proxy from apply to exact restore. Order is the
 // whole design:
@@ -30,6 +31,7 @@ public sealed class SystemProxySession
     private readonly string _stateDir;
     private readonly DecisiveLog? _log;
     private RecoveryRecord? _record;
+    private bool _environmentOnly;
 
     public SystemProxySession(string stateDir, DecisiveLog? log = null)
     {
@@ -37,7 +39,14 @@ public sealed class SystemProxySession
         _log = log;
     }
 
-    public bool IsApplied => _record is not null;
+    public bool IsApplied => _record is not null && !_environmentOnly;
+    public bool IsEnvironmentApplied =>
+        _record?.PriorEnvironment is not null;
+
+    // The port the standing applied shape points at, so the
+    // caller can prove it still equals the live SOCKS port
+    // instead of trusting IsApplied alone after a port change.
+    public int? AppliedPort => _record?.AppliedPort;
 
     public sealed record Outcome(bool Ok, string Leg, string Detail);
 
@@ -54,14 +63,94 @@ public sealed class SystemProxySession
         {
             return new Outcome(false, "apply", "port-out-of-range");
         }
-        if (_record is not null)
+        if (_record is not null && !_environmentOnly)
         {
             return new Outcome(false, "apply", "already-applied");
+        }
+        if (_record is not null)
+        {
+            // Environment-only record adopts the system proxy:
+            // one record then covers both, instead of the
+            // terminal toggle permanently blocking proxy apply.
+            // Same order as a fresh apply: the record naming the
+            // adopted shape is written and flushed first, then
+            // the proxy writes, then readback verifies. Writing
+            // the proxy over a record that still named the
+            // environment shape stranded it on crash: recovery
+            // read our own proxy as user-changed and left it.
+            var adoptApplied =
+                $"{EngineConstants.Loopback}:{livePort}";
+            var priorRecord = _record;
+            var adopted = priorRecord with
+            {
+                AppliedProxyServer = adoptApplied,
+                AppliedPort = livePort,
+                AppliedBypass = Bypass,
+            };
+            RecoveryRecordStore.Write(_stateDir, adopted);
+            var adoptWrite = WinInetProxy.Apply(adoptApplied, Bypass);
+            var (adoptAfter, adoptAfterResult) = adoptWrite.Ok
+                ? WinInetProxy.Snapshot() : (null, adoptWrite);
+            if (!adoptWrite.Ok || adoptAfter is null ||
+                !ProxySnapshotEquality.WrittenConnectionsMatch(
+                    adoptAfter.Connections,
+                    ProxySnapshotEquality.ExpectedApplied(
+                        priorRecord.PriorProxy.Connections,
+                        adoptApplied, Bypass)))
+            {
+                // Roll back to the environment-only shape whole:
+                // prior proxy restored, prior record rewritten,
+                // so the terminal toggle stands as it did.
+                var failure = !adoptWrite.Ok ? adoptWrite
+                    : WinInetProxy.Result.Failure(
+                        adoptAfter is null ? adoptAfterResult.Leg : "verify", 0);
+                // Proxy leg only: RestoreRecord would also
+                // restore the environment variables and delete
+                // the record, un-applying the terminal toggle
+                // the adoption was supposed to preserve.
+                var restored = WinInetProxy.Restore(
+                    priorRecord.PriorProxy);
+                if (restored.Ok)
+                {
+                    _record = priorRecord;
+                    RecoveryRecordStore.Write(_stateDir, priorRecord);
+                    return new Outcome(false, failure.Leg,
+                        "adoption-rolled-back");
+                }
+                _record = adopted;
+                _environmentOnly = false;
+                return new Outcome(false, failure.Leg,
+                    $"adoption-rollback-failed:{restored.Leg}");
+            }
+            _record = adopted;
+            _environmentOnly = false;
+            _log?.Info("system-proxy",
+                $"adopted environment record proxy={adoptApplied}");
+            return new Outcome(true, "apply", adoptApplied);
         }
         var (existing, corrupt) = RecoveryRecordStore.Read(_stateDir);
         if (existing is not null || corrupt)
         {
-            return new Outcome(false, "apply", corrupt ? "recovery-corrupt" : "recovery-pending");
+            // Recovery-pending must have an exit that does not
+            // wait for the next launch (risk 16): a stale record
+            // whose shape is still ours is restored right here,
+            // and Apply proceeds on the cleaned machine. Only a
+            // live owner, a user-changed shape or a corrupt
+            // record still refuses, and each of those has the
+            // Settings ruling road (RestoreOnUserRuling).
+            var (verdict, restored) = RecoverOnLaunch();
+            var (stillThere, stillCorrupt) =
+                RecoveryRecordStore.Read(_stateDir);
+            if (stillThere is not null || stillCorrupt)
+            {
+                return new Outcome(false, "apply",
+                    stillCorrupt ? "recovery-corrupt" :
+                    verdict == RecoveryDecision.Verdict.OwnerAlive
+                        ? "recovery-owner-alive" :
+                    restored is { Ok: false }
+                        ? $"recovery-restore-failed:{restored.Leg}"
+                        : "recovery-pending");
+            }
         }
         var (snapshot, snapResult) = WinInetProxy.Snapshot();
         if (snapshot is null)
@@ -90,10 +179,12 @@ public sealed class SystemProxySession
             return Rollback(record, write);
         }
         var (after, afterResult) = WinInetProxy.Snapshot();
-        // Full verify: every connection, flags and all strings.
-        // LAN-server-only let a RAS entry that refused the write
-        // pass as applied.
-        if (after is null || !ProxySnapshotEquality.ConnectionsEqual(
+        // Verify the fields we wrote on every connection we
+        // wrote that still exists. LAN-server-only let a RAS
+        // entry that refused the write pass as applied; full-set
+        // equality let a RAS entry the user added or deleted
+        // mid-apply roll back a working proxy (risk 16).
+        if (after is null || !ProxySnapshotEquality.WrittenConnectionsMatch(
                 after.Connections,
                 ProxySnapshotEquality.ExpectedApplied(
                     snapshot.Connections, applied, Bypass)))
@@ -120,6 +211,7 @@ public sealed class SystemProxySession
         if (outcome.Ok)
         {
             _record = null;
+            _environmentOnly = false;
         }
         return outcome;
     }
@@ -161,17 +253,39 @@ public sealed class SystemProxySession
     }
 
     /// <summary>
-    /// The user's one-click ruling on a user-changed record: restore
-    /// the prior snapshot anyway, on explicit order only.
+    /// The user's one-click ruling on a pending record, on
+    /// explicit order only. A readable record restores the prior
+    /// snapshot anyway. A corrupt record cannot be restored from,
+    /// and keeping it would block Apply forever with no exit
+    /// (risk 16), so the ruling discards it and leaves the
+    /// current proxy exactly as the user sees it; the next Apply
+    /// snapshots that state as its prior. No record at all means
+    /// the pending flag was stale, which is also a clean exit.
     /// </summary>
     public Outcome RestoreOnUserRuling()
     {
         var (record, corrupt) = RecoveryRecordStore.Read(_stateDir);
+        if (record is null && !corrupt)
+        {
+            return new Outcome(true, "restore-ruling", "no-record");
+        }
         if (record is null)
         {
-            return new Outcome(false, "restore-ruling", corrupt ? "corrupt" : "no-record");
+            RecoveryRecordStore.Delete(_stateDir);
+            _log?.Incident("system-proxy",
+                ("leg", "restore-ruling"),
+                ("action", "corrupt-record-discarded"));
+            return new Outcome(true, "restore-ruling",
+                "corrupt-record-discarded-proxy-left-as-is");
         }
-        return RestoreRecord(record);
+        var outcome = RestoreRecord(record);
+        if (outcome.Ok && _record is not null &&
+            _record.WrittenAt == record.WrittenAt)
+        {
+            _record = null;
+            _environmentOnly = false;
+        }
+        return outcome;
     }
 
     private Outcome Rollback(RecoveryRecord record, WinInetProxy.Result failure)
@@ -190,18 +304,54 @@ public sealed class SystemProxySession
 
     private Outcome RestoreRecord(RecoveryRecord record)
     {
-        var result = WinInetProxy.Restore(record.PriorProxy);
+        // A connection created during the session was never in
+        // the snapshot, so plain restore would leave it standing.
+        // If it reads back in exactly our applied shape it is
+        // ours in every way that matters (a new RAS entry
+        // inheriting the applied proxy), and it is cleared to
+        // direct with the rest. A new connection in any other
+        // shape is the user's and is not touched.
+        var restoreSnapshot = record.PriorProxy;
+        var (before, _) = WinInetProxy.Snapshot();
+        if (before is not null)
+        {
+            var known = record.PriorProxy.Connections
+                .Select(c => c.ConnectionName ?? "")
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var extras = before.Connections
+                .Where(c => !known.Contains(c.ConnectionName ?? "") &&
+                    (c.Flags & 2) != 0 &&
+                    string.Equals(c.ProxyServer,
+                        record.AppliedProxyServer,
+                        StringComparison.OrdinalIgnoreCase))
+                .Select(c => new ConnectionProxyState(
+                    c.ConnectionName, 1, null, null, null))
+                .ToList();
+            if (extras.Count > 0)
+            {
+                restoreSnapshot = record.PriorProxy with
+                {
+                    Connections =
+                        [.. record.PriorProxy.Connections, .. extras],
+                };
+            }
+        }
+        var result = WinInetProxy.Restore(restoreSnapshot);
         if (!result.Ok)
         {
             _log?.Incident(
                 "system-proxy", ("leg", result.Leg), ("error", result.Win32Error.ToString()));
             return new Outcome(false, result.Leg, $"win32={result.Win32Error}");
         }
-        // Verify every connection and the registry read back
-        // exactly as snapshotted before the record is deleted.
+        // Verify the fields we wrote read back as written
+        // before the record is deleted. Full-set equality here
+        // wedged forever on a RAS entry added or deleted during
+        // the session and on registry values Windows normalized
+        // (risk 16); written-fields equality still catches a
+        // restore that did not land.
         var (after, _) = WinInetProxy.Snapshot();
         if (after is null ||
-            !ProxySnapshotEquality.FullEqual(after, record.PriorProxy))
+            !ProxySnapshotEquality.FullEqual(after, restoreSnapshot))
         {
             _log?.Incident("system-proxy", ("leg", "restore-verify"), ("action", "record-kept"));
             return new Outcome(false, "restore-verify", "record-kept");
@@ -245,7 +395,14 @@ public sealed class SystemProxySession
     {
         if (record.OwnerPid == Environment.ProcessId)
         {
-            return true;
+            // Same PID is either this process holding a record
+            // from an earlier failed apply, or a crashed owner's
+            // PID reused by us. Neither is a second live owner
+            // to protect: the shape classification decides, and
+            // it only restores shapes that are provably ours.
+            // Reading same-PID as alive wedged Apply behind
+            // recovery-pending with the owner being ourselves.
+            return false;
         }
         try
         {
@@ -312,21 +469,57 @@ public sealed class SystemProxySession
     /// then apply, at the session's live port only. Apply before
     /// record would leave a crash with variables set and nothing
     /// to restore them from.</summary>
-    public Outcome ApplyEnvironmentToggle()
+    public Outcome ApplyEnvironmentToggle() =>
+        _record is null
+            ? new Outcome(false, "environment", "no-applied-session")
+            : ApplyEnvironmentToggle(_record.AppliedPort);
+
+    // Environment road in any connection mode: with a system
+    // proxy session standing it attaches to that record; alone
+    // it writes its own record over the untouched prior proxy
+    // snapshot, so crash recovery restores the variables and
+    // leaves the proxy exactly as found.
+    public Outcome ApplyEnvironmentToggle(int livePort)
     {
+        if (livePort is < 1 or > 65535)
+            return new Outcome(false, "environment",
+                "port-out-of-range");
         if (_record is null)
         {
-            return new Outcome(false, "environment", "no-applied-session");
+            var (existing, corrupt) =
+                RecoveryRecordStore.Read(_stateDir);
+            if (existing is not null || corrupt)
+                return new Outcome(false, "environment",
+                    "recovery-pending");
+            var (snapshot, snapResult) = WinInetProxy.Snapshot();
+            if (snapshot is null)
+                return new Outcome(false, snapResult.Leg,
+                    $"win32={snapResult.Win32Error}");
+            using var self = Process.GetCurrentProcess();
+            _record = new RecoveryRecord(
+                RecoveryRecord.CurrentSchema,
+                DateTimeOffset.UtcNow,
+                Environment.ProcessId,
+                $"{EngineConstants.Loopback}:{livePort}",
+                livePort,
+                snapshot,
+                PriorEnvironment: null,
+                OwnerProcessName: self.ProcessName,
+                OwnerStartTimeUtc:
+                    self.StartTime.ToUniversalTime(),
+                AppliedBypass: Bypass);
+            _environmentOnly = true;
+            RecoveryRecordStore.Write(_stateDir, _record);
         }
         if (_record.PriorEnvironment is not null || EnvironmentToggle.IsApplied)
         {
             return new Outcome(false, "environment", "already-applied");
         }
-        var snapshot = EnvironmentToggle.Snapshot();
-        AttachEnvironmentSnapshot(snapshot);
+        var envSnapshot = EnvironmentToggle.Snapshot();
+        AttachEnvironmentSnapshot(envSnapshot);
         try
         {
-            EnvironmentToggle.Apply(_record.AppliedPort);
+            EnvironmentToggle.Apply(livePort);
         }
         catch (Exception ex) when (ex is InvalidOperationException
             or UnauthorizedAccessException or IOException)

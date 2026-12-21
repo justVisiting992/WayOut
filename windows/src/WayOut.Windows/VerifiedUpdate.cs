@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Verified update with rollback, plan section 9. PattN extracts in
 // place with no integrity check and no rollback; that road is
 // rejected. ArtCraft discipline copied: format-aware, SHA-256 from
@@ -53,11 +54,45 @@ public enum SwapRecovery
 
 public static class VerifiedUpdate
 {
-    public const string JournalFileName = "wayout-update-journal.json";
+    // One journal per install folder, never one per parent:
+    // two copies side by side (an installed copy and a
+    // portable copy, or two portable copies in one folder)
+    // must never read, quarantine or recover each other's
+    // journal. The name carries the folder leaf for the human
+    // reading the parent folder and a hash of the normalized
+    // full path, so same-named folders in one parent still
+    // differ and a foreign journal is simply not this copy's
+    // file. The swap road itself stays unwired: the checker
+    // opens the release page, the installed copy updates by
+    // running the new setup (Inno owns the uninstaller
+    // registration a folder swap would orphan), and a
+    // portable copy updates by extracting the new zip over
+    // itself by hand, data folder preserved. Wiring a zip
+    // swap needs a survivor updater process that outlives
+    // the app, helper and cores it replaces; until that
+    // exists, this journal machinery is recovery-only for a
+    // swap nothing starts, and its guards are unit pinned.
+    public static string JournalFileNameFor(string installDir)
+    {
+        var normalized = NormalizeDir(installDir);
+        var leaf = Path.GetFileName(normalized);
+        var safe = new string(leaf.Select(c =>
+            char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'
+                ? c : '-').ToArray());
+        if (safe.Length == 0) safe = "install";
+        if (safe.Length > 32) safe = safe[..32];
+        var hash = Convert.ToHexString(SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(
+                normalized.ToUpperInvariant())))[..16]
+            .ToLowerInvariant();
+        return $"wayout-update-journal-{safe}-{hash}.json";
+    }
 
     // The arch in the asset name is what the checker matches on.
-    // A foreign-arch exe is never offered (plan section 8).
-    public static string CurrentArch() => RuntimeInformation.ProcessArchitecture switch
+    // Machine arch, never process arch: the x64 zip running
+    // emulated on Windows 11 ARM64 must be offered the native
+    // win-arm64 asset, not x64 forever.
+    public static string CurrentArch() => RuntimeInformation.OSArchitecture switch
     {
         Architecture.X64 => "win-x64",
         Architecture.Arm64 => "win-arm64",
@@ -65,12 +100,34 @@ public static class VerifiedUpdate
             $"No WayOut Windows build for {other}."),
     };
 
+    // Two Windows assets per arch, one per install road: the
+    // portable zip for a portable copy, the setup exe for an
+    // installed copy, because Inno owns the uninstaller
+    // registration a zip swap would orphan. AssetName keeps
+    // naming the zip (the staged swap road's asset);
+    // AssetNameFor is the selection the checker makes, and
+    // it must never offer one road the other road's asset.
     public static string AssetName(string version, string arch) =>
         $"WayOut-{version}-{arch}.zip";
 
+    public static string SetupAssetName(string version, string arch) =>
+        $"WayOut-{version}-{arch}-setup.exe";
+
+    public static string AssetNameFor(
+        string version, string arch, bool portable) =>
+        portable
+            ? AssetName(version, arch)
+            : SetupAssetName(version, arch);
+
     public static bool IsOurAsset(string fileName, string arch) =>
+        IsOurAsset(fileName, arch, portable: true);
+
+    public static bool IsOurAsset(
+        string fileName, string arch, bool portable) =>
         fileName.StartsWith("WayOut-v", StringComparison.Ordinal)
-        && fileName.EndsWith($"-{arch}.zip", StringComparison.Ordinal)
+        && fileName.EndsWith(
+            portable ? $"-{arch}.zip" : $"-{arch}-setup.exe",
+            StringComparison.Ordinal)
         && !fileName.Contains('/') && !fileName.Contains('\\');
 
     public static string Sha256Hex(string path)
@@ -150,12 +207,30 @@ public static class VerifiedUpdate
     /// text plus existence checks by the caller. Siblings on one
     /// volume, distinct, no containment, no root, no UNC or device
     /// path, no traversal segment, no alternate data stream.</summary>
+    // Production installDir is AppContext.BaseDirectory, which
+    // ends with a separator; every road trims it the same way.
+    public static string NormalizeDir(string dir) =>
+        Path.GetFullPath(dir).TrimEnd(
+            Path.DirectorySeparatorChar,
+            Path.AltDirectorySeparatorChar);
+
     public static bool ValidateSwapPaths(
         string installDir, string stagedDir, string previousDir,
         out string refusal)
     {
         refusal = "";
-        var dirs = new[] { installDir, stagedDir, previousDir };
+        var dirs = new[]
+        {
+            installDir.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar),
+            stagedDir.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar),
+            previousDir.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar),
+        };
         foreach (var dir in dirs)
         {
             if (string.IsNullOrWhiteSpace(dir) || dir.Length > 1024 ||
@@ -213,6 +288,18 @@ public static class VerifiedUpdate
             refusal = "swap paths refused: not siblings";
             return false;
         }
+        // Exact derived names only: a planted journal naming
+        // any sibling folder must never aim a recursive delete
+        // at it. Staged and previous are this app's own names.
+        var leaf = Path.GetFileName(full[0]);
+        if (!string.Equals(Path.GetFileName(full[1]),
+                leaf + "-staged", comparison) ||
+            !string.Equals(Path.GetFileName(full[2]),
+                leaf + "-previous", comparison))
+        {
+            refusal = "swap paths refused: not derived names";
+            return false;
+        }
         foreach (var a in full)
         {
             foreach (var b in full)
@@ -230,8 +317,8 @@ public static class VerifiedUpdate
 
     private static string JournalPathFor(string installDir) =>
         Path.Combine(
-            Path.GetDirectoryName(Path.GetFullPath(installDir))!,
-            JournalFileName);
+            Path.GetDirectoryName(NormalizeDir(installDir))!,
+            JournalFileNameFor(installDir));
 
     private static void WriteJournal(SwapJournal journal)
     {
@@ -268,8 +355,8 @@ public static class VerifiedUpdate
                    ValidateSwapPaths(journal.InstallDir, journal.StagedDir,
                        journal.PreviousDir, out _) &&
                    string.Equals(
-                       Path.GetFullPath(journal.InstallDir),
-                       Path.GetFullPath(installDir),
+                       NormalizeDir(journal.InstallDir),
+                       NormalizeDir(installDir),
                        StringComparison.OrdinalIgnoreCase)
                 ? journal
                 : null;
@@ -316,7 +403,7 @@ public static class VerifiedUpdate
         SwapPhase.Swapped when !installExists && previousExists =>
             SwapRecovery.RollBack,
         // Rollback interrupted: previous must land as install.
-        SwapPhase.RollingBack when !installExists && previousExists =>
+        SwapPhase.RollingBack when previousExists =>
             SwapRecovery.RollBack,
         SwapPhase.RollingBack when installExists => SwapRecovery.DiscardJournal,
         _ => SwapRecovery.NeedsUser,
@@ -330,15 +417,33 @@ public static class VerifiedUpdate
         var journal = ReadJournal(installDir);
         if (journal is null)
         {
-            return File.Exists(JournalPathFor(installDir))
-                ? SwapRecovery.NeedsUser
-                : SwapRecovery.None;
+            var path = JournalPathFor(installDir);
+            if (!File.Exists(path)) return SwapRecovery.None;
+            // Corrupt or untrusted journal: quarantine the file,
+            // touch no folder, and do not repeat NeedsUser at
+            // every launch forever with no road out.
+            try
+            {
+                File.Move(path, path + ".quarantined-" +
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
+            catch (IOException) { return SwapRecovery.NeedsUser; }
+            return SwapRecovery.DiscardJournal;
         }
+        RefuseReparse(journal.InstallDir);
+        RefuseReparse(journal.StagedDir);
+        RefuseReparse(journal.PreviousDir);
         var decision = DecideRecovery(
             journal.Phase,
             Directory.Exists(journal.InstallDir),
             Directory.Exists(journal.StagedDir),
             Directory.Exists(journal.PreviousDir));
+        // Rolling back deletes the standing install folder;
+        // one carrying portable data or the uninstaller is
+        // a human ruling, never an automatic delete.
+        if (decision == SwapRecovery.RollBack &&
+            ContainsProtectedPayload(journal.InstallDir))
+            return SwapRecovery.NeedsUser;
         switch (decision)
         {
             case SwapRecovery.DiscardJournal:
@@ -368,6 +473,30 @@ public static class VerifiedUpdate
         return decision;
     }
 
+    // A folder carrying portable state or the Inno
+    // uninstaller is never auto-deleted by any swap road:
+    // data holds settings, learned memory and the saved
+    // WARP identity, portable.txt marks that state road,
+    // and unins000.* is the only uninstaller an installed
+    // copy has. Recovery and clean are wired at launch
+    // while swap initiation is not, so these guards stand
+    // even if zip swap stays unwired forever.
+    public static bool ContainsProtectedPayload(string dir) =>
+        Directory.Exists(dir) &&
+        (Directory.Exists(Path.Combine(dir, "data")) ||
+         File.Exists(Path.Combine(dir, "portable.txt")) ||
+         Directory.EnumerateFiles(dir, "unins*.exe").Any() ||
+         Directory.EnumerateFiles(dir, "unins*.msg").Any() ||
+         Directory.EnumerateFiles(dir, "unins*.dat").Any());
+
+    private static void RefuseProtected(string dir, string road)
+    {
+        if (ContainsProtectedPayload(dir))
+            throw new InvalidOperationException(
+                $"{road} refused: {dir} carries portable data " +
+                "or the uninstaller and is never auto-deleted");
+    }
+
     private static void RefuseReparse(string dir)
     {
         if (Directory.Exists(dir) &&
@@ -385,6 +514,9 @@ public static class VerifiedUpdate
     // written and flushed before each move.
     public static void Swap(string installDir, string stagedDir, string previousDir)
     {
+        installDir = NormalizeDir(installDir);
+        stagedDir = NormalizeDir(stagedDir);
+        previousDir = NormalizeDir(previousDir);
         if (!ValidateSwapPaths(installDir, stagedDir, previousDir, out var refusal))
         {
             throw new InvalidOperationException(refusal);
@@ -403,6 +535,13 @@ public static class VerifiedUpdate
         RefuseReparse(installDir);
         RefuseReparse(stagedDir);
         RefuseReparse(previousDir);
+        RefuseProtected(installDir, "swap");
+        if (Directory.Exists(previousDir))
+        {
+            throw new InvalidOperationException(
+                "a previous folder already stands; recover or " +
+                "clean it first, never delete an unproven rollback");
+        }
         if (ReadJournal(installDir) is not null)
         {
             throw new InvalidOperationException(
@@ -412,10 +551,6 @@ public static class VerifiedUpdate
             SwapPhase.Prepared, installDir, stagedDir, previousDir,
             DateTimeOffset.UtcNow);
         WriteJournal(journal);
-        if (Directory.Exists(previousDir))
-        {
-            Directory.Delete(previousDir, recursive: true);
-        }
         Directory.Move(installDir, previousDir);
         WriteJournal(journal with
         {
@@ -441,6 +576,15 @@ public static class VerifiedUpdate
 
     public static void Rollback(string installDir, string previousDir)
     {
+        installDir = NormalizeDir(installDir);
+        previousDir = NormalizeDir(previousDir);
+        var stagedDir = installDir + "-staged";
+        if (!ValidateSwapPaths(installDir, stagedDir, previousDir,
+                out var refusal))
+            throw new InvalidOperationException(refusal);
+        RefuseReparse(installDir);
+        RefuseReparse(previousDir);
+        RefuseProtected(installDir, "rollback");
         if (!Directory.Exists(previousDir))
         {
             return;
@@ -466,6 +610,13 @@ public static class VerifiedUpdate
     /// a leftover journal never resurrects a cleaned swap.</summary>
     public static void CleanPrevious(string installDir, string previousDir)
     {
+        installDir = NormalizeDir(installDir);
+        previousDir = NormalizeDir(previousDir);
+        if (!ValidateSwapPaths(installDir, installDir + "-staged",
+                previousDir, out var refusal))
+            throw new InvalidOperationException(refusal);
+        RefuseReparse(previousDir);
+        RefuseProtected(previousDir, "clean previous");
         if (Directory.Exists(previousDir))
         {
             Directory.Delete(previousDir, recursive: true);

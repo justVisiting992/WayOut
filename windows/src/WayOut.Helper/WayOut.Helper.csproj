@@ -14,9 +14,15 @@
          the UAC prompt. Decoded into WayOut.App/Assets by
          scripts/decode-icon.py before publish, same road the
          app project already depends on. -->
+    <Title>WayOut Helper</Title>
+    <Description>WayOut elevated helper: TUN core and kill switch only.</Description>
     <ApplicationIcon>..\WayOut.App\Assets\WayOut.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WayOut.Windows\WayOut.Windows.csproj" />
+    <!-- CoreJobObject: the TUN core dies with the helper, force-kill
+         included, never an elevated orphan. -->
+    <ProjectReference Include="..\WayOut.Engine\WayOut.Engine.csproj" />
   </ItemGroup>
 </Project>

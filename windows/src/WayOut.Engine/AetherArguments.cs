@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Modified file. Argument names and order copied from patterniha/PattN,
 // branch my-releases, v2rayN/ServiceLib/Aether/AetherArguments.cs Build
 // and AetherCore.cs Through, read 2026-12-20, GPL-3.0. Values are

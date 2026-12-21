@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // WayOut original, plan section 6 (M2). The single most
 // complaint-generating failure of Windows proxy clients is a dead
 // system proxy left behind by a crash. Designed out first: before
@@ -227,7 +228,7 @@ public static class RecoveryRecordValidation
         }
         if (record.PriorEnvironment is not null &&
             !ValidValues(record.PriorEnvironment.Variables,
-                EnvironmentNames, requireAll: false, registry: false))
+                EnvironmentNames, requireAll: true, registry: false))
         {
             refusal = "environment values";
             return false;
@@ -367,15 +368,19 @@ public static class RecoveryDecision
             : Verdict.UserChangedSince;
     }
 
-    /// <summary>Full compare: every current connection must read
-    /// back as either exactly the applied shape or exactly the
-    /// prior shape. All-applied is the crash-after-apply shape,
+    /// <summary>Full compare over the connections we wrote:
+    /// every recorded connection must still exist and read back
+    /// as either exactly the applied shape or exactly the prior
+    /// shape. All-applied is the crash-after-apply shape,
     /// all-prior is crash-before-apply or after-restore, a mix is
     /// crash mid-apply or mid-restore; all three are ours to put
-    /// back. Any connection matching neither shape is a user or
-    /// another client ruling since, and is never clobbered. A
-    /// connection set that changed shape (RAS entry added or gone)
-    /// is also a ruling, not ours.</summary>
+    /// back. A recorded connection matching neither shape, or
+    /// gone entirely, is a user or another client ruling since,
+    /// and is never clobbered. A connection added since the
+    /// snapshot is not ours to judge (risk 16): it neither blocks
+    /// recovery nor gets restored, unless it stands in exactly
+    /// our applied shape, in which case the restore road clears
+    /// it with the rest.</summary>
     public static Verdict ClassifyFull(
         bool recordExists,
         bool corrupt,
@@ -401,27 +406,28 @@ public static class RecoveryDecision
             return Verdict.UserChangedSince;
         }
         var prior = record.PriorProxy.Connections;
-        if (current.Count != prior.Count)
-        {
-            return Verdict.UserChangedSince;
-        }
         var applied = ProxySnapshotEquality.ExpectedApplied(
             prior, record.AppliedProxyServer, record.AppliedBypass);
-        foreach (var connection in current)
+        foreach (var priorConnection in prior)
         {
-            var priorMatch = prior.FirstOrDefault(c => string.Equals(
-                c.ConnectionName, connection.ConnectionName,
+            var connection = current.FirstOrDefault(c => string.Equals(
+                c.ConnectionName, priorConnection.ConnectionName,
                 StringComparison.OrdinalIgnoreCase));
-            var appliedMatch = applied.FirstOrDefault(c => string.Equals(
-                c.ConnectionName, connection.ConnectionName,
+            var appliedMatch = applied.First(c => string.Equals(
+                c.ConnectionName, priorConnection.ConnectionName,
                 StringComparison.OrdinalIgnoreCase));
-            if (priorMatch is null || appliedMatch is null)
+            if (connection is null)
             {
+                // A recorded connection gone entirely (RAS entry
+                // deleted or renamed) is a ruling since; the
+                // Settings road still restores what remains.
                 return Verdict.UserChangedSince;
             }
             var single = new[] { connection };
-            if (!ProxySnapshotEquality.ConnectionsEqual(single, [priorMatch]) &&
-                !ProxySnapshotEquality.ConnectionsEqual(single, [appliedMatch]))
+            if (!ProxySnapshotEquality.ConnectionsEqual(
+                    single, [priorConnection]) &&
+                !ProxySnapshotEquality.ConnectionsEqual(
+                    single, [appliedMatch]))
             {
                 return Verdict.UserChangedSince;
             }

@@ -1,9 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Ported from Android DesignTokens.kt: Obsidian dark, Daylight light,
 // AMOLED pure black, seven accents generated on the same HSL lightness
 // ladder, semantic roles only, view code never reads raw hex.
 // Named adaptation: the Material You accent becomes the Windows accent
 // color (DWM registry value), per plan section 7. Contrast pairs were
 // verified numerically on Android for the same ladder values.
+// Windows High Contrast overrides every accent: the palette is
+// built from the system colors the user picked, because painting
+// Obsidian over a high-contrast desktop defeats the setting.
+using System.Windows;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -24,9 +29,16 @@ public sealed record Palette(
     Color Tertiary, Color OnTertiary, Color TertiaryContainer, Color OnTertiaryContainer,
     Color Surface, Color SurfaceContainerLow, Color SurfaceContainer, Color SurfaceContainerHigh,
     Color OnSurface, Color OnSurfaceVariant, Color Outline, Color OutlineVariant,
-    Color Error, Color OnError, Color ErrorContainer, Color OnErrorContainer)
+    Color Error, Color OnError, Color ErrorContainer, Color OnErrorContainer, bool Dark)
 {
     public Color Connected => Primary;
+    public Color PrimaryPressed => Blend(Primary, OnPrimary, 0.12);
+    public Color SecondaryPressed =>
+        Blend(SecondaryContainer, OnSecondaryContainer, 0.12);
+    public Color Scrim => Colors.Black;
+    private static Color Blend(Color b, Color o, double a) => Color.FromRgb(
+        (byte)Math.Round(b.R*(1-a)+o.R*a), (byte)Math.Round(b.G*(1-a)+o.G*a),
+        (byte)Math.Round(b.B*(1-a)+o.B*a));
 }
 
 public static class Theme
@@ -58,15 +70,57 @@ public static class Theme
         catch { return true; }
     }
 
+    // Deterministic palettes are cached: settings rows resolve
+    // every accent on each rebuild, and the ladder math plus
+    // registry read per row was pure repetition. The key space
+    // is bounded by the enums (mode x pureBlack x accent x
+    // dark). WindowsAccent bypasses the cache because its
+    // input is the live DWM value; High Contrast bypasses it
+    // because system colors change under it.
+    private static readonly Dictionary<
+        (AppThemeMode, bool, Accent, bool), Palette> Cache = new();
+    private static readonly object CacheLock = new();
+
     public static Palette Resolve(AppThemeMode mode, bool pureBlack, Accent accent)
     {
-        var dark = IsDark(mode, SystemDark());
-        return accent switch
+        if (SystemParameters.HighContrast)
+            return HighContrastPalette();
+        var dark = mode == AppThemeMode.System
+            ? SystemDark() : IsDark(mode, false);
+        if (accent == Accent.WindowsAccent)
+            return WindowsAccentPalette(dark, pureBlack);
+        var key = (mode, pureBlack, accent, dark);
+        lock (CacheLock)
         {
-            Accent.Default => !dark ? Daylight() : pureBlack ? Amoled() : Obsidian(),
-            Accent.WindowsAccent => WindowsAccentPalette(dark, pureBlack),
-            _ => AccentPalette(accent, dark, pureBlack),
-        };
+            if (Cache.TryGetValue(key, out var cached)) return cached;
+            var palette = accent == Accent.Default
+                ? !dark ? Daylight() : pureBlack ? Amoled() : Obsidian()
+                : AccentPalette(accent, dark, pureBlack);
+            Cache[key] = palette;
+            return palette;
+        }
+    }
+
+    // System-color palette: Highlight/HighlightText is the one
+    // guaranteed readable accent pair, Window/WindowText the
+    // surface pair, GrayText only for hairlines. Error keeps a
+    // red readable on both black and white high-contrast
+    // grounds; Windows offers no system error color.
+    private static Palette HighContrastPalette()
+    {
+        var window = SystemColors.WindowColor;
+        var text = SystemColors.WindowTextColor;
+        var highlight = SystemColors.HighlightColor;
+        var onHighlight = SystemColors.HighlightTextColor;
+        var dark = 0.2126 * window.R + 0.7152 * window.G +
+            0.0722 * window.B < 128;
+        return Make(
+            highlight, onHighlight, highlight, onHighlight,
+            highlight, onHighlight, window, text,
+            highlight, onHighlight, window, text,
+            window, window, window, window,
+            text, text, text, SystemColors.GrayTextColor,
+            dark, dark ? C(0xFFFF6B81) : C(0xFFB00020));
     }
 
     private static Palette Make(
@@ -80,7 +134,7 @@ public static class Theme
             tertiary, onTertiary, tertiaryContainer, onTertiaryContainer,
             surface, low, container, high, onSurface, onVariant, outline, outlineVariant,
             error, dark ? C(0xFF690005) : Colors.White,
-            dark ? C(0xFF93000A) : C(0xFFF9DEDC), dark ? C(0xFFFFDAD6) : C(0xFF410E0B));
+            dark ? C(0xFF93000A) : C(0xFFF9DEDC), dark ? C(0xFFFFDAD6) : C(0xFF410E0B), dark);
 
     // Exact Android obsidianPalette values.
     private static Palette Obsidian() => Make(
@@ -140,6 +194,13 @@ public static class Theme
     private static Palette AccentPalette(Accent accent, bool dark, bool pureBlack)
     {
         var (ph, ps, sh, ss, th, ts, nh) = Hues(accent);
+        return AccentPalette(new AccentHues(ph, ps, sh, ss, th, ts, nh), dark, pureBlack);
+    }
+
+    private static Palette AccentPalette(AccentHues hues, bool dark, bool pureBlack)
+    {
+        var (ph, ps, sh, ss, th, ts, nh) =
+            (hues.Ph, hues.Ps, hues.Sh, hues.Ss, hues.Th, hues.Ts, hues.Nh);
         if (!dark)
         {
             var surface = Hsl(nh, 45, 96.5); var high = Hsl(nh, 40, 92);
@@ -163,8 +224,11 @@ public static class Theme
             Hsl(nh, 18, 42), Hsl(nh, 30, 20), true, pureBlack ? C(0xFFFF4D6D) : C(0xFFF43F5E));
     }
 
-    // Named adaptation: Windows accent color replaces Material You.
-    // DWM AccentColor is ABGR; unreadable value falls back to Default.
+    // Named adaptation: Windows accent replaces Material You. The
+    // accent hue and saturation drive the full Android accent
+    // ladder, secondary and tertiary stepped like Material You
+    // tonal palettes, so every role recolors and onPrimary keeps
+    // contrast instead of one sprayed primary over Obsidian.
     private static Palette WindowsAccentPalette(bool dark, bool pureBlack)
     {
         try
@@ -173,43 +237,90 @@ public static class Theme
             if (key?.GetValue("AccentColor") is int abgr)
             {
                 var accent = Color.FromRgb((byte)abgr, (byte)(abgr >> 8), (byte)(abgr >> 16));
-                var basePalette = dark ? (pureBlack ? Amoled() : Obsidian()) : Daylight();
-                return basePalette with
-                {
-                    Primary = accent,
-                    PrimaryContainer = Blend(basePalette.SurfaceContainer, accent, dark ? 0.16 : 0.12),
-                    OnPrimaryContainer = accent,
-                };
+                var (hue, sat) = HueSat(accent);
+                var custom = new AccentHues(hue, Math.Clamp(sat, 35, 95),
+                    hue + 32, Math.Clamp(sat * 0.55, 25, 70),
+                    hue + 72, Math.Clamp(sat * 0.75, 30, 85), hue);
+                return AccentPalette(custom, dark, pureBlack);
             }
         }
         catch { /* fall through to default */ }
         return dark ? (pureBlack ? Amoled() : Obsidian()) : Daylight();
     }
 
+    private readonly record struct AccentHues(
+        double Ph, double Ps, double Sh, double Ss, double Th, double Ts, double Nh);
+
+    private static (double Hue, double Sat) HueSat(Color c)
+    {
+        double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+        var max = Math.Max(r, Math.Max(g, b));
+        var min = Math.Min(r, Math.Min(g, b));
+        var d = max - min;
+        var light = (max + min) / 2;
+        var sat = d == 0 ? 0 : d / (1 - Math.Abs(2 * light - 1)) * 100;
+        var hue = d == 0 ? 160
+            : max == r ? 60 * (((g - b) / d) % 6)
+            : max == g ? 60 * ((b - r) / d + 2)
+            : 60 * ((r - g) / d + 4);
+        return ((hue + 360) % 360, sat);
+    }
+
+    private static ResourceDictionary? _appliedTo;
+    private static Palette? _appliedPalette;
+
     // Every surface themed from one resolution: brushes land in the
     // application resource dictionary, XAML reads roles only.
-    public static void Apply(System.Windows.ResourceDictionary resources, Palette p)
+    public static void Apply(ResourceDictionary resources, Palette p)
     {
+        (string Name, Color Color)[] roles =
+        {
+            ("Primary", p.Primary), ("OnPrimary", p.OnPrimary),
+            ("PrimaryContainer", p.PrimaryContainer),
+            ("OnPrimaryContainer", p.OnPrimaryContainer),
+            ("Secondary", p.Secondary), ("OnSecondary", p.OnSecondary),
+            ("SecondaryContainer", p.SecondaryContainer),
+            ("OnSecondaryContainer", p.OnSecondaryContainer),
+            ("Tertiary", p.Tertiary), ("OnTertiary", p.OnTertiary),
+            ("TertiaryContainer", p.TertiaryContainer),
+            ("OnTertiaryContainer", p.OnTertiaryContainer),
+            ("Surface", p.Surface),
+            ("SurfaceContainerLow", p.SurfaceContainerLow),
+            ("SurfaceContainer", p.SurfaceContainer),
+            ("SurfaceContainerHigh", p.SurfaceContainerHigh),
+            ("OnSurface", p.OnSurface),
+            ("OnSurfaceVariant", p.OnSurfaceVariant),
+            ("Outline", p.Outline),
+            ("OutlineVariant", p.OutlineVariant),
+            ("PrimaryPressed", p.PrimaryPressed),
+            ("SecondaryPressed", p.SecondaryPressed),
+            ("Scrim", p.Scrim),
+            ("Error", p.Error), ("OnError", p.OnError),
+            ("ErrorContainer", p.ErrorContainer),
+            ("OnErrorContainer", p.OnErrorContainer),
+        };
+        // Re-applying the same palette to the same dictionary
+        // replaced all 56 entries and re-resolved every
+        // DynamicResource in the window for no change. The key
+        // presence check keeps a dictionary someone else
+        // cleared on the full road.
+        if (ReferenceEquals(_appliedTo, resources) &&
+            p == _appliedPalette &&
+            roles.All(role => resources.Contains(role.Name) &&
+                resources.Contains(role.Name + "Color")))
+            return;
         // Brush under the role name for Fill/Background/Foreground,
         // raw Color under name+"Color" for GradientStop.Color and
         // any other Color-typed property: binding a brush there
         // throws at load and the window never opens.
-        void Set(string name, Color color)
+        foreach (var (name, color) in roles)
         {
-            resources[name] = new SolidColorBrush(color);
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            resources[name] = brush;
             resources[name + "Color"] = color;
         }
-        Set("Primary", p.Primary); Set("OnPrimary", p.OnPrimary);
-        Set("PrimaryContainer", p.PrimaryContainer); Set("OnPrimaryContainer", p.OnPrimaryContainer);
-        Set("Secondary", p.Secondary); Set("OnSecondary", p.OnSecondary);
-        Set("SecondaryContainer", p.SecondaryContainer); Set("OnSecondaryContainer", p.OnSecondaryContainer);
-        Set("Tertiary", p.Tertiary); Set("OnTertiary", p.OnTertiary);
-        Set("TertiaryContainer", p.TertiaryContainer); Set("OnTertiaryContainer", p.OnTertiaryContainer);
-        Set("Surface", p.Surface); Set("SurfaceContainerLow", p.SurfaceContainerLow);
-        Set("SurfaceContainer", p.SurfaceContainer); Set("SurfaceContainerHigh", p.SurfaceContainerHigh);
-        Set("OnSurface", p.OnSurface); Set("OnSurfaceVariant", p.OnSurfaceVariant);
-        Set("Outline", p.Outline); Set("OutlineVariant", p.OutlineVariant);
-        Set("Error", p.Error); Set("OnError", p.OnError);
-        Set("ErrorContainer", p.ErrorContainer); Set("OnErrorContainer", p.OnErrorContainer);
+        _appliedTo = resources;
+        _appliedPalette = p;
     }
 }

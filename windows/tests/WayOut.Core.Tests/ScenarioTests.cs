@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Shared scenario suite: the 13 rules of tests/scenarios.json, ported
 // from the Android tests (GhostEntryGuardTest, DeadMemoryGuardTest,
 // ListSeedTest, CountriesTest) and the AetherSupervisor rotation and
@@ -379,14 +380,17 @@ public class ScenarioTests
         Assert.True(stale.UseCache);
         Assert.True(stale.QueueRefreshAfterConnect);
         Assert.False(stale.SeedFallback);
-        // No usable cache: bounded download first, seed behind it.
+        // No usable cache: seed serves first, download is only
+        // the background refresh, never a connect-path wait.
         var noCache = ListSeed.DecidePlan(false, 0, maxAge, seedUsable: true);
         Assert.False(noCache.UseCache);
-        Assert.True(noCache.TryFetchFirst);
+        Assert.False(noCache.TryFetchFirst);
+        Assert.True(noCache.QueueRefreshAfterConnect);
         Assert.True(noCache.SeedFallback);
         Assert.Equal(ListSeed.FetchTimeoutWithSeedMs, noCache.FetchTimeoutMs);
         // No cache and no seed keeps the full fetch deadline.
         var bare = ListSeed.DecidePlan(false, 0, maxAge, seedUsable: false);
+        Assert.True(bare.TryFetchFirst);
         Assert.False(bare.SeedFallback);
         Assert.Equal(ListSeed.FetchTimeoutWithoutSeedMs, bare.FetchTimeoutMs);
         Assert.True(
@@ -415,6 +419,21 @@ public class ScenarioTests
             ListSeed.StaleRecovery.None,
             ListSeed.StaleCacheRecovery(
                 ListSeed.Source.FreshCache, true, false, false));
+        // Windows seed-first: a dead seed traps like a dead stale
+        // cache, so it recovers by the same download road. A live
+        // download proving zero never recovers.
+        Assert.Equal(
+            ListSeed.StaleRecovery.DownloadThenSeed,
+            ListSeed.StaleCacheRecovery(
+                ListSeed.Source.Seed, true, false, false));
+        Assert.Equal(
+            ListSeed.StaleRecovery.None,
+            ListSeed.StaleCacheRecovery(
+                ListSeed.Source.Downloaded, true, false, false));
+        Assert.Equal(
+            ListSeed.StaleRecovery.None,
+            ListSeed.StaleCacheRecovery(
+                ListSeed.Source.Seed, true, false, alreadyRecovered: true));
     }
 
     [Fact]
@@ -686,29 +705,40 @@ public class EntryPlanTests
     public void PlanReachesEverySniAndFingerprintOnBothCarriers()
     {
         var plan = EntryRotation.Plan(Carrier.H2, knownMci: false);
-        // 8 SNIs x 5 fingerprints x 2 carriers, all pairs present.
-        Assert.Equal(80, plan.Count);
-        Assert.Equal(80, plan.Distinct().Count());
+        // Quick pass: 8 SNIs x 5 fingerprints x 2 carriers, all
+        // pairs present. Deep pass: leading two by two per
+        // carrier retested after it.
+        var quick = plan.Where(p => p.Pass == 0).ToList();
+        var deep = plan.Where(p => p.Pass == 1).ToList();
+        Assert.Equal(80, quick.Count);
+        Assert.Equal(80, quick.Distinct().Count());
+        Assert.Equal(8, deep.Count);
+        Assert.All(quick, p => Assert.Equal(
+            BrainConstants.PositiveEvidenceLeadCapSeconds,
+            p.BudgetSeconds));
+        Assert.All(deep, p => Assert.Equal(
+            BrainConstants.DeepPassSeconds, p.BudgetSeconds));
+        // The deep pass stands after the whole quick pass.
+        Assert.True(plan.FindIndex(p => p.Pass == 1) >= 80);
         foreach (var carrier in new[] { Carrier.H2, Carrier.H3Stun })
         {
-            var mine = plan.Where(p => p.Carrier == carrier).ToList();
+            var mine = quick.Where(p => p.Carrier == carrier).ToList();
             Assert.Equal(
                 BrainConstants.SniOrder.OrderBy(s => s),
                 mine.Select(p => p.Sni).Distinct().OrderBy(s => s));
             Assert.Equal(
                 BrainConstants.Fingerprints.OrderBy(f => f),
                 mine.Select(p => p.Fingerprint).Distinct().OrderBy(f => f));
-            // Within the first SNI-list length of attempts on this
-            // carrier, every SNI and every fingerprint appeared:
-            // not the old four-deep diagonal.
-            var head = mine.Take(BrainConstants.SniOrder.Count).ToList();
-            Assert.Equal(BrainConstants.SniOrder.Count,
-                head.Select(p => p.Sni).Distinct().Count());
-            Assert.Equal(BrainConstants.Fingerprints.Count,
-                head.Select(p => p.Fingerprint).Distinct().Count());
+            // Android lead combos first: top fingerprint over top
+            // two names, second fingerprint over top name.
+            Assert.Equal(
+                [("firefox", "chatgpt.com"), ("firefox", "grok.com"),
+                 ("chrome-120", "chatgpt.com")],
+                mine.Take(3).Select(p => (p.Fingerprint, p.Sni)));
         }
-        // Carriers alternate, lead pair first, SNI order starts
-        // chatgpt.com, grok.com, www.chess.com per carrier.
+        // Carriers alternate, lead combos first: top fingerprint
+        // over top two names, second fingerprint over top name,
+        // so the third h2 attempt returns to chatgpt.com.
         Assert.Equal(Carrier.H2, plan[0].Carrier);
         Assert.Equal(Carrier.H3Stun, plan[1].Carrier);
         Assert.Equal("chatgpt.com", plan[0].Sni);
@@ -716,7 +746,7 @@ public class EntryPlanTests
         var h2Snis = plan.Where(p => p.Carrier == Carrier.H2)
             .Take(3).Select(p => p.Sni).ToList();
         Assert.Equal(
-            new[] { "chatgpt.com", "grok.com", "www.chess.com" }, h2Snis);
+            new[] { "chatgpt.com", "grok.com", "chatgpt.com" }, h2Snis);
     }
 
     [Fact]
@@ -727,5 +757,146 @@ public class EntryPlanTests
         Assert.Equal("www.chess.com", plan[0].Sni);
         var h2 = plan.First(p => p.Carrier == Carrier.H2);
         Assert.Equal("grok.com", h2.Sni);
+    }
+
+    [Fact]
+    public void PlanLearnedWinnerLeadsEachCarrier()
+    {
+        var plan = EntryRotation.Plan(
+            Carrier.H3Stun,
+            carrier => carrier == Carrier.H2
+                ? new EntryRotation.LearnedCarrier("chat.openai.com", "go")
+                : new EntryRotation.LearnedCarrier("ws.chatgpt.com", "semi-python"),
+            knownMci: false);
+        // Each carrier's own winner leads that carrier.
+        Assert.Equal("ws.chatgpt.com", plan[0].Sni);
+        Assert.Equal("semi-python", plan[0].Fingerprint);
+        var h2 = plan.First(p => p.Carrier == Carrier.H2);
+        Assert.Equal("chat.openai.com", h2.Sni);
+        Assert.Equal("go", h2.Fingerprint);
+        // On known MCI the prescribed name leads, learned second,
+        // and chrome never enters even when learned.
+        var mci = EntryRotation.Plan(
+            Carrier.H2,
+            _ => new EntryRotation.LearnedCarrier("chat.openai.com", "chrome"),
+            knownMci: true);
+        Assert.Equal("grok.com", mci[0].Sni);
+        Assert.DoesNotContain(mci, p => p.Fingerprint == "chrome");
+        var h2Snis = mci.Where(p => p.Carrier == Carrier.H2 && p.Pass == 0)
+            .Select(p => p.Sni).Distinct().Take(2).ToList();
+        Assert.Equal(new[] { "grok.com", "chat.openai.com" }, h2Snis);
+    }
+
+    [Fact]
+    public void PlanGhostAvoidanceAndDemotionHoldInDeepPass()
+    {
+        var combo = new GhostEntryGuard.Combination(
+            "h2", "chatgpt.com", "firefox", Peer: null, PinnedPeer: false);
+        var avoidance = GhostEntryGuard.Condemn(
+            GhostEntryGuard.Avoidance.Empty, combo).Item1;
+        var plan = EntryRotation.Plan(
+            Carrier.H2, knownMci: false, avoidance: avoidance);
+        // The condemned name is out of the quick pass and the
+        // deep pass alike; the other carrier keeps its own road.
+        Assert.DoesNotContain(plan, p =>
+            p.Carrier == Carrier.H2 && p.Sni == "chatgpt.com"
+            && p.Fingerprint == "firefox");
+        Assert.Contains(plan, p =>
+            p.Carrier == Carrier.H3Stun && p.Sni == "chatgpt.com"
+            && p.Fingerprint == "firefox");
+        // A ghost-demoted winner fronts nothing.
+        var demoted = EntryRotation.Plan(
+            Carrier.H2,
+            _ => new EntryRotation.LearnedCarrier(
+                "chat.openai.com", "go", WinnerDemoted: true),
+            knownMci: false);
+        Assert.Equal("chatgpt.com", demoted[0].Sni);
+        Assert.Equal("firefox", demoted[0].Fingerprint);
+    }
+
+    [Fact]
+    public void AttemptBudgetQuickDeepAndPositiveEvidence()
+    {
+        var quick = new EntryRotation.PlannedAttempt(
+            Carrier.H2, "chatgpt.com", "firefox");
+        var deep = quick with
+        {
+            Pass = 1,
+            BudgetSeconds = BrainConstants.DeepPassSeconds,
+        };
+        // Android budgets: lead 60, deep 120. Silent attempts end
+        // on evidence windows (12s no candidate, 45s no
+        // evidence), never by burning the lead budget.
+        Assert.Equal(BrainConstants.PositiveEvidenceLeadCapSeconds,
+            EntryRotation.AttemptBudgetSeconds(quick, positiveEvidence: false));
+        Assert.Equal(BrainConstants.DeepPassSeconds,
+            EntryRotation.AttemptBudgetSeconds(deep, positiveEvidence: false));
+        Assert.Equal(BrainConstants.PositiveEvidenceLeadCapSeconds,
+            EntryRotation.AttemptBudgetSeconds(quick, positiveEvidence: true));
+        Assert.Equal(BrainConstants.DeepPassSeconds,
+            EntryRotation.AttemptBudgetSeconds(deep, positiveEvidence: true));
+    }
+
+    [Fact]
+    public void MciOperatorClassificationCopiesAndroid()
+    {
+        Assert.True(EntryRotation.IsMciOperator("43211", null));
+        Assert.True(EntryRotation.IsMciOperator(null, "IR-MCI"));
+        Assert.True(EntryRotation.IsMciOperator(null, "Hamrah Aval"));
+        Assert.True(EntryRotation.IsMciOperator(null, "همراه اول"));
+        Assert.False(EntryRotation.IsMciOperator("43235", "Irancell"));
+        Assert.False(EntryRotation.IsMciOperator(null, "Wi-Fi"));
+        Assert.False(EntryRotation.IsMciOperator(null, null));
+    }
+}
+
+public class CandidateCursorTests
+{
+    [Fact]
+    public void SmallPoolReusableAcrossEntryAttempts()
+    {
+        // Sole pick: every attempt gets the one candidate.
+        var sole = new CandidateCursor<string>(new[] { "only" }, 15);
+        Assert.Equal(new[] { "only" }, sole.NextBatch());
+        Assert.Equal(new[] { "only" }, sole.NextBatch());
+        Assert.Equal(new[] { "only" }, sole.NextBatch());
+        // A pool under the batch width serves whole each time.
+        var small = new CandidateCursor<int>(
+            Enumerable.Range(0, 10).ToList(), 15);
+        Assert.Equal(10, small.NextBatch().Count);
+        Assert.Equal(10, small.NextBatch().Count);
+        // A pool just over the width wraps without repeating
+        // inside one batch and never exhausts.
+        var wrap = new CandidateCursor<int>(
+            Enumerable.Range(0, 16).ToList(), 15);
+        var first = wrap.NextBatch();
+        var second = wrap.NextBatch();
+        var third = wrap.NextBatch();
+        Assert.Equal(15, first.Distinct().Count());
+        Assert.Equal(15, second.Distinct().Count());
+        Assert.Equal(15, third.Count);
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
+    public void LargePoolWalksForwardAndPoisonDropsOut()
+    {
+        var cursor = new CandidateCursor<int>(
+            Enumerable.Range(0, 100).ToList(), 15);
+        var first = cursor.NextBatch();
+        var second = cursor.NextBatch();
+        Assert.Empty(first.Intersect(second));
+        Assert.Equal(0, first[0]);
+        Assert.Equal(15, second[0]);
+        // Poison removal drops the candidate from later batches
+        // and keeps the cursor in bounds at the pool end.
+        Assert.Equal(1, cursor.Remove(candidate => candidate == 99));
+        Assert.Equal(99, cursor.Count);
+        for (var i = 0; i < 10; i++)
+        {
+            Assert.DoesNotContain(99, cursor.NextBatch());
+        }
+        Assert.Equal(99, cursor.Remove(_ => true));
+        Assert.Empty(cursor.NextBatch());
     }
 }

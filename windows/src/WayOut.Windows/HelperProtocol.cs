@@ -1,30 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // WayOut original, plan section 5 elevation adaptation. PattN
 // elevates the whole GUI (ProcUtils.RebootAsAdmin, Verb runas, read
 // 2026-12-20); WayOut GUI never elevates. A small helper elevates
 // only for TUN, WFP and machine writes, over a named pipe with a
-// strict operation whitelist: no shell, no arbitrary paths, no
-// network. State paths resolve per-user in the GUI before the helper
-// is asked, so a different admin account cannot split config, proxy
+// strict operation whitelist: no shell, no arbitrary paths, and
+// no network but the outside witness below. State paths resolve
+// per-user in the GUI before the helper is asked, so a different admin account cannot split config, proxy
 // or autostart.
 //
 // Wire shape: one JSON object per line, request and reply, bounded
 // length both ways. The whitelist is the enum below; anything else,
 // unknown fields included, is refused by name.
 //
-// Session auth (M6): the GUI generates a per-launch nonce and a
-// per-launch pipe name and passes them to the helper on its command
-// line (runas road) or environment (already-admin road). Neither
-// side ever sends the nonce on the pipe: a squatter who received it
-// could replay it to the real helper. Instead both sides prove
-// possession with HMAC-SHA256 over a fresh challenge from the peer
-// (Hello, then Authenticate). Until Authenticate passes, every
-// other operation is refused. Paths in requests must sit under the
+// Session identity (overnight flip): there is no secret. The GUI
+// creates the named pipe itself (random per-launch name, one
+// instance, FirstPipeInstance, ACL for the launching user plus
+// administrators) before it launches the helper elevated, and the
+// helper connects as the client. Each side then verifies the
+// other by kernel-attested process identity before a single byte
+// is read or sent: the GUI requires the pipe client PID to equal
+// the launched helper PID (fail closed when that PID is
+// unreadable), the helper requires the pipe server PID to equal
+// the GUI PID bound at launch, with sibling image and launching
+// user SID checked beside it. Pipe name, PIDs, SID and state path
+// on the runas command line are public facts nobody can forge
+// into either process, so no nonce rides anywhere. Paths in
+// requests must sit under the
 // install root (derived by the helper from its own exe location,
 // never caller-supplied) or the state root bound at launch; UNC,
 // device paths, traversal, alternate data streams, reserved names
 // and non-exe core paths refuse. The TUN interface LUID is not
 // trusted from the caller either: the helper discovers the adapter
 // itself and a caller value that disagrees refuses.
+//
+// Outside witness (OutsideWitness, OutsideProbe): under TUN plus
+// kill switch a GUI witness socket is blocked by our own WFP
+// filters, which permit only the core app paths, so the helper
+// runs the judgement itself; its own exe is the one extra app-id
+// permit the install adds, from its own location, never caller
+// supplied. The request carries no host, port, bind or path:
+// targets are the fixed sequential trio in Engine Witnesses and
+// the bind is the physical uplink the helper discovers itself,
+// so the whitelist gains no general network road. The ops are
+// refused from Idle: filters this helper did not install (a
+// stranded set from a crashed session, which does not permit
+// this helper) would block the witness and manufacture a dead
+// verdict, so no install in this session means the client reads
+// Unknown and defers, exactly as the GUI road does today.
 
 using System.Security.Cryptography;
 using System.Text;
@@ -35,14 +57,15 @@ namespace WayOut.Windows;
 
 public enum HelperOp
 {
-    Hello,
-    Authenticate,
     Ping,
     InstallKillSwitch,
     RemoveKillSwitch,
     SweepKillSwitch,
     StartTunCore,
     StopTunCore,
+    OutsideWitness,
+    OutsideProbe,
+    EnsureLanFirewallRule,
     Status,
     Shutdown,
 }
@@ -53,90 +76,81 @@ public sealed record HelperRequest(
     string? AetherPath = null,
     string? ConfigPath = null,
     ulong? TunInterfaceLuid = null,
-    string? Challenge = null,
-    string? Proof = null);
+    int? LanListenPort = null,
+    string? LanListenAddress = null);
 
 public sealed record HelperReply(
     bool Ok,
     string Message,
     IReadOnlyList<ulong>? FilterIds = null,
     int? CorePid = null,
-    string? Challenge = null,
-    string? Proof = null,
-    int? CoreExitCode = null);
+    int? CoreExitCode = null,
+    string? WitnessState = null,
+    string? WitnessTarget = null,
+    long? WitnessLatencyMs = null,
+    string? WitnessAttempts = null);
 
 /// <summary>Roots a request path may live under. InstallRoot comes
 /// from the helper's own location; StateRoot is bound at launch.</summary>
 public sealed record HelperPathRoots(string InstallRoot, string StateRoot);
 
-public static class HelperAuth
+/// <summary>Pipe naming and the pure identity decision. The
+/// name is a locator, never a secret: pipe names are enumerable,
+/// randomness only prevents pre-squatting before the GUI creates
+/// its one instance.</summary>
+public static class HelperIdentity
 {
-    public const int NonceBytes = 32;
-    public const int ChallengeBytes = 16;
-
-    public static string NewNonce() => Hex(RandomNumberGenerator.GetBytes(NonceBytes));
-
-    public static string NewChallenge() =>
-        Hex(RandomNumberGenerator.GetBytes(ChallengeBytes));
-
-    /// <summary>Per-launch pipe name: a squatter cannot pre-create a
-    /// name it has not seen, and the handshake covers the race after
-    /// launch.</summary>
     public static string NewPipeName() =>
         HelperProtocol.PipeName + "." +
-        Hex(RandomNumberGenerator.GetBytes(8));
+        Convert.ToHexString(
+            RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
 
     public static bool IsPipeName(string? name) =>
         name is not null &&
         name.StartsWith(HelperProtocol.PipeName + ".", StringComparison.Ordinal) &&
-        IsHex(name[(HelperProtocol.PipeName.Length + 1)..], 16);
+        name.Length == HelperProtocol.PipeName.Length + 17 &&
+        name[(HelperProtocol.PipeName.Length + 1)..]
+            .All(Uri.IsHexDigit);
 
-    public static bool IsNonce(string? nonce) => IsHex(nonce, NonceBytes * 2);
-
-    public static bool IsChallenge(string? challenge) =>
-        IsHex(challenge, ChallengeBytes * 2);
-
-    public static bool IsProof(string? proof) => IsHex(proof, 64);
-
-    /// <summary>Proof of nonce possession for one role and one fresh
-    /// challenge. Roles keep a helper proof from being replayed back
-    /// as a client proof.</summary>
-    public static string Proof(string nonceHex, string role, string challengeHex)
+    /// <summary>Kernel identity decision, pure so tests pin every
+    /// leg. PID equality is the proof and fails closed: an
+    /// unreadable or mismatched PID refuses. Image and start time
+    /// are corroboration: readable and mismatched refuses,
+    /// unreadable (elevated peer, unelevated reader) is unknown,
+    /// never a failure on its own.</summary>
+    public static bool Matches(
+        int expectedPid, uint actualPid,
+        string? actualImage, string expectedImage,
+        DateTime? expectedStart, DateTime? actualStart)
     {
-        var key = Convert.FromHexString(nonceHex);
-        var message = Encoding.UTF8.GetBytes($"wayout-helper-v1:{role}:{challengeHex}");
-        return Hex(HMACSHA256.HashData(key, message));
-    }
-
-    public static bool Verify(string nonceHex, string role, string challengeHex, string? proof)
-    {
-        if (!IsNonce(nonceHex) || !IsChallenge(challengeHex) || !IsProof(proof))
-        {
+        if (expectedPid <= 0 || actualPid == 0 ||
+            actualPid != (uint)expectedPid)
             return false;
-        }
-        var expected = Convert.FromHexString(Proof(nonceHex, role, challengeHex));
-        var actual = Convert.FromHexString(proof!);
-        return CryptographicOperations.FixedTimeEquals(expected, actual);
+        if (actualImage is not null &&
+            !string.Equals(actualImage, expectedImage,
+                StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (expectedStart is { } expected &&
+            actualStart is { } actual && actual != expected)
+            return false;
+        return true;
     }
-
-    private static string Hex(byte[] bytes) =>
-        Convert.ToHexString(bytes).ToLowerInvariant();
-
-    private static bool IsHex(string? value, int length) =>
-        value is not null && value.Length == length && value.All(Uri.IsHexDigit);
 }
 
 /// <summary>Helper session ordering, pure so tests pin every leg.
-/// Filters rise before the core and fall only after it stops:
-/// StartTunCore from Idle would leak before the block exists, and
-/// RemoveKillSwitch while the core runs is the fail-open window.
-/// Shutdown with filters up is allowed on purpose (blocking hold);
-/// shutdown with the core running is not, stop it explicitly.</summary>
+/// Filters and core are separate facts: kill switch on means
+/// filters rise before the core and fall only after it stops;
+/// kill switch off (Android default posture) means the TUN core
+/// runs with no filters at all. RemoveKillSwitch while the core
+/// runs is the fail-open window in either shape. Shutdown with
+/// filters up is allowed on purpose (blocking hold); shutdown
+/// with the core running is not, stop it explicitly.</summary>
 public enum HelperSessionState
 {
     Idle,
     KillSwitchUp,
     TunRunning,
+    TunRunningNoFilters,
 }
 
 public static class HelperOrdering
@@ -144,45 +158,84 @@ public static class HelperOrdering
     public static (bool Allowed, HelperSessionState Next, string Refusal) Decide(
         HelperSessionState state, HelperOp op) => (state, op) switch
     {
-        (_, HelperOp.Hello or HelperOp.Authenticate or HelperOp.Ping
-            or HelperOp.Status) => (true, state, ""),
+        (_, HelperOp.Ping or HelperOp.Status) =>
+            (true, state, ""),
+        // Firewall rule road: state never moves, allowed in
+        // every session shape, because sharing guests ride the
+        // supervisor Xray in TUN and SOCKS modes alike and the
+        // rule is policy, not session state.
+        (_, HelperOp.EnsureLanFirewallRule) => (true, state, ""),
+        // Witness only behind filters this helper installed, which
+        // permit its exe; from Idle a stranded set could block it
+        // into a false dead verdict. State never moves.
+        (HelperSessionState.KillSwitchUp or HelperSessionState.TunRunning,
+            HelperOp.OutsideWitness or HelperOp.OutsideProbe) =>
+            (true, state, ""),
+        (_, HelperOp.OutsideWitness or HelperOp.OutsideProbe) =>
+            (false, state,
+                "outside witness needs the kill switch installed " +
+                "by this helper first"),
         (HelperSessionState.Idle, HelperOp.InstallKillSwitch) =>
             (true, HelperSessionState.KillSwitchUp, ""),
         (HelperSessionState.KillSwitchUp, HelperOp.InstallKillSwitch) =>
             (true, HelperSessionState.KillSwitchUp, ""),
         (HelperSessionState.TunRunning, HelperOp.InstallKillSwitch) =>
             (true, HelperSessionState.TunRunning, ""),
+        (HelperSessionState.TunRunningNoFilters,
+            HelperOp.InstallKillSwitch) =>
+            (true, HelperSessionState.TunRunning, ""),
         (HelperSessionState.KillSwitchUp, HelperOp.StartTunCore) =>
             (true, HelperSessionState.TunRunning, ""),
         (HelperSessionState.Idle, HelperOp.StartTunCore) =>
-            (false, state, "kill switch must be up before the TUN core starts"),
-        (HelperSessionState.TunRunning, HelperOp.StartTunCore) =>
+            (true, HelperSessionState.TunRunningNoFilters, ""),
+        (HelperSessionState.TunRunning or
+            HelperSessionState.TunRunningNoFilters,
+            HelperOp.StartTunCore) =>
             (false, state, "TUN core already running"),
         (HelperSessionState.TunRunning, HelperOp.StopTunCore) =>
             (true, HelperSessionState.KillSwitchUp, ""),
+        (HelperSessionState.TunRunningNoFilters,
+            HelperOp.StopTunCore) =>
+            (true, HelperSessionState.Idle, ""),
         (_, HelperOp.StopTunCore) => (true, state, ""),
         (HelperSessionState.KillSwitchUp, HelperOp.RemoveKillSwitch) =>
             (true, HelperSessionState.Idle, ""),
         (HelperSessionState.Idle, HelperOp.RemoveKillSwitch) =>
             (true, HelperSessionState.Idle, ""),
-        (HelperSessionState.TunRunning, HelperOp.RemoveKillSwitch) =>
+        (HelperSessionState.TunRunning or
+            HelperSessionState.TunRunningNoFilters,
+            HelperOp.RemoveKillSwitch) =>
             (false, state, "stop the TUN core before removing the kill switch"),
         (HelperSessionState.Idle, HelperOp.SweepKillSwitch) =>
             (true, HelperSessionState.Idle, ""),
+        // A failed RemoveKillSwitch leaves KillSwitchUp standing;
+        // the sweep that follows it in the same session is the
+        // recovery road, not a live-session abuse. TUN core
+        // stopped is the only precondition that matters.
+        (HelperSessionState.KillSwitchUp, HelperOp.SweepKillSwitch) =>
+            (true, HelperSessionState.Idle, ""),
         (_, HelperOp.SweepKillSwitch) =>
-            (false, state, "sweep is a recovery road, not a live-session road"),
-        (HelperSessionState.TunRunning, HelperOp.Shutdown) =>
+            (false, state, "stop the TUN core before sweeping the kill switch"),
+        (HelperSessionState.TunRunning or
+            HelperSessionState.TunRunningNoFilters,
+            HelperOp.Shutdown) =>
             (false, state, "stop the TUN core before shutdown"),
         (_, HelperOp.Shutdown) => (true, state, ""),
         _ => (false, state, "operation is not on the whitelist"),
     };
 
-    /// <summary>Core death drops the session back to filters-up,
-    /// never to Idle: the block holds across the crash.</summary>
+    /// <summary>Core death drops the session back to filters-up
+    /// when filters stand, never to Idle under them: the block
+    /// holds across the crash. Without filters it is Idle.</summary>
     public static HelperSessionState OnCoreExit(HelperSessionState state) =>
-        state == HelperSessionState.TunRunning
-            ? HelperSessionState.KillSwitchUp
-            : state;
+        state switch
+        {
+            HelperSessionState.TunRunning =>
+                HelperSessionState.KillSwitchUp,
+            HelperSessionState.TunRunningNoFilters =>
+                HelperSessionState.Idle,
+            _ => state,
+        };
 }
 
 public static class HelperProtocol
@@ -201,8 +254,8 @@ public static class HelperProtocol
     };
 
     private static readonly string[] RequestFields =
-        ["Op", "XrayPath", "AetherPath", "ConfigPath", "TunInterfaceLuid",
-         "Challenge", "Proof"];
+        ["Op", "XrayPath", "AetherPath", "ConfigPath",
+         "TunInterfaceLuid", "LanListenPort", "LanListenAddress"];
 
     public static string Encode(HelperRequest request) =>
         JsonSerializer.Serialize(request, Json);
@@ -213,34 +266,79 @@ public static class HelperProtocol
     /// <summary>Read one newline-terminated line with a hard cap.
     /// Null on clean EOF before any byte. Throws
     /// InvalidDataException past the cap; the caller closes the
-    /// pipe, since the stream is desynced from there.</summary>
-    public static async Task<string?> ReadBoundedLineAsync(
-        Stream stream, CancellationToken ct = default)
+    /// pipe, since the stream is desynced from there. Single-line
+    /// streams only: a session that reads again must hold one
+    /// BoundedLineReader so bytes past the newline, already read
+    /// into its buffer, are never lost between lines.</summary>
+    public static Task<string?> ReadBoundedLineAsync(
+        Stream stream, CancellationToken ct = default) =>
+        new BoundedLineReader(stream).ReadLineAsync(ct);
+
+    /// <summary>Buffered bounded line reader for one pipe
+    /// session. The byte-at-a-time road paid one async read per
+    /// byte, thousands per reply on the elevated pipe; this
+    /// reads 4 KB chunks and keeps the leftover past each
+    /// newline for the next line. The cap is identical: a line
+    /// over MaxLineBytes throws and the caller closes the pipe.
+    /// One reader per stream, reads serialized by the caller's
+    /// gate, exactly as the pipe protocol already runs.</summary>
+    public sealed class BoundedLineReader(Stream stream)
     {
-        var buffer = new List<byte>(256);
-        var one = new byte[1];
-        while (true)
+        private readonly byte[] _chunk = new byte[4096];
+        private int _start;
+        private int _end;
+        private readonly List<byte> _line = new(256);
+
+        public async Task<string?> ReadLineAsync(
+            CancellationToken ct = default)
         {
-            var read = await stream.ReadAsync(one.AsMemory(0, 1), ct);
-            if (read == 0)
+            // No clear here: a read cancelled mid-line leaves
+            // its partial line standing, and the drain that
+            // follows resumes the same line instead of reading
+            // its remainder as a new, unparseable one. The
+            // buffer clears only when a line completes.
+            while (true)
             {
-                return buffer.Count == 0
-                    ? null
-                    : Encoding.UTF8.GetString(buffer.ToArray());
-            }
-            if (one[0] == (byte)'\n')
-            {
-                if (buffer.Count > 0 && buffer[^1] == (byte)'\r')
+                if (_start >= _end)
                 {
-                    buffer.RemoveAt(buffer.Count - 1);
+                    _start = 0;
+                    _end = 0;
+                    _end = await stream.ReadAsync(
+                        _chunk.AsMemory(), ct)
+                        .ConfigureAwait(false);
+                    if (_end == 0)
+                    {
+                        if (_line.Count == 0) return null;
+                        var tail = Encoding.UTF8.GetString(
+                            _line.ToArray());
+                        _line.Clear();
+                        return tail;
+                    }
                 }
-                return Encoding.UTF8.GetString(buffer.ToArray());
-            }
-            buffer.Add(one[0]);
-            if (buffer.Count > MaxLineBytes)
-            {
-                throw new InvalidDataException(
-                    $"pipe line over {MaxLineBytes} bytes refused");
+                var newline = Array.IndexOf(
+                    _chunk, (byte)'\n', _start, _end - _start);
+                var takeEnd = newline >= 0 ? newline : _end;
+                var take = takeEnd - _start;
+                if (_line.Count + take > MaxLineBytes)
+                {
+                    throw new InvalidDataException(
+                        $"pipe line over {MaxLineBytes} bytes refused");
+                }
+                _line.AddRange(new ArraySegment<byte>(
+                    _chunk, _start, take));
+                _start = takeEnd;
+                if (newline >= 0)
+                {
+                    _start = newline + 1;
+                    if (_line.Count > 0 && _line[^1] == (byte)'\r')
+                    {
+                        _line.RemoveAt(_line.Count - 1);
+                    }
+                    var line = Encoding.UTF8.GetString(
+                        _line.ToArray());
+                    _line.Clear();
+                    return line;
+                }
             }
         }
     }
@@ -319,33 +417,8 @@ public static class HelperProtocol
         // not need is refused, not ignored.
         var needsCores = parsed.Op == HelperOp.InstallKillSwitch;
         var needsTun = parsed.Op == HelperOp.StartTunCore;
-        if (parsed.Op == HelperOp.Hello)
-        {
-            if (!HelperAuth.IsChallenge(parsed.Challenge) ||
-                parsed.Proof is not null || HasPaths(parsed))
-            {
-                refusal = "hello needs exactly one fresh challenge";
-                return false;
-            }
-            request = parsed;
-            return true;
-        }
-        if (parsed.Op == HelperOp.Authenticate)
-        {
-            if (!HelperAuth.IsProof(parsed.Proof) ||
-                parsed.Challenge is not null || HasPaths(parsed))
-            {
-                refusal = "authenticate needs exactly one proof";
-                return false;
-            }
-            request = parsed;
-            return true;
-        }
-        if (parsed.Challenge is not null || parsed.Proof is not null)
-        {
-            refusal = "challenge and proof belong to the handshake only";
-            return false;
-        }
+        var needsFirewall =
+            parsed.Op == HelperOp.EnsureLanFirewallRule;
         if (parsed.TunInterfaceLuid is not null && !needsCores)
         {
             refusal = "interface LUID belongs to kill switch install only";
@@ -361,14 +434,53 @@ public static class HelperProtocol
             refusal = "config path belongs to TUN core start only";
             return false;
         }
-        if (parsed.XrayPath is not null && !needsCores && !needsTun)
+        if (parsed.XrayPath is not null && !needsCores &&
+            !needsTun)
         {
+            // Firewall op included: the helper derives the
+            // pinned program path from its own location, so a
+            // caller can never point the rule at another
+            // binary, another user's install included.
             refusal = "xray path belongs to kill switch or TUN core only";
+            return false;
+        }
+        if (needsFirewall &&
+            (parsed.LanListenPort is null ||
+             parsed.LanListenAddress is null ||
+             parsed.LanListenAddress == "0.0.0.0"))
+        {
+            // Wildcard bind refuses here even though the kill
+            // switch road tolerates it as a named fallback: a
+            // firewall decision needs a real shareable bind.
+            refusal = "LAN firewall rule needs the guest port " +
+                "and a real bind address together";
             return false;
         }
         if (needsCores && (parsed.XrayPath is null || parsed.AetherPath is null))
         {
             refusal = "kill switch needs both core paths";
+            return false;
+        }
+        if ((parsed.LanListenPort is not null ||
+             parsed.LanListenAddress is not null) &&
+            !needsCores && !needsFirewall)
+        {
+            refusal = "LAN listen road belongs to kill switch " +
+                "install or LAN firewall rule only";
+            return false;
+        }
+        if ((needsCores || needsFirewall) &&
+            (parsed.LanListenPort is null) !=
+            (parsed.LanListenAddress is null))
+        {
+            refusal = "LAN listen road needs port and address together";
+            return false;
+        }
+        if (parsed.LanListenPort is { } lanPort &&
+            !LanListenRoad.TryCreate("pinned", lanPort,
+                parsed.LanListenAddress,
+                out _, out refusal))
+        {
             return false;
         }
         if (needsTun && (parsed.XrayPath is null || parsed.ConfigPath is null))
@@ -378,13 +490,19 @@ public static class HelperProtocol
         }
 
         string? xray = null, aether = null, config = null;
+        // Exact pinned core roads, never any exe under a root: a
+        // WFP permit or an elevated TUN start for an arbitrary
+        // binary is the whole prize, so the whitelist names the
+        // two shipped paths and nothing else.
         if (parsed.XrayPath is not null &&
-            !TryValidateExePath(parsed.XrayPath, roots, out xray, out refusal))
+            !TryValidatePinnedCore(parsed.XrayPath, roots,
+                "bin\\xray\\p-xray-p.exe", out xray, out refusal))
         {
             return false;
         }
         if (parsed.AetherPath is not null &&
-            !TryValidateExePath(parsed.AetherPath, roots, out aether, out refusal))
+            !TryValidatePinnedCore(parsed.AetherPath, roots,
+                "bin\\aether\\aether.exe", out aether, out refusal))
         {
             return false;
         }
@@ -402,9 +520,26 @@ public static class HelperProtocol
         return true;
     }
 
-    private static bool HasPaths(HelperRequest request) =>
-        request.XrayPath is not null || request.AetherPath is not null ||
-        request.ConfigPath is not null || request.TunInterfaceLuid is not null;
+    /// <summary>The pinned core road under the install root,
+    /// exactly. State-root cores are refused: state is user
+    /// writable, install is where the shipped cores live.</summary>
+    public static bool TryValidatePinnedCore(
+        string path, HelperPathRoots roots, string relative,
+        out string? normalized, out string refusal)
+    {
+        normalized = null;
+        if (!TryNormalizeWindowsPath(path, out var clean, out refusal))
+            return false;
+        var want = roots.InstallRoot.TrimEnd('\\') + "\\" + relative;
+        if (!string.Equals(clean, want,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            refusal = "core path refused: not the pinned shipped core";
+            return false;
+        }
+        normalized = clean;
+        return true;
+    }
 
     /// <summary>Core exes live under install or state, end in .exe,
     /// and pass the plain-path rules below.</summary>

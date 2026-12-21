@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // M3 pure-logic tests: TUN IPv6 decision copied from PattN,
 // verification verdicts, UAC decline road, kill-switch refusal,
 // blocking hold, helper whitelist. The WFP writer, helper pipe and
@@ -127,8 +128,8 @@ public class HelperProtocolTests
     {
         var line = HelperProtocol.Encode(new HelperRequest(
             HelperOp.InstallKillSwitch,
-            XrayPath: @"C:\WayOut\xray.exe",
-            AetherPath: @"C:\WayOut\aether.exe"));
+            XrayPath: @"C:\WayOut\bin\xray\p-xray-p.exe",
+            AetherPath: @"C:\WayOut\bin\aether\aether.exe"));
         Assert.True(HelperProtocol.TryParse(line, Roots, out var parsed, out _));
         Assert.Equal(HelperOp.InstallKillSwitch, parsed.Op);
     }
@@ -150,5 +151,14 @@ public class HelperProtocolTests
                 HelperOp.InstallKillSwitch,
                 XrayPath: @"C:\WayOut\xray.exe")), Roots, out _, out refusal));
         Assert.Contains("both core paths", refusal);
+        // Arbitrary exe under the install root is not a core: the
+        // permit road names the pinned shipped paths exactly.
+        Assert.False(HelperProtocol.TryParse(
+            HelperProtocol.Encode(new HelperRequest(
+                HelperOp.InstallKillSwitch,
+                XrayPath: @"C:\WayOut\evil.exe",
+                AetherPath: @"C:\WayOut\bin\aether\aether.exe")),
+            Roots, out _, out refusal));
+        Assert.Contains("pinned shipped core", refusal);
     }
 }

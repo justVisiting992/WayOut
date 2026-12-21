@@ -3,7 +3,23 @@ obj/
 cores/*
 !cores/.gitkeep
 assets/mixed_seed.txt
+assets/geo-seed/
 *.user
 
 # Fonts materialize at build time from app/font chunks
 assets/fonts/*.ttf
+dist/
+src/WayOut.App/Assets/WayOut.ico
+src/WayOut.App/Assets/WayOut.png
+
+# Signing material and decode temps never enter git
+*.pfx
+*.p12
+src/WayOut.App/Assets/*.tmp
+assets/*.tmp
+assets/.mixed_seed.tmp
+*.zip
+!assets/icon/*.zip
+__pycache__/
+src/WayOut.App/Assets/WizardImage.bmp
+src/WayOut.App/Assets/WizardSmallImage.bmp

@@ -1,24 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // WayOut original selection semantics on PattN's subprocess shape,
 // plan sections 3, 4 and 12 (M1): checked-first selection serving
 // through local SOCKS. Entry up first (supervisor), candidates tested
-// in a real-delay batch behind Aether, batch width 15, first answering
-// serves, spares 4 prefilled from the same batch before serving, batch
-// cancelled once serving plus spares are proven. No probing beside live
-// serving: this runs before the serving config swaps in, never after.
+// in a real-delay batch behind Aether, batch width 15. The first
+// answering candidate is the serving decision the moment it proves;
+// spares fill only inside a short bounded grace after that proof,
+// never holding serving hostage, and the serving config installs in
+// exactly one swap, the caller's final config (LAN, stats, routing)
+// when a builder is supplied, so Xray never swaps twice for one
+// selection. No probing beside live serving: every probe is
+// cancelled and awaited before this returns.
 //
 // Probe: SOCKS5 through the candidate's test inbound to the gstatic 204
 // endpoint, the real-delay road of plan section 4. Handshake and ping
 // prove nothing; an HTTP 204 through the whole chain is the proof here.
 // Country proof is a caller hook, run only after the 204 proved
-// traffic and bounded by the probe timeout: a candidate that must
-// prove a country with no hook supplied is country-rejected, never
-// served on trust and never branded dead. The hook itself (exit IP
-// lookup through the chain) is not founded in this file and is
-// device proof owed.
+// traffic. The 204 and the country hook share one batch deadline,
+// itself capped by the caller's attempt and ceiling deadline, so
+// country proof can never overrun the attempt budget by a second
+// full probe timeout. A candidate that must prove a country with
+// no hook supplied is country-rejected, never served on trust and
+// never branded dead.
+//
+// Poison classification, by layer. A candidate whose own outbound
+// breaks the built config shape is poison before any core starts.
+// An Xray-layer start failure over a batch may be one poison
+// candidate refusing the whole config, so the batch bisects: the
+// poison is isolated, the good candidates around it still test,
+// and only a failure where no half ever started reads systemic
+// and propagates. Aether, secondary and job failures are entry or
+// systemic, never candidate poison, and discard nobody. A core
+// dying mid-probe is reported as a core death, not as a batch of
+// failed candidates blaming the entry for the full maturation.
 //
 // Cluster guard and dead-branding verdicts belong to the brain. This
-// file reports every leg (tested, answered, failed ids) in one incident
-// line shape so the brain can judge; it brands nobody itself.
+// file reports every leg (tested, answered, failed, country
+// rejected, poison ids) in one incident line shape so the brain
+// can judge; it brands nobody dead itself.
 
 using System.Diagnostics;
 using System.Net;
@@ -33,13 +51,39 @@ public sealed record SelectionOptions(
     // Physical uplink interface the supervisor exit-node binds to,
     // named by the caller before TUN rises (or while TUN is up on a
     // reselection). Null only when no TUN road is in play.
-    string? EgressInterface = null);
+    string? EgressInterface = null,
+    // Bounded grace after the first proof for spares to answer.
+    // Spares are a luxury; serving never waits past this for them.
+    // Null takes the default grace.
+    TimeSpan? SpareGrace = null,
+    // The caller's attempt and whole-start ceiling deadline. The
+    // batch, country proof included, never runs past it.
+    DateTimeOffset? BatchDeadline = null,
+    // Builds the final serving config for the proven candidate
+    // with the selection credentials. Selection installs it in the
+    // one swap; without a builder the plain serving config swaps.
+    Func<ExitCandidate, SecondaryCredentials, string>?
+        ServingConfigBuilder = null,
+    // Standing ports a test inbound must never take: TUN local
+    // and api, stats, guest. A bound listener already refuses
+    // the OS pick, but a named-but-unbound standing port (core
+    // down between roads) would collide and poison candidates.
+    IReadOnlyList<int>? ExcludedPorts = null)
+{
+    public static readonly TimeSpan DefaultSpareGrace =
+        TimeSpan.FromSeconds(2);
+
+    public TimeSpan EffectiveSpareGrace => SpareGrace ?? DefaultSpareGrace;
+}
 
 /// <summary>
 /// One batch verdict. CountryRejectedIds proved traffic through the
 /// chain but not the demanded country: they are never dead, and the
 /// brain counts them as proved for ghost and cluster shapes.
-/// FailedIds proved nothing. Tested counts only probes that reached
+/// FailedIds proved nothing. PoisonIds made Xray refuse a config
+/// and are not reusable on any entry. CoreDiedLayer names a core
+/// that died mid-probe; those candidates proved nothing either
+/// way and stay reusable. Tested counts only probes that reached
 /// a verdict; cancelled probes are awaited and never counted.
 /// </summary>
 public sealed record SelectionResult(
@@ -49,7 +93,34 @@ public sealed record SelectionResult(
     IReadOnlyList<string> FailedIds,
     IReadOnlyList<string> CountryRejectedIds,
     int Tested,
-    SecondaryCredentials? Credentials = null);
+    SecondaryCredentials? Credentials = null,
+    IReadOnlyList<string>? PoisonIds = null,
+    string? CoreDiedLayer = null)
+{
+    public IReadOnlyList<string> Poison =>
+        PoisonIds ?? Array.AsReadOnly(Array.Empty<string>());
+
+    /// <summary>
+    /// The chain actually started and probes reached verdicts, or
+    /// a core died trying. A batch where nothing ever started is
+    /// the systemic shape, not fifteen poison candidates.
+    /// </summary>
+    public bool ChainStarted =>
+        Serving is not null || Tested > 0 || CoreDiedLayer is not null;
+}
+
+/// <summary>Which layer a chain-start failure blames.</summary>
+public enum ChainFailureClass
+{
+    /// <summary>Xray refused a config a candidate rode in: bisect.</summary>
+    CandidatePoison,
+
+    /// <summary>Aether or its secondary road: the entry, nobody discarded.</summary>
+    EntryOrCore,
+
+    /// <summary>Preflight, job, unknown: rotating candidates cannot fix it.</summary>
+    Systemic,
+}
 
 public sealed class CheckedFirstSelection
 {
@@ -71,14 +142,30 @@ public sealed class CheckedFirstSelection
     }
 
     /// <summary>
-    /// Tests one batch of at most 15 candidates behind Aether, then
-    /// swaps Xray to the serving config for the first answering
-    /// candidate. The caller supplies random candidates from the
-    /// pool; ordering and pool rules are the brain's. M6: a new
-    /// entry attempt while Running restarts the pair with that
-    /// attempt; it is never silently ignored in favour of the entry
-    /// already running. The same attempt swaps Xray only and reuses
-    /// the running secondary credentials.
+    /// Classify a chain-start failure by its layer. Only the Xray
+    /// layer can be a poison candidate, because only Xray reads
+    /// candidate outbounds; aether and secondary failures blame
+    /// the entry road, and preflight or job failures are systemic
+    /// local faults no candidate rotation repairs.
+    /// </summary>
+    public static ChainFailureClass ClassifyChainFailure(string layer) =>
+        layer switch
+        {
+            "xray" => ChainFailureClass.CandidatePoison,
+            "aether" or "secondary" => ChainFailureClass.EntryOrCore,
+            _ => ChainFailureClass.Systemic,
+        };
+
+    /// <summary>
+    /// Tests one batch of at most 15 candidates behind Aether. The
+    /// first answering candidate serves; spares fill inside the
+    /// bounded grace after that proof; the serving config installs
+    /// in one swap. A new entry attempt while Running restarts the
+    /// pair with that attempt; it is never silently ignored in
+    /// favour of the entry already running. The same attempt swaps
+    /// Xray only and reuses the running secondary credentials.
+    /// Poison candidates are isolated by shape pre-check and by
+    /// bisect, never discarding the good candidates around them.
     /// </summary>
     public async Task<SelectionResult> SelectAndServeAsync(
         IReadOnlyList<ExitCandidate> candidates,
@@ -93,125 +180,61 @@ public sealed class CheckedFirstSelection
             _log.Incident("selection", ("problem", "empty-batch"));
             return EmptyResult();
         }
-        var ports = PickDistinctLoopbackPorts(batch.Count, localSocksPort);
         var reuseRunning = _supervisor.State == ChainState.Running
             && _supervisor.CurrentAttempt == attempt
             && _supervisor.CurrentCredentials != null;
         var credentials = reuseRunning
             ? _supervisor.CurrentCredentials!
             : SecondaryCredentials.New();
-        var testConfig = ChainConfig.TestBatch(
-            batch, ports, credentials, options.EgressInterface);
-        if (reuseRunning)
+        // Shape pre-check, one candidate at a time: an outbound
+        // that breaks the built shape is poison on its own proof,
+        // excluded before any core starts, so it can never refuse
+        // the batch around it or read as a systemic failure.
+        var clean = new List<ExitCandidate>();
+        var poison = new List<string>();
+        foreach (var candidate in batch)
         {
-            await _supervisor.SwapXrayAsync(testConfig, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            // Fail-closed pair start with the test config and the
-            // named entry attempt, restarting a running chain whose
-            // entry differs. Aether listening is not entry proof;
-            // entry budgets and verdicts are the brain's.
-            await _supervisor.StartAsync(testConfig, attempt, ct)
-                .ConfigureAwait(false);
-        }
-
-        var answered = new List<ExitCandidate>();
-        var failed = new List<string>();
-        var countryRejected = new List<string>();
-        var cancelled = 0;
-        using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var probes = batch
-            .Select((candidate, i) => ProbeOneAsync(candidate, ports[i], options, batchCts.Token))
-            .ToList();
-        var remaining = new List<Task<(ExitCandidate Candidate, ProbeOutcome Outcome, long Millis)>>(probes);
-        try
-        {
-            while (remaining.Count > 0 && answered.Count < 1 + EngineConstants.Spares)
+            try
             {
-                var done = await Task.WhenAny(remaining).ConfigureAwait(false);
-                remaining.Remove(done);
-                var (candidate, outcome, millis) = await done.ConfigureAwait(false);
-                Record(candidate, outcome, millis);
+                // No egress bind in the pre-check: a bad interface
+                // name is the caller's fault, never candidate
+                // poison, and the candidate shape stands alone.
+                var single = ChainConfig.TestBatch(
+                    new[] { candidate },
+                    PickDistinctLoopbackPorts(1, localSocksPort),
+                    credentials, egressInterface: null);
+                ChainConfig.ValidateBuiltShape(single);
+                clean.Add(candidate);
+            }
+            catch (ChainConfigException ex)
+            {
+                poison.Add(candidate.Id);
+                _log.Incident("selection",
+                    ("id", candidate.Id),
+                    ("problem", "poison-candidate-shape"),
+                    ("detail", ex.Message));
             }
         }
-        finally
-        {
-            // Serving plus spares proven, batch exhausted, or caller
-            // cancelled: cancel the rest and await every probe, so
-            // no probe runs beside live serving and none is left
-            // unobserved. Cancelled probes count as nothing.
-            batchCts.Cancel();
-            foreach (var probe in remaining)
-            {
-                try
-                {
-                    var (candidate, outcome, millis) = await probe.ConfigureAwait(false);
-                    Record(candidate, outcome, millis);
-                }
-                catch (OperationCanceledException)
-                {
-                    cancelled++;
-                }
-            }
-        }
-
-        void Record(ExitCandidate candidate, ProbeOutcome outcome, long millis)
-        {
-            switch (outcome)
-            {
-                case ProbeOutcome.Answered:
-                    answered.Add(candidate);
-                    _log.Info("selection", $"answered id={candidate.Id} ms={millis}");
-                    break;
-                case ProbeOutcome.CountryRejected:
-                    countryRejected.Add(candidate.Id);
-                    break;
-                case ProbeOutcome.Cancelled:
-                    cancelled++;
-                    break;
-                default:
-                    failed.Add(candidate.Id);
-                    break;
-            }
-        }
-
-        var tested = answered.Count + failed.Count + countryRejected.Count;
-        _log.Incident("selection",
-            ("tested", tested.ToString()),
-            ("answered", answered.Count.ToString()),
-            ("failed", failed.Count.ToString()),
-            ("countryRejected", countryRejected.Count.ToString()),
-            ("cancelled", cancelled.ToString()),
-            ("serving", answered.FirstOrDefault()?.Id ?? "none"));
-
-        if (answered.Count == 0)
+        if (clean.Count == 0)
         {
             return new SelectionResult(
                 null,
                 Array.AsReadOnly(Array.Empty<ExitCandidate>()),
                 Array.AsReadOnly(Array.Empty<string>()),
-                Array.AsReadOnly(failed.ToArray()),
-                Array.AsReadOnly(countryRejected.ToArray()),
-                tested,
-                credentials);
+                Array.AsReadOnly(Array.Empty<string>()),
+                Array.AsReadOnly(Array.Empty<string>()),
+                0, credentials,
+                Array.AsReadOnly(poison.ToArray()));
         }
-        var serving = answered[0];
-        var spares = answered.Skip(1).Take(EngineConstants.Spares).ToList();
-        await _supervisor.SwapXrayAsync(
-            ChainConfig.Serving(serving, localSocksPort, credentials,
-                options.EgressInterface), ct)
+        var result = await SelectCoreAsync(
+            clean, localSocksPort, attempt, options, credentials, ct)
             .ConfigureAwait(false);
-        _log.Info("selection",
-            $"serving id={serving.Id} spares={spares.Count} localSocks={EngineConstants.Loopback}:{localSocksPort}");
-        return new SelectionResult(
-            serving,
-            Array.AsReadOnly(spares.ToArray()),
-            Array.AsReadOnly(answered.Select(c => c.Id).ToArray()),
-            Array.AsReadOnly(failed.ToArray()),
-            Array.AsReadOnly(countryRejected.ToArray()),
-            tested,
-            credentials);
+        if (poison.Count == 0) return result;
+        return result with
+        {
+            PoisonIds = Array.AsReadOnly(
+                poison.Concat(result.Poison).Distinct().ToArray()),
+        };
     }
 
     /// <summary>
@@ -235,6 +258,433 @@ public sealed class CheckedFirstSelection
         return SelectAndServeAsync(candidates, localSocksPort, attempt, options, ct);
     }
 
+    // One batch, with poison bisect. An Xray-layer start failure
+    // over more than one candidate splits the batch and tests each
+    // half on the same entry attempt; the half that starts proves
+    // the failure was candidate-shaped, and the poison in the
+    // other half is isolated down to the candidate where the
+    // halves allow it. When no half ever started, the failure is
+    // systemic and the original exception propagates instead of
+    // branding the whole batch poison.
+    private async Task<SelectionResult> SelectCoreAsync(
+        List<ExitCandidate> batch,
+        int localSocksPort,
+        EntryAttempt attempt,
+        SelectionOptions options,
+        SecondaryCredentials credentials,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await RunBatchAsync(
+                batch, localSocksPort, attempt, options, credentials, ct)
+                .ConfigureAwait(false);
+        }
+        catch (ChainStartException ex)
+            when (ClassifyChainFailure(ex.Layer)
+                    == ChainFailureClass.CandidatePoison
+                  && batch.Count > 1
+                  && !ct.IsCancellationRequested)
+        {
+            var half = batch.Count / 2;
+            var leftBatch = batch.Take(half).ToList();
+            var rightBatch = batch.Skip(half).ToList();
+            _log.Incident("selection",
+                ("problem", "poison-bisect"),
+                ("batch", batch.Count.ToString()),
+                ("left", leftBatch.Count.ToString()),
+                ("right", rightBatch.Count.ToString()),
+                ("layer", ex.Layer));
+            var left = await BisectHalfAsync(
+                leftBatch, localSocksPort, attempt, options,
+                credentials, ct).ConfigureAwait(false);
+            if (left.Serving is not null) return left;
+            var right = await BisectHalfAsync(
+                rightBatch, localSocksPort, attempt, options,
+                credentials, ct).ConfigureAwait(false);
+            if (right.Serving is not null)
+            {
+                return Merge(left, right, servingFromRight: true);
+            }
+            if (!left.ChainStarted && !right.ChainStarted)
+            {
+                // No half ever started: a dead core or a busy road,
+                // not a batch of poison. The caller classifies the
+                // original failure and stops instead of burning
+                // the pool candidate by candidate.
+                _log.Incident("selection",
+                    ("problem", "poison-bisect-systemic"),
+                    ("layer", ex.Layer));
+                throw;
+            }
+            return Merge(left, right, servingFromRight: false);
+        }
+    }
+
+    private async Task<SelectionResult> BisectHalfAsync(
+        List<ExitCandidate> batch,
+        int localSocksPort,
+        EntryAttempt attempt,
+        SelectionOptions options,
+        SecondaryCredentials credentials,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await SelectCoreAsync(
+                batch, localSocksPort, attempt, options, credentials, ct)
+                .ConfigureAwait(false);
+        }
+        catch (ChainStartException ex)
+            when (ClassifyChainFailure(ex.Layer)
+                    == ChainFailureClass.CandidatePoison
+                  && !ct.IsCancellationRequested)
+        {
+            // This half never started even after its own bisect.
+            // Only a single candidate failing alone is poison on
+            // its own proof. A multi-candidate half where every
+            // leaf failed reads systemic (dead core, busy road,
+            // missing asset) at least as honestly as all-poison,
+            // so its candidates stay reusable and unbranded; the
+            // caller sees the unstarted half and judges. Branding
+            // the whole half discarded good candidates for a
+            // systemic fault whenever the other half had started.
+            _log.Incident("selection",
+                ("problem", batch.Count == 1
+                    ? "poison-single" : "poison-suspect-half"),
+                ("batch", batch.Count.ToString()),
+                ("layer", ex.Layer));
+            return new SelectionResult(
+                null,
+                Array.AsReadOnly(Array.Empty<ExitCandidate>()),
+                Array.AsReadOnly(Array.Empty<string>()),
+                Array.AsReadOnly(Array.Empty<string>()),
+                Array.AsReadOnly(Array.Empty<string>()),
+                0, credentials,
+                batch.Count == 1
+                    ? Array.AsReadOnly(new[] { batch[0].Id })
+                    : Array.AsReadOnly(Array.Empty<string>()));
+        }
+    }
+
+    private static SelectionResult Merge(
+        SelectionResult left, SelectionResult right, bool servingFromRight)
+    {
+        var serving = servingFromRight ? right : left;
+        return new SelectionResult(
+            serving.Serving,
+            serving.Spares,
+            Array.AsReadOnly(left.AnsweredIds
+                .Concat(right.AnsweredIds).Distinct().ToArray()),
+            Array.AsReadOnly(left.FailedIds
+                .Concat(right.FailedIds).Distinct().ToArray()),
+            Array.AsReadOnly(left.CountryRejectedIds
+                .Concat(right.CountryRejectedIds).Distinct().ToArray()),
+            left.Tested + right.Tested,
+            serving.Credentials ?? left.Credentials ?? right.Credentials,
+            Array.AsReadOnly(left.Poison
+                .Concat(right.Poison).Distinct().ToArray()),
+            left.CoreDiedLayer ?? right.CoreDiedLayer);
+    }
+
+    private async Task<SelectionResult> RunBatchAsync(
+        List<ExitCandidate> batch,
+        int localSocksPort,
+        EntryAttempt attempt,
+        SelectionOptions options,
+        SecondaryCredentials credentials,
+        CancellationToken ct)
+    {
+        var ports = PickDistinctLoopbackPorts(batch.Count,
+            new[] { localSocksPort }
+                .Concat(options.ExcludedPorts ?? [])
+                .ToArray());
+        var testConfig = ChainConfig.TestBatch(
+            batch, ports, credentials, options.EgressInterface);
+        var reuseRunning = _supervisor.State == ChainState.Running
+            && _supervisor.CurrentAttempt == attempt
+            && _supervisor.CurrentCredentials == credentials;
+        if (reuseRunning)
+        {
+            await _supervisor.SwapXrayAsync(testConfig, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            // Fail-closed pair start with the test config and the
+            // named entry attempt, restarting a running chain whose
+            // entry differs. Aether listening is not entry proof;
+            // entry budgets and verdicts are the brain's.
+            await _supervisor.StartAsync(testConfig, attempt, ct)
+                .ConfigureAwait(false);
+        }
+
+        // One batch deadline for the 204 and the country hook
+        // together, capped by the caller's attempt deadline.
+        var batchDeadline = DateTimeOffset.UtcNow + options.ProbeTimeout;
+        if (options.BatchDeadline is { } callerDeadline
+            && callerDeadline < batchDeadline)
+        {
+            batchDeadline = callerDeadline;
+        }
+        var answered = new List<ExitCandidate>();
+        var failed = new List<string>();
+        var countryRejected = new List<string>();
+        var cancelled = 0;
+        string? coreDiedLayer = null;
+        void OnCoreDied(string layer, int exitCode) =>
+            coreDiedLayer ??= layer;
+        _supervisor.CoreDied += OnCoreDied;
+        using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var probes = batch
+            .Select((candidate, i) => ProbeOneAsync(
+                candidate, ports[i], options, batchDeadline, batchCts.Token))
+            .ToList();
+        var remaining = new List<Task<(ExitCandidate Candidate, ProbeOutcome Outcome, long Millis)>>(probes);
+        DateTimeOffset? spareDeadline = null;
+        try
+        {
+            while (remaining.Count > 0)
+            {
+                if (ct.IsCancellationRequested) break;
+                if (answered.Count >= 1 + EngineConstants.Spares) break;
+                var now = DateTimeOffset.UtcNow;
+                // First proof decides serving. Spares fill only
+                // inside the grace after it; past the grace, or
+                // past the batch deadline, serving proceeds.
+                if (spareDeadline is { } grace && now >= grace) break;
+                if (now >= batchDeadline) break;
+                if (coreDiedLayer is not null
+                    || _supervisor.State != ChainState.Running)
+                {
+                    coreDiedLayer ??= "core";
+                    break;
+                }
+                var waitUntil = spareDeadline is { } g && g < batchDeadline
+                    ? g : batchDeadline;
+                var tick = Task.Delay(
+                    TimeSpan.FromMilliseconds(250), ct);
+                var done = await Task.WhenAny(
+                    remaining.Append<Task>(tick)).ConfigureAwait(false);
+                if (done == tick) continue;
+                remaining.Remove((Task<(ExitCandidate, ProbeOutcome, long)>)done);
+                var (candidate, outcome, millis) =
+                    await ((Task<(ExitCandidate, ProbeOutcome, long)>)done)
+                        .ConfigureAwait(false);
+                Record(candidate, outcome, millis);
+            }
+        }
+        finally
+        {
+            // Serving decided, spares filled or grace spent, batch
+            // exhausted, core dead, or caller cancelled: cancel the
+            // rest and await every probe, so no probe runs beside
+            // live serving and none is left unobserved. Cancelled
+            // probes count as nothing, and a probe cancelled by a
+            // core death blames nobody.
+            batchCts.Cancel();
+            foreach (var probe in remaining)
+            {
+                try
+                {
+                    var (candidate, outcome, millis) = await probe.ConfigureAwait(false);
+                    Record(candidate, outcome, millis);
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled++;
+                }
+            }
+            _supervisor.CoreDied -= OnCoreDied;
+        }
+
+        void Record(ExitCandidate candidate, ProbeOutcome outcome, long millis)
+        {
+            switch (outcome)
+            {
+                case ProbeOutcome.Answered:
+                    if (answered.All(c => c.Id != candidate.Id))
+                    {
+                        answered.Add(candidate);
+                        _log.Info("selection",
+                            $"answered id={candidate.Id} ms={millis}");
+                        // The grace runs from the first proof.
+                        spareDeadline ??= DateTimeOffset.UtcNow
+                            + options.EffectiveSpareGrace;
+                    }
+                    break;
+                case ProbeOutcome.CountryRejected:
+                    if (!countryRejected.Contains(candidate.Id))
+                        countryRejected.Add(candidate.Id);
+                    break;
+                case ProbeOutcome.Cancelled:
+                    cancelled++;
+                    break;
+                default:
+                    if (coreDiedLayer is null
+                        && !failed.Contains(candidate.Id))
+                    {
+                        failed.Add(candidate.Id);
+                    }
+                    break;
+            }
+        }
+
+        // A core that died under the probes, even after the last
+        // verdict, is a core death, not a no-answer batch: the
+        // failed ids above were measured into a dead chain and
+        // blame neither the candidates nor the entry name.
+        if (coreDiedLayer is null && answered.Count == 0
+            && _supervisor.State != ChainState.Running)
+        {
+            coreDiedLayer = "core";
+        }
+        if (coreDiedLayer is not null && answered.Count == 0)
+        {
+            failed.Clear();
+        }
+        var tested = answered.Count + failed.Count + countryRejected.Count;
+        _log.Incident("selection",
+            ("tested", tested.ToString()),
+            ("answered", answered.Count.ToString()),
+            ("failed", failed.Count.ToString()),
+            ("countryRejected", countryRejected.Count.ToString()),
+            ("cancelled", cancelled.ToString()),
+            ("coreDied", coreDiedLayer ?? "none"),
+            ("serving", answered.FirstOrDefault()?.Id ?? "none"));
+
+        if (answered.Count == 0)
+        {
+            return new SelectionResult(
+                null,
+                Array.AsReadOnly(Array.Empty<ExitCandidate>()),
+                Array.AsReadOnly(Array.Empty<string>()),
+                Array.AsReadOnly(failed.ToArray()),
+                Array.AsReadOnly(countryRejected.ToArray()),
+                tested,
+                credentials,
+                CoreDiedLayer: coreDiedLayer);
+        }
+
+        // One swap installs the serving config, the caller's final
+        // config when a builder is supplied. A serving candidate
+        // Xray refuses at install is poison; the next answered
+        // candidate installs instead, by pair restart on the same
+        // entry attempt because the failed swap stopped the pair.
+        // Entry and systemic install failures propagate: nobody
+        // answered is branded for a dead entry road.
+        // Cancelled while probes answered: installing a serving
+        // config now would resurrect a chain disconnect is
+        // tearing down. The caller reads cancellation, not a
+        // served exit.
+        ct.ThrowIfCancellationRequested();
+        var poison = new List<string>();
+        ChainStartException? lastPoisonFailure = null;
+        foreach (var serving in answered)
+        {
+            string servingConfig;
+            try
+            {
+                servingConfig = options.ServingConfigBuilder is { } build
+                    ? build(serving, credentials)
+                    : ChainConfig.Serving(
+                        serving, localSocksPort, credentials,
+                        options.EgressInterface);
+                ChainConfig.ValidateBuiltShape(servingConfig);
+            }
+            catch (ChainConfigException ex)
+            {
+                poison.Add(serving.Id);
+                _log.Incident("selection",
+                    ("id", serving.Id),
+                    ("problem", "poison-serving-shape"),
+                    ("detail", ex.Message));
+                continue;
+            }
+            try
+            {
+                if (_supervisor.State == ChainState.Running
+                    && _supervisor.CurrentAttempt == attempt)
+                {
+                    await _supervisor.SwapXrayAsync(servingConfig, ct)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await _supervisor.StartAsync(servingConfig, attempt, ct)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (ChainStartException ex)
+                when (ClassifyChainFailure(ex.Layer)
+                        == ChainFailureClass.CandidatePoison
+                      && !ct.IsCancellationRequested)
+            {
+                poison.Add(serving.Id);
+                lastPoisonFailure = ex;
+                _log.Incident("selection",
+                    ("id", serving.Id),
+                    ("problem", "poison-serving-install"),
+                    ("layer", ex.Layer));
+                continue;
+            }
+            catch (ChainStartException ex)
+                when (ClassifyChainFailure(ex.Layer)
+                        == ChainFailureClass.EntryOrCore
+                      && !ct.IsCancellationRequested)
+            {
+                // The entry road died at install. The answered
+                // candidates proved traffic and are not poison;
+                // report the core death with their proof intact
+                // so the caller retries them on a restarted pair
+                // and never reads the round as zero-proved.
+                _log.Incident("selection",
+                    ("id", serving.Id),
+                    ("problem", "core-died-at-serving-install"),
+                    ("layer", ex.Layer));
+                return new SelectionResult(
+                    null,
+                    Array.AsReadOnly(Array.Empty<ExitCandidate>()),
+                    Array.AsReadOnly(answered.Select(c => c.Id).ToArray()),
+                    Array.AsReadOnly(failed.ToArray()),
+                    Array.AsReadOnly(countryRejected.ToArray()),
+                    tested,
+                    credentials,
+                    Array.AsReadOnly(poison.ToArray()),
+                    CoreDiedLayer: ex.Layer);
+            }
+            var spares = answered
+                .Where(c => c.Id != serving.Id && !poison.Contains(c.Id))
+                .Take(EngineConstants.Spares).ToList();
+            _log.Info("selection",
+                $"serving id={serving.Id} spares={spares.Count} localSocks={EngineConstants.Loopback}:{localSocksPort}");
+            return new SelectionResult(
+                serving,
+                Array.AsReadOnly(spares.ToArray()),
+                Array.AsReadOnly(answered.Select(c => c.Id).ToArray()),
+                Array.AsReadOnly(failed.ToArray()),
+                Array.AsReadOnly(countryRejected.ToArray()),
+                tested,
+                credentials,
+                Array.AsReadOnly(poison.ToArray()));
+        }
+        // Every answered candidate refused at install: all poison,
+        // serving nobody, the caller retries fresh candidates on
+        // the same entry instead of failing the connect.
+        _log.Incident("selection",
+            ("problem", "all-answered-poison"),
+            ("poison", poison.Count.ToString()),
+            ("layer", lastPoisonFailure?.Layer ?? "shape"));
+        return new SelectionResult(
+            null,
+            Array.AsReadOnly(Array.Empty<ExitCandidate>()),
+            Array.AsReadOnly(answered.Select(c => c.Id).ToArray()),
+            Array.AsReadOnly(failed.ToArray()),
+            Array.AsReadOnly(countryRejected.ToArray()),
+            tested,
+            credentials,
+            Array.AsReadOnly(poison.ToArray()));
+    }
+
     private static SelectionResult EmptyResult() => new(
         null,
         Array.AsReadOnly(Array.Empty<ExitCandidate>()),
@@ -244,15 +694,26 @@ public sealed class CheckedFirstSelection
         0);
 
     private async Task<(ExitCandidate Candidate, ProbeOutcome Outcome, long Millis)> ProbeOneAsync(
-        ExitCandidate candidate, int testPort, SelectionOptions options, CancellationToken ct)
+        ExitCandidate candidate, int testPort, SelectionOptions options,
+        DateTimeOffset batchDeadline, CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
         try
         {
             // Traffic first, country second (M6): a dead chain is
             // Failed, a live chain in the wrong country is
-            // CountryRejected, and the two never blur.
-            var ok = await Socks204ProbeAsync(testPort, options.ProbeTimeout, ct)
+            // CountryRejected, and the two never blur. Both legs
+            // share the one batch deadline: the 204 gets what is
+            // left of it, and the country hook gets only what the
+            // 204 left behind, never a second full probe timeout
+            // past the attempt or ceiling budget.
+            var remaining = batchDeadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return (candidate, ProbeOutcome.Cancelled,
+                    watch.ElapsedMilliseconds);
+            }
+            var ok = await Socks204ProbeAsync(testPort, remaining, ct)
                 .ConfigureAwait(false);
             if (!ok)
             {
@@ -269,13 +730,24 @@ public sealed class CheckedFirstSelection
                 return (candidate, ProbeOutcome.CountryRejected, watch.ElapsedMilliseconds);
             }
             bool countryOk;
-            // The hook gets the probe timeout, M6: a hung exit lookup
-            // must not hold the batch or serve on trust.
+            // The hook gets only the batch time the 204 left: a
+            // hung exit lookup must not hold the batch, serve on
+            // trust, or overrun the attempt deadline.
+            var hookRemaining = batchDeadline - DateTimeOffset.UtcNow;
+            if (hookRemaining <= TimeSpan.Zero)
+            {
+                _log.Incident("selection",
+                    ("id", candidate.Id), ("problem", "country-proof-timeout"),
+                    ("expected", candidate.ExpectedCountry));
+                return (candidate, ProbeOutcome.CountryRejected,
+                    watch.ElapsedMilliseconds);
+            }
             using var hookDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            hookDeadline.CancelAfter(options.ProbeTimeout);
+            hookDeadline.CancelAfter(hookRemaining);
+            Task<bool>? hook = null;
             try
             {
-                var hook = options.CountryProof(candidate, testPort, hookDeadline.Token);
+                hook = options.CountryProof(candidate, testPort, hookDeadline.Token);
                 // Observe a late fault of an abandoned hook so it
                 // cannot surface as an unobserved task exception.
                 _ = hook.ContinueWith(
@@ -286,6 +758,15 @@ public sealed class CheckedFirstSelection
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
+                // Cancelled and drained before return, the file
+                // header promise: no hook probes beside serving.
+                // The drain is bounded: a hook ignoring its token
+                // must not hang the batch past every ceiling. The
+                // caller hook honors cancellation, so the grace
+                // is only for a broken hook, and abandoning it is
+                // logged by the timeout verdict below.
+                if (hook is not null)
+                    await DrainHookAsync(hook).ConfigureAwait(false);
                 _log.Incident("selection",
                     ("id", candidate.Id), ("problem", "country-proof-timeout"),
                     ("expected", candidate.ExpectedCountry));
@@ -316,6 +797,21 @@ public sealed class CheckedFirstSelection
             _log.Incident("selection",
                 ("id", candidate.Id), ("problem", "probe-error"), ("error", ex.GetType().Name));
             return (candidate, ProbeOutcome.Failed, watch.ElapsedMilliseconds);
+        }
+    }
+
+    internal static async Task DrainHookAsync(
+        Task<bool> hook, TimeSpan? grace = null)
+    {
+        try
+        {
+            await hook.WaitAsync(grace ?? TimeSpan.FromSeconds(1))
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // Timeout verdict already stands; a late fault is
+            // observed by the continuation ProbeOneAsync attached.
         }
     }
 

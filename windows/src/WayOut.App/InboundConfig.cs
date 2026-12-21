@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // LAN sharing and traffic stats applied to the serving config.
 //
 // Why post-processing: ChainConfig.Serving and ServingTun build the
@@ -20,7 +21,7 @@ using WayOut.Engine;
 
 namespace WayOut.App;
 
-public sealed record LanSettings(bool On, bool Authenticated, string User, string Password);
+public sealed record LanSettings(bool On, bool Authenticated, string User, string Password, string Bind = "0.0.0.0");
 
 public static class InboundConfig
 {
@@ -96,51 +97,59 @@ public static class InboundConfig
 
     private static void ApplyLan(JsonObject config, LanSettings lan)
     {
+        JsonObject? local = null;
         foreach (var inbound in Inbounds(config))
+            if (inbound["tag"]?.GetValue<string>() ==
+                EngineConstants.LocalInboundTag)
+                local = inbound;
+        if (local is null)
+            throw new InvalidOperationException(
+                "serving config has no local inbound");
+        // Internal traffic stays loopback socks-in. LAN guests get
+        // their own socks-lan inbound, Android tag, so routing
+        // direct rules and the LAN guard can tell them apart.
+        local["listen"] = EngineConstants.Loopback;
+        local["settings"] = new JsonObject
         {
-            if (inbound["tag"]?.GetValue<string>() != EngineConstants.LocalInboundTag)
-                continue;
-            if (!lan.On)
+            ["auth"] = "noauth",
+            ["udp"] = true,
+        };
+        var inbounds = config["inbounds"] as JsonArray ?? new JsonArray();
+        config["inbounds"] = inbounds;
+        for (var i = inbounds.Count - 1; i >= 0; i--)
+            if (inbounds[i] is JsonObject item &&
+                item["tag"]?.GetValue<string>() ==
+                    RoutingRules.LanGuestInboundTag)
+                inbounds.RemoveAt(i);
+        if (!lan.On) return;
+        if (lan.Authenticated &&
+            (lan.User.Length == 0 || lan.Password.Length == 0))
+            throw new InvalidOperationException(
+                "LAN sharing with auth needs a username and password");
+        var guest = (JsonObject)local.DeepClone();
+        guest["tag"] = RoutingRules.LanGuestInboundTag;
+        // SOCKS only, Android guest shape: the clone would
+        // otherwise expose an HTTP proxy beside the SOCKS road
+        // the QR advertises, wider in unauthenticated mode.
+        guest["protocol"] = "socks";
+        guest["listen"] = string.IsNullOrWhiteSpace(lan.Bind)
+            ? "0.0.0.0" : lan.Bind;
+        guest["settings"] = lan.Authenticated
+            ? new JsonObject
             {
-                inbound["listen"] = EngineConstants.Loopback;
-                inbound["settings"] = new JsonObject
+                ["auth"] = "password",
+                ["accounts"] = new JsonArray
                 {
-                    ["auth"] = "noauth",
-                    ["udp"] = true,
-                };
-            }
-            else if (lan.Authenticated)
-            {
-                if (lan.User.Length == 0 || lan.Password.Length == 0)
-                    throw new InvalidOperationException(
-                        "LAN sharing with auth needs a username and password");
-                inbound["listen"] = "0.0.0.0";
-                inbound["settings"] = new JsonObject
-                {
-                    ["auth"] = "password",
-                    ["accounts"] = new JsonArray
+                    new JsonObject
                     {
-                        new JsonObject
-                        {
-                            ["user"] = lan.User,
-                            ["pass"] = lan.Password,
-                        },
+                        ["user"] = lan.User,
+                        ["pass"] = lan.Password,
                     },
-                    ["udp"] = true,
-                };
+                },
+                ["udp"] = true,
             }
-            else
-            {
-                inbound["listen"] = "0.0.0.0";
-                inbound["settings"] = new JsonObject
-                {
-                    ["auth"] = "noauth",
-                    ["udp"] = true,
-                };
-            }
-            return;
-        }
-        throw new InvalidOperationException("serving config has no local inbound");
+            : new JsonObject { ["auth"] = "noauth", ["udp"] = true };
+        inbounds.Add(guest);
     }
 
     // Xray stats road: stats object, api service, policy counters
@@ -211,12 +220,12 @@ public static class InboundConfig
                 var raw = entry.TryGetProperty("value", out var v)
                     ? v.ValueKind == JsonValueKind.String ? v.GetString() : v.ToString()
                     : null;
-                if (!long.TryParse(raw, out var value)) continue;
-                seen = true;
-                if (parts[3] == "downlink") down += value;
-                else if (parts[3] == "uplink") up += value;
+                if (!long.TryParse(raw, out var value) || value < 0)
+                    continue;
+                if (parts[3] == "downlink") { down += value; seen = true; }
+                else if (parts[3] == "uplink") { up += value; seen = true; }
             }
-            return seen ? (down, up) : (0, 0);
+            return seen ? (down, up) : null;
         }
         catch
         {

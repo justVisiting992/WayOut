@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // M6 engine hardening tests: pure shapes and loopback only, no cores.
 using System.Net;
 using System.Net.Sockets;
@@ -48,10 +49,78 @@ public class EngineTests
             Candidate(), 10808, credentials, physicalInterface: "Ethernet",
             enableIPv6Address: false, ipv6DisabledByOs: false, hasGlobalIPv6Address: false);
         Assert.Contains("\"interface\": \"Ethernet\"", bound);
-        Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(bound));
+        // ServingTun alone still carries the secondary on the
+        // fixed supervisor port; the spawn shape is the moved
+        // one ApplyTun builds, and the validator refuses the
+        // fixed port in a TUN config so the helper core can
+        // never capture Aether upstream.
+        Assert.Throws<ChainConfigException>(
+            () => ChainConfig.ValidateBuiltShape(bound));
+        var moved = bound.Replace(
+            $"\"port\": {EngineConstants.SecondaryPort}",
+            "\"port\": 10999");
+        Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(moved));
         // Stripping the bind makes the TUN shape unbuildable again.
-        var unbound = bound.Replace("\"interface\": \"Ethernet\"", "\"interface\": \"xray_tun\"");
+        var unbound = moved.Replace("\"interface\": \"Ethernet\"", "\"interface\": \"xray_tun\"");
         Assert.Throws<ChainConfigException>(() => ChainConfig.ValidateBuiltShape(unbound));
+    }
+
+    [Fact]
+    public void TunInboundAndDirectRuleValuesAreExact()
+    {
+        var credentials = SecondaryCredentials.New();
+        var bound = ChainConfig.ServingTun(
+            Candidate(), 10808, credentials, physicalInterface: "Ethernet",
+            enableIPv6Address: false, ipv6DisabledByOs: false,
+            hasGlobalIPv6Address: false);
+        var moved = bound.Replace(
+            $"\"port\": {EngineConstants.SecondaryPort}",
+            "\"port\": 10999");
+        Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(moved));
+
+        // The elevated TUN shape refuses a renamed adapter, a
+        // dropped WFP leak block and a widened route table.
+        foreach (var tampered in new[]
+                 {
+                     moved.Replace("\"name\": \"xray_tun\"",
+                         "\"name\": \"other_tun\""),
+                     moved.Replace("\"misconfigtun\"", "\"other\""),
+                     moved.Replace("\"MTU\": 9000", "\"MTU\": 1500"),
+                 })
+        {
+            Assert.Throws<ChainConfigException>(
+                () => ChainConfig.ValidateBuiltShape(tampered));
+        }
+
+        // A direct rule naming every address is not a built
+        // preset shape, however internal its inbound tag is.
+        var config = JsonNode.Parse(ChainConfig.Serving(
+            Candidate(), 10808, credentials))!.AsObject();
+        config["outbounds"]!.AsArray().Add(
+            RoutingRules.DirectOutbound(new RoutingOptions(
+                [EngineConstants.LocalInboundTag],
+                Preset: RoutingPresetMode.Off)));
+        config["routing"]!["rules"]!.AsArray().Insert(1, new JsonObject
+        {
+            ["type"] = "field",
+            ["ip"] = new JsonArray { "0.0.0.0/0" },
+            ["inboundTag"] = new JsonArray
+            {
+                EngineConstants.LocalInboundTag,
+            },
+            ["outboundTag"] = RoutingRules.DirectTag,
+        });
+        Assert.Throws<ChainConfigException>(() =>
+            ChainConfig.ValidateBuiltShape(config.ToJsonString()));
+    }
+
+    [Fact]
+    public async Task CountryHookDrainIsBounded()
+    {
+        var never = new TaskCompletionSource<bool>();
+        await CheckedFirstSelection.DrainHookAsync(
+            never.Task, TimeSpan.FromMilliseconds(20));
+        Assert.False(never.Task.IsCompleted);
     }
 
     [Fact]
@@ -107,6 +176,37 @@ public class EngineTests
     }
 
     [Fact]
+    public void RedactionCoversHttpsPathTokens()
+    {
+        // Subscription token as a bare path segment, after a
+        // credential word, and tokenish without a keyword.
+        foreach (var text in new[]
+        {
+            "fetch https://example.com/sub/abc123tokenvalue99 failed",
+            "fetch https://example.com/token/shortsecret failed",
+            "fetch https://example.com/a/b2c3d4e5f6g7h8 failed",
+            "fetch https://example.com/x#token=fragmentsecret failed",
+        })
+        {
+            var redacted = DecisiveLog.Redact(text);
+            Assert.DoesNotContain("secret", redacted,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain("abc123tokenvalue99", redacted,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain("b2c3d4e5f6g7h8", redacted,
+                StringComparison.Ordinal);
+            Assert.Contains("example.com", redacted,
+                StringComparison.Ordinal);
+        }
+        // Ordinary https paths survive: file names, version
+        // segments and plain words are not tokens.
+        Assert.Equal(
+            "get https://example.com/releases/latest/download/geosite.dat ok",
+            DecisiveLog.Redact(
+                "get https://example.com/releases/latest/download/geosite.dat ok"));
+    }
+
+    [Fact]
     public void LogHardCapHoldsForHugeLinesAndOversizedFiles()
     {
         var dir = Directory.CreateDirectory(
@@ -143,7 +243,8 @@ public class EngineTests
                 Enumerable.Range(0, 1000).Select(i => $"vless://host{i}.example.com:443"));
             using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
             var bootstrap = new ListBootstrap(
-                cache, seed, log, _ => Task.FromResult<string?>(null));
+                cache, seed, log, _ => Task.FromResult<string?>(null),
+                TestParseable);
             File.SetLastWriteTimeUtc(cache, DateTime.UtcNow.AddHours(1));
             var future = await bootstrap.LoadAsync();
             Assert.Equal(ListSource.StaleCache, future.Source);
@@ -166,6 +267,16 @@ public class EngineTests
     private static void WriteUsableList(string path) => File.WriteAllLines(path,
         Enumerable.Range(0, 1000).Select(i => $"vless://host{i}.example.com:443"));
 
+    // The injected real-parser double: only the exact usable-list
+    // shape counts, scheme-shaped garbage never does.
+    private static bool TestParseable(string line) =>
+        line.StartsWith("vless://host", StringComparison.Ordinal)
+        && line.EndsWith(".example.com:443", StringComparison.Ordinal);
+
+    private static string UsableBody() => string.Join('\n',
+        Enumerable.Range(0, 1000)
+            .Select(i => $"vless://host{i}.example.com:443"));
+
     [Fact]
     public async Task SeedFirstServesSeedWithoutDownloading()
     {
@@ -183,7 +294,7 @@ public class EngineTests
                 // The download deadline firing on a filtered road:
                 // TaskCanceledException while no caller cancelled.
                 return Task.FromException<string?>(new TaskCanceledException());
-            });
+            }, TestParseable);
             var result = await bootstrap.LoadAsync();
             Assert.Equal(ListSource.Seed, result.Source);
             Assert.True(result.RefreshInBackground);
@@ -215,7 +326,8 @@ public class EngineTests
             var seed = Path.Combine(dir.FullName, "seed.txt");
             using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
             var bootstrap = new ListBootstrap(cache, seed, log,
-                _ => Task.FromException<string?>(new TaskCanceledException()));
+                _ => Task.FromException<string?>(new TaskCanceledException()),
+                TestParseable);
             // No cache, no seed, deadline throws, caller never
             // cancelled: an honest no-list result, not an exception
             // Connect would narrate as the user disconnecting.
@@ -247,7 +359,7 @@ public class EngineTests
                 loadCts.Cancel();
                 return Task.FromException<string?>(
                     new OperationCanceledException(token));
-            });
+            }, TestParseable);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => loadBootstrap.LoadAsync(loadCts.Token));
             using var refreshCts = new CancellationTokenSource();
@@ -256,7 +368,7 @@ public class EngineTests
                 refreshCts.Cancel();
                 return Task.FromException<string?>(
                     new OperationCanceledException(token));
-            });
+            }, TestParseable);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => refreshBootstrap.RefreshCacheAsync(refreshCts.Token));
             // Already cancelled before a seed-first load: no list is
@@ -267,7 +379,7 @@ public class EngineTests
             {
                 downloads++;
                 return Task.FromResult<string?>(null);
-            });
+            }, TestParseable);
             using var cancelled = new CancellationTokenSource();
             cancelled.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -293,12 +405,200 @@ public class EngineTests
                 Enumerable.Range(0, 1000)
                     .Select(i => $"vless://host{i}.example.com:443"));
             var bootstrap = new ListBootstrap(cache, seed, log,
-                _ => Task.FromResult<string?>(body));
+                _ => Task.FromResult<string?>(body), TestParseable);
             var result = await bootstrap.LoadAsync();
             Assert.Equal(ListSource.Download, result.Source);
             Assert.False(result.RefreshInBackground);
             Assert.Equal(1000, result.Lines.Count);
             Assert.True(File.Exists(cache));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+
+    [Fact]
+    public async Task GarbageSchemeLinesFailTheParseFloor()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            // 1000 scheme-shaped garbage lines in the cache and in
+            // the download: the parser floor rejects both, so the
+            // garbage cache cannot block the download and the
+            // garbage download cannot pose as the list.
+            var garbage = string.Join('\n',
+                Enumerable.Range(0, 1000).Select(i => $"vless://garbage{i}"));
+            File.WriteAllText(cache, garbage);
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            var bootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(garbage), TestParseable);
+            var result = await bootstrap.LoadAsync();
+            Assert.Equal(ListSource.None, result.Source);
+            // Duplicates never inflate the floor either: 1000
+            // copies of one parseable line are one config.
+            var dupes = string.Join('\n',
+                Enumerable.Repeat("vless://host1.example.com:443", 1000));
+            var dupeBootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(dupes), TestParseable);
+            Assert.Equal(ListSource.None,
+                (await dupeBootstrap.LoadAsync()).Source);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task StaleCacheZeroProvedRecoversDownloadThenSeed()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            WriteUsableList(cache);
+            WriteUsableList(seed);
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            // Download lands usable: it serves and replaces cache.
+            var downloadBootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(UsableBody()), TestParseable);
+            var recovered = await downloadBootstrap.RecoverAsync(
+                ListSource.StaleCache, zeroProved: true,
+                solePick: false, alreadyRecovered: false);
+            Assert.Equal(ListSource.Download, recovered!.Source);
+            Assert.Equal(1000, recovered.Lines.Count);
+            // Download fails: the seed behind it serves instead,
+            // and is never written into the cache file.
+            File.Delete(cache);
+            var seedBootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(null), TestParseable);
+            var seedRecovered = await seedBootstrap.RecoverAsync(
+                ListSource.StaleCache, zeroProved: true,
+                solePick: false, alreadyRecovered: false);
+            Assert.Equal(ListSource.Seed, seedRecovered!.Source);
+            Assert.True(seedRecovered.RefreshInBackground);
+            Assert.False(File.Exists(cache));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SeedZeroProvedRecoversByDownloadOnly()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            WriteUsableList(seed);
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            // Dead seed, download lands: the fresh list serves.
+            var bootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(UsableBody()), TestParseable);
+            var recovered = await bootstrap.RecoverAsync(
+                ListSource.Seed, zeroProved: true,
+                solePick: false, alreadyRecovered: false);
+            Assert.Equal(ListSource.Download, recovered!.Source);
+            // Dead seed, download fails: serving the same seed
+            // again is not recovery, so nothing new is returned.
+            var deadBootstrap = new ListBootstrap(cache, seed, log,
+                _ => Task.FromResult<string?>(null), TestParseable);
+            Assert.Null(await deadBootstrap.RecoverAsync(
+                ListSource.Seed, zeroProved: true,
+                solePick: false, alreadyRecovered: false));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RecoveryRefusesFreshSoleAlreadyAndUnproved()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var cache = Path.Combine(dir.FullName, "cache.txt");
+            var seed = Path.Combine(dir.FullName, "seed.txt");
+            WriteUsableList(seed);
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            var downloads = 0;
+            var bootstrap = new ListBootstrap(cache, seed, log, _ =>
+            {
+                downloads++;
+                return Task.FromResult<string?>(UsableBody());
+            }, TestParseable);
+            Assert.Null(await bootstrap.RecoverAsync(
+                ListSource.FreshCache, true, false, false));
+            Assert.Null(await bootstrap.RecoverAsync(
+                ListSource.Download, true, false, false));
+            Assert.Null(await bootstrap.RecoverAsync(
+                ListSource.StaleCache, true, solePick: true, false));
+            Assert.Null(await bootstrap.RecoverAsync(
+                ListSource.StaleCache, true, false, alreadyRecovered: true));
+            Assert.Null(await bootstrap.RecoverAsync(
+                ListSource.StaleCache, zeroProved: false, false, false));
+            // No refusal road even attempted the download.
+            Assert.Equal(0, downloads);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ChainFailureClassifiesByLayer()
+    {
+        // Only Xray reads candidate outbounds, so only its layer
+        // can be poison; entry layers discard nobody, preflight
+        // and job are systemic.
+        Assert.Equal(ChainFailureClass.CandidatePoison,
+            CheckedFirstSelection.ClassifyChainFailure("xray"));
+        Assert.Equal(ChainFailureClass.EntryOrCore,
+            CheckedFirstSelection.ClassifyChainFailure("aether"));
+        Assert.Equal(ChainFailureClass.EntryOrCore,
+            CheckedFirstSelection.ClassifyChainFailure("secondary"));
+        Assert.Equal(ChainFailureClass.Systemic,
+            CheckedFirstSelection.ClassifyChainFailure("preflight"));
+        Assert.Equal(ChainFailureClass.Systemic,
+            CheckedFirstSelection.ClassifyChainFailure("job"));
+    }
+
+    [Fact]
+    public async Task PoisonShapeCandidatesIsolateBeforeAnyCoreStarts()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            using var supervisor = new ChainSupervisor(
+                new EngineFolders(dir.FullName, dir.FullName), log);
+            var selection = new CheckedFirstSelection(supervisor, log);
+            // A freedom outbound is a direct-egress poison shape:
+            // refused per candidate, no core ever starts, and the
+            // verdict names the poison instead of failing the batch.
+            var poison = new ExitCandidate("poison-1",
+                JsonNode.Parse("""{"protocol":"freedom"}""") as JsonObject
+                ?? throw new InvalidOperationException());
+            var result = await selection.SelectAndServeAsync(
+                new[] { poison }, 10808,
+                new EntryAttempt(AetherCarrier.H2, "chatgpt.com", "firefox"),
+                new SelectionOptions(TimeSpan.FromSeconds(1)));
+            Assert.Null(result.Serving);
+            Assert.Equal(new[] { "poison-1" }, result.Poison);
+            Assert.Equal(0, result.Tested);
+            Assert.False(result.ChainStarted);
         }
         finally
         {

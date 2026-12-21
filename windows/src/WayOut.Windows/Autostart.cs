@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Founded road copied from PattN AutoStartupHandler (schtasks.exe
 // with an XML task definition, ArgumentList, no shell), with the
 // plan section 3/6 adaptations named: ONE autostart road, per-user
@@ -6,6 +7,7 @@
 // the Run key when not admin and a task when admin, two roads),
 // connect-on-start is a separate argument from start-on-login.
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security;
 
 namespace WayOut.Windows;
@@ -134,35 +136,94 @@ public static class Autostart
 
 // Single instance always (plan section 6): a named mutex, the
 // second launch signals the first to focus its window and exits.
+// The second launch runs its before-signal callback first, so a
+// connect request file lands before the focus signal can make
+// the first instance read for it; signalling first raced the
+// file and the request was read missing or stale.
 public sealed class SingleInstance : IDisposable
 {
-    private readonly Mutex _mutex;
-    private readonly EventWaitHandle _focusSignal;
+    private readonly Mutex? _mutex;
+    private readonly EventWaitHandle? _focusSignal;
     private Thread? _thread;
     private volatile bool _stopping;
     public bool IsFirst { get; }
 
-    public SingleInstance(string name, Action onFocusRequested)
+    // ASFW_ANY: the second launch grants foreground rights to
+    // any process, so the first instance may actually raise its
+    // window instead of flashing the taskbar under the
+    // foreground lock. Granted before the signal, best effort.
+    private const int AllowSetForegroundAny = -1;
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
+    public SingleInstance(
+        string name, Action onFocusRequested,
+        Action? onSecondInstance = null)
     {
-        _mutex = new Mutex(true, $@"Local\{name}", out var created);
-        IsFirst = created;
-        _focusSignal = new EventWaitHandle(false, EventResetMode.AutoReset,
-            $@"Local\{name}-focus");
+        try
+        {
+            _mutex = new Mutex(true, $@"Local\{name}", out var created);
+            IsFirst = created;
+        }
+        catch (AbandonedMutexException ex)
+        {
+            // First instance was force-killed; ownership passes
+            // to us and this launch is first, never a crash.
+            _mutex = ex.Mutex ?? new Mutex(true, $@"Local\{name}");
+            IsFirst = true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // The named mutex stands under another owner whose
+            // access control refuses us: that is a running first
+            // instance, so this launch is second, never a crash.
+            _mutex = null;
+            IsFirst = false;
+        }
+        try
+        {
+            _focusSignal = new EventWaitHandle(
+                false, EventResetMode.AutoReset,
+                $@"Local\{name}-focus");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Same refusal on the focus event: degrade to no
+            // signal rather than crash; the callback below and
+            // the foreground grant still run for a second launch.
+            _focusSignal = null;
+        }
         if (IsFirst)
         {
-            _thread = new Thread(() =>
+            if (_focusSignal is { } signal)
             {
-                while (!_stopping && _focusSignal.WaitOne())
+                _thread = new Thread(() =>
                 {
-                    if (!_stopping)
+                    while (!_stopping && signal.WaitOne())
                     {
-                        onFocusRequested();
+                        if (!_stopping)
+                        {
+                            try { onFocusRequested(); }
+                            catch { /* focus is best effort */ }
+                        }
                     }
-                }
-            }) { IsBackground = true };
-            _thread.Start();
+                }) { IsBackground = true };
+                _thread.Start();
+            }
         }
-        else _focusSignal.Set();
+        else
+        {
+            try { onSecondInstance?.Invoke(); }
+            catch { /* request file is best effort */ }
+            try { AllowSetForegroundWindow(AllowSetForegroundAny); }
+            catch (Exception ex) when (ex is DllNotFoundException
+                or EntryPointNotFoundException)
+            {
+                // No user32 road: focus stays best effort.
+            }
+            _focusSignal?.Set();
+        }
     }
 
     public void Dispose()
@@ -171,14 +232,14 @@ public sealed class SingleInstance : IDisposable
         // leave before the handles go; disposing under a blocked
         // WaitOne is the crash shape this avoids.
         _stopping = true;
-        try { _focusSignal.Set(); } catch (ObjectDisposedException) { }
+        try { _focusSignal?.Set(); } catch (ObjectDisposedException) { }
         _thread?.Join(2000);
-        _focusSignal.Dispose();
-        if (IsFirst)
+        _focusSignal?.Dispose();
+        if (IsFirst && _mutex is not null)
         {
             try { _mutex.ReleaseMutex(); }
             catch (ApplicationException) { /* not owned on this thread */ }
         }
-        _mutex.Dispose();
+        _mutex?.Dispose();
     }
 }

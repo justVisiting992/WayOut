@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // M2 pure-logic tests: recovery decision table, terminal copy text,
 // recovery record round trip. The WinINET write and restore road
 // itself is device proof, owed at the M2 gate on a real Windows

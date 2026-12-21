@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // WayOut.Helper, plan section 5. Small elevated process: TUN core
-// spawn, WFP kill switch, status. Named-pipe IPC, strict whitelist
-// (HelperProtocol), no UI, no network, no shell, no arbitrary
-// paths. The GUI never elevates; this process exists so only these
+// spawn, WFP kill switch, status, and the outside witness under
+// TUN plus kill switch. Named-pipe IPC, strict whitelist
+// (HelperProtocol), no UI, no shell, no arbitrary paths, and no
+// network road but that witness: fixed sequential targets in
+// Engine Witnesses, bind discovered here, nothing caller named.
+// The install permits this exe in WFP for exactly that road.
+// The GUI never elevates; this process exists so only these
 // operations ever run as admin, and a UAC decline leaves the app
 // alive in SOCKS mode.
 //
@@ -11,15 +16,22 @@
 // TUN-mode Xray while Aether and the GUI stay unelevated. Exit
 // traffic still chains through Aether on loopback, never direct.
 //
-// Caller road (M6): the GUI binds this launch with a nonce, a
-// random pipe name, the per-user state root and its own SID, via
-// command line on the runas road or environment when already
-// admin. No binding, no start: a helper launched bare exits. The
-// install root is derived from this exe's own location, never
-// from the caller. The pipe ACL grants the launching user plus
-// administrators, one client, first instance only. The client
-// must pass the HMAC handshake within seconds of connecting or
-// the pipe closes. The helper exits when the pipe closes and the
+// Caller road (overnight flip): the GUI binds this launch with
+// a random pipe name, the per-user state root, its own PID and
+// its own SID, via command line on the runas road or environment
+// when already admin. None of it is secret and no nonce exists:
+// the GUI created the pipe (one instance, FirstPipeInstance, ACL
+// launching user plus administrators) before prompting, and this
+// helper connects as the client. Before reading a single byte
+// it verifies the pipe server is exactly that GUI process:
+// kernel server PID equals the bound PID, image is the sibling
+// WayOut.exe, token SID is the launching user. A squatter who
+// recreated the name after the GUI died fails the PID leg and
+// this process exits without reading. No binding, no start: a
+// helper launched bare exits. The install root is derived from
+// this exe's own location, never from the caller. The first
+// request must arrive within seconds of connecting or the pipe
+// closes. The helper exits when the pipe closes and the
 // TUN core is stopped, or on Shutdown. Kill-switch filters are
 // persistent WFP objects: helper death does not fail open, the
 // GUI recovery sweep removes them by provider enumeration.
@@ -34,8 +46,9 @@
 
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Security.AccessControl;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+using WayOut.Engine;
 using WayOut.Windows;
 
 var launch = LaunchBinding.Parse(args);
@@ -45,166 +58,224 @@ if (launch is null)
         "WayOut.Helper: launch binding missing or refused, exiting.");
     return 2;
 }
-// The nonce must not ride into the core child's environment.
-Environment.SetEnvironmentVariable("WAYOUT_HELPER_NONCE", null);
+// The launch binding must not ride into the core child's
+// environment.
 Environment.SetEnvironmentVariable("WAYOUT_HELPER_PIPE", null);
 Environment.SetEnvironmentVariable("WAYOUT_HELPER_STATE", null);
+Environment.SetEnvironmentVariable("WAYOUT_HELPER_CLIENT_PID", null);
 Environment.SetEnvironmentVariable("WAYOUT_HELPER_CLIENT_SID", null);
 
 var state = new HelperState(launch);
-using var pipe = CreatePipe(launch);
-using (var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+// Fast exit when the bound GUI is already gone or is not the
+// sibling GUI: a late-approved helper after a cancelled prompt
+// must not idle elevated or dial a squatter.
+if (!GuiProcessMatches(launch.ClientPid, launch))
+{
+    Console.Error.WriteLine(
+        "WayOut.Helper: bound GUI process not found, exiting.");
+    return 4;
+}
+using var pipe = new NamedPipeClientStream(
+    ".", launch.PipeName, PipeDirection.InOut,
+    PipeOptions.Asynchronous);
+using (var connectCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
 {
     try
     {
-        await pipe.WaitForConnectionAsync(connectCts.Token);
+        await pipe.ConnectAsync(connectCts.Token);
     }
-    catch (OperationCanceledException)
+    catch (Exception ex) when (ex is OperationCanceledException
+        or IOException or TimeoutException)
     {
         Console.Error.WriteLine(
-            "WayOut.Helper: no client within 30 seconds, exiting.");
+            "WayOut.Helper: no GUI pipe within 15 seconds, exiting.");
         return 3;
     }
 }
 
-var handshakeDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(10);
-var authenticated = false;
-string? serverChallenge = null;
-while (true)
+// Authoritative identity, before reading a single byte: the
+// kernel server PID must be the bound GUI, sibling image and
+// launching SID beside it. Buffered squatter bytes die unread.
+if (!ServerIsGui(pipe, launch))
 {
-    string? line;
+    Console.Error.WriteLine(
+        "WayOut.Helper: pipe server is not the bound WayOut GUI, exiting.");
+    return 4;
+}
+
+// Whatever ends the loop, clean close, dead pipe or an
+// unexpected throw out of a handler, the TUN core stops
+// and the job closes: an elevated core never outlives
+// this process because a finally was skipped. The job
+// closes even if StopCore itself throws, since closing
+// it is the kill that cannot be argued with.
+try
+{
+    var firstRequestDeadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(10);
+    var firstRead = true;
+    // One buffered reader for the session: chunk reads, the
+    // leftover past each newline kept for the next request.
+    var reader = new HelperProtocol.BoundedLineReader(pipe);
+    while (true)
+    {
+        string? line;
+        try
+        {
+            using var readCts = firstRead
+                ? new CancellationTokenSource(
+                    firstRequestDeadline > DateTimeOffset.UtcNow
+                        ? firstRequestDeadline - DateTimeOffset.UtcNow
+                        : TimeSpan.Zero)
+                : null;
+            line = await reader.ReadLineAsync(
+                readCts?.Token ?? CancellationToken.None);
+            firstRead = false;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException
+            or OperationCanceledException)
+        {
+            Console.Error.WriteLine($"WayOut.Helper: pipe read ended: {ex.Message}");
+            break;
+        }
+        if (line is null)
+        {
+            break;
+        }
+        if (!HelperProtocol.TryParse(line, launch.Roots, out var request, out var refusal))
+        {
+            if (!await WriteReply(pipe, new HelperReply(false, refusal)))
+                break;
+            continue;
+        }
+
+        var reply = await state.HandleAsync(request);
+        if (!await WriteReply(pipe, reply)) break;
+        if (request.Op == HelperOp.Shutdown && reply.Ok)
+        {
+            break;
+        }
+    }
+}
+finally
+{
     try
     {
-        using var readCts = authenticated
-            ? null
-            : new CancellationTokenSource(
-                handshakeDeadline > DateTimeOffset.UtcNow
-                    ? handshakeDeadline - DateTimeOffset.UtcNow
-                    : TimeSpan.Zero);
-        line = await HelperProtocol.ReadBoundedLineAsync(
-            pipe, readCts?.Token ?? CancellationToken.None);
+        state.StopCore();
     }
-    catch (Exception ex) when (ex is InvalidDataException or IOException
-        or OperationCanceledException)
+    finally
     {
-        Console.Error.WriteLine($"WayOut.Helper: pipe read ended: {ex.Message}");
-        break;
+        state.DisposeJob();
     }
-    if (line is null)
-    {
-        break;
-    }
-    if (!HelperProtocol.TryParse(line, launch.Roots, out var request, out var refusal))
-    {
-        await WriteReply(pipe, new HelperReply(false, refusal));
-        continue;
-    }
+}
+return 0;
 
-    if (!authenticated)
+static bool ServerIsGui(
+    NamedPipeClientStream pipe, LaunchBinding launch)
+{
+    try
     {
-        // Handshake gate: Hello earns a challenge, Authenticate
-        // with the right proof opens the session, everything else
-        // is refused and a wrong proof closes the pipe.
-        if (request.Op == HelperOp.Hello && serverChallenge is null)
-        {
-            serverChallenge = HelperAuth.NewChallenge();
-            await WriteReply(pipe, new HelperReply(
-                true, "hello",
-                Challenge: serverChallenge,
-                Proof: HelperAuth.Proof(
-                    launch.Nonce, "helper", request.Challenge!)));
-            continue;
-        }
-        if (request.Op == HelperOp.Authenticate &&
-            serverChallenge is not null &&
-            HelperAuth.Verify(
-                launch.Nonce, "client", serverChallenge, request.Proof))
-        {
-            authenticated = true;
-            await WriteReply(pipe, new HelperReply(true, "authenticated"));
-            continue;
-        }
-        await WriteReply(pipe, new HelperReply(
-            false, "not authenticated"));
-        break;
+        if (!NativePipe.GetNamedPipeServerProcessId(
+                pipe.SafePipeHandle, out var pid) || pid == 0 ||
+            pid != (uint)launch.ClientPid)
+            return false;
+        return GuiProcessMatches(launch.ClientPid, launch);
     }
-
-    if (request.Op is HelperOp.Hello or HelperOp.Authenticate)
+    catch
     {
-        await WriteReply(pipe, new HelperReply(false, "already authenticated"));
-        continue;
-    }
-    var reply = state.Handle(request);
-    await WriteReply(pipe, reply);
-    if (request.Op == HelperOp.Shutdown && reply.Ok)
-    {
-        break;
+        return false;
     }
 }
 
-state.StopCore();
-return 0;
-
-static async Task WriteReply(NamedPipeServerStream pipe, HelperReply reply) =>
-    await HelperProtocol.WriteLineAsync(pipe, HelperProtocol.Encode(reply));
-
-static NamedPipeServerStream CreatePipe(LaunchBinding launch)
+/// <summary>The bound GUI process itself: sibling WayOut.exe
+/// image under this helper's install root, token SID equal to
+/// the launching user. The elevated helper can read both; any
+/// unreadable leg refuses, fail closed.</summary>
+static bool GuiProcessMatches(int pid, LaunchBinding launch)
 {
-    // ACL: the launching GUI user (bound at launch, so a different
-    // admin account at the UAC prompt does not lock the GUI out)
-    // plus administrators.
-    var security = new PipeSecurity();
-    if (launch.ClientSid is not null)
+    try
     {
-        security.AddAccessRule(new PipeAccessRule(
-            launch.ClientSid, PipeAccessRights.ReadWrite,
-            AccessControlType.Allow));
+        using var gui = Process.GetProcessById(pid);
+        using var module = gui.MainModule;
+        var image = module?.FileName;
+        var expected = Path.Combine(
+            launch.Roots.InstallRoot, "WayOut.exe");
+        if (image is null || !string.Equals(
+                Path.GetFullPath(image), Path.GetFullPath(expected),
+                StringComparison.OrdinalIgnoreCase))
+            return false;
+        using var process = NativePipe.OpenProcess(
+            NativePipe.ProcessQueryLimitedInformation, false, pid);
+        if (process.IsInvalid) return false;
+        if (!NativePipe.OpenProcessToken(
+                process, NativePipe.TokenQuery, out var token))
+            return false;
+        using (token)
+        {
+            using var identity = new WindowsIdentity(
+                token.DangerousGetHandle());
+            var sid = identity.User;
+            return sid is not null && sid.Equals(launch.ClientSid);
+        }
     }
-    var user = WindowsIdentity.GetCurrent().User;
-    if (user is not null && user != launch.ClientSid)
+    catch
     {
-        security.AddAccessRule(new PipeAccessRule(
-            user, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+        return false;
     }
-    security.AddAccessRule(new PipeAccessRule(
-        new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-        PipeAccessRights.FullControl, AccessControlType.Allow));
-    return NamedPipeServerStreamAcl.Create(
-        launch.PipeName, PipeDirection.InOut, 1,
-        PipeTransmissionMode.Byte,
-        PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
-        0, 0, security);
+}
+
+static async Task<bool> WriteReply(Stream pipe, HelperReply reply)
+{
+    try
+    {
+        await HelperProtocol.WriteLineAsync(
+            pipe, HelperProtocol.Encode(reply));
+        return true;
+    }
+    catch (Exception ex) when (ex is IOException
+        or InvalidDataException or ObjectDisposedException)
+    {
+        // Dead pipe: fall through to StopCore and DisposeJob,
+        // never crash top-level with filters standing.
+        Console.Error.WriteLine(
+            $"WayOut.Helper: pipe write ended: {ex.Message}");
+        return false;
+    }
 }
 
 /// <summary>Everything the GUI bound at launch, validated before
-/// the pipe exists. Install root is this exe's folder; the caller
-/// cannot widen it.</summary>
+/// connecting. Install root is this exe's folder; the caller
+/// cannot widen it. PID and SID are required identity legs, not
+/// optional hints.</summary>
 sealed record LaunchBinding(
-    string Nonce, string PipeName, HelperPathRoots Roots,
-    SecurityIdentifier? ClientSid)
+    string PipeName, HelperPathRoots Roots,
+    int ClientPid, SecurityIdentifier ClientSid)
 {
     public static LaunchBinding? Parse(string[] args)
     {
-        string? nonce = Environment.GetEnvironmentVariable("WAYOUT_HELPER_NONCE");
         string? pipe = Environment.GetEnvironmentVariable("WAYOUT_HELPER_PIPE");
         string? state = Environment.GetEnvironmentVariable("WAYOUT_HELPER_STATE");
+        string? pid = Environment.GetEnvironmentVariable("WAYOUT_HELPER_CLIENT_PID");
         string? sid = Environment.GetEnvironmentVariable("WAYOUT_HELPER_CLIENT_SID");
         for (var i = 0; i + 1 < args.Length; i += 2)
         {
             switch (args[i])
             {
-                case "--nonce": nonce = args[i + 1]; break;
                 case "--pipe": pipe = args[i + 1]; break;
                 case "--state": state = args[i + 1]; break;
+                case "--client-pid": pid = args[i + 1]; break;
                 case "--client-sid": sid = args[i + 1]; break;
                 default: return null;
             }
         }
         if (args.Length % 2 != 0 ||
-            !HelperAuth.IsNonce(nonce) ||
-            !HelperAuth.IsPipeName(pipe) ||
-            state is null ||
-            !HelperProtocol.TryValidateRoot(state, out var stateRoot, out _))
+            !HelperIdentity.IsPipeName(pipe) ||
+            state is null || string.IsNullOrEmpty(sid))
+        {
+            return null;
+        }
+        if (!HelperProtocol.TryValidateRoot(
+                state, out var stateRoot, out _) ||
+            !int.TryParse(pid, out var clientPid) || clientPid <= 0)
         {
             return null;
         }
@@ -215,22 +286,19 @@ sealed record LaunchBinding(
         {
             return null;
         }
-        SecurityIdentifier? clientSid = null;
-        if (!string.IsNullOrEmpty(sid))
+        SecurityIdentifier clientSid;
+        try
         {
-            try
-            {
-                clientSid = new SecurityIdentifier(sid);
-            }
-            catch (ArgumentException)
-            {
-                return null;
-            }
+            clientSid = new SecurityIdentifier(sid);
+        }
+        catch (ArgumentException)
+        {
+            return null;
         }
         return new LaunchBinding(
-            nonce!, pipe!,
+            pipe!,
             new HelperPathRoots(installRoot!, stateRoot!),
-            clientSid);
+            clientPid, clientSid);
     }
 }
 
@@ -238,12 +306,87 @@ sealed class HelperState(LaunchBinding launch)
 {
     private readonly object _lock = new();
     private HelperSessionState _session = HelperSessionState.Idle;
-    private Process? _tunCore;
+    private CoreProcess? _tunCore;
     private int? _coreExitCode;
     private IReadOnlyList<ulong> _filterIds = [];
     private readonly Queue<string> _coreOutput = new();
     private const int CoreOutputLines = 50;
     private const int CoreOutputLineChars = 512;
+    // Kill-on-close job for the TUN core: helper death in any shape,
+    // force-kill and power-loss-adjacent crashes included, closes
+    // the last job handle and the OS kills the assigned core with
+    // it. An elevated TUN core must never orphan behind a dead
+    // helper holding the adapter and routes. Created lazily at the
+    // first core start; the core is created suspended, assigned,
+    // then resumed (CoreProcess.Start with the job), so no child
+    // of it can be born outside the job, and assignment failure
+    // terminates it and refuses the start.
+    private CoreJobObject? _job;
+
+    public void DisposeJob()
+    {
+        lock (_lock)
+        {
+            _job?.Dispose();
+            _job = null;
+        }
+    }
+
+    /// <summary>
+    /// Witness ops run outside the state lock: a judgement is up
+    /// to about 33 seconds of sequential connects, and core
+    /// output and exit notes must not stall behind it. The pipe
+    /// loop still serializes requests, so filters cannot fall
+    /// mid-judgement; the only concurrent transition is core
+    /// death, TunRunning to KillSwitchUp, both witness-allowed.
+    /// </summary>
+    public async Task<HelperReply> HandleAsync(HelperRequest request)
+    {
+        if (request.Op is not (HelperOp.OutsideWitness
+                or HelperOp.OutsideProbe))
+            return Handle(request);
+        lock (_lock)
+        {
+            var (allowed, _, refusal) =
+                HelperOrdering.Decide(_session, request.Op);
+            if (!allowed)
+                return new HelperReply(false, refusal,
+                    CorePid: LiveCorePid(), CoreExitCode: _coreExitCode);
+        }
+        try
+        {
+            // Binds discovered here from the physical uplink,
+            // targets fixed in Engine: the caller names neither.
+            var binds = TunVerificationRunner.PhysicalUplinkBinds();
+            if (request.Op == HelperOp.OutsideProbe)
+            {
+                var answered = await Witnesses.ProbeOutsideOnceAsync(binds)
+                    .ConfigureAwait(false);
+                return new HelperReply(true,
+                    answered ? "outside answered" : "outside silent",
+                    WitnessState: answered
+                        ? OutsideState.Online.ToString()
+                        : OutsideState.Unknown.ToString(),
+                    WitnessTarget: "",
+                    WitnessLatencyMs: -1,
+                    WitnessAttempts: answered ? "probe=ok" : "probe=silent");
+            }
+            var result = await Witnesses.JudgeOutsideAsync(binds)
+                .ConfigureAwait(false);
+            return new HelperReply(true, "outside judged",
+                WitnessState: result.State.ToString(),
+                WitnessTarget: result.Target,
+                WitnessLatencyMs: result.LatencyMs,
+                WitnessAttempts: result.Attempts);
+        }
+        catch (Exception ex)
+        {
+            // A witness that throws judges nothing: refusal shape,
+            // the client reads Unknown and defers.
+            return new HelperReply(false,
+                $"{request.Op} failed: {ex.Message}");
+        }
+    }
 
     public HelperReply Handle(HelperRequest request)
     {
@@ -265,6 +408,8 @@ sealed class HelperState(LaunchBinding launch)
                     HelperOp.InstallKillSwitch => InstallKillSwitch(request),
                     HelperOp.RemoveKillSwitch => RemoveKillSwitch(),
                     HelperOp.SweepKillSwitch => SweepKillSwitch(),
+                    HelperOp.EnsureLanFirewallRule =>
+                        EnsureLanFirewallRule(request),
                     HelperOp.StartTunCore => StartTunCore(request),
                     HelperOp.StopTunCore => StopTunCore(),
                     HelperOp.Shutdown => Shutdown(),
@@ -304,6 +449,38 @@ sealed class HelperState(LaunchBinding launch)
             CoreExitCode: _coreExitCode);
     }
 
+    // Narrow Windows Firewall rule pair for LAN guests, COM
+    // policy road in LanFirewall. The program path was pinned
+    // by protocol validation to the shipped Xray; existence
+    // and reparse checks mirror the kill switch install, so a
+    // swapped binary never inherits the permit.
+    private HelperReply EnsureLanFirewallRule(HelperRequest request)
+    {
+        // Program path derived here from this exe's own
+        // location, never caller supplied: a different admin
+        // approving UAC cannot point the rule at their own
+        // profile, and no caller can aim it at another binary.
+        var helperPath = Environment.ProcessPath;
+        if (helperPath is null ||
+            !string.Equals(Path.GetFileName(helperPath),
+                "WayOut.Helper.exe", StringComparison.OrdinalIgnoreCase))
+            return new HelperReply(false,
+                "helper path refused: cannot derive the core road");
+        var xrayPath = Path.Combine(
+            Path.GetDirectoryName(helperPath)!,
+            "bin", "xray", "p-xray-p.exe");
+        if (!File.Exists(xrayPath))
+            return new HelperReply(false,
+                "core path refused: file not found");
+        if (HasReparseComponent(xrayPath))
+            return new HelperReply(false,
+                "core path refused: reparse point in path");
+        LanFirewall.EnsureRules(
+            xrayPath, request.LanListenPort!.Value);
+        return new HelperReply(true,
+            "LAN firewall rules stand for the guest port");
+    }
+
     private HelperReply InstallKillSwitch(HelperRequest request)
     {
         // The LUID is discovered here, never trusted from the
@@ -326,12 +503,39 @@ sealed class HelperState(LaunchBinding launch)
             return new HelperReply(false,
                 "core path refused: reparse point in path");
         }
+        // This helper's own exe is the one extra app-id permit,
+        // for the outside witness road only. Its path comes from
+        // this process, never the caller; unknown or reparse
+        // refuses the install rather than installing a set whose
+        // witness would be blocked into a false dead verdict.
+        var helperPath = Environment.ProcessPath;
+        // Name-checked too: run under a dotnet host in development
+        // this would otherwise permit dotnet.exe itself.
+        if (helperPath is null || !File.Exists(helperPath) ||
+            !string.Equals(Path.GetFileName(helperPath),
+                "WayOut.Helper.exe", StringComparison.OrdinalIgnoreCase) ||
+            HasReparseComponent(helperPath))
+        {
+            return new HelperReply(false,
+                "helper path refused: cannot permit the witness road");
+        }
         // Blocking hold: installing over an existing set replaces it
         // only after the new set is up, so reload never fails open.
         // Old filters are removed filter-only; the provider the new
         // set references is never torn down under it.
+        // LAN guest road from the validated request pair, app
+        // path pinned here to the shipped Xray, never caller
+        // supplied beyond the already-pinned core path.
+        LanListenRoad? lan = null;
+        if (request.LanListenPort is { } lanPort &&
+            !LanListenRoad.TryCreate(request.XrayPath!, lanPort,
+                request.LanListenAddress, out lan, out var lanRefusal))
+        {
+            return new HelperReply(false, lanRefusal);
+        }
         var spec = KillSwitchSpec.ForChain(
-            request.XrayPath!, request.AetherPath!, discovered);
+            request.XrayPath!, request.AetherPath!, helperPath,
+            discovered, lan);
         var result = WfpKillSwitch.Install(spec);
         var oldIds = _filterIds;
         var kept = new List<ulong>(result.FilterIds);
@@ -363,8 +567,8 @@ sealed class HelperState(LaunchBinding launch)
         // and the IDs, so the caller can retry instead of believing
         // the block is gone.
         WfpKillSwitch.RemoveFilters(_filterIds);
-        _filterIds = [];
         WfpKillSwitch.RemoveProvider();
+        _filterIds = [];
         return new HelperReply(true, "kill switch removed");
     }
 
@@ -377,6 +581,14 @@ sealed class HelperState(LaunchBinding launch)
 
     private HelperReply StartTunCore(HelperRequest request)
     {
+        // Only the pinned core name may run elevated, and only a
+        // config of exactly the built shape: a planted exe or a
+        // caller-shaped config in the state folder is refused.
+        if (!string.Equals(
+                Path.GetFileName(request.XrayPath ?? ""),
+                "p-xray-p.exe", StringComparison.OrdinalIgnoreCase))
+            return new HelperReply(false,
+                "TUN core path refused: not the pinned core name");
         if (!File.Exists(request.XrayPath) || !File.Exists(request.ConfigPath))
         {
             return new HelperReply(false, "TUN core path refused: file not found");
@@ -386,6 +598,16 @@ sealed class HelperState(LaunchBinding launch)
         {
             return new HelperReply(false,
                 "TUN core path refused: reparse point in path");
+        }
+        try
+        {
+            ChainConfig.ValidateBuiltShape(
+                File.ReadAllText(request.ConfigPath!));
+        }
+        catch (Exception ex)
+        {
+            return new HelperReply(false,
+                $"TUN config refused: {ex.Message}");
         }
         // Spawn discipline copied from PattN: ArgumentList, no shell,
         // stdin closed. Paths were whitelist-checked already.
@@ -403,6 +625,8 @@ sealed class HelperState(LaunchBinding launch)
         startInfo.ArgumentList.Add("-c");
         startInfo.ArgumentList.Add(request.ConfigPath!);
         startInfo.Environment["NO_COLOR"] = "1";
+        startInfo.Environment["XRAY_LOCATION_ASSET"] =
+            launch.Roots.StateRoot;
         foreach (var key in startInfo.Environment.Keys
                      .Where(k => k.StartsWith("WAYOUT_HELPER_",
                          StringComparison.Ordinal))
@@ -410,22 +634,40 @@ sealed class HelperState(LaunchBinding launch)
         {
             startInfo.Environment.Remove(key);
         }
-        var core = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Xray did not start");
+        // Created suspended, assigned to the kill-on-close job,
+        // then resumed inside CoreProcess.Start: no child of the
+        // TUN core can be born outside the job, and assignment
+        // failure terminates it and throws, a start failure.
+        _job ??= CoreJobObject.Create();
+        // Null off Windows only; the helper is Windows-only, so a
+        // null job here is a refusal, not a silent unguarded core.
+        if (_job is null)
+            return new HelperReply(false,
+                "job object unavailable; refusing an unguarded TUN core");
+        CoreProcess core;
+        try
+        {
+            core = CoreProcess.Start(startInfo, NoteCoreOutput, _job);
+        }
+        catch (Exception ex)
+        {
+            return new HelperReply(false,
+                $"TUN core start failed, core not running: {ex.Message}");
+        }
+        if (_tunCore is { HasExited: true } dead)
+            dead.Dispose();
         _tunCore = core;
         _coreExitCode = null;
         _coreOutput.Clear();
-        core.EnableRaisingEvents = true;
-        core.OutputDataReceived += (_, e) => NoteCoreOutput(e.Data);
-        core.ErrorDataReceived += (_, e) => NoteCoreOutput(e.Data);
-        core.Exited += (_, _) => NoteCoreExit(core);
-        core.BeginOutputReadLine();
-        core.BeginErrorReadLine();
-        core.StandardInput.Close();
+        _ = core.Exited.ContinueWith(
+            _ => NoteCoreExit(core), TaskScheduler.Default);
         // Early-death check: a bad config dies in milliseconds, and
         // the GUI should hear that now, not at verification time.
-        if (core.WaitForExit(250))
+        if (core.WaitForExit(TimeSpan.FromMilliseconds(250)))
         {
+            // Bounded drain so the last core line can land.
+            try { core.Exited.Wait(TimeSpan.FromMilliseconds(250)); }
+            catch (AggregateException) { /* exit code below decides */ }
             _coreExitCode = core.ExitCode;
             var last = _coreOutput.Count > 0 ? _coreOutput.Last() : "";
             return new HelperReply(false,
@@ -453,18 +695,15 @@ sealed class HelperState(LaunchBinding launch)
         }
     }
 
-    private void NoteCoreExit(Process core)
+    private void NoteCoreExit(CoreProcess core)
     {
         lock (_lock)
         {
-            try
-            {
-                _coreExitCode = core.ExitCode;
-            }
-            catch (InvalidOperationException)
-            {
-                _coreExitCode = null;
-            }
+            // A replaced core's late exit never names the standing
+            // core's state.
+            if (!ReferenceEquals(_tunCore, core))
+                return;
+            _coreExitCode = core.ExitCode;
             _session = HelperOrdering.OnCoreExit(_session);
         }
     }
@@ -493,7 +732,7 @@ sealed class HelperState(LaunchBinding launch)
     /// assumed.</summary>
     public bool StopCore()
     {
-        Process? core;
+        CoreProcess? core;
         lock (_lock)
         {
             core = _tunCore;
@@ -502,35 +741,20 @@ sealed class HelperState(LaunchBinding launch)
         {
             return true;
         }
-        var confirmed = core.HasExited;
-        if (!confirmed)
-        {
-            try
-            {
-                core.Kill(entireProcessTree: true);
-                confirmed = core.WaitForExit(5000);
-                if (!confirmed)
-                {
-                    core.Kill(entireProcessTree: true);
-                    confirmed = core.WaitForExit(5000);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                confirmed = core.HasExited;
-            }
-        }
+        // Whole-tree kill, bounded, twice: the same discipline
+        // the GUI cores get. Synchronous here because the pipe
+        // loop is serial and shutdown must know; the wait is on
+        // the process handle, never on the output pumps.
+        var confirmed = core.HasExited ||
+            core.KillAsync(TimeSpan.FromSeconds(5))
+                .GetAwaiter().GetResult() ||
+            core.KillAsync(TimeSpan.FromSeconds(5))
+                .GetAwaiter().GetResult();
         if (confirmed)
         {
             lock (_lock)
             {
-                try
-                {
-                    _coreExitCode = core.ExitCode;
-                }
-                catch (InvalidOperationException)
-                {
-                }
+                _coreExitCode = core.ExitCode;
                 if (ReferenceEquals(_tunCore, core))
                 {
                     _tunCore = null;
@@ -567,4 +791,26 @@ sealed class HelperState(LaunchBinding launch)
         }
         return false;
     }
+}
+
+static class NativePipe
+{
+    public const uint ProcessQueryLimitedInformation = 0x1000;
+    public const uint TokenQuery = 0x0008;
+
+    [System.Runtime.InteropServices.DllImport(
+        "kernel32.dll", SetLastError = true)]
+    public static extern bool GetNamedPipeServerProcessId(
+        SafePipeHandle pipe, out uint serverProcessId);
+
+    [System.Runtime.InteropServices.DllImport(
+        "kernel32.dll", SetLastError = true)]
+    public static extern SafeProcessHandle OpenProcess(
+        uint desiredAccess, bool inheritHandle, int processId);
+
+    [System.Runtime.InteropServices.DllImport(
+        "advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(
+        SafeProcessHandle processHandle, uint desiredAccess,
+        out SafeAccessTokenHandle tokenHandle);
 }

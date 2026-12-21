@@ -8,12 +8,12 @@ import json, os, re, sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 android = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser('~/workspace/wayout-app/project')
-c = json.load(open(os.path.join(root, 'brain-constants.json')))
+c = json.load(open(os.path.join(root, 'brain-constants.json'), encoding='utf-8'))
 fails = []
 
 def read(path):
     try:
-        return open(path).read()
+        return open(path, encoding="utf-8").read()
     except OSError:
         fails.append(f"missing source file: {path}")
         return ""

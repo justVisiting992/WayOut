@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Modified file. Spawn discipline copied from patterniha/PattN, branch
 // my-releases, v2rayN/ServiceLib/Aether/AetherProcess.cs plus
 // AetherPaths.cs, AetherLogLine.cs (StripAnsi) and AetherBinaries.cs
@@ -16,12 +17,24 @@
 // only, plan section 3 reject list), so no Psiphon env or datastore;
 // the same capture discipline also spawns Xray, which PattN spawns
 // elsewhere; Logging.SaveLog replaced by the decisive log callback.
+// Job Object road, named adaptation beyond PattN: when a job is
+// supplied on Windows the core is created suspended with
+// CreateProcessW, assigned to the job, and only then resumed, so
+// no child it spawns can be born outside the job. Process.Start
+// cannot create suspended, so this road hand-rolls the pipes,
+// the handle-inheritance list (the three std handles only), the
+// environment block and command-line quoting; assignment or
+// resume failure terminates the suspended core and fails the
+// start, never a silent fallback to the racy road. The plain
+// Process.Start road remains for no-job and off-Windows spawns.
 
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace WayOut.Engine;
 
@@ -57,7 +70,62 @@ public sealed record EngineFolders(string StateDir, string BinDir)
     /// The pins.env hashes cover the release archives, not the
     /// extracted executables, so no hash is invented here.
     /// </summary>
+    // Verified-once cache keyed by path, size and mtime: every
+    // start and every poison retry re-ran preflight, and while
+    // the check reads only headers, on a filtered road retries
+    // are the common case and the answer cannot change while
+    // size and mtime stand. Only a pass is cached; a failure is
+    // rechecked next time, so a core still being written by an
+    // updater never traps the app on a stale refusal. A file
+    // replaced with identical size and mtime is trusted as the
+    // verified one; that is the named limit of this key, and
+    // the release hash road (RunningCoreCopy) is untouched.
+    private static readonly object VerifyGate = new();
+    private static readonly Dictionary<string, (long Length, long MtimeTicks)>
+        VerifiedCores = new(StringComparer.Ordinal);
+
     public static bool VerifyCore(string file)
+    {
+        long length;
+        long mtimeTicks;
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists)
+            {
+                return false;
+            }
+            length = info.Length;
+            mtimeTicks = info.LastWriteTimeUtc.Ticks;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        lock (VerifyGate)
+        {
+            if (VerifiedCores.TryGetValue(file, out var hit)
+                && hit.Length == length && hit.MtimeTicks == mtimeTicks)
+            {
+                return true;
+            }
+        }
+        if (!VerifyCoreFresh(file))
+        {
+            return false;
+        }
+        lock (VerifyGate)
+        {
+            if (VerifiedCores.Count >= 16)
+            {
+                VerifiedCores.Clear();
+            }
+            VerifiedCores[file] = (length, mtimeTicks);
+        }
+        return true;
+    }
+
+    private static bool VerifyCoreFresh(string file)
     {
         if (!IsRunnable(file))
         {
@@ -151,8 +219,14 @@ public sealed partial class CoreProcess : ICoreProcess
 
     private static readonly TimeSpan OutputDrainWait = TimeSpan.FromSeconds(1);
 
-    private readonly Process _process;
+    private readonly Process? _process;
+    private readonly SafeProcessHandle? _processHandle;
+    private readonly StreamReader? _stdoutReader;
+    private readonly StreamReader? _stderrReader;
+    private readonly int _pid;
     private int _disposed;
+    private int _knownExited;
+    private int? _cachedExitCode;
     private readonly Action<string> _onLine;
     private readonly Task _stdout;
     private readonly Task _stderr;
@@ -160,46 +234,167 @@ public sealed partial class CoreProcess : ICoreProcess
     private CoreProcess(Process process, Action<string> onLine)
     {
         _process = process;
+        _pid = process.Id;
         _onLine = onLine;
         StartedAt = StartTimeOf(process);
-        _stdout = Task.Run(() => PumpAsync(process.StandardOutput));
-        _stderr = Task.Run(() => PumpAsync(process.StandardError));
+        // Readers held on this road too, exactly as the
+        // suspended road holds its pipe readers, so Dispose
+        // closes both roads' streams instead of trusting
+        // Process.Dispose to do it.
+        _stdoutReader = process.StandardOutput;
+        _stderrReader = process.StandardError;
+        _stdout = Task.Run(() => PumpAsync(_stdoutReader));
+        _stderr = Task.Run(() => PumpAsync(_stderrReader));
         Exited = WaitForExitAsync();
     }
 
-    public int Id
+    // Suspended road: raw process handle owned here, readers over
+    // the pipe parent ends. The job assignment already happened
+    // before resume; JobAssigned says so to the supervisor.
+    private CoreProcess(
+        int pid, IntPtr processHandle,
+        StreamReader stdout, StreamReader stderr,
+        Action<string> onLine, DateTime startedAt)
     {
-        get
-        {
-            try
-            {
-                return _process.Id;
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-            {
-                return -1;
-            }
-        }
+        _pid = pid;
+        _processHandle = new SafeProcessHandle(processHandle, ownsHandle: true);
+        _stdoutReader = stdout;
+        _stderrReader = stderr;
+        _onLine = onLine;
+        StartedAt = startedAt;
+        JobAssigned = true;
+        _stdout = Task.Run(() => PumpAsync(stdout));
+        _stderr = Task.Run(() => PumpAsync(stderr));
+        Exited = WaitForExitAsync();
     }
+
+    public int Id => _pid;
     public DateTime StartedAt { get; }
     public bool HasExited
     {
         get
         {
+            if (Volatile.Read(ref _knownExited) != 0)
+        {
+            // The core is gone, its children may not be: a child
+            // in the live job can hold the listener or adapter.
+            try { _process?.Kill(entireProcessTree: true); }
+            catch { /* already gone is the goal */ }
+            return true;
+        }
+            if (_process is not null)
+            {
+                try
+                {
+                    var exited = _process.HasExited;
+                    if (exited) Volatile.Write(ref _knownExited, 1);
+                    return exited;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                {
+                    // Disposed is not proof the core exited.
+                    return Volatile.Read(ref _knownExited) != 0;
+                }
+            }
+            if (_processHandle is null || _processHandle.IsClosed)
+                return false;
+            // Exact, unlike an exit-code read: 259 is both
+            // STILL_ACTIVE and a code a core could really exit with.
+            bool exitedNow;
             try
             {
-                return _process.HasExited;
+                exitedNow = WithProcessHandle(handle =>
+                    WaitForSingleObject(handle, 0) == WaitObject0);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-            {
-                return true;
-            }
+            catch (ObjectDisposedException) { return false; }
+            if (exitedNow) Volatile.Write(ref _knownExited, 1);
+            return exitedNow;
         }
     }
     public Task<int> Exited { get; }
 
-    /// <summary>The process itself, for the Job Object assignment.</summary>
-    internal Process Process => _process;
+    /// <summary>True when the suspended road assigned this core
+    /// to its job before resume; the supervisor must not assign
+    /// it a second time.</summary>
+    internal bool JobAssigned { get; private set; }
+
+    /// <summary>Exit code once exited, null while running.</summary>
+    public int? ExitCode
+    {
+        get
+        {
+            if (_cachedExitCode is { } cached) return cached;
+            if (!HasExited) return null;
+            if (_process is not null)
+            {
+                try
+                {
+                    _cachedExitCode = _process.ExitCode;
+                    return _cachedExitCode;
+                }
+                catch (InvalidOperationException) { return null; }
+            }
+            if (_processHandle is null || _processHandle.IsClosed)
+                return null;
+            try
+            {
+                _cachedExitCode = WithProcessHandle(handle =>
+                    GetExitCodeProcess(handle, out var code)
+                        ? unchecked((int)code) : (int?)null);
+            }
+            catch (ObjectDisposedException) { return null; }
+            return _cachedExitCode;
+        }
+    }
+
+    /// <summary>Bounded synchronous exit wait, the helper's
+    /// early-death check. True only when known dead. Polling
+    /// HasExited is the verdict, not Process.WaitForExit: that
+    /// wait also answers to the redirected output streams, so
+    /// a grandchild holding the stdout pipe open could stretch
+    /// or falsify a bounded wait over a core already dead.
+    /// The poll is capped by the deadline on both roads.</summary>
+    public bool WaitForExit(TimeSpan wait)
+    {
+        var deadlineMs = Environment.TickCount64 +
+            (long)Math.Max(0, wait.TotalMilliseconds);
+        while (true)
+        {
+            if (HasExited)
+            {
+                return true;
+            }
+            var remainingMs = deadlineMs - Environment.TickCount64;
+            if (remainingMs <= 0)
+            {
+                return HasExited;
+            }
+            Thread.Sleep((int)Math.Min(10, remainingMs));
+        }
+    }
+
+    // SafeHandle reference counting keeps the raw handle valid
+    // for the whole native call even if Dispose races it; the
+    // handle closes only after the last waiter releases it.
+    private T WithProcessHandle<T>(Func<IntPtr, T> action)
+    {
+        var handle = _processHandle!;
+        var added = false;
+        try
+        {
+            handle.DangerousAddRef(ref added);
+            return action(handle.DangerousGetHandle());
+        }
+        finally
+        {
+            if (added) handle.DangerousRelease();
+        }
+    }
+
+    internal IntPtr ProcessHandleForJob =>
+        _process?.Handle ??
+        (_processHandle is { IsClosed: false } handle
+            ? handle.DangerousGetHandle() : IntPtr.Zero);
 
     public const string RustLogEnv = "RUST_LOG";
 
@@ -236,6 +431,7 @@ public sealed partial class CoreProcess : ICoreProcess
         Directory.CreateDirectory(folders.StateDir);
         var info = BaseStartInfo(folders.XrayFile, folders.StateDir, ["run", "-config", configFile]);
         info.Environment["NO_COLOR"] = "1";
+        info.Environment["XRAY_LOCATION_ASSET"] = folders.StateDir;
         return info;
     }
 
@@ -261,8 +457,23 @@ public sealed partial class CoreProcess : ICoreProcess
     }
 
     /// <summary>Starts the core; each output line goes to onLine without colour codes, from a pool thread.</summary>
-    public static CoreProcess Start(ProcessStartInfo startInfo, Action<string> onLine)
+    public static CoreProcess Start(ProcessStartInfo startInfo, Action<string> onLine) =>
+        Start(startInfo, onLine, job: null);
+
+    /// <summary>
+    /// Starts the core inside the job when one is supplied: on
+    /// Windows created suspended, assigned, then resumed, so no
+    /// child of the core can be born outside the job. Assignment
+    /// or resume failure terminates the suspended core and throws:
+    /// failure is a start failure, never a core running unguarded
+    /// and never a silent fallback to assign-after-start.
+    /// </summary>
+    public static CoreProcess Start(
+        ProcessStartInfo startInfo, Action<string> onLine,
+        CoreJobObject? job)
     {
+        if (job is not null && OperatingSystem.IsWindows())
+            return StartSuspended(startInfo, onLine, job);
         var process = new Process { StartInfo = startInfo };
         try
         {
@@ -282,45 +493,220 @@ public sealed partial class CoreProcess : ICoreProcess
         {
             // It may be gone already.
         }
-        return new CoreProcess(process, onLine);
+        var core = new CoreProcess(process, onLine);
+        if (job is not null)
+        {
+            // Off Windows a job instance should not exist (Create
+            // returns null there); if one is handed in anyway the
+            // same rule holds: assign, or the core does not run.
+            try
+            {
+                job.Assign(process);
+                core.JobAssigned = true;
+            }
+            catch
+            {
+                core.KillAsync(TimeSpan.FromSeconds(5))
+                    .GetAwaiter().GetResult();
+                core.Dispose();
+                throw;
+            }
+        }
+        return core;
     }
 
     public async Task<bool> KillAsync(TimeSpan wait)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _knownExited) != 0) return true;
+        // Held process handle, reference counted for the whole
+        // kill on the Process road: if the tree kill fails, the
+        // fallback terminates through this handle, whose
+        // identity is the spawn itself, never a pid that may
+        // have been reused. The reference also keeps the number
+        // from closing and recycling under a racing Dispose.
+        SafeProcessHandle? heldHandle = null;
+        var heldRef = false;
+        if (_process is not null &&
+            Volatile.Read(ref _disposed) == 0)
         {
-            return HasExited;
+            try
+            {
+                heldHandle = _process.SafeHandle;
+                heldHandle.DangerousAddRef(ref heldRef);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException
+                or ObjectDisposedException)
+            {
+                heldHandle = null;
+                heldRef = false;
+            }
         }
         try
         {
-            _process.Kill(entireProcessTree: true);
+            var treeKilled = false;
+            try
+            {
+                if (_process is not null &&
+                    Volatile.Read(ref _disposed) == 0)
+                {
+                    _process.Kill(entireProcessTree: true);
+                    treeKilled = true;
+                }
+                else if (!HasExited)
+                {
+                    // Tree kill by pid, the same walk the
+                    // Process road takes. PID reuse guard: a
+                    // stranger now holding this pid is never
+                    // tree-killed; start time is the identity
+                    // recorded at spawn.
+                    try
+                    {
+                        using var byPid = Process.GetProcessById(_pid);
+                        if (SameStart(byPid))
+                        {
+                            byPid.Kill(entireProcessTree: true);
+                            treeKilled = true;
+                        }
+                    }
+                    catch (Exception ex) when (ex is ArgumentException
+                        or InvalidOperationException or Win32Exception
+                        or NotSupportedException)
+                    {
+                        // Fall through to the held-handle road.
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException
+                or Win32Exception or NotSupportedException
+                or AggregateException or ObjectDisposedException)
+            {
+                // Tree kill failed or partly failed: the core
+                // may still run, so the fallback below decides,
+                // never the exception shape.
+            }
+            if (!treeKilled && !HasExited)
+            {
+                // Fallback: terminate the held handle directly.
+                // Children may survive this road, but the core
+                // itself, holding its listener and adapter, dies
+                // by identity, not by pid lookup.
+                try
+                {
+                    if (OperatingSystem.IsWindows() &&
+                        heldHandle is not null && heldRef)
+                    {
+                        TerminateProcess(
+                            heldHandle.DangerousGetHandle(), 1);
+                    }
+                    else if (_processHandle is { IsClosed: false })
+                    {
+                        WithProcessHandle(handle =>
+                            TerminateProcess(handle, 1));
+                    }
+                    else if (!OperatingSystem.IsWindows() &&
+                        _process is not null &&
+                        Volatile.Read(ref _disposed) == 0)
+                    {
+                        _process.Kill(entireProcessTree: false);
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException
+                    or Win32Exception or NotSupportedException
+                    or ObjectDisposedException)
+                {
+                    // Exited meanwhile, or gone while killing.
+                }
+            }
+            if (_processHandle is { IsClosed: false })
+            {
+                bool waited;
+                try
+                {
+                    waited = await Task.Run(() =>
+                        WithProcessHandle(handle => WaitForSingleObject(
+                            handle,
+                            (uint)Math.Min(
+                                Math.Max(0, wait.TotalMilliseconds),
+                                int.MaxValue))
+                            == WaitObject0)).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException) { waited = false; }
+                if (waited) Volatile.Write(ref _knownExited, 1);
+                return waited;
+            }
+            if (_process is not null &&
+                Volatile.Read(ref _disposed) == 0)
+            {
+                // Polling verdict, bounded by the wait: a
+                // WaitForExitAsync verdict can answer to the
+                // output streams a grandchild still holds, and
+                // would call a dead core unconfirmed.
+                return await PollHasExitedAsync(wait)
+                    .ConfigureAwait(false);
+            }
+            // Disposed before kill: the pid road above already
+            // fired; poll the pid table for the bounded wait.
+            return await PollPidExitedAsync(wait)
+                .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception
-            or NotSupportedException or AggregateException or ObjectDisposedException)
+        finally
         {
-            // Exited already, or gone while its tree was walked.
-        }
-        try
-        {
-            await _process.WaitForExitAsync().WaitAsync(wait).ConfigureAwait(false);
-            return true;
-        }
-        catch (TimeoutException)
-        {
-            return false;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-        {
-            return true;
+            if (heldRef)
+            {
+                heldHandle!.DangerousRelease();
+            }
         }
     }
 
-    /// <summary>Idempotent and race-safe against KillAsync and the exit watcher.</summary>
+    private async Task<bool> PollHasExitedAsync(TimeSpan wait)
+    {
+        var deadlineMs = Environment.TickCount64 +
+            (long)Math.Max(0, wait.TotalMilliseconds);
+        while (true)
+        {
+            if (HasExited)
+            {
+                return true;
+            }
+            var remainingMs = deadlineMs - Environment.TickCount64;
+            if (remainingMs <= 0)
+            {
+                return HasExited;
+            }
+            await Task.Delay((int)Math.Min(25, remainingMs))
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Idempotent and race-safe against KillAsync and
+    /// the exit watcher. Closing the process handle never kills
+    /// the core; the job handle owns that. Dispose alone never
+    /// claims the core exited.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _process.Dispose();
+            // Readers first, both roads, each guarded so one
+            // failing stream cannot strand the rest: a pump
+            // blocked on a disposed reader wakes into its
+            // closed-pipe road.
+            DisposeQuietly(_stdoutReader);
+            DisposeQuietly(_stderrReader);
+            DisposeQuietly(_process);
+            DisposeQuietly(_processHandle);
+        }
+    }
+
+    private static void DisposeQuietly(IDisposable? value)
+    {
+        try
+        {
+            value?.Dispose();
+        }
+        catch (Exception)
+        {
+            // Teardown continues: the remaining handles matter
+            // more than one stream's complaint.
         }
     }
 
@@ -339,39 +725,176 @@ public sealed partial class CoreProcess : ICoreProcess
 
     private async Task<int> WaitForExitAsync()
     {
-        await _process.WaitForExitAsync().ConfigureAwait(false);
         int exitCode;
-        try
+        if (_process is not null)
         {
-            exitCode = _process.ExitCode;
+            try
+            {
+                await _process.WaitForExitAsync().ConfigureAwait(false);
+                Volatile.Write(ref _knownExited, 1);
+                try { exitCode = _process.ExitCode; }
+                catch (InvalidOperationException) { exitCode = -1; }
+            }
+            catch (ObjectDisposedException)
+            {
+                await PollPidExitedAsync(Timeout.InfiniteTimeSpan)
+                    .ConfigureAwait(false);
+                exitCode = -1;
+            }
+            _cachedExitCode = exitCode;
         }
-        catch (InvalidOperationException)
+        else if (_processHandle is not null)
         {
-            exitCode = -1;
+            try
+            {
+                await Task.Run(() => WithProcessHandle(handle =>
+                    WaitForSingleObject(handle, Infinite)))
+                    .ConfigureAwait(false);
+                Volatile.Write(ref _knownExited, 1);
+                exitCode = WithProcessHandle(handle =>
+                    GetExitCodeProcess(handle, out var code)
+                        ? unchecked((int)code) : -1);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Handle closed under the waiter: poll the pid
+                // table instead of claiming an exit never seen.
+                await PollPidExitedAsync(Timeout.InfiniteTimeSpan)
+                    .ConfigureAwait(false);
+                exitCode = -1;
+            }
+            _cachedExitCode = exitCode;
         }
+        else exitCode = -1;
         await Task.WhenAny(Task.WhenAll(_stdout, _stderr), Task.Delay(OutputDrainWait)).ConfigureAwait(false);
         return exitCode;
     }
 
+    private async Task<bool> PollPidExitedAsync(TimeSpan wait)
+    {
+        var deadlineMs = wait == Timeout.InfiniteTimeSpan
+            ? long.MaxValue
+            : Environment.TickCount64 +
+                (long)Math.Max(0, wait.TotalMilliseconds);
+        while (true)
+        {
+            try
+            {
+                using var byPid = Process.GetProcessById(_pid);
+                if (byPid.HasExited || !SameStart(byPid))
+                {
+                    Volatile.Write(ref _knownExited, 1);
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException
+                or InvalidOperationException or Win32Exception
+                or NotSupportedException)
+            {
+                Volatile.Write(ref _knownExited, 1);
+                return true;
+            }
+            var remainingMs = deadlineMs - Environment.TickCount64;
+            if (remainingMs <= 0) return HasExited;
+            await Task.Delay((int)Math.Min(25, remainingMs))
+                .ConfigureAwait(false);
+        }
+    }
+
+    // One core line is bounded. ReadLineAsync accumulated
+    // without limit, so a core spewing one endless line (a
+    // stuck debug print, a binary dump on a broken road) grew
+    // memory until the log cap truncation far downstream, and
+    // the pump never delivered anything. Now the first
+    // MaxCoreLineChars are kept, the rest of that line is
+    // drained and dropped, and a marker says so; the next line
+    // pumps normally. 8192 chars is far past any real Aether
+    // or Xray line, gateway capture included.
+    private const int MaxCoreLineChars = 8192;
+
     private async Task PumpAsync(StreamReader reader)
     {
+        var chunk = new char[4096];
+        var line = new System.Text.StringBuilder();
+        var overflow = false;
+        var skipLf = false;
+
+        void Emit()
+        {
+            var text = overflow
+                ? line.ToString() + " <core line truncated>"
+                : line.ToString();
+            line.Clear();
+            overflow = false;
+            try
+            {
+                _onLine(StripAnsi(text));
+            }
+            catch (Exception)
+            {
+                // A line that cannot be handled must not stop the pump.
+            }
+        }
+
         try
         {
-            while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+            int read;
+            while ((read = await reader.ReadAsync(chunk.AsMemory())
+                       .ConfigureAwait(false)) > 0)
             {
-                try
+                for (var i = 0; i < read; i++)
                 {
-                    _onLine(StripAnsi(line));
+                    var c = chunk[i];
+                    if (skipLf)
+                    {
+                        skipLf = false;
+                        if (c == '\n')
+                        {
+                            continue;
+                        }
+                    }
+                    if (c == '\r' || c == '\n')
+                    {
+                        // ReadLine's terminators, kept: CR, LF and
+                        // CRLF each end exactly one line.
+                        Emit();
+                        skipLf = c == '\r';
+                    }
+                    else if (line.Length < MaxCoreLineChars)
+                    {
+                        line.Append(c);
+                    }
+                    else
+                    {
+                        overflow = true;
+                    }
                 }
-                catch (Exception)
-                {
-                    // A line that cannot be handled must not stop the pump.
-                }
+            }
+            // Final partial line with no terminator, as ReadLine
+            // delivered it; a stream ending on a terminator
+            // delivers nothing extra.
+            if (line.Length > 0 || overflow)
+            {
+                Emit();
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
             // The pipe closed with the process.
+        }
+    }
+
+    private bool SameStart(Process process)
+    {
+        try
+        {
+            return Math.Abs((process.StartTime.ToUniversalTime()
+                - StartedAt).Ticks) < TimeSpan.TicksPerSecond;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException
+            or Win32Exception or NotSupportedException)
+        {
+            return false;
         }
     }
 
@@ -386,6 +909,459 @@ public sealed partial class CoreProcess : ICoreProcess
             return DateTime.UtcNow;
         }
     }
+
+    // ---- create-suspended, assign, resume ---------------------
+    // Founded Win32 shape: CREATE_SUSPENDED holds the core before
+    // its first instruction, AssignProcessToJobObject puts it in
+    // the kill-on-close job, ResumeThread lets it run. Children
+    // it spawns are born in the job. Every failure after creation
+    // terminates the suspended core; nothing runs unassigned.
+
+    private const uint CreateSuspended = 0x00000004;
+    private const uint CreateNoWindow = 0x08000000;
+    private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const uint ExtendedStartupInfoPresent = 0x00080000;
+    private const uint StartFUseStdHandles = 0x00000100;
+    private const uint HandleFlagInherit = 0x00000001;
+    private const uint WaitObject0 = 0;
+    private const uint Infinite = 0xFFFFFFFF;
+    private static readonly IntPtr ProcThreadAttributeHandleList =
+        new(0x00020002);
+
+    private static CoreProcess StartSuspended(
+        ProcessStartInfo startInfo, Action<string> onLine,
+        CoreJobObject job)
+    {
+        // A relative core path would make CreateProcess search,
+        // and an elevated helper must never search for its core.
+        // Cores are absolute by construction (EngineFolders, the
+        // helper whitelist); anything else refuses by name.
+        if (!Path.IsPathFullyQualified(startInfo.FileName))
+            throw new InvalidOperationException(
+                $"core path is not absolute, refusing suspended spawn: {startInfo.FileName}");
+        var security = new SecurityAttributes
+        {
+            Length = Marshal.SizeOf<SecurityAttributes>(),
+            InheritHandle = true,
+        };
+        IntPtr stdinRead = IntPtr.Zero, stdinWrite = IntPtr.Zero;
+        IntPtr stdoutRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero;
+        IntPtr stderrRead = IntPtr.Zero, stderrWrite = IntPtr.Zero;
+        IntPtr attributeList = IntPtr.Zero;
+        IntPtr handleList = IntPtr.Zero;
+        IntPtr environment = IntPtr.Zero;
+        var attributeListReady = false;
+        try
+        {
+            if (!CreatePipe(out stdinRead, out stdinWrite, ref security, 0) ||
+                !CreatePipe(out stdoutRead, out stdoutWrite, ref security, 0) ||
+                !CreatePipe(out stderrRead, out stderrWrite, ref security, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "CreatePipe for core std handles failed");
+            // Parent ends never inherit; the child ends inherit
+            // through the explicit handle list below, and nothing
+            // else does: no pipe, job or socket handle leaks into
+            // the core by accident.
+            foreach (var parentEnd in new[] { stdinWrite, stdoutRead, stderrRead })
+                if (!SetHandleInformation(parentEnd, HandleFlagInherit, 0))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(),
+                        "SetHandleInformation for core pipe failed");
+
+            var listSize = IntPtr.Zero;
+            InitializeProcThreadAttributeList(
+                IntPtr.Zero, 1, 0, ref listSize);
+            var sizingError = Marshal.GetLastWin32Error();
+            // The sizing call is expected to fail with
+            // ERROR_INSUFFICIENT_BUFFER (122) and report the size.
+            if (listSize == IntPtr.Zero || sizingError != 122)
+                throw new Win32Exception(sizingError,
+                    "InitializeProcThreadAttributeList sizing failed");
+            attributeList = Marshal.AllocHGlobal(listSize);
+            if (!InitializeProcThreadAttributeList(
+                    attributeList, 1, 0, ref listSize))
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "InitializeProcThreadAttributeList failed");
+            attributeListReady = true;
+            handleList = Marshal.AllocHGlobal(3 * IntPtr.Size);
+            Marshal.WriteIntPtr(handleList, 0, stdinRead);
+            Marshal.WriteIntPtr(handleList, IntPtr.Size, stdoutWrite);
+            Marshal.WriteIntPtr(handleList, 2 * IntPtr.Size, stderrWrite);
+            if (!UpdateProcThreadAttribute(
+                    attributeList, 0, ProcThreadAttributeHandleList,
+                    handleList, new IntPtr(3 * IntPtr.Size),
+                    IntPtr.Zero, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "UpdateProcThreadAttribute handle list failed");
+
+            var startup = new StartupInfoEx
+            {
+                StartupInfo = new StartupInfo
+                {
+                    Size = Marshal.SizeOf<StartupInfoEx>(),
+                    Flags = StartFUseStdHandles,
+                    StdInput = stdinRead,
+                    StdOutput = stdoutWrite,
+                    StdError = stderrWrite,
+                },
+                AttributeList = attributeList,
+            };
+            var commandText = BuildCommandLine(
+                startInfo.FileName, startInfo.ArgumentList);
+            // CreateProcess may write into the buffer; give it room.
+            var commandLine = new StringBuilder(
+                commandText, commandText.Length + 16);
+            environment = EnvironmentBlock(startInfo.Environment);
+            var created = CreateProcessW(
+                startInfo.FileName, commandLine, IntPtr.Zero, IntPtr.Zero,
+                inheritHandles: true,
+                CreateSuspended | CreateNoWindow |
+                    CreateUnicodeEnvironment | ExtendedStartupInfoPresent,
+                environment,
+                string.IsNullOrEmpty(startInfo.WorkingDirectory)
+                    ? null
+                    : startInfo.WorkingDirectory,
+                ref startup, out var processInfo);
+            var createError = Marshal.GetLastWin32Error();
+            // Child ends belong to the child now, or to nobody.
+            ClosePipeEnd(ref stdinRead);
+            ClosePipeEnd(ref stdoutWrite);
+            ClosePipeEnd(ref stderrWrite);
+            // Closed stdin pipe, the PattN road: nobody to ask.
+            ClosePipeEnd(ref stdinWrite);
+            if (!created)
+                throw new Win32Exception(createError,
+                    $"CreateProcess suspended failed for {startInfo.FileName}");
+            StreamReader? stdout = null;
+            StreamReader? stderr = null;
+            try
+            {
+                var startedAt = CreationTimeOf(processInfo.Process);
+                job.AssignHandle(processInfo.Process,
+                    checked((int)processInfo.ProcessId));
+                if (ResumeThread(processInfo.Thread) == uint.MaxValue)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(),
+                        "ResumeThread for assigned core failed");
+                stdout = PipeReader(ref stdoutRead);
+                stderr = PipeReader(ref stderrRead);
+                return new CoreProcess(
+                    checked((int)processInfo.ProcessId),
+                    processInfo.Process,
+                    stdout, stderr, onLine, startedAt);
+            }
+            catch
+            {
+                // Assigned or not, resumed or not: a core that did
+                // not complete assign-then-resume never runs, and
+                // a reader already built never leaks its pipe.
+                stdout?.Dispose();
+                stderr?.Dispose();
+                TerminateProcess(processInfo.Process, 1);
+                WaitForSingleObject(processInfo.Process, 5000);
+                CloseHandle(processInfo.Process);
+                throw;
+            }
+            finally
+            {
+                CloseHandle(processInfo.Thread);
+            }
+        }
+        finally
+        {
+            ClosePipeEnd(ref stdinRead);
+            ClosePipeEnd(ref stdinWrite);
+            ClosePipeEnd(ref stdoutRead);
+            ClosePipeEnd(ref stdoutWrite);
+            ClosePipeEnd(ref stderrRead);
+            ClosePipeEnd(ref stderrWrite);
+            if (attributeListReady)
+                DeleteProcThreadAttributeList(attributeList);
+            if (attributeList != IntPtr.Zero)
+                Marshal.FreeHGlobal(attributeList);
+            if (handleList != IntPtr.Zero)
+                Marshal.FreeHGlobal(handleList);
+            if (environment != IntPtr.Zero)
+                Marshal.FreeHGlobal(environment);
+        }
+    }
+
+    private static void ClosePipeEnd(ref IntPtr handle)
+    {
+        if (handle != IntPtr.Zero)
+        {
+            CloseHandle(handle);
+            handle = IntPtr.Zero;
+        }
+    }
+
+    private static StreamReader PipeReader(ref IntPtr handle)
+    {
+        var owned = handle;
+        handle = IntPtr.Zero; // ownership moves, success or failure
+        FileStream? stream = null;
+        try
+        {
+            stream = new FileStream(
+                new SafeFileHandle(owned, ownsHandle: true),
+                FileAccess.Read, bufferSize: 4096, isAsync: false);
+            return new StreamReader(
+                stream, new UTF8Encoding(false),
+                detectEncodingFromByteOrderMarks: false);
+        }
+        catch
+        {
+            if (stream is not null) stream.Dispose();
+            else CloseHandle(owned);
+            throw;
+        }
+    }
+
+    private static DateTime CreationTimeOf(IntPtr processHandle)
+    {
+        try
+        {
+            if (GetProcessTimes(processHandle, out var creation,
+                    out _, out _, out _) && creation > 0)
+                return DateTime.FromFileTimeUtc(creation);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            // Fall through to now; the pid-file start check only
+            // needs the second it started in.
+        }
+        return DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Command line for CreateProcess: the exe path first, then
+    /// each argument quoted by the CommandLineToArgvW rules, so
+    /// the core parses back exactly the ArgumentList it was given.
+    /// Pure, tests pin the vectors.
+    /// </summary>
+    internal static string BuildCommandLine(
+        string fileName, IEnumerable<string> arguments) =>
+        // argv0 always quoted: the exe path is the one token a
+        // space in an install folder must never split, and the
+        // quoted form parses back identically everywhere.
+        string.Join(" ", new[] { QuoteAlways(fileName) }
+            .Concat(arguments.Select(QuoteArgument)));
+
+    private static string QuoteAlways(string argument)
+    {
+        // Same CommandLineToArgvW escaping as QuoteArgument, but
+        // the quotes stand even when nothing forces them. A path
+        // already carrying its quotes passes through untouched.
+        if (argument.Length >= 2 && argument[0] == '"' &&
+            argument[^1] == '"')
+            return argument;
+        var quoted = new StringBuilder(argument.Length + 2);
+        quoted.Append('"');
+        var backslashes = 0;
+        foreach (var c in argument)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+            quoted.Append('\\', c == '"' ? backslashes * 2 + 1
+                : backslashes);
+            quoted.Append(c);
+            backslashes = 0;
+        }
+        quoted.Append('\\', backslashes * 2);
+        quoted.Append('"');
+        return quoted.ToString();
+    }
+
+    internal static string QuoteArgument(string argument)
+    {
+        if (argument.Length > 0 &&
+            argument.IndexOfAny([' ', '\t', '\n', '\v', '"']) < 0)
+            return argument;
+        var quoted = new StringBuilder(argument.Length + 2);
+        quoted.Append('"');
+        var backslashes = 0;
+        foreach (var c in argument)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+            if (c == '"')
+            {
+                // Backslashes before a quote double, the quote
+                // itself escapes.
+                quoted.Append('\\', backslashes * 2 + 1);
+                quoted.Append('"');
+            }
+            else
+            {
+                quoted.Append('\\', backslashes);
+                quoted.Append(c);
+            }
+            backslashes = 0;
+        }
+        // Trailing backslashes double so they cannot escape the
+        // closing quote.
+        quoted.Append('\\', backslashes * 2);
+        quoted.Append('"');
+        return quoted.ToString();
+    }
+
+    /// <summary>
+    /// Unicode environment block, sorted as CreateProcess
+    /// expects, double-null terminated. Null values drop the
+    /// variable; a key with an embedded equals sign drops too,
+    /// except the per-drive =X: shape Windows itself keeps.
+    /// Pure text shape, tests pin it.
+    /// </summary>
+    internal static string BuildEnvironmentBlockText(
+        IEnumerable<KeyValuePair<string, string?>> environment)
+    {
+        var block = new StringBuilder();
+        foreach (var entry in environment
+                     .Where(e => e.Value is not null &&
+                         e.Key.Length > 0 &&
+                         (!e.Key.Contains('=') ||
+                          // Per-drive current-directory vars are
+                          // the one legal equals key: =C: exactly.
+                          (e.Key.Length == 3 && e.Key[0] == '=' &&
+                           char.IsAsciiLetter(e.Key[1]) &&
+                           e.Key[2] == ':')))
+                     .OrderBy(e => e.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            block.Append(entry.Key).Append('=').Append(entry.Value)
+                .Append('\0');
+        }
+        if (block.Length == 0) block.Append('\0');
+        block.Append('\0');
+        return block.ToString();
+    }
+
+    private static IntPtr EnvironmentBlock(
+        IEnumerable<KeyValuePair<string, string?>> environment)
+    {
+        var bytes = Encoding.Unicode.GetBytes(
+            BuildEnvironmentBlockText(environment));
+        var block = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, block, bytes.Length);
+        return block;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int Length;
+        public IntPtr SecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool InheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        public int Size;
+        public IntPtr Reserved;
+        public IntPtr Desktop;
+        public IntPtr Title;
+        public uint X;
+        public uint Y;
+        public uint XSize;
+        public uint YSize;
+        public uint XCountChars;
+        public uint YCountChars;
+        public uint FillAttribute;
+        public uint Flags;
+        public ushort ShowWindow;
+        public ushort Reserved2Size;
+        public IntPtr Reserved2;
+        public IntPtr StdInput;
+        public IntPtr StdOutput;
+        public IntPtr StdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfoEx
+    {
+        public StartupInfo StartupInfo;
+        public IntPtr AttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public IntPtr Process;
+        public IntPtr Thread;
+        public uint ProcessId;
+        public uint ThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreatePipe(
+        out IntPtr readPipe, out IntPtr writePipe,
+        ref SecurityAttributes pipeAttributes, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetHandleInformation(
+        IntPtr handle, uint mask, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr attributeList, uint attributeCount, uint flags,
+        ref IntPtr size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr attributeList, uint flags, IntPtr attribute,
+        IntPtr value, IntPtr size, IntPtr previousValue,
+        IntPtr returnSize);
+
+    [DllImport("kernel32.dll")]
+    private static extern void DeleteProcThreadAttributeList(
+        IntPtr attributeList);
+
+    [DllImport("kernel32.dll", SetLastError = true,
+        CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessW(
+        string? applicationName, StringBuilder commandLine,
+        IntPtr processAttributes, IntPtr threadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+        uint creationFlags, IntPtr environment,
+        string? currentDirectory, ref StartupInfoEx startupInfo,
+        out ProcessInformation processInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr thread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(
+        IntPtr process, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(
+        IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(
+        IntPtr process, out uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        IntPtr process, out long creationTime, out long exitTime,
+        out long kernelTime, out long userTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
 }
 
 /// <summary>
@@ -479,7 +1455,8 @@ public static class CoreLeftovers
                 return;
             }
             var started = process.StartTime.ToUniversalTime().Ticks;
-            var path = process.MainModule?.FileName;
+            using var module = process.MainModule;
+            var path = module?.FileName;
             var sameStart = Math.Abs(started - found.StartTicks) < TimeSpan.TicksPerSecond;
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (!sameStart || path == null

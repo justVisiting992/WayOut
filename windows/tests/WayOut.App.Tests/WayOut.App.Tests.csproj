@@ -12,6 +12,9 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\WayOut.App\WayOut.App.csproj" />
     <ProjectReference Include="..\..\src\WayOut.Engine\WayOut.Engine.csproj" />
     <ProjectReference Include="..\..\src\WayOut.Windows\WayOut.Windows.csproj" />

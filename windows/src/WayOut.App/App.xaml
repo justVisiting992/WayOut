@@ -3,7 +3,13 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Application.Resources>
     <FontFamily x:Key="Vazir">pack://application:,,,/Assets/Vazirmatn-Regular.ttf#Vazirmatn</FontFamily>
+    <FontFamily x:Key="VazirMedium">pack://application:,,,/Assets/Vazirmatn-Medium.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="VazirBold">pack://application:,,,/Assets/Vazirmatn-Bold.ttf#Vazirmatn</FontFamily>
+    <FontFamily x:Key="Rajdhani">pack://application:,,,/Assets/Rajdhani-SemiBold.ttf#Rajdhani</FontFamily>
+    <FontFamily x:Key="RajdhaniBold">pack://application:,,,/Assets/Rajdhani-Bold.ttf#Rajdhani</FontFamily>
+    <ResourceDictionary.MergedDictionaries>
+      <ResourceDictionary Source="Flag.xaml" />
+    </ResourceDictionary.MergedDictionaries>
 
     <!-- Theme root cause, fixed here and in MainWindow.xaml: an
          implicit Window style does not apply to the MainWindow
@@ -29,11 +35,15 @@
          Foreground flows from the window root (MainWindow sets
          it directly, plain dialogues through the Window style
          above or explicitly) and each control sets its own. -->
-    <Style TargetType="TextBlock">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-    </Style>
+    <!-- No implicit TextBlock style: font and foreground both
+         inherit from the window root, which Render sets per
+         language (Vazirmatn Persian, platform sans otherwise,
+         the Android bodyFont rule). -->
+    <!-- No FontFamily setter: the tooltip inherits the body
+         font of the surface it stands on (Vazirmatn Persian,
+         platform sans otherwise), never Vazirmatn in Chinese
+         or Russian. -->
     <Style TargetType="ToolTip">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
       <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
       <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
       <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
@@ -41,11 +51,12 @@
       <Setter Property="Padding" Value="8,4" />
     </Style>
 
-    <!-- Tonal full-round button, Android shape: min height 40,
+    <!-- Press scale is PressScale.cs, Android timing and pointer
+         semantics; templates carry only the state layer here.
+         Tonal full-round button, Android shape: min height 40,
          corner radius past half the height so the border clamps
          to a pill at any height. -->
     <Style TargetType="Button">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
       <Setter Property="FontSize" Value="14" />
       <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
       <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
@@ -57,7 +68,7 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Grid>
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
               <Border x:Name="Chrome" CornerRadius="999"
                       Background="{TemplateBinding Background}"
                       BorderBrush="{TemplateBinding BorderBrush}"
@@ -74,7 +85,11 @@
                 <Setter TargetName="StateLayer" Property="Opacity" Value="0.08" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="StateLayer" Property="Opacity" Value="0.14" />
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.12" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Chrome" Property="BorderThickness" Value="2" />
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Opacity" Value="0.45" />
@@ -98,12 +113,12 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Grid>
-              <Border x:Name="Chrome" CornerRadius="14"
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+              <Border x:Name="Chrome" CornerRadius="13.8"
                       Background="{TemplateBinding Background}"
                       BorderBrush="{TemplateBinding BorderBrush}"
                       BorderThickness="{TemplateBinding BorderThickness}" />
-              <Border x:Name="StateLayer" CornerRadius="14" Opacity="0"
+              <Border x:Name="StateLayer" CornerRadius="13.8" Opacity="0"
                       Background="{DynamicResource OnSurface}" />
               <ContentPresenter Margin="{TemplateBinding Padding}"
                                 HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -113,7 +128,11 @@
                 <Setter TargetName="StateLayer" Property="Opacity" Value="0.08" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="StateLayer" Property="Opacity" Value="0.14" />
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.12" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Chrome" Property="BorderThickness" Value="2" />
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Opacity" Value="0.45" />
@@ -135,12 +154,12 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Grid>
-              <Border x:Name="Chrome" CornerRadius="18"
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+              <Border x:Name="Chrome" CornerRadius="18.4"
                       Background="{TemplateBinding Background}"
                       BorderBrush="{TemplateBinding BorderBrush}"
                       BorderThickness="{TemplateBinding BorderThickness}" />
-              <Border x:Name="StateLayer" CornerRadius="18" Opacity="0"
+              <Border x:Name="StateLayer" CornerRadius="18.4" Opacity="0"
                       Background="{DynamicResource OnSurface}" />
               <ContentPresenter Margin="{TemplateBinding Padding}"
                                 HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
@@ -148,10 +167,14 @@
             </Grid>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="StateLayer" Property="Opacity" Value="0.06" />
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.08" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
                 <Setter TargetName="StateLayer" Property="Opacity" Value="0.12" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Chrome" Property="BorderThickness" Value="2" />
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Opacity" Value="0.45" />
@@ -162,46 +185,76 @@
       </Setter>
     </Style>
 
+    <!-- M3 switch, Android paletteSwitch shape: 52x32 track,
+         primary when on, surfaceContainerHigh with outline when
+         off, thumb grows 16 to 24 and carries the check. Label
+         rides before the switch like Android switchRow. -->
     <Style TargetType="CheckBox">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="FontSize" Value="14" />
+      <Setter Property="FontSize" Value="16" />
       <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
-      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource Outline}" />
       <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="MinHeight" Value="55.2" />
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="CheckBox">
             <Grid Background="Transparent">
               <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
-              <Border x:Name="Box" Grid.Column="0" Width="20" Height="20"
-                      CornerRadius="6" VerticalAlignment="Center"
-                      Background="{TemplateBinding Background}"
-                      BorderBrush="{TemplateBinding BorderBrush}"
-                      BorderThickness="1.5">
-                <Path x:Name="Mark" Visibility="Collapsed"
-                      Data="M 4,10 L 8.5,14.5 L 16,5.5"
-                      Stroke="{DynamicResource OnPrimary}" StrokeThickness="2.4"
-                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                      StrokeLineJoin="Round" />
+              <Border x:Name="FocusRing" Grid.ColumnSpan="2"
+                      CornerRadius="9.2"
+                      BorderBrush="Transparent" BorderThickness="2"
+                      Margin="-6,-2,-6,-2" />
+              <ContentPresenter Grid.Column="0" VerticalAlignment="Center"
+                                RecognizesAccessKey="True" />
+              <Border x:Name="Track" Grid.Column="1" Width="52" Height="32"
+                      CornerRadius="16" VerticalAlignment="Center"
+                      Background="{DynamicResource SurfaceContainerHigh}"
+                      BorderBrush="{DynamicResource Outline}" BorderThickness="2">
+                <Grid>
+                  <Ellipse x:Name="Thumb" Width="16" Height="16"
+                           HorizontalAlignment="Left" VerticalAlignment="Center"
+                           Margin="6,0,0,0" Fill="{DynamicResource Outline}" />
+                  <Path x:Name="Mark" Visibility="Collapsed"
+                        Data="M 33,16 L 37,20 L 44,11" Stroke="{DynamicResource OnPrimaryContainer}"
+                        StrokeThickness="2.4" StrokeStartLineCap="Round"
+                        StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                </Grid>
               </Border>
-              <ContentPresenter Grid.Column="1" Margin="10,0,0,0"
-                                VerticalAlignment="Center" RecognizesAccessKey="True" />
             </Grid>
             <ControlTemplate.Triggers>
+              <!-- RTL mirrors the switch like Android: off rests
+                   at the physical right, on lands at the
+                   physical left. Alignment and mark coordinates
+                   are physical in WPF, so both flip here; the
+                   checked RTL trigger stands last and wins. -->
+              <Trigger Property="FlowDirection" Value="RightToLeft">
+                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
+                <Setter TargetName="Thumb" Property="Margin" Value="0,0,6,0" />
+              </Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter TargetName="Box" Property="Background"
-                        Value="{DynamicResource Primary}" />
-                <Setter TargetName="Box" Property="BorderBrush"
-                        Value="{DynamicResource Primary}" />
+                <Setter TargetName="Track" Property="Background" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Thumb" Property="Width" Value="24" />
+                <Setter TargetName="Thumb" Property="Height" Value="24" />
+                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
+                <Setter TargetName="Thumb" Property="Margin" Value="0,0,2,0" />
+                <Setter TargetName="Thumb" Property="Fill" Value="{DynamicResource OnPrimary}" />
                 <Setter TargetName="Mark" Property="Visibility" Value="Visible" />
               </Trigger>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Box" Property="BorderBrush"
-                        Value="{DynamicResource OnSurfaceVariant}" />
+              <MultiTrigger>
+                <MultiTrigger.Conditions>
+                  <Condition Property="IsChecked" Value="True" />
+                  <Condition Property="FlowDirection" Value="RightToLeft" />
+                </MultiTrigger.Conditions>
+                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Left" />
+                <Setter TargetName="Thumb" Property="Margin" Value="2,0,0,0" />
+                <Setter TargetName="Mark" Property="Data" Value="M 19,16 L 15,20 L 8,11" />
+              </MultiTrigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="FocusRing" Property="BorderBrush" Value="{DynamicResource Primary}" />
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Opacity" Value="0.45" />
@@ -212,97 +265,173 @@
       </Setter>
     </Style>
 
-    <Style TargetType="ComboBox">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="FontSize" Value="14" />
+
+
+
+    <!-- Text field, Android lanField shape: filled
+         surfaceContainerHigh, outlineVariant stroke, chip
+         radius (9.2 at tablet scale). The stock template is
+         square and white in dark mode. PART_ContentHost is
+         the name the text engine looks for. -->
+    <Style TargetType="TextBox">
       <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
       <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
       <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
-      <Setter Property="Padding" Value="14,8" />
-      <Setter Property="MinHeight" Value="40" />
-      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CaretBrush" Value="{DynamicResource OnSurface}" />
+      <Setter Property="SelectionBrush" Value="{DynamicResource PrimaryContainer}" />
+      <Setter Property="SelectionTextBrush" Value="{DynamicResource OnPrimaryContainer}" />
       <Setter Property="Template">
         <Setter.Value>
-          <ControlTemplate TargetType="ComboBox">
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="Chrome" CornerRadius="9.2"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}">
+              <ScrollViewer x:Name="PART_ContentHost" Focusable="False"
+                            Margin="{TemplateBinding Padding}"
+                            VerticalScrollBarVisibility="Hidden"
+                            HorizontalScrollBarVisibility="Hidden" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush"
+                        Value="{DynamicResource Primary}" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="PasswordBox">
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CaretBrush" Value="{DynamicResource OnSurface}" />
+      <Setter Property="SelectionBrush" Value="{DynamicResource PrimaryContainer}" />
+      <Setter Property="SelectionTextBrush" Value="{DynamicResource OnPrimaryContainer}" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="PasswordBox">
+            <Border x:Name="Chrome" CornerRadius="9.2"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}">
+              <ScrollViewer x:Name="PART_ContentHost" Focusable="False"
+                            Margin="{TemplateBinding Padding}"
+                            VerticalScrollBarVisibility="Hidden"
+                            HorizontalScrollBarVisibility="Hidden" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush"
+                        Value="{DynamicResource Primary}" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Text field context menu: the stock menu stays white in
+         dark mode, so ContextMenu, MenuItem and Separator carry
+         palette templates like every other control. This is the
+         menu TextBox and PasswordBox open on right click; the
+         commands, gestures and enabled states stay the stock
+         editing commands, only the chrome is themed. Font
+         inherits from the field the menu stands on, the tooltip
+         road, never one language's face in another. -->
+    <Style TargetType="ContextMenu">
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="4" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContextMenu">
+            <Border CornerRadius="9.2"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    Padding="{TemplateBinding Padding}">
+              <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle" />
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="MenuItem">
+      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
+      <Setter Property="Padding" Value="12,6" />
+      <Setter Property="MinHeight" Value="40" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="MenuItem">
             <Grid>
-              <ToggleButton Focusable="False" ClickMode="Press"
-                            IsChecked="{Binding IsDropDownOpen,
-                                RelativeSource={RelativeSource TemplatedParent},
-                                Mode=TwoWay}">
-                <ToggleButton.Template>
-                  <ControlTemplate TargetType="ToggleButton">
-                    <Border CornerRadius="999"
-                            Background="{Binding Background,
-                                RelativeSource={RelativeSource AncestorType=ComboBox}}"
-                            BorderBrush="{Binding BorderBrush,
-                                RelativeSource={RelativeSource AncestorType=ComboBox}}"
-                            BorderThickness="1" />
-                  </ControlTemplate>
-                </ToggleButton.Template>
-              </ToggleButton>
-              <ContentPresenter Margin="{TemplateBinding Padding}"
-                                HorizontalAlignment="Left" VerticalAlignment="Center"
-                                IsHitTestVisible="False"
-                                Content="{TemplateBinding SelectionBoxItem}"
-                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
-                                ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" />
-              <Path Data="M 0,0 L 5,6 L 10,0" Margin="0,0,14,0"
-                    HorizontalAlignment="Right" VerticalAlignment="Center"
-                    IsHitTestVisible="False"
-                    Stroke="{DynamicResource OnSurfaceVariant}" StrokeThickness="1.8"
-                    StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-              <Popup x:Name="PART_Popup" Placement="Bottom"
-                     IsOpen="{TemplateBinding IsDropDownOpen}"
+              <Border x:Name="Chrome" CornerRadius="6"
+                      Background="Transparent" />
+              <Border x:Name="StateLayer" CornerRadius="6" Opacity="0"
+                      Background="{DynamicResource OnSurface}" />
+              <Grid Margin="{TemplateBinding Padding}">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ContentPresenter Grid.Column="0" ContentSource="Icon"
+                                  VerticalAlignment="Center" />
+                <ContentPresenter Grid.Column="1" ContentSource="Header"
+                                  Margin="4,0,0,0"
+                                  VerticalAlignment="Center"
+                                  RecognizesAccessKey="True" />
+                <TextBlock Grid.Column="2" Margin="24,0,0,0"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource OnSurfaceVariant}"
+                           Text="{TemplateBinding InputGestureText}" />
+                <Path x:Name="Arrow" Grid.Column="3" Margin="12,0,0,0"
+                      VerticalAlignment="Center" Visibility="Collapsed"
+                      Data="M 0,0 L 5,5 L 0,10 Z"
+                      Fill="{DynamicResource OnSurfaceVariant}" />
+              </Grid>
+              <Popup x:Name="PART_Popup" Placement="Right"
+                     IsOpen="{TemplateBinding IsSubmenuOpen}"
                      AllowsTransparency="True" Focusable="False"
                      PopupAnimation="Fade">
-                <Border CornerRadius="14" Padding="6" Margin="0,6,0,0"
-                        MinWidth="{Binding ActualWidth,
-                            RelativeSource={RelativeSource TemplatedParent}}"
-                        Background="{DynamicResource SurfaceContainer}"
+                <Border CornerRadius="9.2" Padding="4"
+                        Background="{DynamicResource SurfaceContainerHigh}"
                         BorderBrush="{DynamicResource OutlineVariant}"
                         BorderThickness="1">
-                  <ScrollViewer MaxHeight="320"
-                                VerticalScrollBarVisibility="Auto"
-                                HorizontalScrollBarVisibility="Disabled">
-                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained" />
-                  </ScrollViewer>
+                  <ItemsPresenter
+                      KeyboardNavigation.DirectionalNavigation="Cycle" />
                 </Border>
               </Popup>
             </Grid>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsEnabled" Value="False">
-                <Setter Property="Opacity" Value="0.45" />
+              <Trigger Property="Role" Value="SubmenuHeader">
+                <Setter TargetName="Arrow" Property="Visibility"
+                        Value="Visible" />
               </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
-    <Style TargetType="ComboBoxItem">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="FontSize" Value="14" />
-      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
-      <Setter Property="Padding" Value="12,8" />
-      <Setter Property="Cursor" Value="Hand" />
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="ComboBoxItem">
-            <Border x:Name="Chrome" CornerRadius="9"
-                    Background="Transparent">
-              <ContentPresenter Margin="{TemplateBinding Padding}"
-                                VerticalAlignment="Center" />
-            </Border>
-            <ControlTemplate.Triggers>
+              <Trigger Property="FlowDirection" Value="RightToLeft">
+                <Setter TargetName="Arrow" Property="RenderTransform">
+                  <Setter.Value>
+                    <ScaleTransform ScaleX="-1" />
+                  </Setter.Value>
+                </Setter>
+                <Setter TargetName="Arrow"
+                        Property="RenderTransformOrigin" Value="0.5,0.5" />
+              </Trigger>
               <Trigger Property="IsHighlighted" Value="True">
-                <Setter TargetName="Chrome" Property="Background"
-                        Value="{DynamicResource SurfaceContainerHigh}" />
-              </Trigger>
-              <Trigger Property="IsSelected" Value="True">
-                <Setter TargetName="Chrome" Property="Background"
-                        Value="{DynamicResource PrimaryContainer}" />
-                <Setter Property="Foreground"
-                        Value="{DynamicResource OnPrimaryContainer}" />
+                <Setter TargetName="StateLayer" Property="Opacity"
+                        Value="0.08" />
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Opacity" Value="0.45" />
@@ -312,55 +441,23 @@
         </Setter.Value>
       </Setter>
     </Style>
-
-    <Style TargetType="ListBox">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
-      <Setter Property="Background" Value="Transparent" />
-      <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="Padding" Value="8" />
-    </Style>
-    <Style TargetType="ListBoxItem">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="FontSize" Value="14" />
-      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
-      <Setter Property="Padding" Value="12,9" />
-      <Setter Property="Cursor" Value="Hand" />
+    <Style TargetType="Separator">
+      <Setter Property="Margin" Value="8,4" />
       <Setter Property="Template">
         <Setter.Value>
-          <ControlTemplate TargetType="ListBoxItem">
-            <Border x:Name="Chrome" CornerRadius="10" Background="Transparent">
-              <ContentPresenter Margin="{TemplateBinding Padding}"
-                                VerticalAlignment="Center" />
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Chrome" Property="Background"
-                        Value="{DynamicResource SurfaceContainer}" />
-              </Trigger>
-              <Trigger Property="IsSelected" Value="True">
-                <Setter TargetName="Chrome" Property="Background"
-                        Value="{DynamicResource PrimaryContainer}" />
-                <Setter Property="Foreground"
-                        Value="{DynamicResource OnPrimaryContainer}" />
-              </Trigger>
-            </ControlTemplate.Triggers>
+          <ControlTemplate TargetType="Separator">
+            <Border Height="1" Margin="{TemplateBinding Margin}"
+                    Background="{DynamicResource OutlineVariant}" />
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
 
-    <Style TargetType="TextBox">
-      <Setter Property="FontFamily" Value="{StaticResource Vazir}" />
-      <Setter Property="Foreground" Value="{DynamicResource OnSurface}" />
-      <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
-      <Setter Property="CaretBrush" Value="{DynamicResource OnSurface}" />
-    </Style>
-
-    <!-- Thin themed scrollbar. The right column hides it outright
-         (Android shape); sheets and the combo popup keep this
-         quiet 8px thumb instead of the stock white bar. -->
+    <!-- Thin themed scrollbar, kept only as the fallback road:
+         every designed ScrollViewer hides its bar outright
+         (Android shape, no visible scroll bars), so this style
+         reaches only a stock surface that asks for a bar, never
+         a sheet, panel or the right column. -->
     <Style x:Key="ScrollRepeat" TargetType="RepeatButton">
       <Setter Property="Focusable" Value="False" />
       <Setter Property="Template">
@@ -376,8 +473,8 @@
         <Setter.Value>
           <ControlTemplate TargetType="Thumb">
             <!-- Outline, not OutlineVariant: the variant tone
-                 nearly vanishes on SurfaceContainer, which left
-                 the settings sheet scrollbar invisible. -->
+                 nearly vanishes on SurfaceContainer, so a
+                 fallback bar would be invisible on a card. -->
             <Border x:Name="Chrome" CornerRadius="5" Margin="1"
                     Background="{DynamicResource Outline}" />
             <ControlTemplate.Triggers>
@@ -424,6 +521,193 @@
           </ControlTemplate>
         </Setter.Value>
       </Setter>
+    </Style>
+
+    <!-- Android sheet and panel chrome: surfaceContainerLow,
+         top radius 32.2, handle 73.6x4.6 outlineVariant, scrim black
+         at 0.32. Placement and 450ms motion live in code. -->
+    <Style x:Key="SheetBorder" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerLow}" />
+      <Setter Property="CornerRadius" Value="32.2,32.2,0,0" />
+      <Setter Property="Padding" Value="27.6,0,27.6,18.4" />
+    </Style>
+    <Style x:Key="PanelBorder" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainerLow}" />
+      <Setter Property="CornerRadius" Value="32.2" />
+      <Setter Property="Padding" Value="27.6,9.2,27.6,27.6" />
+    </Style>
+    <Style x:Key="ScrimBorder" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource Scrim}" />
+      <Setter Property="Opacity" Value="0.32" />
+    </Style>
+    <!-- Settings section card and row, Android section() shape:
+         filled surfaceContainer card radius 18.4, header 16sp
+         semibold with chevron, explanation 14 muted, rows 48+. -->
+    <Style x:Key="SectionCard" TargetType="Border">
+      <Setter Property="Background" Value="{DynamicResource SurfaceContainer}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource OutlineVariant}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="18.4" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Margin" Value="0,0,0,9.2" />
+    </Style>
+    <Style x:Key="RowButton" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="18.4,9.2" />
+      <Setter Property="MinHeight" Value="64.4" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="FontSize" Value="16" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+              <Border x:Name="Chrome" CornerRadius="9.2"
+                      Background="{TemplateBinding Background}"
+                      BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}" />
+              <Border x:Name="StateLayer" CornerRadius="9.2" Opacity="0"
+                      Background="{DynamicResource OnSurface}" />
+              <ContentPresenter Margin="{TemplateBinding Padding}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="Center" />
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.08" />
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.12" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Chrome" Property="BorderThickness" Value="2" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <!-- Android aboutRow ripple masked to Card radius 18.4. -->
+    <Style x:Key="AboutRowButton" TargetType="Button"
+           BasedOn="{StaticResource RowButton}">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+              <Border x:Name="Chrome" CornerRadius="18.4"
+                      Background="{TemplateBinding Background}"
+                      BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}" />
+              <Border x:Name="StateLayer" CornerRadius="18.4" Opacity="0"
+                      Background="{DynamicResource OnSurface}" />
+              <ContentPresenter Margin="{TemplateBinding Padding}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="Center" />
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.08" />
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.12" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Chrome" Property="BorderThickness" Value="2" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ChipButton" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Padding" Value="14,7" />
+      <Setter Property="MinHeight" Value="55.2" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="FontSize" Value="14" />
+    </Style>
+    <!-- Panel header icon: transparent full-round 55.2 touch
+         target, Android panelIconButton shape. -->
+    <Style x:Key="PanelIconButton" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Width" Value="55.2" />
+      <Setter Property="Height" Value="55.2" />
+      <Setter Property="MinHeight" Value="55.2" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+              <Border x:Name="Chrome" CornerRadius="999"
+                      Background="{TemplateBinding Background}" />
+              <Border x:Name="StateLayer" CornerRadius="999" Opacity="0"
+                      Background="{DynamicResource OnSurface}" />
+              <ContentPresenter HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.08" />
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="StateLayer" Property="Opacity" Value="0.12" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Primary}" />
+                <Setter TargetName="Chrome" Property="BorderThickness" Value="2" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="{DynamicResource Primary}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnPrimary}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="FontSize" Value="16" />
+      <Setter Property="FontFamily" Value="{StaticResource RajdhaniBold}" />
+      <Setter Property="MinHeight" Value="55.2" />
+      <Setter Property="Padding" Value="9.2,0" />
+      <Style.Triggers>
+        <Trigger Property="IsPressed" Value="True">
+          <Setter Property="Background" Value="{DynamicResource PrimaryPressed}" />
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="SecondaryButton" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="{DynamicResource SecondaryContainer}" />
+      <Setter Property="Foreground" Value="{DynamicResource OnSecondaryContainer}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="FontSize" Value="16" />
+      <Setter Property="FontFamily" Value="{StaticResource RajdhaniBold}" />
+      <Setter Property="MinHeight" Value="55.2" />
+      <Setter Property="Padding" Value="9.2,0" />
+      <Style.Triggers>
+        <Trigger Property="IsPressed" Value="True">
+          <Setter Property="Background" Value="{DynamicResource SecondaryPressed}" />
+        </Trigger>
+      </Style.Triggers>
     </Style>
   </Application.Resources>
 </Application>
