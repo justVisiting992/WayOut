@@ -27,7 +27,8 @@ data class DonationEntry(
  * is not confirmed yet keeps the coin field blank, and
  * [validEntries] holds it back from the dialogue until Arman
  * names the coin. The dialogue lists every whole entry with
- * QR code and copy button, no other code change needed.
+ * its address and copy button only, no QR codes (user
+ * order 2026-12-21), no other code change needed.
  */
 object Donations {
 

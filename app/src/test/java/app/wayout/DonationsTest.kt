@@ -115,21 +115,29 @@ class DonationsTest {
         // announcement dialogue, never fullscreen.
         assertTrue(main.contains("fun showDonationDialog()"))
         assertTrue(main.contains("OverlayKind.DONATION"))
-        // Empty state is honest. Live entries warn about the
-        // network, and QR and copy both carry the bare exact
-        // address, never a label or invented payment URI.
+        // Empty state is honest. No QR codes in the dialogue
+        // (user order 2026-12-21): address and copy button
+        // only, copy carrying the bare exact address, never a
+        // label or invented payment URI. The message stands
+        // first and the network caution last, after the
+        // entry list.
         assertTrue(
             main.contains("Donation addresses are coming soon."),
         )
         assertTrue(
-            main.contains("Check the network before sending. "),
+            !main.contains("QR code for the donation address"),
         )
-        assertTrue(
-            main.contains(
-                "val bitmap = createQrBitmap(\n" +
-                    "                entry.address,",
-            ),
+        assertTrue(!main.contains("wayout-donation-qr"))
+        val message = main.indexOf(
+            "WayOut is free and independent, made by one " +
+                "developer.",
         )
+        val entryLoop = main.indexOf("for (entry in entries) {")
+        val caution = main.indexOf(
+            "Check the network before sending. ",
+        )
+        assertTrue(message in 0 until entryLoop)
+        assertTrue(entryLoop in 0 until caution)
         assertTrue(
             main.contains(
                 "entry.coin + \" \" + entry.network,\n" +
@@ -163,14 +171,12 @@ class DonationsTest {
         val keys = listOf(
             "Support Me",
             "WayOut needs your love",
-            "WayOut is free and independent. If it helps you, " +
-                "you can support it with crypto.",
+            "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation.",
             "Donation addresses are coming soon.",
             "Copy address",
             "Address copied",
             "Check the network before sending. Crypto sent on " +
                 "the wrong network can be lost for good.",
-            "QR code for the donation address",
         )
         for (key in keys) {
             for (language in listOf(

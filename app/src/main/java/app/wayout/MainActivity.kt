@@ -5404,8 +5404,10 @@ class MainActivity : Activity() {
      * wrap height capped at the settings menu height, content
      * scrolling only past the cap, never fullscreen. It lists
      * Donations.validEntries, one card per coin and network
-     * with QR and copy button, under the wrong-network
-     * warning. A half-written entry never renders; if none
+     * with the address and copy button only, no QR codes
+     * (user order 2026-12-21), and the wrong-network
+     * caution at the very bottom, after the last entry.
+     * A half-written entry never renders; if none
      * stands whole, the dialogue says honestly that the
      * addresses are coming soon, no dead button.
      * Opening it freezes the About card's glow behind it;
@@ -5431,8 +5433,7 @@ class MainActivity : Activity() {
         }
         content.addView(TextView(this).apply {
             text = L10n.t(
-                "WayOut is free and independent. If it helps " +
-                    "you, you can support it with crypto.",
+                "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation.",
             )
             gravity = Gravity.START
             textSize = DesignTokens.Type.Body
@@ -5481,6 +5482,12 @@ class MainActivity : Activity() {
             )
             content.addView(empty, topMarginParams())
         } else {
+            for (entry in entries) {
+                content.addView(
+                    donationEntryView(entry),
+                    topMarginParams(),
+                )
+            }
             content.addView(
                 TextView(this).apply {
                     text = L10n.t(
@@ -5495,12 +5502,6 @@ class MainActivity : Activity() {
                 },
                 topMarginParams(),
             )
-            for (entry in entries) {
-                content.addView(
-                    donationEntryView(entry, session),
-                    topMarginParams(),
-                )
-            }
         }
         finishCenterPanel(
             session, "Support Me", content, OverlayKind.DONATION,
@@ -5510,17 +5511,12 @@ class MainActivity : Activity() {
     /**
      * One donation destination: coin and network exactly as
      * Donations names them (wallet words, never translated),
-     * the address as a QR a wallet can scan and as selectable
-     * monospace text, and one copy button. The QR encodes the
-     * bare address, the shape every wallet scanner accepts;
-     * no payment URI scheme is invented per coin. Encoding
-     * runs off the UI thread like the share panel's QR, and a
-     * failed encode simply leaves the address and copy button
-     * standing.
+     * the address as selectable monospace text, and one copy
+     * button. No QR code (user order 2026-12-21): the
+     * address and the copy button are the whole card.
      */
     private fun donationEntryView(
         entry: DonationEntry,
-        session: CenterPanelSession,
     ): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5566,34 +5562,6 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(4), dp(10), dp(4))
         })
         card.addView(header)
-        val qrView = ImageView(this).apply {
-            contentDescription =
-                L10n.t("QR code for the donation address")
-            // White quiet zone in every theme, or dark-mode
-            // scanners struggle with the code.
-            background = rounded(Color.WHITE, DesignTokens.Radius.Card)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
-        card.addView(
-            qrView,
-            LinearLayout.LayoutParams(dp(208), dp(208)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(14)
-            },
-        )
-        Thread({
-            val bitmap = createQrBitmap(
-                entry.address, dp(416).coerceIn(256, 512),
-            )
-            handler.post {
-                if (session.isDismissed || !alive()) return@post
-                if (bitmap != null) {
-                    qrView.setImageBitmap(bitmap)
-                } else {
-                    qrView.visibility = View.GONE
-                }
-            }
-        }, "wayout-donation-qr").apply { isDaemon = true }.start()
         card.addView(
             TextView(this).apply {
                 text = entry.address
