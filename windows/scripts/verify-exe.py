@@ -510,11 +510,16 @@ def check_version(data: bytes, label: str, version: str,
         # ArchitecturesAllowed and MinWinVersion, and the
         # static gate pins that mapping in the .iss. Exact
         # match here, arch included, so an x64 setup cannot
-        # pass the arm64 gate under a renamed file.
-        original = strings.get("OriginalFilename", "")
+        # pass the arm64 gate under a renamed file. Inno
+        # stamps the string key as OriginalFileName, capital
+        # N (Compiler.ExeUpdateFunc.pas and the SetupLdr
+        # version resource in jrsoftware/issrc), not the
+        # OriginalFilename spelling .NET apphosts use, so
+        # reading the .NET spelling here read empty forever.
+        original = strings.get("OriginalFileName", "")
         want_original = f"WayOut-{version}-{arch}-setup.exe"
         if original != want_original:
-            return (f"verify-exe: {label} OriginalFilename "
+            return (f"verify-exe: {label} OriginalFileName "
                     f"{original!r} is not {want_original!r}")
     elif not re.fullmatch(
             re.escape(version) + r"(\+[0-9a-fA-F]+)?",
