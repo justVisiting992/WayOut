@@ -93,8 +93,7 @@ public static class ElevationRoad
 /// <summary>The one inbound road the kill switch may open: LAN
 /// sharing guests dialing the supervisor Xray guest inbound.
 /// Narrowed to that socket alone: pinned Xray app path, live
-/// listen port, and the specific LAN bind address when one is
-/// known (null only for the 0.0.0.0 wildcard fallback bind).
+/// listen port, and the specific RFC1918 LAN bind address.
 /// TCP and UDP both ride, matching the guest inbound udp:true.
 /// No other listening socket of either core is opened.</summary>
 public sealed record LanListenRoad(
@@ -117,9 +116,9 @@ public sealed record LanListenRoad(
                     : null;
 
     /// <summary>Strict dotted-quad parse, no IPAddress.TryParse
-    /// shorthand forms. 0.0.0.0 is the wildcard fallback bind and
-    /// becomes a null local address; loopback, multicast and
-    /// broadcast refuse, they are never a guest road.</summary>
+    /// shorthand forms. RFC1918 only: wildcard, loopback,
+    /// link-local, CGNAT, multicast, broadcast and public
+    /// addresses refuse, they are never a guest road.</summary>
     public static bool TryCreate(
         string appPath, int port, string? address,
         out LanListenRoad? road, out string refusal)
@@ -131,8 +130,7 @@ public sealed record LanListenRoad(
             refusal = "LAN listen address refused";
             return false;
         }
-        road = new LanListenRoad(appPath, port,
-            value == 0 ? null : value);
+        road = new LanListenRoad(appPath, port, value);
         refusal = road.Refusal ?? "";
         if (refusal.Length > 0)
         {
@@ -160,34 +158,23 @@ public sealed record LanListenRoad(
     }
 
     /// <summary>Remote ranges a guest may dial from: RFC1918
-    /// always, plus the bind /24 when the bind itself sits
-    /// outside RFC1918 (CGNAT or public subnet numbering), so
-    /// same-subnet guests work and internet sources never do.
-    /// Wildcard bind rests on the private ranges alone.</summary>
-    public IReadOnlyList<(uint Address, uint Mask)> RemoteRanges()
-    {
-        var ranges = new List<(uint, uint)>
+    /// only, matching the RFC1918 bind, so internet sources
+    /// never reach the guest inbound.</summary>
+    public IReadOnlyList<(uint Address, uint Mask)> RemoteRanges() =>
+        new List<(uint, uint)>
         {
             (0x0A000000, 0xFF000000),
             (0xAC100000, 0xFFF00000),
             (0xC0A80000, 0xFFFF0000),
         };
-        if (LocalAddressV4 is { } bind && !IsPrivate(bind))
-            ranges.Add((bind & 0xFFFFFF00, 0xFFFFFF00));
-        return ranges;
-    }
 
     private static bool IsPrivate(uint address) =>
         (address >> 24) == 10 ||
         (address & 0xFFF00000) == 0xAC100000 ||
         (address & 0xFFFF0000) == 0xC0A80000;
 
-    private static bool IsShareableAddress(uint address)
-    {
-        var first = address >> 24;
-        return address != 0xFFFFFFFF && first is not 0 and not 127 &&
-            first < 224;
-    }
+    private static bool IsShareableAddress(uint address) =>
+        IsPrivate(address);
 }
 
 public sealed record KillSwitchSpec(

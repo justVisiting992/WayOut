@@ -155,7 +155,8 @@ public class InboundConfigTests
     public void LanAuthenticatedWidensBindWithAccount()
     {
         var json = InboundConfig.Apply(Serving(),
-            new LanSettings(true, true, "wayout", "secret"), 10085);
+            new LanSettings(true, true, "wayout", "secret",
+                "192.168.1.20"), 10085);
         var config = JsonNode.Parse(json)!.AsObject();
         // Internal socks-in stays loopback; LAN guests ride their
         // own socks-lan inbound so routing can tell them apart.
@@ -167,7 +168,7 @@ public class InboundConfigTests
         var inbound = config["inbounds"]!.AsArray()
             .Select(n => n!.AsObject())
             .Single(i => i["tag"]!.GetValue<string>() == "socks-lan");
-        Assert.Equal("0.0.0.0", inbound["listen"]!.GetValue<string>());
+        Assert.Equal("192.168.1.20", inbound["listen"]!.GetValue<string>());
         var settings = inbound["settings"]!.AsObject();
         Assert.Equal("password", settings["auth"]!.GetValue<string>());
         Assert.Equal("wayout",
@@ -194,7 +195,14 @@ public class InboundConfigTests
     public void LanAuthWithoutCredentialsRefuses()
     {
         Assert.Throws<InvalidOperationException>(() => InboundConfig.Apply(
-            Serving(), new LanSettings(true, true, "", ""), 10085));
+            Serving(), new LanSettings(true, true, "", "",
+                "192.168.1.20"), 10085));
+        Assert.Throws<InvalidOperationException>(() => InboundConfig.Apply(
+            Serving(), new LanSettings(true, true, "wayout",
+                "secret", "0.0.0.0"), 10085));
+        Assert.Throws<InvalidOperationException>(() => InboundConfig.Apply(
+            Serving(), new LanSettings(true, false, "", "",
+                "203.0.113.5"), 10085));
     }
 
     [Fact]
@@ -326,6 +334,120 @@ public class UpdateCheckTests
     [InlineData("0.0.0-dev", "v0.9.19-beta", -1)]
     public void VersionOrdering(string a, string b, int sign) =>
         Assert.Equal(sign, Math.Sign(UpdateCheck.CompareVersions(a, b)));
+
+    // User order 2026-12-21: the checker works outside and
+    // inside the tunnel, and one filtered direct road must
+    // never silence it. Network-off memory gates nothing: not
+    // the launch check, not the dialogue. The auto toggle
+    // alone decides.
+    [Fact]
+    public void NetworkOffNeverGatesLaunchOrDialogue()
+    {
+        Assert.True(UpdateCheck.LaunchCheckDue(
+            autoUpdateCheck: true, networkOff: true));
+        Assert.True(UpdateCheck.LaunchCheckDue(
+            autoUpdateCheck: true, networkOff: false));
+        Assert.False(UpdateCheck.LaunchCheckDue(
+            autoUpdateCheck: false, networkOff: true));
+        Assert.False(UpdateCheck.LaunchCheckDue(
+            autoUpdateCheck: false, networkOff: false));
+
+        var release = new ReleaseInfo(
+            "0.9.19-beta", "", "", Array.Empty<string>());
+        Assert.True(UpdateCheck.ShouldShowAutomatic(
+            release, dismissedVersion: "", overlayOpen: false));
+        Assert.False(UpdateCheck.ShouldShowAutomatic(
+            release, dismissedVersion: "v0.9.19-beta",
+            overlayOpen: false));
+        Assert.False(UpdateCheck.ShouldShowAutomatic(
+            release, dismissedVersion: "", overlayOpen: true));
+    }
+
+    // Road discipline: direct only from a settled disconnected
+    // app, tunnel SOCKS only while connected, connecting and
+    // jammed refuse rather than leak beside the entry.
+    [Fact]
+    public void RoadChoiceFollowsConnectionState()
+    {
+        Assert.Equal(UpdateRoad.Direct,
+            UpdateCheck.RoadFor(ConnectionState.Disconnected));
+        Assert.Equal(UpdateRoad.Direct,
+            UpdateCheck.RoadFor(ConnectionState.Error));
+        Assert.Equal(UpdateRoad.Tunnel,
+            UpdateCheck.RoadFor(ConnectionState.Connected));
+        Assert.Equal(UpdateRoad.Refused,
+            UpdateCheck.RoadFor(ConnectionState.Connecting));
+        Assert.Equal(UpdateRoad.Refused,
+            UpdateCheck.RoadFor(ConnectionState.Jammed));
+    }
+
+    [Fact]
+    public void RoadDeadlinesAreBounded()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(10),
+            UpdateCheck.DeadlineFor(UpdateRoad.Direct));
+        Assert.Equal(TimeSpan.FromSeconds(20),
+            UpdateCheck.DeadlineFor(UpdateRoad.Tunnel));
+        Assert.True(
+            UpdateCheck.DeadlineFor(UpdateRoad.Refused) <=
+            TimeSpan.FromSeconds(20));
+    }
+
+    // Exactly one connected retry: a failed or refused launch
+    // check arms it, a check that reached GitHub never does,
+    // the toggle must be on, and armed or spent never re-arms.
+    [Fact]
+    public void ConnectedRetryArmsOnceOnlyOnFailure()
+    {
+        var refused = new UpdateResult(UpdateVerdict.Failed,
+            null, "0.9.18-beta", "still connecting",
+            UpdateFailure.Refused);
+        var directFiltered = refused with
+        {
+            Failure = UpdateFailure.DirectNetwork,
+        };
+        var latest = new UpdateResult(UpdateVerdict.Latest,
+            null, "0.9.18-beta", "no newer release");
+        var newer = new UpdateResult(UpdateVerdict.Newer,
+            new ReleaseInfo("0.9.19-beta", "", "",
+                Array.Empty<string>()),
+            "0.9.18-beta", "");
+
+        Assert.True(UpdateCheck.ShouldArmConnectedRetry(
+            refused, autoUpdateCheck: true,
+            retryAlreadyArmedOrSpent: false));
+        Assert.True(UpdateCheck.ShouldArmConnectedRetry(
+            directFiltered, autoUpdateCheck: true,
+            retryAlreadyArmedOrSpent: false));
+        Assert.False(UpdateCheck.ShouldArmConnectedRetry(
+            latest, autoUpdateCheck: true,
+            retryAlreadyArmedOrSpent: false));
+        Assert.False(UpdateCheck.ShouldArmConnectedRetry(
+            newer, autoUpdateCheck: true,
+            retryAlreadyArmedOrSpent: false));
+        Assert.False(UpdateCheck.ShouldArmConnectedRetry(
+            refused, autoUpdateCheck: false,
+            retryAlreadyArmedOrSpent: false));
+        Assert.False(UpdateCheck.ShouldArmConnectedRetry(
+            refused, autoUpdateCheck: true,
+            retryAlreadyArmedOrSpent: true));
+
+        Assert.True(UpdateCheck.ConnectedRetryDue(
+            armed: true, autoUpdateCheck: true,
+            ConnectionState.Connected));
+        Assert.False(UpdateCheck.ConnectedRetryDue(
+            armed: true, autoUpdateCheck: true,
+            ConnectionState.Connecting));
+        Assert.False(UpdateCheck.ConnectedRetryDue(
+            armed: true, autoUpdateCheck: true,
+            ConnectionState.Disconnected));
+        Assert.False(UpdateCheck.ConnectedRetryDue(
+            armed: false, autoUpdateCheck: true,
+            ConnectionState.Connected));
+        Assert.False(UpdateCheck.ConnectedRetryDue(
+            armed: true, autoUpdateCheck: false,
+            ConnectionState.Connected));
+    }
 
     [Fact]
     public void PickNewerNeedsWindowsAssetForArch()

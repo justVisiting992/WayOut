@@ -85,13 +85,11 @@ public class ExactTabletTests
         var release = new ReleaseInfo(
             "0.9.19-beta", "", "", Array.Empty<string>());
         Assert.False(UpdateCheck.ShouldShowAutomatic(
-            release, "v0.9.19-beta", false, false));
+            release, "v0.9.19-beta", false));
         Assert.True(UpdateCheck.ShouldShowAutomatic(
-            release, "0.9.18-beta", false, false));
+            release, "0.9.18-beta", false));
         Assert.False(UpdateCheck.ShouldShowAutomatic(
-            release, "", true, false));
-        Assert.False(UpdateCheck.ShouldShowAutomatic(
-            release, "", false, true));
+            release, "", true));
 
         var direct = new UpdateResult(UpdateVerdict.Failed, null,
             "0.9.18-beta", "dns", UpdateFailure.DirectNetwork);
@@ -242,6 +240,31 @@ public class ExactTabletTests
         bool modal, double width, double height, double want) =>
         Assert.Equal(want, MainWindow.SheetRestHeightFor(
             modal, width, height), 6);
+
+    // Announcement dialogue height fits the whole message and
+    // is never a fixed height: a short message takes its
+    // natural height, a long one stops at the settings menu
+    // height exactly (client height minus the 9.2 floating
+    // margin top and bottom) and the body scrolls from there.
+    // The cap never reaches the client height, so the panel
+    // stays floating and never goes fullscreen, even at cap.
+    [Theory]
+    [InlineData(200, 700, 200)]       // short message fits whole
+    [InlineData(681.6, 700, 681.6)]   // exactly at the cap
+    [InlineData(900, 700, 681.6)]     // long message caps, scrolls
+    [InlineData(900, 480, 461.6)]     // window minimum height
+    [InlineData(0, 700, 0)]           // empty content, no height
+    [InlineData(200, 18.4, 0)]        // cap floor, never negative
+    [InlineData(200, 10, 0)]          // below the margins entirely
+    public void DialogueHeightFitsContentCappedAtSettingsHeight(
+        double natural, double clientHeight, double want)
+    {
+        Assert.Equal(want, MainWindow.DialogueHeightFor(
+            natural, clientHeight), 6);
+        Assert.True(MainWindow.DialogueHeightFor(
+            natural, clientHeight) < clientHeight ||
+            clientHeight <= 18.4);
+    }
 
     // Android dynamic patterns exact: Persian digits only
     // where Android uses faNum, Chinese counts with 个,

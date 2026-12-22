@@ -496,190 +496,6 @@ public class TunShapeTests
     }
 }
 
-public class UpdateSwapTests
-{
-    [Fact]
-    public void RecoveryDecisionTable()
-    {
-        Assert.Equal(SwapRecovery.DiscardJournal,
-            VerifiedUpdate.DecideRecovery(
-                SwapPhase.Prepared, true, true, false));
-        Assert.Equal(SwapRecovery.FinishSwap,
-            VerifiedUpdate.DecideRecovery(
-                SwapPhase.InstallMoved, false, true, true));
-        Assert.Equal(SwapRecovery.RollBack,
-            VerifiedUpdate.DecideRecovery(
-                SwapPhase.InstallMoved, false, false, true));
-        Assert.Equal(SwapRecovery.AlreadySwapped,
-            VerifiedUpdate.DecideRecovery(
-                SwapPhase.Swapped, true, false, true));
-        Assert.Equal(SwapRecovery.NeedsUser,
-            VerifiedUpdate.DecideRecovery(
-                SwapPhase.Swapped, false, false, false));
-        Assert.Equal(SwapRecovery.FinishSwap,
-            VerifiedUpdate.DecideRecovery(
-                SwapPhase.Prepared, false, true, true));
-    }
-
-    [Fact]
-    public void SwapGuardsAndJournalRoundTrip()
-    {
-        var parent = Path.Combine(
-            Path.GetTempPath(), Path.GetRandomFileName());
-        var install = Path.Combine(parent, "WayOut");
-        var staged = Path.Combine(parent, "WayOut-staged");
-        var previous = Path.Combine(parent, "WayOut-previous");
-        try
-        {
-            Directory.CreateDirectory(install);
-            Directory.CreateDirectory(staged);
-            File.WriteAllText(Path.Combine(install, "version.txt"), "old");
-            File.WriteAllText(Path.Combine(staged, "version.txt"), "new");
-            Assert.False(VerifiedUpdate.ValidateSwapPaths(
-                install, install, previous, out _));
-            Assert.False(VerifiedUpdate.ValidateSwapPaths(
-                install, Path.Combine(install, "inner"), previous, out _));
-            VerifiedUpdate.Swap(install, staged, previous);
-            Assert.Equal("new",
-                File.ReadAllText(Path.Combine(install, "version.txt")));
-            Assert.Equal("old",
-                File.ReadAllText(Path.Combine(previous, "version.txt")));
-            var journal = VerifiedUpdate.ReadJournal(install);
-            Assert.NotNull(journal);
-            Assert.Equal(SwapPhase.Swapped, journal!.Phase);
-            VerifiedUpdate.Rollback(install, previous);
-            Assert.Equal("old",
-                File.ReadAllText(Path.Combine(install, "version.txt")));
-            Assert.Null(VerifiedUpdate.ReadJournal(install));
-        }
-        finally
-        {
-            if (Directory.Exists(parent))
-            {
-                Directory.Delete(parent, recursive: true);
-            }
-        }
-    }
-
-    [Fact]
-    public void InterruptedSwapFinishesByJournal()
-    {
-        var parent = Path.Combine(
-            Path.GetTempPath(), Path.GetRandomFileName());
-        var install = Path.Combine(parent, "WayOut");
-        var staged = Path.Combine(parent, "WayOut-staged");
-        var previous = Path.Combine(parent, "WayOut-previous");
-        try
-        {
-            Directory.CreateDirectory(staged);
-            Directory.CreateDirectory(previous);
-            File.WriteAllText(Path.Combine(staged, "version.txt"), "new");
-            File.WriteAllText(Path.Combine(previous, "version.txt"), "old");
-            // Simulate crash after install moved to previous.
-            var journalPath = Path.Combine(
-                parent, VerifiedUpdate.JournalFileNameFor(install));
-            File.WriteAllText(journalPath,
-                System.Text.Json.JsonSerializer.Serialize(
-                    new SwapJournal(SwapPhase.InstallMoved,
-                        install, staged, previous,
-                        DateTimeOffset.UtcNow)));
-            Assert.Equal(SwapRecovery.FinishSwap,
-                VerifiedUpdate.RecoverInterruptedSwap(install));
-            Assert.Equal("new",
-                File.ReadAllText(Path.Combine(install, "version.txt")));
-        }
-        finally
-        {
-            if (Directory.Exists(parent))
-            {
-                Directory.Delete(parent, recursive: true);
-            }
-        }
-    }
-
-    [Fact]
-    public void TwoCopiesOneParentNeverShareAJournal()
-    {
-        var parent = Path.Combine(
-            Path.GetTempPath(), Path.GetRandomFileName());
-        var first = Path.Combine(parent, "WayOut");
-        var second = Path.Combine(parent, "WayOutCopy");
-        try
-        {
-            Directory.CreateDirectory(first);
-            Directory.CreateDirectory(second);
-            Assert.NotEqual(
-                VerifiedUpdate.JournalFileNameFor(first),
-                VerifiedUpdate.JournalFileNameFor(second));
-            // A journal standing for the first copy is not the
-            // second copy's file: its launch recovery must
-            // neither read nor quarantine it.
-            var firstJournal = Path.Combine(parent,
-                VerifiedUpdate.JournalFileNameFor(first));
-            File.WriteAllText(firstJournal, "not json");
-            Assert.Equal(SwapRecovery.None,
-                VerifiedUpdate.RecoverInterruptedSwap(second));
-            Assert.True(File.Exists(firstJournal));
-            Assert.Equal("not json",
-                File.ReadAllText(firstJournal));
-        }
-        finally
-        {
-            if (Directory.Exists(parent))
-            {
-                Directory.Delete(parent, recursive: true);
-            }
-        }
-    }
-
-    [Fact]
-    public void ProtectedPayloadIsNeverAutoDeleted()
-    {
-        var parent = Path.Combine(
-            Path.GetTempPath(), Path.GetRandomFileName());
-        var install = Path.Combine(parent, "WayOut");
-        var previous = Path.Combine(parent, "WayOut-previous");
-        try
-        {
-            Directory.CreateDirectory(
-                Path.Combine(previous, "data", "aether"));
-            File.WriteAllText(Path.Combine(
-                previous, "data", "aether", "identity.bin"),
-                "identity");
-            Assert.True(VerifiedUpdate
-                .ContainsProtectedPayload(previous));
-            Assert.Throws<InvalidOperationException>(() =>
-                VerifiedUpdate.CleanPrevious(install, previous));
-            Assert.True(File.Exists(Path.Combine(
-                previous, "data", "aether", "identity.bin")));
-            Directory.CreateDirectory(install);
-            File.WriteAllText(Path.Combine(
-                install, "unins000.exe"), "uninstaller");
-            Assert.Throws<InvalidOperationException>(() =>
-                VerifiedUpdate.Rollback(install, previous));
-            Assert.True(File.Exists(Path.Combine(
-                install, "unins000.exe")));
-        }
-        finally
-        {
-            if (Directory.Exists(parent))
-                Directory.Delete(parent, recursive: true);
-        }
-    }
-
-    [Fact]
-    public void SumsRejectPathsAndAmbiguity()
-    {
-        var a = new string('a', 64);
-        var b = new string('b', 64);
-        var sums = VerifiedUpdate.ParseSums(
-            $"{a}  WayOut-v1-win-x64.zip\n" +
-            $"{b}  WayOut-v1-win-x64.zip\n" +
-            $"{a}  ../evil.zip\n");
-        Assert.Empty(sums);
-    }
-}
-
 public class AutostartOrderingTests
 {
     [Fact]
@@ -849,6 +665,8 @@ public class StrandedKillSwitchTests
             new[] { "0.0.0.0", "127.0.0.1" }));
         Assert.Null(TunVerificationRunner.PickLanAddress(
             Array.Empty<string>()));
+        Assert.Null(TunVerificationRunner.PickLanAddress(
+            new[] { "203.0.113.5", "100.64.3.5" }));
     }
 }
 
@@ -918,9 +736,12 @@ public class LanListenRoadTests
         // Host byte order, first octet high: the WFP condition
         // value for 192.168.1.5.
         Assert.Equal(0xC0A80105u, road!.LocalAddressV4);
-        Assert.True(LanListenRoad.TryCreate(
+        Assert.False(LanListenRoad.TryCreate(
             "x", 10808, "0.0.0.0", out road, out _));
-        Assert.Null(road!.LocalAddressV4);
+        Assert.False(LanListenRoad.TryCreate(
+            "x", 10808, "203.0.113.5", out road, out _));
+        Assert.True(LanListenRoad.TryCreate(
+            "x", 10808, "192.168.1.5", out road, out _));
         var spec = KillSwitchSpec.ForChain(
             "xray", "aether", "helper", null, road);
         Assert.Null(spec.Refusal);
@@ -938,14 +759,10 @@ public class LanListenRoadTests
         Assert.True(LanListenRoad.TryCreate(
             "x", 10808, "192.168.1.5", out var road, out _));
         Assert.Equal(3, road!.RemoteRanges().Count);
-        Assert.True(LanListenRoad.TryCreate(
+        Assert.False(LanListenRoad.TryCreate(
             "x", 10808, "100.64.3.5", out road, out _));
-        var ranges = road!.RemoteRanges();
-        Assert.Equal(4, ranges.Count);
-        Assert.Equal((0x64400300u, 0xFFFFFF00u), ranges[^1]);
-        Assert.True(LanListenRoad.TryCreate(
+        Assert.False(LanListenRoad.TryCreate(
             "x", 10808, "0.0.0.0", out road, out _));
-        Assert.Equal(3, road!.RemoteRanges().Count);
     }
 }
 

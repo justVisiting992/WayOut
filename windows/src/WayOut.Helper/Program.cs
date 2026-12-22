@@ -203,6 +203,13 @@ static bool GuiProcessMatches(int pid, LaunchBinding launch)
                 Path.GetFullPath(image), Path.GetFullPath(expected),
                 StringComparison.OrdinalIgnoreCase))
             return false;
+        // Same-signer leg: the GUI this helper serves carries
+        // this helper's exact signing identity, the mirror of
+        // the GUI-side road before elevation.
+        var selfPath = Environment.ProcessPath;
+        if (selfPath is null ||
+            !SignerTrust.SameSigner(selfPath, image))
+            return false;
         using var process = NativePipe.OpenProcess(
             NativePipe.ProcessQueryLimitedInformation, false, pid);
         if (process.IsInvalid) return false;

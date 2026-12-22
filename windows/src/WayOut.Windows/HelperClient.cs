@@ -254,7 +254,8 @@ public sealed class HelperClient : IDisposable
         if (!File.Exists(helperExePath) ||
             !helperExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
             !HelperProtocol.TryValidateRoot(stateDir, out var cleanState, out _) ||
-            cleanState is null)
+            cleanState is null ||
+            !HelperTrustRoad(helperExePath))
         {
             return ElevationOutcome.HelperFailed;
         }
@@ -284,6 +285,43 @@ public sealed class HelperClient : IDisposable
         {
             ReleaseUse();
         }
+    }
+
+    // Trust road before any prompt: the helper is the exact
+    // sibling WayOut.Helper.exe beside this GUI, no reparse
+    // component in its path, and it carries this GUI's exact
+    // signing identity (SignerTrust). A swapped helper in a
+    // user-writable folder refuses here, never at UAC.
+    private static bool HelperTrustRoad(string helperExePath)
+    {
+        var guiPath = Environment.ProcessPath;
+        if (guiPath is null ||
+            !string.Equals(Path.GetFileName(guiPath), "WayOut.exe",
+                StringComparison.OrdinalIgnoreCase))
+            return false;
+        var expected = Path.Combine(
+            Path.GetDirectoryName(Path.GetFullPath(guiPath))!,
+            "WayOut.Helper.exe");
+        if (!string.Equals(Path.GetFullPath(helperExePath), expected,
+                StringComparison.OrdinalIgnoreCase))
+            return false;
+        var current = expected;
+        while (current is not null && current.Length > 3)
+        {
+            try
+            {
+                if ((File.GetAttributes(current) &
+                     FileAttributes.ReparsePoint) != 0)
+                    return false;
+            }
+            catch (Exception ex) when (ex is IOException
+                or UnauthorizedAccessException)
+            {
+                return false;
+            }
+            current = Path.GetDirectoryName(current);
+        }
+        return SignerTrust.SameSigner(guiPath, expected);
     }
 
     /// <summary>Process.Start with the runas verb blocks until

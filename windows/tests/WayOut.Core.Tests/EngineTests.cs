@@ -217,10 +217,12 @@ public class EngineTests
             using var log = new DecisiveLog(path);
             log.Info("test", new string('a', 600 * 1024));
             Assert.True(new FileInfo(path).Length <= EngineConstants.LogCapBytes);
-            // Pre-existing oversized file rotates down on next write.
+            // Pre-existing oversized file rotates down at the
+            // next flush (stat rides the flush, never a line).
             File.WriteAllText(path, string.Concat(
                 Enumerable.Repeat("old line of text here\n", 60_000)));
             log.Info("test", "fresh incident line");
+            log.Dispose();
             Assert.True(new FileInfo(path).Length <= EngineConstants.LogCapBytes);
             Assert.Contains("fresh incident line", File.ReadAllText(path));
         }

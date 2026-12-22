@@ -278,7 +278,7 @@ public class GeoSeedTests : IDisposable
         File.WriteAllText(manifestPath,
             File.ReadAllText(manifestPath).Replace(
                 "\"generation\":1",
-                "\"generation\":\"v26.12.15\""));
+                "\"generation\":\"v26.12.20\""));
         var result = GeoData.ExtractSeedIfNeeded(
             StateDir, ExeDir);
         Assert.True(result.Extracted);

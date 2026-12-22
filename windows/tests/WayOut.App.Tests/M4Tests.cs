@@ -60,6 +60,36 @@ public class ReleaseNotesTests
         Assert.Equal("bullet", blocks[0].Kind);
     }
 
+    [Fact]
+    public void ItalicStylesAndBareAddressStaysWords()
+    {
+        // Release notes take the italic marks but not the
+        // announcement bare-link road: a quoted address in a
+        // note is words, only [label](https://...) links.
+        var block = Assert.Single(ReleaseNotes.Parse(
+            "Hello *star* and _under_ and https://example.com"));
+        Assert.Equal(
+            new[] { "text", "italic", "text", "italic", "text" },
+            block.Segments.Select(s => s.Kind));
+        Assert.Equal(
+            "Hello star and under and https://example.com",
+            block.Text);
+        Assert.DoesNotContain(
+            block.Segments, s => s.Kind == "link");
+    }
+
+    [Fact]
+    public void HtmlInNotesStandsLiteral()
+    {
+        var block = Assert.Single(ReleaseNotes.Parse(
+            "<b>bold</b> <a href=\"https://example.com\">site</a>"));
+        var segment = Assert.Single(block.Segments);
+        Assert.Equal("text", segment.Kind);
+        Assert.Equal(
+            "<b>bold</b> <a href=\"https://example.com\">site</a>",
+            segment.Text);
+    }
+
     [Theory]
     [InlineData("https://github.com/justVisiting992/WayOut", true)]
     [InlineData("http://github.com/x", false)]

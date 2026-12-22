@@ -771,7 +771,10 @@ public static class TunVerificationRunner
     internal static string? PickLanAddress(
         IReadOnlyList<string> addresses)
     {
-        string? fallback = null;
+        // RFC1918 only, no fallback: a public uplink address
+        // (direct public, PPPoE, VPS) as guest bind would
+        // expose sharing to the internet. No private address
+        // means no guest road, said plainly by the panel.
         foreach (var text in addresses)
         {
             if (!IPAddress.TryParse(text, out var address) ||
@@ -779,19 +782,9 @@ public static class TunVerificationRunner
             {
                 continue;
             }
-            var bytes = address.GetAddressBytes();
-            if (bytes[0] == 127 || bytes[0] == 0 ||
-                (bytes[0] == 169 && bytes[1] == 254))
-            {
-                continue;
-            }
-            var isPrivate = bytes[0] == 10 ||
-                (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) ||
-                (bytes[0] == 192 && bytes[1] == 168);
-            if (isPrivate) return text;
-            fallback ??= text;
+            if (IsPrivate(address)) return text;
         }
-        return fallback;
+        return null;
     }
 
     /// <summary>Pure pick, tests pin it: lowest metric first,

@@ -258,7 +258,11 @@ public sealed class LearnedMemoryStore
     {
         try
         {
-            File.Copy(_path, _path + ".corrupt", overwrite: true);
+            // One corrupt copy, capped: an oversized store is
+            // deleted without copying it whole, or the backup
+            // itself becomes the disk fill.
+            if (new FileInfo(_path).Length <= 2 * MaxStoreBytes)
+                File.Copy(_path, _path + ".corrupt", overwrite: true);
             File.Delete(_path);
         }
         catch (Exception ex) when (ex is IOException
