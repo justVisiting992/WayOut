@@ -136,8 +136,8 @@ check("android RX proof bytes", kt_const(ghost, 'RX_PROOF_BYTES'), c['memory']['
 check("brain RX proof bytes", cs_const(brain, 'RxProofBytes'), c['memory']['rxProofBytes'])
 check("brain max remembered networks",
       cs_const(brain, 'MaxRememberedNetworks'), c['memory']['maxRememberedNetworks'])
-if f"root.length() > {c['memory']['maxRememberedNetworks']}" not in sup:
-    fails.append("android remembered-network cap not found")
+check("android max remembered networks", kt_const(sup, 'MAX_LEARNED_NETWORKS'),
+      c['memory']['maxRememberedNetworks'])
 check("android max proven peers", kt_const(sup, 'MAX_PROVEN_PEERS'), c['memory']['maxProvenPeers'])
 check("brain max proven peers", cs_const(brain, 'MaxProvenPeers'), c['memory']['maxProvenPeers'])
 check("android cluster min", kt_const(dead, 'CLUSTER_MIN_DISTINCT'), c['clusterGuard']['minDistinct'])
