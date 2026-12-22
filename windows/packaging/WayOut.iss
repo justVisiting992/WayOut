@@ -533,8 +533,7 @@ begin
       Log('Setup refused: downgrade from installed ' +
         Installed + ' to {#Version}.');
       if not WizardSilent then
-        MsgBox(FmtMessage(CustomMessage('DowngradeRefused'),
-          [Installed, '{#Version}']), mbError, MB_OK);
+        MsgBox(FmtMessage(CustomMessage('DowngradeRefused'), [Installed, '{#Version}']), mbError, MB_OK);
       Result := False;
     end;
   end;
@@ -659,15 +658,13 @@ begin
         Log('Uninstall data deletion refused: reparse ' +
           'point in state tree ' + DataDir);
         if not UninstallSilent then
-          MsgBox(FmtMessage(CustomMessage('DataDeleteFailed'),
-            [DataDir]), mbError, MB_OK);
+          MsgBox(FmtMessage(CustomMessage('DataDeleteFailed'), [DataDir]), mbError, MB_OK);
       end
       else if not DelTree(DataDir, True, True, True) or DirExists(DataDir) then
       begin
         Log('Uninstall data deletion incomplete: ' + DataDir);
         if not UninstallSilent then
-          MsgBox(FmtMessage(CustomMessage('DataDeleteFailed'),
-            [DataDir]), mbError, MB_OK);
+          MsgBox(FmtMessage(CustomMessage('DataDeleteFailed'), [DataDir]), mbError, MB_OK);
       end;
     end;
   end;
