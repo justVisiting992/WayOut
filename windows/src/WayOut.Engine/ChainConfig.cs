@@ -370,9 +370,11 @@ public static class ChainConfig
             // only to a chained exit or block by the rule check.
             var listen = TextOf(inbound["listen"]);
             var isGuest = tag == RoutingRules.LanGuestInboundTag;
+            // Guest bind is RFC1918 only: a public uplink
+            // address or a wildcard would turn sharing into an
+            // internet-facing proxy, authenticated or not.
             if (isGuest
-                ? protocol != "socks" || listen is null or
-                    EngineConstants.Loopback or "0.0.0.0" or "::"
+                ? protocol != "socks" || !IsPrivateGuestBind(listen)
                 : protocol != "mixed" ||
                     listen != EngineConstants.Loopback)
             {
@@ -442,7 +444,31 @@ public static class ChainConfig
                 throw new ChainConfigException($"chain outbound tag repeats: {tag}");
             }
             var protocol = TextOf(outbound["protocol"]) ?? string.Empty;
-            var sockopt = (outbound["streamSettings"] as JsonObject)?["sockopt"] as JsonObject;
+            // proxySettings is Xray's other chaining road: a
+            // tag there dials through that outbound instead of
+            // dialerProxy, so any presence is a bypass shape
+            // on every outbound, chained or built. A stream or
+            // sockopt that is not an object is unbuilt too:
+            // reading it as absent waved malformed shapes past.
+            if (outbound["proxySettings"] != null)
+            {
+                throw new ChainConfigException(
+                    $"chain outbound {tag} names proxySettings; refusing a chained bypass");
+            }
+            if (outbound["streamSettings"] is { } streamNode &&
+                streamNode is not JsonObject)
+            {
+                throw new ChainConfigException(
+                    $"chain outbound {tag} streamSettings is not an object");
+            }
+            var stream = outbound["streamSettings"] as JsonObject;
+            if (stream?["sockopt"] is { } sockoptNode &&
+                sockoptNode is not JsonObject)
+            {
+                throw new ChainConfigException(
+                    $"chain outbound {tag} sockopt is not an object");
+            }
+            var sockopt = stream?["sockopt"] as JsonObject;
             if (outbound["sendThrough"] != null)
             {
                 throw new ChainConfigException(
@@ -454,7 +480,8 @@ public static class ChainConfig
                 if (protocol != "socks"
                     || TextOf(settings?["address"]) != EngineConstants.Loopback
                     || IntOf(settings?["port"]) != EngineConstants.AetherListenPort
-                    || sockopt?["dialerProxy"] != null)
+                    || settings is null || settings.Count != 2
+                    || sockopt is not null)
                 {
                     throw new ChainConfigException(
                         "aether-entry must be plain SOCKS to the loopback entry");
@@ -464,7 +491,9 @@ public static class ChainConfig
             }
             if (tag == EngineConstants.ExitNodeTag)
             {
-                if (protocol != "freedom" || sockopt?["dialerProxy"] != null)
+                if (protocol != "freedom" ||
+                    sockopt is not null &&
+                    (sockopt.Count != 1 || sockopt["interface"] is null))
                 {
                     throw new ChainConfigException("exit-node must be plain freedom");
                 }
@@ -497,7 +526,8 @@ public static class ChainConfig
             {
                 var bind = TextOf(sockopt?["interface"]);
                 if (protocol != "freedom" ||
-                    sockopt?["dialerProxy"] != null ||
+                    sockopt is not null &&
+                    (sockopt.Count != 1 || sockopt["interface"] is null) ||
                     bind is not null &&
                     (string.IsNullOrWhiteSpace(bind) ||
                      string.Equals(bind.Trim(), TunInbound.AdapterName,
@@ -509,8 +539,7 @@ public static class ChainConfig
             }
             if (tag == RoutingRules.BlockTag)
             {
-                if (protocol != "blackhole" ||
-                    sockopt?["dialerProxy"] != null)
+                if (protocol != "blackhole" || sockopt is not null)
                     throw new ChainConfigException(
                         "block outbound must be plain blackhole");
                 continue;
@@ -520,7 +549,7 @@ public static class ChainConfig
                 var dnsSettings = outbound["settings"] as JsonObject;
                 if (protocol != "dns"
                     || IntOf(dnsSettings?["userLevel"]) != 12
-                    || sockopt?["dialerProxy"] != null
+                    || sockopt is not null
                     || outbound.Count != 3)
                     throw new ChainConfigException(
                         "dns-out must be the built DNS protocol outbound");
@@ -532,7 +561,13 @@ public static class ChainConfig
                 throw new ChainConfigException(
                     $"chain outbound {tag} protocol {protocol} would not exit through a config");
             }
-            if (TextOf(sockopt?["dialerProxy"]) != EngineConstants.AetherEntryTag)
+            // Exactly dialerProxy and nothing beside it:
+            // interface, mark, tproxy or any other sockopt
+            // key on a chained exit is a binding the built
+            // shape never emits and a bypass road beside
+            // Aether.
+            if (sockopt is null || sockopt.Count != 1 ||
+                TextOf(sockopt["dialerProxy"]) != EngineConstants.AetherEntryTag)
             {
                 throw new ChainConfigException(
                     $"chain outbound {tag} is not dialed through Aether");
@@ -677,6 +712,29 @@ public static class ChainConfig
             }
         }
         return credentials;
+    }
+
+    // RFC1918 dotted quad only, strict form: no shorthand,
+    // no leading zeros, no wildcard, loopback, link-local,
+    // CGNAT or public address ever binds the guest inbound.
+    internal static bool IsPrivateGuestBind(string? listen)
+    {
+        if (listen is null) return false;
+        var parts = listen.Split('.');
+        if (parts.Length != 4) return false;
+        var octets = new int[4];
+        for (var i = 0; i < 4; i++)
+        {
+            var part = parts[i];
+            if (part.Length is 0 or > 3 ||
+                part.Length > 1 && part[0] == '0' ||
+                !part.All(c => c is >= '0' and <= '9') ||
+                !int.TryParse(part, out octets[i]) || octets[i] > 255)
+                return false;
+        }
+        return octets[0] == 10 ||
+            octets[0] == 172 && octets[1] is >= 16 and <= 31 ||
+            octets[0] == 192 && octets[1] == 168;
     }
 
     // The helper TUN config is the one config that runs
@@ -905,15 +963,29 @@ public static class ChainConfig
             throw new ChainConfigException(
                 $"candidate {candidate.Id} names sendThrough; refusing a bound bypass");
         }
-        var stream = outbound["streamSettings"] as JsonObject;
-        var sockopt = stream?["sockopt"] as JsonObject;
-        if (sockopt?["dialerProxy"] != null)
+        if (outbound["proxySettings"] != null)
         {
             throw new ChainConfigException(
-                $"candidate {candidate.Id} already names a dialerProxy; refusing to chain around it");
+                $"candidate {candidate.Id} names proxySettings; refusing a chained bypass");
         }
-        if (sockopt?["interface"] != null || sockopt?["mark"] != null
-            || sockopt?["tproxy"] != null)
+        if (outbound["streamSettings"] is { } streamNode &&
+            streamNode is not JsonObject)
+        {
+            throw new ChainConfigException(
+                $"candidate {candidate.Id} streamSettings is not an object");
+        }
+        var stream = outbound["streamSettings"] as JsonObject;
+        if (stream?["sockopt"] is { } sockoptNode &&
+            sockoptNode is not JsonObject)
+        {
+            throw new ChainConfigException(
+                $"candidate {candidate.Id} sockopt is not an object");
+        }
+        var sockopt = stream?["sockopt"] as JsonObject;
+        // The parser emits no sockopt at all, so any key
+        // standing here (dialerProxy, interface, mark,
+        // tproxy, or a future binding) is a bypass shape.
+        if (sockopt is { Count: > 0 })
         {
             throw new ChainConfigException(
                 $"candidate {candidate.Id} carries sockopt binding; refusing a bypass shape");

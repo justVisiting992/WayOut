@@ -128,6 +128,14 @@ public partial class MainWindow : Window
     // session shows no check until it is picked again.
     private string? _armedRemoveSubscriptionId;
     private string? _openSubscriptionId;
+    // Open card detail pages 200 configs at a time, Android
+    // shape, so a list of thousands never builds thousands
+    // of rows at once. The no-link chip note is the toast
+    // road in sheet form: it stands at the top of the
+    // subscriptions body and expires on the transient clock.
+    private int _openSubscriptionShown = 200;
+    private string? _subscriptionNoteTransient;
+    private DateTime _subscriptionNoteUntil;
     private string? _exactPickRaw;
     private SavedExitView? _removedSaved;
     private Action? _dialogueDismissed;
@@ -136,6 +144,50 @@ public partial class MainWindow : Window
     private string _dialogueBody = "";
     private string _dialogueCloseLabel = "";
     private string _dialogueLinkLabel = "";
+    private bool _dialogueMarkdown;
+    private bool _dialogueAnnouncement;
+    private AnnouncementAction _dialogueAction;
+    // The launch flow waiting behind this dialogue: connect
+    // and the update check stand behind it until the
+    // announcement is dismissed or the support flow it
+    // opened closes. Held across the donation modal, spent
+    // exactly once.
+    private Action? _announcementFlowClosed;
+    private bool _supportFlowOpen;
+    private readonly List<Hyperlink> _dialogueBodyLinks = new();
+    // Dismiss delay: time still to wait before any dismissal
+    // road may act, counted down only while the dialogue is
+    // the surface on screen. Hiding, minimizing or covering
+    // it freezes the wait where it stands, so the pause
+    // cannot be waited out unread in the tray; reduced
+    // motion changes nothing, the delay is a reading pause,
+    // not an animation. The timer stops the moment the wait
+    // ends, the dialogue closes, or the window does.
+    private TimeSpan _dialogueDismissRemaining;
+    private DateTime _dialogueCountdownLastTick;
+    private bool _dialogueCountdownRunning;
+    private string _dialogueDismissAppliedKey = "";
+    private readonly DispatcherTimer _dialogueCountdownTimer =
+        new() { Interval = TimeSpan.FromMilliseconds(250) };
+    // Announcement glow: the donation card flow behind the
+    // dialogue words, transforms only, running solely while
+    // the announcement is on screen. Its own timer and phase,
+    // so the About card road never has to know this surface
+    // exists; the two never stand open together.
+    private readonly TranslateTransform
+        _announcementGradientTransform = new();
+    private readonly TranslateTransform
+        _announcementGlowATransform = new();
+    private readonly TranslateTransform
+        _announcementGlowBTransform = new();
+    private bool _announcementGlowRunning;
+    private double _announcementGlowPhase =
+        DonationGlow.StartPhase;
+    private double _announcementGlowPhaseAtStart =
+        DonationGlow.StartPhase;
+    private DateTime _announcementGlowStartedAt;
+    private readonly DispatcherTimer _announcementGlowTimer =
+        new() { Interval = TimeSpan.FromMilliseconds(50) };
     private readonly List<Button> _speedChips = new();
     private string _shareQrPayload = "";
     private QrCode? _shareQrCode;
@@ -226,6 +278,28 @@ public partial class MainWindow : Window
     private readonly double _wordmarkLineHeight;
     private string _aboutSignature = "";
     private ProvenanceInfo? _provenance;
+    // Donation card glow: transforms and opacity only, slow,
+    // running solely while About is the surface on screen.
+    // The dialogue rebuilds on its signature alone, so traffic
+    // ticks never rebuild entry cards under the reader.
+    private readonly TranslateTransform _donationGradientTransform =
+        new();
+    private readonly TranslateTransform _donationGlowATransform =
+        new();
+    private readonly TranslateTransform _donationGlowBTransform =
+        new();
+    private bool _donationGlowRunning;
+    private double _donationGlowPhase = DonationGlow.StartPhase;
+    private double _donationGlowPhaseAtStart =
+        DonationGlow.StartPhase;
+    private DateTime _donationGlowStartedAt;
+    private readonly DispatcherTimer _donationGlowTimer = new()
+        { Interval = TimeSpan.FromMilliseconds(50) };
+    private string _donationSignature = "";
+    private readonly List<Button> _donationCopyButtons = new();
+    private int _donationCopiedIndex = -1;
+    private bool _donationCopyFailed;
+    private DateTime _donationCopyUntil;
     private readonly DispatcherTimer _transientTimer = new();
     // Live dot and ping tween, Android pulseDot and the line 2
     // latency tween: a new heartbeat measurement pulses the dot
@@ -330,7 +404,9 @@ public partial class MainWindow : Window
                  { AmbientTop, AmbientBottom, CountryChevron,
                    FooterFlag, GaugeCanvas, StatusDot,
                    ShareQrCanvas, LanUserHint, LanPasswordHint,
-                   AddSubscriptionHint, SplitSearchHint })
+                   AddSubscriptionHint, SplitSearchHint,
+                   DonationGlowA, DonationGlowB,
+                   DialogueGlowA, DialogueGlowB })
             MarkDecor(decor);
         AutomationProperties.SetName(
             TrafficGraph, L10n.T("Traffic graph, last 60 seconds"));
@@ -350,6 +426,67 @@ public partial class MainWindow : Window
         WireSheetDrag(AddSubscriptionPanel, AddSubscriptionSheet);
         WireSheetDrag(UpdatePanel, UpdateSheet);
         _modalSheets.Add(AddSubscriptionSheet);
+        // Donation glow road: the gradient and the two radial
+        // glows carry code-owned transforms the animation
+        // drives, parked at their rest pose until About opens.
+        // The rounded clip keeps the glows inside the card
+        // radius at every size; hide and minimize stop the
+        // glow through the same update road as panel changes.
+        if (DonationGradientBorder.Background
+            is LinearGradientBrush donationGradient)
+            donationGradient.Transform =
+                _donationGradientTransform;
+        DonationGlowA.RenderTransform = _donationGlowATransform;
+        DonationGlowB.RenderTransform = _donationGlowBTransform;
+        _donationGlowTimer.Tick += (_, _) => StepDonationGlow();
+        ApplyDonationGlowPhase();
+        DonationCardSurface.SizeChanged +=
+            (_, _) => ClipDonationCard();
+        // Announcement glow and dismiss countdown roads, the
+        // donation wiring in the dialogue seat: code-owned
+        // transforms parked at the rest pose, the countdown
+        // ticking four times a second only while it holds.
+        // Hide and minimize freeze both through the same
+        // update road as panel changes; closing the window
+        // stops both timers for good.
+        if (DialogueGradientBorder.Background
+            is LinearGradientBrush dialogueGradient)
+        {
+            dialogueGradient.Transform =
+                _announcementGradientTransform;
+            dialogueGradient.Opacity =
+                Announcements.GlowWashOpacity;
+        }
+        DialogueGlowA.RenderTransform =
+            _announcementGlowATransform;
+        DialogueGlowB.RenderTransform =
+            _announcementGlowBTransform;
+        _announcementGlowTimer.Tick +=
+            (_, _) => StepAnnouncementGlow();
+        _dialogueCountdownTimer.Tick +=
+            (_, _) => StepDialogueCountdown();
+        ApplyAnnouncementGlowPhase();
+        DialogueGlowSurface.SizeChanged +=
+            (_, _) => ClipAnnouncementGlow();
+        StateChanged += (_, _) =>
+        {
+            UpdateDonationGlow();
+            UpdateAnnouncementGlow();
+            SyncDialogueCountdown();
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            UpdateDonationGlow();
+            UpdateAnnouncementGlow();
+            SyncDialogueCountdown();
+        };
+        Closed += (_, _) =>
+        {
+            _announcementGlowTimer.Stop();
+            _announcementGlowRunning = false;
+            _dialogueCountdownTimer.Stop();
+            _dialogueCountdownRunning = false;
+        };
         // No render here: App renders once after
         // Controller.Initialize and before Show, with the
         // initialized state. Rendering in the constructor too
@@ -649,7 +786,8 @@ public partial class MainWindow : Window
         foreach (var until in new[]
                  { _geoTransientUntil, _shareTransientUntil,
                    _settingsNoteUntil, _aboutTransientUntil,
-                   _updateOpenFailedUntil })
+                   _subscriptionNoteUntil,
+                   _updateOpenFailedUntil, _donationCopyUntil })
             if (until > now && until < next &&
                 until - now < TimeSpan.FromDays(1))
                 next = until;
@@ -753,11 +891,18 @@ public partial class MainWindow : Window
         }
         foreach (var panel in new[] { SettingsSheet, ShareSheet, AboutSheet })
             panel.Width = Math.Min(690, ClientWidth * 0.9);
-        // Center dialogues cap at the window so the scrolling
-        // body, not the buttons, absorbs a long announcement.
-        DialogueSheet.Width = Math.Min(690, ClientWidth * 0.9);
-        DialogueSheet.MaxHeight = Math.Max(110.4, ClientHeight - 18.4);
         LayoutFractionSheets();
+        // A resize rewraps the open dialogue at its new width
+        // and recaps it at the new settings height. A closed
+        // dialogue only takes the width and cap here; its
+        // content is measured fresh when it opens, never from
+        // the stale text it last showed.
+        FitDialogueHeight(
+            measureContent:
+                DialoguePanel.Visibility == Visibility.Visible);
+        FitDonationHeight(
+            measureContent:
+                DonationPanel.Visibility == Visibility.Visible);
         // Ambient washes, Android ambientBackground exact:
         // radial radius 0.95 of the window width at centers
         // (0.5, -0.05) and (1.05, 1.05). RadiusX 0.95 is in
@@ -986,7 +1131,7 @@ public partial class MainWindow : Window
                      { SettingsPanel, SharePanel, AboutPanel, CountryPanel,
                        LogPanel, SpeedPanel, CleannessPanel,
                        AddSubscriptionPanel, DialoguePanel,
-                       UpdatePanel })
+                       DonationPanel, UpdatePanel })
                 if (panel.FlowDirection != flow)
                     panel.FlowDirection = flow;
             var state = _app.State;
@@ -1085,6 +1230,8 @@ public partial class MainWindow : Window
                 RenderCleanness(state, display);
             if (DialoguePanel.Visibility == Visibility.Visible)
                 RenderDialogueTexts();
+            if (DonationPanel.Visibility == Visibility.Visible)
+                RenderDonationDialogue();
             if (AddSubscriptionPanel.Visibility == Visibility.Visible)
                 RenderAddSubscriptionTexts();
             if (UpdatePanel.Visibility == Visibility.Visible &&
@@ -3796,9 +3943,17 @@ public partial class MainWindow : Window
             }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    private void PaintShareQr(QrCode qr, double canvasSize)
+    private void PaintShareQr(QrCode qr, double canvasSize) =>
+        PaintQr(ShareQrCanvas, qr, canvasSize);
+
+    // One QR painter for share and donation alike: four
+    // module quiet zone inside the canvas, dark modules as
+    // rectangles with a half pixel overlap so no hairline
+    // seam can open between neighbours at any scale.
+    private static void PaintQr(
+        Canvas canvas, QrCode qr, double canvasSize)
     {
-        ShareQrCanvas.Children.Clear();
+        canvas.Children.Clear();
         var modules = qr.Size + 8;
         var cell = canvasSize / modules;
         for (var y = 0; y < qr.Size; y++)
@@ -3813,7 +3968,7 @@ public partial class MainWindow : Window
             };
             Canvas.SetLeft(rect, (x + 4) * cell);
             Canvas.SetTop(rect, (y + 4) * cell);
-            ShareQrCanvas.Children.Add(rect);
+            canvas.Children.Add(rect);
         }
     }
 
@@ -3990,6 +4145,8 @@ public partial class MainWindow : Window
     // Android ic_system_update and ic_autorenew carry this
     // same autorenew path in their drawables; the two names
     // keep each row on its Android icon road.
+    // The donation card heart is the Android ic_favorite
+    // Material path, carried in the card XAML itself.
     private const string AboutSystemUpdateIcon =
         "M12,6v3l4,-4 -4,-4v3c-4.42,0 -8,3.58 -8,8 0,1.57"
         + " 0.46,3.03 1.24,4.26L6.7,14.8c-0.45,-0.83 -0.7,-1.79"
@@ -4013,6 +4170,13 @@ public partial class MainWindow : Window
             L10n.T("Check for updates"));
         SetAccess(AboutUpstreamButton, "Alt+O",
             L10n.T("Upstream"));
+        SetAccess(AboutDonationCard, "Alt+D",
+            L10n.T("Support Me"));
+        // The glow gate reads live panel, window and system
+        // animation state, so it runs before the signature
+        // guard: a reduced-motion flip beside an open About
+        // parks the gradient on this tick, not the next edit.
+        UpdateDonationGlow();
         // Provenance reads the exe certificate from disk; it
         // cannot change while the window lives, so read once.
         // The signature keeps traffic ticks from rebuilding
@@ -4025,7 +4189,6 @@ public partial class MainWindow : Window
             _aboutTransientButton?.Name ?? "",
             DateTime.UtcNow < _aboutTransientUntil,
             _app.Settings.AutoUpdateCheck,
-            _app.Settings.UpdateNetworkOff,
             (int)ClientHeight,
             display.Source);
         if (signature == _aboutSignature) return;
@@ -4038,6 +4201,7 @@ public partial class MainWindow : Window
             UpdateCheck.CurrentVersion();
         var cardTop = new Thickness(0, ClientHeight * 0.014, 0, 0);
         AboutExplainCard.Margin = cardTop;
+        AboutDonationCard.Margin = cardTop;
         AboutProjectCard.Margin = cardTop;
         AboutProvenanceCard.Margin = cardTop;
         // Section labels: Label bold display primary; the
@@ -4050,6 +4214,51 @@ public partial class MainWindow : Window
             : new Thickness(2.3, 0, 0, 9.2);
         AboutText.Text = L10n.T(
             "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel.");
+        // Donation card words, constant above the glow: the
+        // same title and subtitle the old hidden row carried,
+        // now always visible, heart badge and chevron in the
+        // About row geometry. Texts margin is logical, the
+        // chevron mirrors, the gradient never moves a word.
+        DonationCardTitle.Text = L10n.T("Support Me");
+        DonationCardTitle.FontFamily = display;
+        DonationCardSubtitle.Text = L10n.T(
+            "WayOut needs your love");
+        // Heart stands physically left in every language,
+        // RTL included (user order 2026-12-21): the card grid
+        // is pinned LeftToRight in XAML, the badge spans both
+        // lines, and the two lines start beside it at
+        // marginStart 16.1 physical, Android row exact. The
+        // card face reads the same whichever language the app
+        // wears.
+        DonationCardTexts.Margin = new Thickness(16.1, 0, 0, 0);
+        DonationCardTexts.FlowDirection =
+            FlowDirection.LeftToRight;
+        // Gradient stops, badge wash and stroke from the live
+        // palette, Android DonationCardView exact: light
+        // themes deepen the stops so onPrimary words clear
+        // contrast at every point of the flow, badge is
+        // onPrimary at 0.22 alpha, stroke onPrimary at 0.35.
+        var palette = _app.Palette;
+        if (DonationGradientBorder.Background
+            is LinearGradientBrush donationGradient)
+        {
+            static (byte, byte, byte) Rgb(Color color) =>
+                (color.R, color.G, color.B);
+            var stops = DonationGlow.Stops(Rgb(palette.Primary),
+                Rgb(palette.Secondary), Rgb(palette.Tertiary),
+                Rgb(palette.OnPrimary));
+            for (var i = 0; i < stops.Length &&
+                 i < donationGradient.GradientStops.Count; i++)
+                donationGradient.GradientStops[i].Color =
+                    Color.FromRgb(stops[i].R, stops[i].G,
+                        stops[i].B);
+        }
+        DonationHeartBadge.Background =
+            AlphaBrush(palette.OnPrimary, 56);
+        DonationGradientBorder.BorderBrush =
+            AlphaBrush(palette.OnPrimary, 89);
+        SetName(AboutDonationCard, L10n.T("Support Me")
+            + ". " + L10n.T("WayOut needs your love"));
         ProjectTitle.Text = Spaced(L10n.T("PROJECT AND UPDATES"));
         ProjectTitle.FontFamily = display;
         ProjectTitle.Margin = L10n.IsRtl
@@ -4091,11 +4300,13 @@ public partial class MainWindow : Window
         var autoToggleHadFocus = AboutAutoUpdateRow.Children
             .OfType<FrameworkElement>()
             .Any(child => child.IsKeyboardFocusWithin);
+        // The toggle is the user's wish alone: network-off
+        // memory never disables it, unchecks it, or rewrites its
+        // subtitle, because the next launch checks again anyway
+        // (direct while disconnected, tunnel once connected).
         var autoToggle = new CheckBox
         {
-            IsEnabled = !_app.Settings.UpdateNetworkOff,
-            IsChecked = _app.Settings.AutoUpdateCheck &&
-                !_app.Settings.UpdateNetworkOff,
+            IsChecked = _app.Settings.AutoUpdateCheck,
             VerticalAlignment = VerticalAlignment.Center,
         };
         SetName(autoToggle, L10n.T("Automatic update check"));
@@ -4104,9 +4315,7 @@ public partial class MainWindow : Window
         AboutAutoUpdateRow.Children.Clear();
         AboutAutoUpdateRow.Children.Add(AboutRowContent(
             AboutUpdateIcon, L10n.T("Automatic update check"),
-            _app.Settings.UpdateNetworkOff
-                ? L10n.T("Off. GitHub could not be reached.")
-                : L10n.T("Check on launch for a newer version"),
+            L10n.T("Check on launch for a newer version"),
             end: autoToggle));
         if (autoToggleHadFocus) autoToggle.Focus();
         ProvenanceTitle.Text = Spaced(L10n.T("PROVENANCE"));
@@ -4156,7 +4365,7 @@ public partial class MainWindow : Window
 
     private void OnAboutAutoUpdate(object sender, RoutedEventArgs e)
     {
-        if (_rendering || _app.Settings.UpdateNetworkOff) return;
+        if (_rendering) return;
         if (sender is not CheckBox toggle) return;
         _app.Settings.AutoUpdateCheck = toggle.IsChecked == true;
         _app.SaveSettings();
@@ -4208,6 +4417,364 @@ public partial class MainWindow : Window
         }
     }
 
+    // ---- donation card and dialogue ----
+    // Android showDonationDialog exact at tablet scale: the
+    // card tap opens the floating dialogue over About and
+    // freezes the glow behind it, closing resumes the flow
+    // where it froze. Entries come from Donations.ValidEntries
+    // alone: a half-written entry never renders, and if none
+    // stands whole the dialogue says honestly that the
+    // addresses are coming soon, no dead button. A supplied
+    // entry lists coin, network chip, the exact address and
+    // a copy button carrying that same address, no QR codes
+    // (user order 2026-12-21), and the network caution
+    // stands at the very bottom, after the last entry.
+    private void OnAboutDonation(object sender, RoutedEventArgs e)
+    {
+        RenderDonationDialogue();
+        ShowPanel(DonationPanel, DonationSheet, sheet: false);
+    }
+
+    private void OnDonationClose(object sender, RoutedEventArgs e) =>
+        HidePanel(DonationPanel, DonationSheet, sheet: false);
+
+    private void RenderDonationDialogue()
+    {
+        var entries = Donations.ValidEntries();
+        var signature = string.Join("|", L10n.Language,
+            _app.Palette.GetHashCode(), (int)ClientWidth,
+            (int)ClientHeight, entries.Count,
+            string.Join(",", entries.Select(
+                entry => entry.Coin + "/" + entry.Network +
+                    "/" + entry.Address)),
+            _donationCopiedIndex, _donationCopyFailed,
+            DateTime.UtcNow < _donationCopyUntil,
+            DisplayFont().Source);
+        if (signature == _donationSignature) return;
+        _donationSignature = signature;
+        // A rebuild for language, palette or copy feedback
+        // keeps keyboard focus on the same copy button.
+        var focusedCopy = _donationCopyButtons.FindIndex(
+            button => button.IsKeyboardFocused);
+        DonationTitle.Text = L10n.T("Support Me");
+        DonationTitle.FontFamily = DisplayFont();
+        SetName(DonationScroll, DonationTitle.Text);
+        SetName(DonationCloseButton, L10n.T("Close"));
+        SetAccess(DonationCloseButton, "Alt+X", L10n.T("Close"));
+        DonationBody.Children.Clear();
+        _donationCopyButtons.Clear();
+        // Android topMarginParams: pctH 0.014 above every
+        // block under the intro.
+        var blockTop = new Thickness(
+            0, ClientHeight * 0.014, 0, 0);
+        DonationBody.Children.Add(new TextBlock
+        {
+            Text = L10n.T(
+                "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation."),
+            FontSize = 16,
+            LineHeight = 20,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (entries.Count == 0)
+        {
+            DonationBody.Children.Add(
+                DonationEmptyCard(blockTop));
+        }
+        else
+        {
+            for (var i = 0; i < entries.Count; i++)
+                DonationBody.Children.Add(
+                    DonationEntryCard(entries[i], i, blockTop));
+            DonationBody.Children.Add(new TextBlock
+            {
+                Text = L10n.T(
+                    "Check the network before sending. Crypto sent on the wrong network can be lost for good."),
+                FontSize = 14,
+                LineHeight = 17.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = blockTop,
+                Foreground = Role("OnSurfaceVariant"),
+            });
+        }
+        LayoutFractionSheets();
+        FitDonationHeight();
+        if (focusedCopy >= 0 &&
+            focusedCopy < _donationCopyButtons.Count &&
+            DonationPanel.Visibility == Visibility.Visible)
+            _donationCopyButtons[focusedCopy].Focus();
+    }
+
+    // Android empty card exact: secondary container gradient,
+    // radius 27.6, padding 20.7 by 23, heart 41.4 in primary,
+    // coming-soon words 16 semibold centered under it.
+    private Border DonationEmptyCard(Thickness margin)
+    {
+        var stack = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        var heart = new Viewbox
+        {
+            Width = 41.4, Height = 41.4,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Child = new Canvas
+            {
+                Width = 24, Height = 24,
+                Children =
+                {
+                    new System.Windows.Shapes.Path
+                    {
+                        Data = Geometry.Parse(
+                            "M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42"
+                            + " 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81"
+                            + " 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78"
+                            + " -3.4,6.86 -8.55,11.54L12,21.35z"),
+                        Fill = Role("Primary"),
+                    },
+                },
+            },
+        };
+        MarkDecor(heart);
+        stack.Children.Add(heart);
+        stack.Children.Add(new TextBlock
+        {
+            Text = L10n.T("Donation addresses are coming soon."),
+            FontSize = 16,
+            FontFamily = SemiDisplayFont(),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 11.5, 0, 0),
+            Foreground = Role("OnSecondaryContainer"),
+        });
+        return new Border
+        {
+            CornerRadius = new CornerRadius(27.6),
+            Padding = new Thickness(20.7, 23, 20.7, 23),
+            Margin = margin,
+            BorderBrush = Role("OutlineVariant"),
+            BorderThickness = new Thickness(1),
+            Background = DonationCardGradient(),
+            Child = stack,
+        };
+    }
+
+    // Android entry and empty card background exact:
+    // secondaryContainer into surfaceContainerLow, corner
+    // to corner, stroke outlineVariant.
+    private LinearGradientBrush DonationCardGradient() => new(
+        new GradientStopCollection
+        {
+            new(_app.Palette.SecondaryContainer, 0),
+            new(_app.Palette.SurfaceContainerLow, 1),
+        }, new Point(0, 0), new Point(1, 1));
+
+    // Android donationEntryView exact at tablet scale: coin
+    // 16 bold and network chip, address 14 monospace
+    // centered left-to-right, copy button primary with
+    // pctW 0.08 side padding. No QR code (user order
+    // 2026-12-21): address and copy button are the card.
+    private Border DonationEntryCard(
+        DonationEntry entry, int index, Thickness margin)
+    {
+        var stack = new StackPanel();
+        var header = new Grid();
+        header.ColumnDefinitions.Add(new ColumnDefinition());
+        header.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = GridLength.Auto });
+        header.Children.Add(new TextBlock
+        {
+            Text = entry.Coin,
+            FontSize = 16,
+            FontFamily = DisplayFont(),
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var network = new Border
+        {
+            CornerRadius = new CornerRadius(999),
+            Padding = new Thickness(11.5, 4.6, 11.5, 4.6),
+            Background = Role("PrimaryContainer"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = entry.Network,
+                FontSize = 14,
+                FontFamily = SemiDisplayFont(),
+                TextAlignment = TextAlignment.Center,
+                Foreground = Role("OnPrimaryContainer"),
+            },
+        };
+        Grid.SetColumn(network, 1);
+        header.Children.Add(network);
+        stack.Children.Add(header);
+        var address = new TextBox
+        {
+            Text = entry.Address,
+            FontSize = 14,
+            TextWrapping = TextWrapping.Wrap,
+            IsReadOnly = true,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            Margin = new Thickness(0, 16.1, 0, 0),
+            Background = Brushes.Transparent,
+            TextAlignment = TextAlignment.Center,
+            FlowDirection = FlowDirection.LeftToRight,
+            FontFamily = new FontFamily("Consolas"),
+            Foreground = Role("OnSurface"),
+        };
+        SetName(address, entry.Coin + " " + entry.Network);
+        stack.Children.Add(address);
+        var copied = index == _donationCopiedIndex &&
+            DateTime.UtcNow < _donationCopyUntil;
+        var copy = new Button
+        {
+            Content = copied
+                ? L10n.T(_donationCopyFailed
+                    ? "Failed" : "Address copied")
+                : L10n.T("Copy address"),
+            Style = (Style)FindResource("PrimaryButton"),
+            FontFamily = DisplayFont(),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 16.1, 0, 0),
+            Padding = new Thickness(
+                ClientWidth * 0.08, 0, ClientWidth * 0.08, 0),
+        };
+        SetName(copy, L10n.T("Copy address") + ": " + entry.Coin);
+        copy.Click += (_, _) =>
+        {
+            _donationCopiedIndex = index;
+            _donationCopyFailed =
+                !TryCopy(Donations.CopyText(entry));
+            _donationCopyUntil =
+                DateTime.UtcNow.AddSeconds(3.5);
+            ArmTransientTimer();
+            RenderDonationDialogue();
+        };
+        _donationCopyButtons.Add(copy);
+        stack.Children.Add(copy);
+        return new Border
+        {
+            CornerRadius = new CornerRadius(27.6),
+            Padding = new Thickness(20.7, 18.4, 20.7, 18.4),
+            Margin = margin,
+            BorderBrush = Role("OutlineVariant"),
+            BorderThickness = new Thickness(1),
+            Background = DonationCardGradient(),
+            Child = stack,
+        };
+    }
+
+    // Same fitted floating height as the announcement
+    // dialogue, capped at the settings menu height.
+    private void FitDonationHeight(bool measureContent = true) =>
+        FitFloatingPanelHeight(DonationSheet, DonationHeader,
+            DonationScroll, DonationBody, null, measureContent);
+
+    // ---- donation card glow ----
+    // Android DonationCardView flow exact: one phase over a
+    // 20 second loop, gradient translated by two mirrored
+    // spans so the loop never jumps, two white glow spots at
+    // a tenth strength drifting against each other on the
+    // same phase, redraws throttled to about 20 a second.
+    // Transform and opacity alone, no blur, no layout, text
+    // above every layer and never animated. It runs only
+    // while About is on screen in a shown, unminimized window
+    // with system animation on; hiding About, opening the
+    // donation dialogue, minimizing, tray-hiding or reduced
+    // motion freezes it where it stands, and resuming
+    // continues from the frozen phase.
+    private void ClipDonationCard()
+    {
+        var width = DonationCardSurface.ActualWidth;
+        var height = DonationCardSurface.ActualHeight;
+        if (width <= 0 || height <= 0) return;
+        DonationCardSurface.Clip = new RectangleGeometry(
+            new Rect(0, 0, width, height), 27.6, 27.6);
+        // Gradient geometry Android exact in absolute units:
+        // span twice the card width, diagonal to 0.6 height,
+        // mirrored at its ends. The phase transform below
+        // translates it by two spans over the loop.
+        if (DonationGradientBorder.Background
+            is LinearGradientBrush donationGradient)
+        {
+            donationGradient.StartPoint = new Point(0, 0);
+            donationGradient.EndPoint =
+                new Point(width * 2, height * 0.6);
+        }
+        // Stroke width rides the card width, Android
+        // width / 340 coerced 1 to 3.
+        DonationGradientBorder.BorderThickness =
+            new Thickness(Math.Clamp(width / 340, 1, 3));
+        // Glow spots at their Android centers and radii:
+        // (0.22, 0.15) radius 0.55 width, (0.82, 0.95)
+        // radius 0.5 width. Drift rides the transforms.
+        DonationGlowCanvas.Width = width;
+        DonationGlowCanvas.Height = height;
+        DonationGlowA.Width = DonationGlowA.Height = width * 1.1;
+        Canvas.SetLeft(DonationGlowA, width * (0.22 - 0.55));
+        Canvas.SetTop(DonationGlowA, height * 0.15 - width * 0.55);
+        DonationGlowB.Width = DonationGlowB.Height = width;
+        Canvas.SetLeft(DonationGlowB, width * (0.82 - 0.5));
+        Canvas.SetTop(DonationGlowB, height * 0.95 - width * 0.5);
+        ApplyDonationGlowPhase();
+    }
+
+    private void UpdateDonationGlow()
+    {
+        var animate = Donations.ShouldAnimate(
+            IsVisible,
+            WindowState == WindowState.Minimized,
+            AboutPanel.Visibility == Visibility.Visible,
+            DonationPanel.Visibility == Visibility.Visible,
+            ReducedMotion);
+        if (animate == _donationGlowRunning) return;
+        if (animate) StartDonationGlow();
+        else StopDonationGlow();
+    }
+
+    private void StartDonationGlow()
+    {
+        _donationGlowRunning = true;
+        _donationGlowPhaseAtStart = _donationGlowPhase;
+        _donationGlowStartedAt = DateTime.UtcNow;
+        _donationGlowTimer.Start();
+        ApplyDonationGlowPhase();
+    }
+
+    private void StepDonationGlow()
+    {
+        if (!_donationGlowRunning) return;
+        _donationGlowPhase = (_donationGlowPhaseAtStart +
+            (DateTime.UtcNow - _donationGlowStartedAt)
+                .TotalSeconds / DonationGlow.FlowSeconds) % 1;
+        ApplyDonationGlowPhase();
+    }
+
+    private void StopDonationGlow()
+    {
+        // Freeze where it stands: settle the phase first, so
+        // the parked card and the next resume both continue
+        // from the pose on screen.
+        StepDonationGlow();
+        _donationGlowRunning = false;
+        _donationGlowTimer.Stop();
+        ApplyDonationGlowPhase();
+    }
+
+    private void ApplyDonationGlowPhase()
+    {
+        // Gradient span is twice the card width and mirrors at
+        // its ends; translating by two spans over the loop is
+        // an exact repeat, so the flow never jumps.
+        _donationGradientTransform.X = -4 * _donationGlowPhase *
+            DonationCardSurface.ActualWidth;
+        var drift = DonationGlow.Drift(_donationGlowPhase) *
+            0.14 * DonationCardSurface.ActualWidth;
+        _donationGlowATransform.X = drift;
+        _donationGlowBTransform.X = -drift;
+    }
+
     // ---- exit country sheet ----
     private void RenderCountrySheet()
     {
@@ -4225,17 +4792,69 @@ public partial class MainWindow : Window
         BuildCountryRows();
     }
 
-    // Allocation-light signature: fields fold into one hash,
-    // no joined mega-string over every row on a traffic tick.
+    // Reference-cached signature: SyncPoolState replaces the
+    // saved, subscription and country-count collections only
+    // on a real change, so identical references plus equal
+    // scalars prove the rows unchanged without hashing every
+    // saved raw line on each traffic tick while the sheet
+    // stands open. Any reference or scalar move rehashes.
+    private object? _countrySigCounts;
+    private object? _countrySigSaved;
+    private object? _countrySigSubscriptions;
+    private long _countrySigValue;
+    private (string Language, bool SavedExpanded,
+        bool SubscriptionsExpanded, string ArmedRemove,
+        string OpenSubscription, int OpenShown,
+        string Note, string ExactPick, string RemovedSaved,
+        string Pool, string Country, int RowsVersion,
+        bool IsBusy, int PaletteHash)? _countrySigScalars;
+
     private long CountryRowsSignature()
     {
         var state = _app.State;
+        var scalars = (
+            L10n.Language, _savedExpanded,
+            _subscriptionsExpanded,
+            _armedRemoveSubscriptionId ?? "",
+            _openSubscriptionId ?? "",
+            _openSubscriptionShown,
+            _subscriptionNoteTransient is not null &&
+                 DateTime.UtcNow < _subscriptionNoteUntil
+            ? _subscriptionNoteTransient : "",
+            _exactPickRaw ?? state.ExactPickRaw ?? "",
+            _removedSaved?.Raw ?? "",
+            state.PoolSelection, state.SelectedCountryCode,
+            state.SubscriptionRowsVersion, state.IsBusy,
+            _app.Palette.GetHashCode());
+        if (_countrySigScalars == scalars &&
+            ReferenceEquals(_countrySigCounts, state.CountryCounts) &&
+            ReferenceEquals(_countrySigSaved, state.SavedExits) &&
+            ReferenceEquals(_countrySigSubscriptions,
+                state.Subscriptions))
+            return _countrySigValue;
+        var value = CountryRowsSignatureSlow(state);
+        _countrySigScalars = scalars;
+        _countrySigCounts = state.CountryCounts;
+        _countrySigSaved = state.SavedExits;
+        _countrySigSubscriptions = state.Subscriptions;
+        _countrySigValue = value;
+        return value;
+    }
+
+    // Allocation-light signature: fields fold into one hash,
+    // no joined mega-string over every row on a traffic tick.
+    private long CountryRowsSignatureSlow(AppState state)
+    {
         var hash = new HashCode();
         hash.Add(L10n.Language);
         hash.Add(_savedExpanded);
         hash.Add(_subscriptionsExpanded);
         hash.Add(_armedRemoveSubscriptionId ?? "");
         hash.Add(_openSubscriptionId ?? "");
+        hash.Add(_openSubscriptionShown);
+        hash.Add(_subscriptionNoteTransient is not null &&
+                 DateTime.UtcNow < _subscriptionNoteUntil
+            ? _subscriptionNoteTransient : "");
         hash.Add(_exactPickRaw ?? state.ExactPickRaw ?? "");
         hash.Add(_removedSaved?.Raw ?? "");
         hash.Add(state.PoolSelection);
@@ -4458,7 +5077,7 @@ public partial class MainWindow : Window
         void CloseSheet() =>
             HidePanel(CountryPanel, CountrySheet, sheet: true);
         StackPanel Texts(string label, string sub, bool bold = false,
-            string flagCode = "")
+            string flagCode = "", bool wrapLabel = false)
         {
             var stack = new StackPanel
                 { VerticalAlignment = VerticalAlignment.Center };
@@ -4467,6 +5086,11 @@ public partial class MainWindow : Window
                 FontSize = 16,
                 FontWeight = bold ? FontWeights.Bold : FontWeights.Normal,
                 TextTrimming = TextTrimming.CharacterEllipsis,
+                // Card header names wrap to a second line
+                // before they ellipsize, Android maxLines 2.
+                TextWrapping = wrapLabel
+                    ? TextWrapping.Wrap : TextWrapping.NoWrap,
+                MaxHeight = wrapLabel ? 46 : double.PositiveInfinity,
             };
             // Country headers wear the display face, Android
             // rajdhaniBold road per language, not body bold.
@@ -4503,6 +5127,12 @@ public partial class MainWindow : Window
             button.Click += (_, _) => pick();
             return button;
         }
+        // Selected check at the beginning of the line, user
+        // order 2026-12-21: the chosen row indents forward
+        // by the check slot (Android selectedCheckSlot,
+        // 24dp at tablet scale) and the check stands in the
+        // space that opens. Unchosen rows carry no slot at
+        // all and stay flush, never a reserved invisible gap.
         TextBlock Check()
         {
             var check = new TextBlock
@@ -4511,9 +5141,8 @@ public partial class MainWindow : Window
                 FontFamily = DisplayFont(),
                 Foreground = Role("Primary"),
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = L10n.IsRtl
-                    ? new Thickness(9.2, 0, 0, 0)
-                    : new Thickness(0, 0, 9.2, 0),
+                MinWidth = 27.6,
+                TextAlignment = TextAlignment.Center,
             };
             MarkDecor(check);
             return check;
@@ -4620,25 +5249,28 @@ public partial class MainWindow : Window
                     ? new Thickness(9.2, 0, 0, 0)
                     : new Thickness(0, 0, 9.2, 0),
             };
+            if (selected)
+                grid.ColumnDefinitions.Add(new ColumnDefinition
+                    { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition());
             grid.ColumnDefinitions.Add(new ColumnDefinition
                 { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition
                 { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition
-                { Width = GridLength.Auto });
-            grid.Children.Add(RowButton(Texts(label, sub, bold: true),
-                select, name: selectName.Length > 0
-                    ? selectName : label,
-                rowTag: headerTag, help: sub,
-                access: selectAccess));
-            var column = 1;
+            var column = 0;
             if (selected)
             {
                 var check = Check();
                 Grid.SetColumn(check, column++);
                 grid.Children.Add(check);
             }
+            var selectButton = RowButton(
+                Texts(label, sub, bold: true), select,
+                name: selectName.Length > 0 ? selectName : label,
+                rowTag: headerTag, help: sub,
+                access: selectAccess);
+            Grid.SetColumn(selectButton, column++);
+            grid.Children.Add(selectButton);
             if (plus is not null)
             {
                 var add = CircleButton(plus: true,
@@ -4671,40 +5303,43 @@ public partial class MainWindow : Window
             return grid;
         }
         // Indented entry row with optional middle actions and a
-        // trailing action button (the armed subscription
-        // remove). The row pick and every action are separate
-        // taps, Android shape, never one destructive row. A URL
-        // subscription row reads, start to end: texts, the
-        // selected check, refresh, the auto-update switch, the
-        // remove X, one line at tablet width.
+        // trailing action button (the armed remove). The row
+        // pick and every action are separate taps, Android
+        // shape, never one destructive row. A chosen row reads
+        // check first, then texts indented by the check slot;
+        // an unchosen row starts flush with its texts.
         Grid Entry(string label, string sub, bool selected,
             Action pick, string name,
             (string Glyph, bool Armed, string Name, Action Pick)? trailing = null,
             string rowTag = "", string help = "",
             string access = "", string trailingTag = "",
             double indent = 0, string flagCode = "",
-            IReadOnlyList<FrameworkElement>? actions = null)
+            IReadOnlyList<FrameworkElement>? actions = null,
+            bool bold = false)
         {
             var grid = new Grid { MinHeight = 55.2 };
+            if (selected)
+                grid.ColumnDefinitions.Add(new ColumnDefinition
+                    { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition());
-            grid.ColumnDefinitions.Add(new ColumnDefinition
-                { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition
                 { Width = GridLength.Auto });
             for (var i = 0; i < (actions?.Count ?? 0); i++)
                 grid.ColumnDefinitions.Add(new ColumnDefinition
                     { Width = GridLength.Auto });
-            grid.Children.Add(RowButton(
-                Texts(label, sub, flagCode: flagCode), pick,
-                indent: indent, name: name, rowTag: rowTag,
-                help: help, access: access));
-            var column = 1;
+            var column = 0;
             if (selected)
             {
                 var check = Check();
                 Grid.SetColumn(check, column++);
                 grid.Children.Add(check);
             }
+            var rowButton = RowButton(
+                Texts(label, sub, bold: bold, flagCode: flagCode),
+                pick, indent: indent, name: name, rowTag: rowTag,
+                help: help, access: access);
+            Grid.SetColumn(rowButton, column++);
+            grid.Children.Add(rowButton);
             if (actions is not null)
                 foreach (var middle in actions)
                 {
@@ -4911,190 +5546,399 @@ public partial class MainWindow : Window
         if (_subscriptionsExpanded)
         {
             var body = Body();
+            // No start indent for the cards: they stand flush
+            // at the sheet content edge like the settings
+            // cards, Android shape, and the width goes to the
+            // name and the chips.
+            body.Margin = new Thickness(0, 0, 0, 9.2);
             _subscriptionsBody = body;
             CountryRows.Children.Add(body);
+            if (_subscriptionNoteTransient is not null &&
+                DateTime.UtcNow < _subscriptionNoteUntil)
+                body.Children.Add(EmptyNote(
+                    _subscriptionNoteTransient));
             if (state.Subscriptions.Count == 0)
                 body.Children.Add(EmptyNote(L10n.T(
                     "Nothing here yet. Tap + to add a subscription link or a single config.")));
+            // One action chip in the speed sheet chip shape:
+            // bold centered label on a full-round fill, the
+            // 55.2 touch floor. The label wraps to at most
+            // two lines instead of clipping, so a narrow
+            // window and a large font grow the chip row and
+            // never cut a word off.
+            Button ActionChip(string label, string name,
+                string rowTag, Brush background, Brush foreground,
+                Action pick, double opacity = 1,
+                bool enabled = true)
+            {
+                var chip = new Button
+                {
+                    Content = new TextBlock
+                    {
+                        Text = label, FontSize = 14,
+                        FontFamily = DisplayFont(),
+                        TextAlignment = TextAlignment.Center,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxHeight = 40,
+                        VerticalAlignment =
+                            VerticalAlignment.Center,
+                    },
+                    Style = (Style)FindResource("ChipButton"),
+                    Background = background,
+                    Foreground = foreground,
+                    Padding = new Thickness(9.2, 6.9, 9.2, 6.9),
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    Opacity = opacity,
+                    IsEnabled = enabled,
+                    Tag = rowTag,
+                };
+                SetName(chip, name);
+                chip.ToolTip = name;
+                chip.Click += (_, _) => pick();
+                return chip;
+            }
+            // Intelligent chip widths (user screenshot
+            // 2026-12-21: equal thirds plus an On line made
+            // the auto chip a giant circle). Each chip share
+            // of the row is proportional to its measured
+            // label in the active language and font, clamped
+            // so a short Remove never starves and a long
+            // Auto update never swallows the row.
+            double ChipWeight(string label)
+            {
+                var formatted = new FormattedText(
+                    label,
+                    System.Globalization.CultureInfo.CurrentCulture,
+                    L10n.IsRtl
+                        ? FlowDirection.RightToLeft
+                        : FlowDirection.LeftToRight,
+                    new Typeface(DisplayFont(), FontStyles.Normal,
+                        FontWeights.Bold, FontStretches.Normal),
+                    14, Role("OnSurface"),
+                    VisualTreeHelper.GetDpi(this).PixelsPerDip);
+                return Math.Clamp(
+                    formatted.Width + 18.4, 87.4, 276);
+            }
+            void NoLinkNote()
+            {
+                _subscriptionNoteTransient = L10n.T(
+                    "That subscription has no link to update");
+                _subscriptionNoteUntil =
+                    DateTime.UtcNow.AddSeconds(3.5);
+                ArmTransientTimer();
+                BuildCountryRows();
+            }
             foreach (var entry in state.Subscriptions)
             {
                 var picked = entry;
                 var pool = (entry.IsSingle ? "ONE:" : "SUB:") + entry.Id;
-                var detail = entry.IsSingle
-                    ? entry.Detail
-                    : string.Join(" · ", new[]
-                        {
-                            entry.Detail,
-                            L10n.T(entry.ConfigCount == 1
-                                ? "1 config"
-                                : $"{entry.ConfigCount} configs"),
-                        }.Where(part => part.Length > 0));
                 var armed = _armedRemoveSubscriptionId == entry.Id;
                 var selected = state.PoolSelection == pool;
-                // URL subscription actions, exact tablet shape,
-                // Android row: texts, check, refresh, compact
-                // auto switch, remove X. Refresh is the
-                // autorenew glyph in the remove X geometry
-                // (55.2 square, 48dp at tablet scale, glyph 16
-                // OnSurfaceVariant, RowButton press); the M3
-                // switch (52x32 track) stands at 0.7 scale like
-                // Android, 36.4 wide in layout, no label in the
-                // row, its name and tooltip carrying the cadence.
-                // A pasted list or single config carries
-                // neither: no link stands behind it to refresh.
-                var actionList = new List<FrameworkElement>();
-                FrameworkElement[]? actions = null;
-                if (entry.IsUrlSubscription)
+                void RemoveEntry()
                 {
-                    var refreshName = L10n.T(entry.IsRefreshing
-                        ? "Updating subscription..."
-                        : "Update subscription") + ": " + entry.Name;
-                    var refresh = new Button
+                    // Android armed remove: first tap arms,
+                    // second tap removes. No one-tap
+                    // destructive chip or row.
+                    if (_armedRemoveSubscriptionId != picked.Id)
                     {
-                        Content = new TextBlock
-                        {
-                            Text = "↻", FontSize = 16,
-                            Foreground = Role("OnSurfaceVariant"),
-                            HorizontalAlignment =
-                                HorizontalAlignment.Center,
-                            VerticalAlignment =
-                                VerticalAlignment.Center,
-                        },
-                        Style = (Style)FindResource("RowButton"),
-                        MinWidth = 55.2, MinHeight = 55.2,
-                        Padding = new Thickness(9.2, 13.8, 9.2, 13.8),
-                        Tag = "subscription-refresh:" + entry.Id,
-                        // Busy disables: one fetch per
-                        // subscription, and no road stands while
-                        // a connect is between direct and tunnel.
-                        IsEnabled = !entry.IsRefreshing &&
-                                    !state.IsBusy,
-                    };
-                    SetName(refresh, refreshName);
-                    refresh.ToolTip = refreshName;
-                    refresh.Click += (_, _) =>
-                        _app.Intents.RefreshSubscription(picked.Id);
-                    var autoName =
-                        L10n.T("Auto update every 12 hours") +
-                        ": " + entry.Name;
-                    var auto = new CheckBox
-                    {
-                        IsChecked = entry.AutoUpdate,
-                        Width = 52, MinHeight = 55.2,
-                        // Android compact switch: the whole M3
-                        // switch at 0.7, layout and hit area
-                        // scaled with it, centered in the row.
-                        LayoutTransform = new ScaleTransform(0.7, 0.7),
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Tag = "subscription-auto:" + entry.Id,
-                    };
-                    SetName(auto, autoName);
-                    SetHelp(auto, autoName);
-                    auto.ToolTip = autoName;
-                    auto.Checked += (sender, _) =>
-                        _app.Intents.SetSubscriptionAutoUpdate(
-                            picked.Id,
-                            ((CheckBox)sender).IsChecked == true);
-                    auto.Unchecked += (sender, _) =>
-                        _app.Intents.SetSubscriptionAutoUpdate(
-                            picked.Id,
-                            ((CheckBox)sender).IsChecked == true);
-                    actionList.Add(refresh);
-                    actionList.Add(auto);
-                }
-                if (!entry.IsSingle)
-                {
-                    var open = _openSubscriptionId == entry.Id;
-                    var openName = L10n.T(open
-                        ? "Hide subscriptions" : "Show subscriptions") +
-                        ": " + entry.Name;
-                    var openButton = new Button
-                    {
-                        Content = new TextBlock
-                        {
-                            Text = open ? "⌄" : "›", FontSize = 20,
-                            Foreground = Role("OnSurfaceVariant"),
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center,
-                        },
-                        Style = (Style)FindResource("RowButton"),
-                        MinWidth = 55.2, MinHeight = 55.2,
-                        Padding = new Thickness(9.2, 13.8, 9.2, 13.8),
-                        Tag = "subscription-open:" + entry.Id,
-                    };
-                    SetName(openButton, openName);
-                    openButton.ToolTip = openName;
-                    openButton.Click += (_, _) =>
-                    {
-                        _openSubscriptionId = open ? null : picked.Id;
+                        _armedRemoveSubscriptionId = picked.Id;
                         BuildCountryRows();
-                    };
-                    actionList.Insert(0, openButton);
+                        return;
+                    }
+                    _armedRemoveSubscriptionId = null;
+                    if (_openSubscriptionId == picked.Id)
+                        _openSubscriptionId = null;
+                    _app.Intents.RemoveSubscription(picked.Id);
+                    // Android fallback: removing the serving
+                    // subscription or config falls back to
+                    // Automatic.
+                    if (state.PoolSelection ==
+                        (picked.IsSingle ? "ONE:" : "SUB:") +
+                            picked.Id)
+                        _app.Intents.SetPool("");
+                    BuildCountryRows();
                 }
-                if (actionList.Count > 0) actions = actionList.ToArray();
-                body.Children.Add(Entry(
-                    entry.Name, detail, selected,
+                if (entry.IsSingle)
+                {
+                    // A single config keeps its plain row:
+                    // name, detail, check first, remove X.
+                    body.Children.Add(Entry(
+                        entry.Name, entry.Detail, selected,
+                        () =>
+                        {
+                            _exactPickRaw = null;
+                            _armedRemoveSubscriptionId = null;
+                            _app.Intents.PickSingleConfig(picked.Id);
+                            CloseSheet();
+                        },
+                        entry.Name + SelectedSuffix(selected),
+                        trailing: (
+                            armed ? L10n.T("Remove?") : "✕",
+                            armed,
+                            armed
+                                ? L10n.T("Remove?") + " " + entry.Name
+                                : L10n.T("Remove config") +
+                                    ": " + entry.Name,
+                            RemoveEntry),
+                        rowTag: "subscription-entry:" + entry.Id,
+                        help: L10n.T("Use this config") +
+                            (entry.Detail.Length > 0
+                                ? ". " + entry.Detail : ""),
+                        trailingTag: "subscription-remove:" + entry.Id));
+                    continue;
+                }
+                // Each subscription and pasted list is its own
+                // card in the settings sections shape (user
+                // order 2026-12-21, after the old row crowded
+                // check, chevron, refresh, switch and X beside
+                // the name and clipped it in Persian): first
+                // line the name over count and host, the check
+                // at the line beginning when chosen, and the
+                // open chevron; second line three chips,
+                // refresh, the auto update toggle and remove.
+                // The selected card border turns primary. The
+                // header tap selects the whole pool, the
+                // chevron expands the contained configs inside
+                // the card, and tapping one contained config
+                // picks exactly that config solely.
+                var open = _openSubscriptionId == entry.Id;
+                // Count first, so it can never be the part
+                // that ellipsizes away; the host, or the
+                // pasted list wording, follows.
+                var detail = string.Join(" · ", new[]
+                    {
+                        L10n.T(entry.ConfigCount == 1
+                            ? "1 config"
+                            : $"{entry.ConfigCount} configs"),
+                        L10n.T(entry.Detail),
+                    }.Where(part => part.Length > 0));
+                var cardStack = new StackPanel();
+                var headerGrid = new Grid { MinHeight = 64.4 };
+                if (selected)
+                    headerGrid.ColumnDefinitions.Add(
+                        new ColumnDefinition
+                            { Width = GridLength.Auto });
+                headerGrid.ColumnDefinitions.Add(
+                    new ColumnDefinition());
+                headerGrid.ColumnDefinitions.Add(
+                    new ColumnDefinition
+                        { Width = GridLength.Auto });
+                var headerColumn = 0;
+                if (selected)
+                {
+                    var check = Check();
+                    check.Margin = L10n.IsRtl
+                        ? new Thickness(0, 0, 9.2, 0)
+                        : new Thickness(9.2, 0, 0, 0);
+                    Grid.SetColumn(check, headerColumn++);
+                    headerGrid.Children.Add(check);
+                }
+                var headerButton = RowButton(
+                    Texts(entry.Name, detail, bold: true,
+                        wrapLabel: true),
                     () =>
                     {
                         _exactPickRaw = null;
                         _armedRemoveSubscriptionId = null;
-                        if (picked.IsSingle)
-                            _app.Intents.PickSingleConfig(picked.Id);
-                        else
-                            _app.Intents.SelectSubscription(picked.Id);
+                        _app.Intents.SelectSubscription(picked.Id);
                         CloseSheet();
                     },
-                    entry.Name + SelectedSuffix(selected),
-                    trailing: (
-                        armed ? L10n.T("Remove?") : "✕",
-                        armed,
-                        armed
-                            ? L10n.T("Remove?") + " " + entry.Name
-                            : L10n.T(entry.IsSingle
-                                ? "Remove config"
-                                : "Remove subscription") +
-                                ": " + entry.Name,
+                    name: entry.Name + SelectedSuffix(selected),
+                    rowTag: "subscription-entry:" + entry.Id,
+                    help: L10n.T("Use this subscription") +
+                        ". " + detail);
+                Grid.SetColumn(headerButton, headerColumn++);
+                headerGrid.Children.Add(headerButton);
+                var openName = L10n.T(open
+                    ? "Hide configs" : "Show configs") +
+                    ": " + entry.Name;
+                var openButton = CircleButton(plus: false,
+                    openName,
+                    () =>
+                    {
+                        _openSubscriptionId =
+                            open ? null : picked.Id;
+                        _openSubscriptionShown = 200;
+                        BuildCountryRows();
+                    },
+                    "subscription-open:" + entry.Id);
+                openButton.Margin = L10n.IsRtl
+                    ? new Thickness(18.4, 0, 0, 0)
+                    : new Thickness(0, 0, 18.4, 0);
+                openButton.RenderTransform =
+                    new RotateTransform(open ? 180 : 0);
+                openButton.RenderTransformOrigin =
+                    new Point(0.5, 0.5);
+                Grid.SetColumn(openButton, headerColumn);
+                headerGrid.Children.Add(openButton);
+                cardStack.Children.Add(headerGrid);
+                // The three chips share the card width in
+                // proportion to their measured labels and
+                // stretch to one height, side chips centered
+                // on the wrapped middle chip midline. A
+                // pasted list has no link: its refresh and
+                // auto chips stay in place, dimmed, and a tap
+                // says why instead of pretending either can
+                // work.
+                var refreshLabel = "↻ " + L10n.T("Refresh");
+                var autoLabel = L10n.T("Auto update");
+                var removeLabel = armed
+                    ? L10n.T("Remove?")
+                    : "✕ " + L10n.T("Remove");
+                var chipsGrid = new Grid
+                {
+                    Margin = new Thickness(18.4, 0, 18.4, 18.4),
+                };
+                chipsGrid.ColumnDefinitions.Add(
+                    new ColumnDefinition
+                    {
+                        Width = new GridLength(
+                            ChipWeight(refreshLabel),
+                            GridUnitType.Star),
+                    });
+                chipsGrid.ColumnDefinitions.Add(
+                    new ColumnDefinition
+                    {
+                        Width = new GridLength(
+                            ChipWeight(autoLabel),
+                            GridUnitType.Star),
+                    });
+                chipsGrid.ColumnDefinitions.Add(
+                    new ColumnDefinition
+                    {
+                        Width = new GridLength(
+                            ChipWeight(removeLabel),
+                            GridUnitType.Star),
+                    });
+                var busy = entry.IsRefreshing || state.IsBusy;
+                var refreshChip = ActionChip(
+                    refreshLabel,
+                    entry.IsUrlSubscription
+                        ? L10n.T(entry.IsRefreshing
+                            ? "Updating subscription..."
+                            : "Update subscription") +
+                            ": " + entry.Name
+                        : L10n.T(
+                            "That subscription has no link to update"),
+                    "subscription-refresh:" + entry.Id,
+                    Role("SurfaceContainerHigh"),
+                    Role("OnSurfaceVariant"),
+                    () =>
+                    {
+                        if (!picked.IsUrlSubscription)
+                        {
+                            NoLinkNote();
+                            return;
+                        }
+                        _app.Intents.RefreshSubscription(picked.Id);
+                    },
+                    opacity: busy || !entry.IsUrlSubscription
+                        ? 0.45 : 1,
+                    enabled: !busy);
+                Grid.SetColumn(refreshChip, 0);
+                chipsGrid.Children.Add(refreshChip);
+                // The auto update toggle chip: the fill itself
+                // is the state, filled primary while the 12
+                // hour update stands, plain while it does not.
+                // No On or Off word and no check sign (user
+                // order 2026-12-21); the spoken name still
+                // names the state.
+                var autoOn =
+                    entry.IsUrlSubscription && entry.AutoUpdate;
+                var autoChip = ActionChip(
+                    autoLabel,
+                    entry.IsUrlSubscription
+                        ? L10n.T("Auto update every 12 hours") +
+                            ": " + entry.Name +
+                            L10n.T(autoOn ? ", on" : ", off")
+                        : L10n.T(
+                            "That subscription has no link to update"),
+                    "subscription-auto:" + entry.Id,
+                    autoOn
+                        ? Role("Primary")
+                        : Role("SurfaceContainerHigh"),
+                    autoOn
+                        ? Role("OnPrimary")
+                        : Role("OnSurfaceVariant"),
+                    () =>
+                    {
+                        if (!picked.IsUrlSubscription)
+                        {
+                            NoLinkNote();
+                            return;
+                        }
+                        _app.Intents.SetSubscriptionAutoUpdate(
+                            picked.Id, !picked.AutoUpdate);
+                    },
+                    opacity: entry.IsUrlSubscription ? 1 : 0.45);
+                autoChip.Margin = L10n.IsRtl
+                    ? new Thickness(0, 0, 9.2, 0)
+                    : new Thickness(9.2, 0, 0, 0);
+                Grid.SetColumn(autoChip, 1);
+                chipsGrid.Children.Add(autoChip);
+                var removeChip = ActionChip(
+                    removeLabel,
+                    armed
+                        ? L10n.T("Remove?") + " " + entry.Name
+                        : L10n.T("Remove subscription") +
+                            ": " + entry.Name,
+                    "subscription-remove:" + entry.Id,
+                    armed
+                        ? Role("ErrorContainer")
+                        : Role("SurfaceContainerHigh"),
+                    armed
+                        ? Role("Error")
+                        : Role("OnSurfaceVariant"),
+                    RemoveEntry);
+                removeChip.Margin = L10n.IsRtl
+                    ? new Thickness(0, 0, 9.2, 0)
+                    : new Thickness(9.2, 0, 0, 0);
+                Grid.SetColumn(removeChip, 2);
+                chipsGrid.Children.Add(removeChip);
+                cardStack.Children.Add(chipsGrid);
+                if (open && entry.Configs is not null)
+                {
+                    var detailStack = new StackPanel
+                    {
+                        Margin = new Thickness(9.2, 0, 9.2, 9.2),
+                    };
+                    detailStack.Children.Add(EmptyNote(L10n.T(
+                        entry.IsUrlSubscription
+                            ? "Link kept. Auto update every 12 hours when on. Tap a config to use only that config."
+                            : "Pasted list. No link to update. Tap a config to use only that config.")));
+                    var wholeSelected = selected &&
+                        (_exactPickRaw ?? state.ExactPickRaw) is null;
+                    detailStack.Children.Add(Entry(
+                        L10n.T("Use whole subscription"), "",
+                        wholeSelected,
                         () =>
                         {
-                            // Android armed remove: first tap
-                            // arms, second tap removes. No
-                            // one-tap destructive row; refresh
-                            // and auto update stand before it as
-                            // their own taps.
-                            if (_armedRemoveSubscriptionId != picked.Id)
-                            {
-                                _armedRemoveSubscriptionId = picked.Id;
-                                BuildCountryRows();
-                                return;
-                            }
+                            _exactPickRaw = null;
                             _armedRemoveSubscriptionId = null;
-                            _app.Intents.RemoveSubscription(picked.Id);
-                            // Android fallback: removing the
-                            // serving subscription or config
-                            // falls back to Automatic.
-                            if (state.PoolSelection ==
-                                (picked.IsSingle ? "ONE:" : "SUB:") +
-                                    picked.Id)
-                                _app.Intents.SetPool("");
-                            BuildCountryRows();
-                        }),
-                    rowTag: "subscription-entry:" + entry.Id,
-                    help: L10n.T(entry.IsSingle
-                        ? "Use this config" : "Use this subscription") +
-                        (detail.Length > 0 ? ". " + detail : ""),
-                    trailingTag: "subscription-remove:" + entry.Id,
-                    actions: actions));
-                if (!entry.IsSingle && _openSubscriptionId == entry.Id &&
-                    entry.Configs is not null)
-                {
-                    foreach (var config in entry.Configs)
+                            _app.Intents.SelectSubscription(
+                                picked.Id);
+                            CloseSheet();
+                        },
+                        L10n.T("Use whole subscription") +
+                            SelectedSuffix(wholeSelected),
+                        rowTag: "subscription-whole:" + entry.Id,
+                        help: L10n.T("Use this subscription"),
+                        bold: true));
+                    if (entry.Configs.Count == 0)
+                        detailStack.Children.Add(EmptyNote(
+                            L10n.T(
+                                "No configs in this subscription.")));
+                    foreach (var config in entry.Configs
+                                 .Take(_openSubscriptionShown))
                     {
                         var pickedConfig = config;
                         var configSelected =
                             state.PoolSelection == pool &&
-                            (_exactPickRaw ?? state.ExactPickRaw) == config.Raw;
-                        body.Children.Add(Entry(
-                            config.Name, config.Detail, configSelected,
+                            (_exactPickRaw ?? state.ExactPickRaw) ==
+                                config.Raw;
+                        detailStack.Children.Add(Entry(
+                            config.Name, config.Detail,
+                            configSelected,
                             () =>
                             {
                                 _exactPickRaw = pickedConfig.Raw;
@@ -5103,14 +5947,55 @@ public partial class MainWindow : Window
                                     picked.Id, pickedConfig.Raw);
                                 CloseSheet();
                             },
-                            config.Name + SelectedSuffix(configSelected),
-                            rowTag: "subscription-config:" + entry.Id +
-                                ":" + config.Raw,
+                            config.Name +
+                                SelectedSuffix(configSelected),
+                            rowTag: "subscription-config:" +
+                                entry.Id + ":" + config.Raw,
                             help: L10n.T("Use this config") +
                                 ". " + config.Detail,
                             indent: 18.4));
                     }
+                    var remaining = entry.Configs.Count -
+                        _openSubscriptionShown;
+                    if (remaining > 0)
+                    {
+                        var showMore = new Button
+                        {
+                            Content = new TextBlock
+                            {
+                                Text = L10n.T("Show more configs") +
+                                    $" ({remaining})",
+                                FontSize = 16,
+                                FontFamily = DisplayFont(),
+                                Foreground = Role("Primary"),
+                                HorizontalAlignment =
+                                    HorizontalAlignment.Center,
+                            },
+                            Style = (Style)FindResource("RowButton"),
+                            MinHeight = 55.2,
+                            Padding = new Thickness(
+                                9.2, 13.8, 9.2, 13.8),
+                            Tag = "subscription-more:" + entry.Id,
+                        };
+                        SetName(showMore,
+                            L10n.T("Show more configs"));
+                        showMore.Click += (_, _) =>
+                        {
+                            _openSubscriptionShown += 200;
+                            BuildCountryRows();
+                        };
+                        detailStack.Children.Add(showMore);
+                    }
+                    cardStack.Children.Add(detailStack);
                 }
+                body.Children.Add(new Border
+                {
+                    Style = (Style)FindResource("SectionCard"),
+                    BorderBrush = selected
+                        ? Role("Primary")
+                        : Role("OutlineVariant"),
+                    Child = cardStack,
+                });
             }
         }
         var automaticSelected = state.PoolSelection.Length == 0;
@@ -5493,40 +6378,182 @@ public partial class MainWindow : Window
     // ---- first run and announcements ----
     // One centered dialogue shape, Android welcome shape. Every
     // dismissal road (button, link, scrim, Esc) runs the same
-    // callback once; modal panels do not drag.
+    // callback once; modal panels do not drag. An announcement
+    // may hold every road shut for its dismiss delay, Got it
+    // or Not now disabled under the countdown, Support free
+    // beside it on a donation action, and wears the donation
+    // glow wash behind its words; plain dialogues do neither.
+    // Power stands blocked behind an announcement and the
+    // support flow until both close. Only an
+    // announcement body is markdown; the first-run notice and
+    // plain messages keep the exact plain road, so a translated
+    // sentence carrying a star or an underscore can never turn
+    // into styling nobody wrote.
+    //
+    // Height is fitted to the whole message, never fixed: the
+    // sheet takes its natural content height, capped at the
+    // settings menu height exactly. SettingsSheet stretches
+    // with a 9.2 margin on every side, so its outer height is
+    // the client height minus 18.4, and that is the cap. The
+    // dialogue stays a floating panel like settings at every
+    // height, centered with the same 9.2 margin, the same
+    // width road and the same rounded PanelBorder, so even at
+    // the cap it never goes fullscreen or docks. Past the cap
+    // only the body scrolls: the title row and the button row
+    // are Auto rows outside the star scroll row, so the
+    // buttons stay pinned and visible however long the
+    // message runs. The star row alone could not do this,
+    // because a star row inside an auto height border takes
+    // the whole available height and the sheet stood at full
+    // height for a one line message; the explicit fitted
+    // height is what makes the sheet shrink to its content.
+    internal static double DialogueCapFor(double clientHeight) =>
+        Math.Max(0, clientHeight - 18.4);
+
+    internal static double DialogueHeightFor(
+        double naturalHeight, double clientHeight) =>
+        Math.Min(Math.Max(0, naturalHeight),
+            DialogueCapFor(clientHeight));
+
+    // Measures title, body and buttons at the sheet inner
+    // width, in the current language, font and flow
+    // direction, so wrapping, RTL bullet margins and button
+    // labels all count at the size they will render. Called
+    // on open, on resize while open, and after every dialogue
+    // re-render, which is where a language or font change
+    // lands. DesiredSize already carries each element margin,
+    // so only the scroll viewer margins, whose content is
+    // measured directly, are added by hand.
+    private void FitDialogueHeight(bool measureContent = true) =>
+        FitFloatingPanelHeight(DialogueSheet, DialogueTitle,
+            DialogueScroll, DialogueBody, DialogueButtons,
+            measureContent);
+
+    // The one fitted floating height road, announcement and
+    // donation dialogues alike: same width, same cap, same
+    // measure, so the two floating panels can never drift.
+    private void FitFloatingPanelHeight(
+        Border sheet, FrameworkElement header,
+        ScrollViewer scroll, StackPanel body,
+        FrameworkElement? footer, bool measureContent)
+    {
+        if (ClientWidth <= 0 || ClientHeight <= 0) return;
+        sheet.Width = Math.Min(690, ClientWidth * 0.9);
+        sheet.MaxHeight = DialogueCapFor(ClientHeight);
+        if (!measureContent) return;
+        var innerWidth = Math.Max(0, sheet.Width
+            - sheet.Padding.Left
+            - sheet.Padding.Right
+            - sheet.BorderThickness.Left
+            - sheet.BorderThickness.Right);
+        var measure = new Size(
+            innerWidth, double.PositiveInfinity);
+        header.Measure(measure);
+        body.Measure(measure);
+        footer?.Measure(measure);
+        var natural = sheet.Padding.Top
+            + sheet.Padding.Bottom
+            + sheet.BorderThickness.Top
+            + sheet.BorderThickness.Bottom
+            + header.DesiredSize.Height
+            + scroll.Margin.Top
+            + scroll.Margin.Bottom
+            + body.DesiredSize.Height
+            + (footer?.DesiredSize.Height ?? 0);
+        // Ceiling, so a fractional line height can never clip
+        // the last line into a one pixel scroll. The cap is
+        // applied after, so the ceiling never passes it.
+        var height = DialogueHeightFor(
+            Math.Ceiling(natural), ClientHeight);
+        if (double.IsNaN(sheet.Height) ||
+            Math.Abs(sheet.Height - height) > 0.01)
+            sheet.Height = height;
+    }
+
     public void ShowDialogue(string title, string body,
         string closeLabel, string? linkLabel = "", string? linkUrl = "",
-        Action? dismissed = null)
+        Action? dismissed = null, bool markdown = false,
+        bool announcement = false, int dismissDelaySeconds = 0,
+        AnnouncementAction action = AnnouncementAction.None)
     {
+        // A new message replaces any wait the last one held;
+        // its own delay, clamped to the contract cap, starts
+        // when the panel stands open below.
+        _dialogueCountdownTimer.Stop();
+        _dialogueCountdownRunning = false;
         _dialogueTitle = title ?? "";
         _dialogueBody = body ?? "";
         _dialogueCloseLabel = closeLabel ?? "";
         _dialogueLinkLabel = linkLabel ?? "";
         _dialogueLinkUrl = linkUrl ?? "";
         _dialogueDismissed = dismissed;
+        _dialogueMarkdown = markdown;
+        _dialogueAnnouncement = announcement;
+        _dialogueAction = action;
+        _dialogueDismissRemaining = TimeSpan.FromSeconds(
+            Math.Clamp(dismissDelaySeconds, 0,
+                Announcements.MaxDismissDelaySeconds));
+        _dialogueDismissAppliedKey = "";
         _dialogueRenderKey = "";
         RenderDialogueTexts();
+        // A new message starts at its first line, never at
+        // wherever the last long announcement was scrolled to.
+        DialogueScroll.ScrollToTop();
         ShowPanel(DialoguePanel, DialogueSheet, sheet: false);
+        ApplyDialogueDismissState();
+        SyncDialogueCountdown();
+        UpdateAnnouncementGlow();
+        SyncPowerBlock();
     }
+
+    // Power stands blocked while an announcement dialogue or
+    // the support flow it opened is on screen, or a launch
+    // flow still waits behind either. One flag into the
+    // intents gate, refreshed at every transition, so hero,
+    // tray, second launch and connect-on-start all meet the
+    // same wall.
+    private void SyncPowerBlock() =>
+        _app.Intents.PowerBlocked =
+            _announcementFlowClosed is not null ||
+            _supportFlowOpen ||
+            (_dialogueAnnouncement &&
+             DialoguePanel.Visibility == Visibility.Visible);
 
     private string _dialogueRenderKey = "";
 
     private void RenderDialogueTexts()
     {
+        // The glow gate reads live panel, window and system
+        // animation state, so it runs before the signature
+        // guard: a reduced-motion flip beside an open
+        // announcement parks the flow on this tick, the
+        // donation card road in this seat.
+        UpdateAnnouncementGlow();
         var key = L10n.Language + "|" +
             _app.Palette.GetHashCode() + "|" + _dialogueTitle + "|" +
             _dialogueBody + "|" + _dialogueCloseLabel + "|" +
-            _dialogueLinkLabel + "|" + _dialogueLinkUrl;
-        if (key == _dialogueRenderKey) return;
+            _dialogueLinkLabel + "|" + _dialogueLinkUrl + "|" +
+            _dialogueMarkdown + "|" + _dialogueAnnouncement +
+            "|" + _dialogueAction;
+        if (key == _dialogueRenderKey)
+        {
+            ApplyDialogueDismissState();
+            return;
+        }
         _dialogueRenderKey = key;
         DialogueTitle.Text = _dialogueTitle.Length > 0
             ? _dialogueTitle : L10n.T("Announcement");
         DialogueTitle.FontFamily = DisplayFont();
+        PaintAnnouncementGlow();
         BuildDialogueBody(_dialogueBody);
+        // Fresh body links stand enabled by birth; the
+        // dismiss state reapplies over them below.
+        _dialogueDismissAppliedKey = "";
         DialogueCloseButton.Content = _dialogueCloseLabel;
         DialogueLinkButton.Content = _dialogueLinkLabel.Length > 0
             ? _dialogueLinkLabel : L10n.T("Open link");
-        var hasLink = _dialogueLinkUrl.Length > 0;
+        var hasLink = _dialogueLinkUrl.Length > 0 ||
+            _dialogueAction == AnnouncementAction.Donation;
         DialogueButtons.ColumnDefinitions[1].Width =
             new GridLength(hasLink ? 18.4 : 0);
         DialogueLinkButton.Visibility = hasLink
@@ -5538,22 +6565,61 @@ public partial class MainWindow : Window
         DialogueCloseButton.FontFamily = DisplayFont();
         DialogueLinkButton.FontFamily = DisplayFont();
         SetName(DialogueScroll, DialogueTitle.Text);
-        SetAccess(DialogueCloseButton, "Alt+X",
+        SetAccess(DialogueCloseButton,
+            _dialogueAction == AnnouncementAction.Donation
+                ? "Alt+N" : "Alt+X",
             _dialogueCloseLabel);
-        SetAccess(DialogueLinkButton, "Alt+O",
+        SetAccess(DialogueLinkButton,
+            _dialogueAction == AnnouncementAction.Donation
+                ? "Alt+S" : "Alt+O",
             DialogueLinkButton.Content?.ToString() ?? "");
+        // Countdown label and disabled state land before the
+        // fit, so the wider held label is what gets measured.
+        ApplyDialogueDismissState();
         LayoutFractionSheets();
+        // Fit after the fraction layout, so button padding and
+        // the button row margin stand at their rendered values
+        // when the content is measured.
+        FitDialogueHeight();
     }
 
     private void BuildDialogueBody(string body)
     {
-        DialogueBody.Inlines.Clear();
+        DialogueBody.Children.Clear();
+        _dialogueBodyLinks.Clear();
+        if (_dialogueMarkdown)
+        {
+            var blocks = Announcements.ParseBodyMarkdown(body);
+            for (var i = 0; i < blocks.Count; i++)
+                DialogueBody.Children.Add(
+                    NoteBlockView(blocks[i], i == 0, dialogue: true));
+            if (blocks.Count > 0) return;
+            // A body that parses to nothing (a rule alone, a
+            // bare heading mark) still shows its literal words:
+            // the dialogue is never a blank card.
+            if (body.Trim().Length == 0) return;
+        }
+        DialogueBody.Children.Add(PlainDialogueText(body));
+    }
+
+    // The plain road, exact as the dialogue always was: one
+    // 16/20 wrapped text block, bare https addresses tappable,
+    // everything else literal. The first-run notice rides this
+    // road, and so does the markdown fallback above.
+    private TextBlock PlainDialogueText(string body)
+    {
+        var text = new TextBlock
+        {
+            FontSize = 16,
+            LineHeight = 20,
+            TextWrapping = TextWrapping.Wrap,
+        };
         var links = Announcements.BodyLinks(body);
         var at = 0;
         foreach (var link in links)
         {
             if (link.Start > at)
-                DialogueBody.Inlines.Add(
+                text.Inlines.Add(
                     new System.Windows.Documents.Run(body[at..link.Start]));
             var hyperlink = new System.Windows.Documents.Hyperlink(
                 new System.Windows.Documents.Run(link.Url))
@@ -5561,27 +6627,62 @@ public partial class MainWindow : Window
                 NavigateUri = new Uri(link.Url),
                 Foreground = Role("Primary"),
             };
-            hyperlink.Click += (_, _) => OpenUrl(link.Url);
-            DialogueBody.Inlines.Add(hyperlink);
+            var url = link.Url;
+            hyperlink.Click += (_, _) =>
+            {
+                if (!DialogueDismissHeld) OpenUrl(url);
+            };
+            _dialogueBodyLinks.Add(hyperlink);
+            text.Inlines.Add(hyperlink);
             at = link.End;
         }
         if (at < body.Length)
-            DialogueBody.Inlines.Add(
+            text.Inlines.Add(
                 new System.Windows.Documents.Run(body[at..]));
+        return text;
     }
 
-    public void ShowAnnouncement(
-        Announcement announcement, AppController controller)
+    // One announcement, never stacked: an open overlay
+    // refuses it and the caller keeps it for later. The
+    // launch road may replace the first-run dialogue still
+    // fading out, welcome first, announcement second, power
+    // after both. A donation action wears two buttons:
+    // Support primary and free at once, opening the donation
+    // dialogue, Not now secondary under the dismiss
+    // countdown. flowClosed runs once the announcement is
+    // dismissed or the support flow closes, whichever road
+    // the user took.
+    public bool ShowAnnouncement(
+        Announcement announcement, AppController controller,
+        Action? flowClosed = null,
+        bool replaceClosingDialogue = false)
     {
-        if (AnyOverlayOpen) return;
+        var open = OverlayStack()
+            .Where(overlay =>
+                overlay.Panel.Visibility == Visibility.Visible)
+            .ToList();
+        if (open.Count > 0 &&
+            !(replaceClosingDialogue && open.Count == 1 &&
+              open[0].Panel == DialoguePanel))
+            return false;
+        _announcementFlowClosed = flowClosed;
+        var donation =
+            announcement.Action == AnnouncementAction.Donation;
         ShowDialogue(
             announcement.Title(L10n.Language),
             announcement.Body(L10n.Language),
-            L10n.T("Got it"),
-            announcement.LinkUrl.Length > 0
-                ? announcement.LinkLabel(L10n.Language) : "",
-            announcement.LinkUrl,
-            () => controller.DismissAnnouncement(announcement.Id));
+            donation ? L10n.T("Not now") : L10n.T("Got it"),
+            donation ? L10n.T("Support")
+                : announcement.LinkUrl.Length > 0
+                    ? announcement.LinkLabel(L10n.Language) : "",
+            donation ? "" : announcement.LinkUrl,
+            () => controller.DismissAnnouncement(announcement.Id),
+            markdown: true,
+            announcement: true,
+            dismissDelaySeconds: announcement.DismissDelaySeconds,
+            action: announcement.Action);
+        SyncPowerBlock();
+        return true;
     }
 
     public void ShowFirstRunNotice(Action? dismissed = null)
@@ -5597,24 +6698,291 @@ public partial class MainWindow : Window
         _app.SaveSettings();
     }
 
-    private void CloseDialogue()
+    // Every dismissal road asks this one gate: Got it or
+    // Not now, the link button, body links, scrim, Esc and
+    // Alt+X. While the delay holds, none of them acts, and
+    // the link roads do not even open their address, so the
+    // pause cannot be escaped into the browser either. A
+    // donation action dialogue answers only its two buttons:
+    // scrim, Esc and Alt+X never dismiss it, held or free,
+    // so the choice cannot be bypassed. Support stands free
+    // during the countdown; choosing it is never held.
+    private bool DialogueDismissHeld =>
+        !Announcements.CanDismiss(_dialogueDismissRemaining);
+
+    private void CloseDialogue(
+        bool viaDismissButton = false, bool supportFlow = false)
     {
         if (DialoguePanel.Visibility != Visibility.Visible) return;
+        if (DialogueDismissHeld && !supportFlow) return;
+        if (_dialogueAction == AnnouncementAction.Donation &&
+            !viaDismissButton && !supportFlow)
+            return;
+        // Timer cleanup at close start, never after the fade:
+        // the countdown and the glow both park here, and the
+        // next dialogue starts from a clean wait.
+        _dialogueCountdownTimer.Stop();
+        _dialogueCountdownRunning = false;
+        _dialogueDismissRemaining = TimeSpan.Zero;
+        _dialogueAnnouncement = false;
+        _dialogueAction = AnnouncementAction.None;
+        StopAnnouncementGlow();
+        UpdateAnnouncementGlow();
         var dismissed = _dialogueDismissed;
         _dialogueDismissed = null;
         _dialogueLinkUrl = "";
+        // The launch flow waits across the support modal and
+        // runs when that closes; every other road spends it
+        // here, after the power gate opens, so the connect
+        // it releases is never eaten by the block it waited
+        // behind.
+        var flowClosed = supportFlow
+            ? null : _announcementFlowClosed;
+        if (!supportFlow) _announcementFlowClosed = null;
         HidePanel(DialoguePanel, DialogueSheet, sheet: false);
         dismissed?.Invoke();
+        SyncPowerBlock();
+        flowClosed?.Invoke();
     }
 
     private void OnDialogueClose(object sender, RoutedEventArgs e) =>
+        CloseDialogue(viaDismissButton: true);
+
+    private void OnDialogueScrim(object sender, RoutedEventArgs e) =>
         CloseDialogue();
 
     private void OnDialogueLink(object sender, RoutedEventArgs e)
     {
+        if (_dialogueAction == AnnouncementAction.Donation)
+        {
+            OpenSupportFlow();
+            return;
+        }
+        if (DialogueDismissHeld) return;
         if (_dialogueLinkUrl.Length > 0)
             OpenUrl(_dialogueLinkUrl);
-        CloseDialogue();
+        CloseDialogue(viaDismissButton: true);
+    }
+
+    // Support: the announcement is dismissed for good, the
+    // donation dialogue opens as the modal, and power stays
+    // blocked until it closes and returns the user to the
+    // surface. The launch flow runs at that close, in
+    // HidePanel Complete.
+    private void OpenSupportFlow()
+    {
+        if (_dialogueAction != AnnouncementAction.Donation)
+            return;
+        _supportFlowOpen = true;
+        SyncPowerBlock();
+        CloseDialogue(supportFlow: true);
+        RenderDonationDialogue();
+        ShowPanel(DonationPanel, DonationSheet, sheet: false);
+        SyncPowerBlock();
+    }
+
+    // Got it or Not now disabled under its countdown, the
+    // link button and body links disabled with it, Support
+    // free throughout, all freed in the same
+    // apply the moment the wait ends. The label carries the
+    // seconds still to wait, Persian digits in Persian, and
+    // the automation name carries the same words, so a
+    // screen reader hears the held state the eye sees.
+    private void ApplyDialogueDismissState()
+    {
+        var held = DialogueDismissHeld;
+        var seconds = Announcements.DismissRemainingSeconds(
+            _dialogueDismissRemaining);
+        var key = held + "|" + seconds + "|" + L10n.Language +
+            "|" + _dialogueCloseLabel + "|" +
+            _dialogueBodyLinks.Count;
+        if (key == _dialogueDismissAppliedKey) return;
+        _dialogueDismissAppliedKey = key;
+        DialogueCloseButton.IsEnabled = !held;
+        // Support is never held by the countdown; a plain
+        // link button waits with Got it.
+        DialogueLinkButton.IsEnabled = !held ||
+            _dialogueAction == AnnouncementAction.Donation;
+        foreach (var link in _dialogueBodyLinks)
+            link.IsEnabled = !held;
+        var label = _dialogueCloseLabel;
+        if (held)
+        {
+            var digits = seconds.ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
+            if (L10n.IsFa) digits = L10n.FaNum(digits);
+            label += " (" + digits + ")";
+        }
+        DialogueCloseButton.Content = label;
+        SetAccess(DialogueCloseButton,
+            _dialogueAction == AnnouncementAction.Donation
+                ? "Alt+N" : "Alt+X",
+            label);
+    }
+
+    // The wait counts only while the dialogue is readable:
+    // open, window shown and unminimized, nothing covering
+    // it. Every other state freezes the remaining time and
+    // stops the timer, so no tick burns in the tray and the
+    // pause cannot be waited out unseen.
+    private bool DialogueReadable =>
+        DialoguePanel.Visibility == Visibility.Visible &&
+        IsVisible &&
+        WindowState != WindowState.Minimized &&
+        DonationPanel.Visibility != Visibility.Visible &&
+        UpdatePanel.Visibility != Visibility.Visible;
+
+    private void SyncDialogueCountdown()
+    {
+        var run = _dialogueDismissRemaining > TimeSpan.Zero &&
+            DialogueReadable;
+        if (run && !_dialogueCountdownRunning)
+        {
+            _dialogueCountdownRunning = true;
+            _dialogueCountdownLastTick = DateTime.UtcNow;
+            _dialogueCountdownTimer.Start();
+        }
+        else if (!run && _dialogueCountdownRunning)
+        {
+            // Settle the readable stretch up to this moment,
+            // then freeze what is left.
+            StepDialogueCountdown();
+            _dialogueCountdownRunning = false;
+            _dialogueCountdownTimer.Stop();
+        }
+    }
+
+    private void StepDialogueCountdown()
+    {
+        if (!_dialogueCountdownRunning) return;
+        var now = DateTime.UtcNow;
+        var elapsed = now - _dialogueCountdownLastTick;
+        _dialogueCountdownLastTick = now;
+        if (elapsed > TimeSpan.Zero)
+            _dialogueDismissRemaining -= elapsed;
+        if (_dialogueDismissRemaining <= TimeSpan.Zero)
+        {
+            _dialogueDismissRemaining = TimeSpan.Zero;
+            _dialogueCountdownRunning = false;
+            _dialogueCountdownTimer.Stop();
+        }
+        ApplyDialogueDismissState();
+    }
+
+    // ---- announcement glow ----
+    // The donation card flow behind the dialogue words: one
+    // phase over the same 20 second loop, gradient translated
+    // by two mirrored spans, two white spots drifting against
+    // each other, redraws throttled to about 20 a second,
+    // transform only, text above every layer and never
+    // animated. It runs only while the announcement is on
+    // screen in a shown, unminimized window with system
+    // animation on; hiding, minimizing, covering or reduced
+    // motion freezes it where it stands, reduced motion
+    // leaving the wash standing still, and high contrast
+    // takes the wash away whole so the system colors stand.
+    private void PaintAnnouncementGlow()
+    {
+        var palette = _app.Palette;
+        if (DialogueGradientBorder.Background
+            is LinearGradientBrush dialogueGradient)
+        {
+            static (byte, byte, byte) Rgb(Color color) =>
+                (color.R, color.G, color.B);
+            var stops = DonationGlow.Stops(Rgb(palette.Primary),
+                Rgb(palette.Secondary), Rgb(palette.Tertiary),
+                Rgb(palette.OnPrimary));
+            for (var i = 0; i < stops.Length &&
+                 i < dialogueGradient.GradientStops.Count; i++)
+                dialogueGradient.GradientStops[i].Color =
+                    Color.FromRgb(stops[i].R, stops[i].G,
+                        stops[i].B);
+            dialogueGradient.Opacity =
+                Announcements.GlowWashOpacity;
+        }
+    }
+
+    private void ClipAnnouncementGlow()
+    {
+        var width = DialogueGlowSurface.ActualWidth;
+        var height = DialogueGlowSurface.ActualHeight;
+        if (width <= 0 || height <= 0) return;
+        DialogueGlowSurface.Clip = new RectangleGeometry(
+            new Rect(0, 0, width, height), 32.2, 32.2);
+        if (DialogueGradientBorder.Background
+            is LinearGradientBrush dialogueGradient)
+        {
+            dialogueGradient.StartPoint = new Point(0, 0);
+            dialogueGradient.EndPoint =
+                new Point(width * 2, height * 0.6);
+        }
+        DialogueGlowCanvas.Width = width;
+        DialogueGlowCanvas.Height = height;
+        DialogueGlowA.Width = DialogueGlowA.Height = width * 1.1;
+        Canvas.SetLeft(DialogueGlowA, width * (0.22 - 0.55));
+        Canvas.SetTop(DialogueGlowA, height * 0.15 - width * 0.55);
+        DialogueGlowB.Width = DialogueGlowB.Height = width;
+        Canvas.SetLeft(DialogueGlowB, width * (0.82 - 0.5));
+        Canvas.SetTop(DialogueGlowB, height * 0.95 - width * 0.5);
+        ApplyAnnouncementGlowPhase();
+    }
+
+    private void UpdateAnnouncementGlow()
+    {
+        var open = _dialogueAnnouncement &&
+            DialoguePanel.Visibility == Visibility.Visible;
+        DialogueGlowSurface.Visibility = open &&
+            !SystemParameters.HighContrast
+            ? Visibility.Visible : Visibility.Collapsed;
+        var animate = Announcements.ShouldAnimateGlow(
+            open, IsVisible,
+            WindowState == WindowState.Minimized,
+            DonationPanel.Visibility == Visibility.Visible ||
+            UpdatePanel.Visibility == Visibility.Visible,
+            ReducedMotion, SystemParameters.HighContrast);
+        if (animate == _announcementGlowRunning) return;
+        if (animate) StartAnnouncementGlow();
+        else StopAnnouncementGlow();
+    }
+
+    private void StartAnnouncementGlow()
+    {
+        _announcementGlowRunning = true;
+        _announcementGlowPhaseAtStart = _announcementGlowPhase;
+        _announcementGlowStartedAt = DateTime.UtcNow;
+        _announcementGlowTimer.Start();
+        ApplyAnnouncementGlowPhase();
+    }
+
+    private void StepAnnouncementGlow()
+    {
+        if (!_announcementGlowRunning) return;
+        _announcementGlowPhase = (_announcementGlowPhaseAtStart +
+            (DateTime.UtcNow - _announcementGlowStartedAt)
+                .TotalSeconds / DonationGlow.FlowSeconds) % 1;
+        ApplyAnnouncementGlowPhase();
+    }
+
+    private void StopAnnouncementGlow()
+    {
+        // Freeze where it stands: settle the phase first, so
+        // the parked wash and the next resume both continue
+        // from the pose on screen.
+        StepAnnouncementGlow();
+        _announcementGlowRunning = false;
+        _announcementGlowTimer.Stop();
+        ApplyAnnouncementGlowPhase();
+    }
+
+    private void ApplyAnnouncementGlowPhase()
+    {
+        _announcementGradientTransform.X =
+            -4 * _announcementGlowPhase *
+            DialogueGlowSurface.ActualWidth;
+        var drift = DonationGlow.Drift(_announcementGlowPhase) *
+            0.14 * DialogueGlowSurface.ActualWidth;
+        _announcementGlowATransform.X = drift;
+        _announcementGlowBTransform.X = -drift;
     }
 
     // ---- session steps and log sheet ----
@@ -7666,6 +9034,14 @@ public partial class MainWindow : Window
         }
         else travel = 9.2;
         panel.Visibility = Visibility.Visible;
+        // About opening starts the donation glow, the donation
+        // dialogue opening over it parks it, one gate decides.
+        // The announcement glow and the dismiss countdown
+        // read the same panel change: an announcement opening
+        // starts both, a panel covering it freezes both.
+        UpdateDonationGlow();
+        UpdateAnnouncementGlow();
+        SyncDialogueCountdown();
         var startY = double.IsNaN(fromY) ? travel : fromY;
         // Android duration scales with the fraction still to
         // travel: center panels by opacity distance coerced
@@ -7726,6 +9102,7 @@ public partial class MainWindow : Window
             var p when p == AddSubscriptionPanel =>
                 AddSubscriptionTitle.Text,
             var p when p == DialoguePanel => DialogueTitle.Text,
+            var p when p == DonationPanel => DonationTitle.Text,
             var p when p == UpdatePanel => UpdateTitle.Text,
             _ => "",
         };
@@ -7774,6 +9151,12 @@ public partial class MainWindow : Window
         if (panel.Visibility != Visibility.Visible ||
             !border.IsHitTestVisible)
             return;
+        // About leaving parks the donation glow at hide start,
+        // never after the fade; the dialogue leaving lets the
+        // gate resume it in Complete below. The announcement
+        // dialogue leaving parks its own glow the same way.
+        if (panel == AboutPanel) StopDonationGlow();
+        if (panel == DialoguePanel) StopAnnouncementGlow();
         border.IsHitTestVisible = false;
         if (border.IsKeyboardFocusWithin)
         {
@@ -7805,6 +9188,25 @@ public partial class MainWindow : Window
             scale.ScaleX = 1;
             scale.ScaleY = 1;
             _sheetLift[border] = 0;
+            UpdateDonationGlow();
+            // A covering panel gone resumes the announcement
+            // glow and the dismiss countdown it froze.
+            UpdateAnnouncementGlow();
+            SyncDialogueCountdown();
+            // The support modal gone returns the user to the
+            // surface: power opens and the launch flow it
+            // held runs, next announcement or connect. Every
+            // donation close road lands here, scrim, Esc,
+            // Alt+X and the close button alike.
+            if (panel == DonationPanel && _supportFlowOpen)
+            {
+                _supportFlowOpen = false;
+                var flowClosed = _announcementFlowClosed;
+                _announcementFlowClosed = null;
+                SyncPowerBlock();
+                flowClosed?.Invoke();
+            }
+            else SyncPowerBlock();
         }
         if (sheet)
         {
@@ -8128,13 +9530,14 @@ public partial class MainWindow : Window
     // closes in, topmost first, and exactly the XAML z-order
     // read backwards. RootGrid declares Settings, Share,
     // About, Country, Log, Speed, Cleanness, AddSubscription,
-    // Dialogue, Update, so Update stands topmost on screen
+    // Dialogue, Donation, Update, so Update stands topmost
     // and first here; Tab, PageUp, PageDown, mnemonics and
     // Escape all act on the overlay the user actually sees
     // on top, never one buried under it.
     private (Grid Panel, Border Border)[] OverlayStack() => new[]
     {
         (UpdatePanel, UpdateSheet),
+        (DonationPanel, DonationSheet),
         (DialoguePanel, DialogueSheet),
         (AddSubscriptionPanel, AddSubscriptionSheet),
         (CleannessPanel, CleannessSheet),
@@ -8169,7 +9572,8 @@ public partial class MainWindow : Window
                     IsEnabled: true } element =>
                     element is not Control control ||
                     control.IsTabStop,
-                ContentElement { Focusable: true } => true,
+                ContentElement
+                    { Focusable: true, IsEnabled: true } => true,
                 _ => false,
             };
             if (focusable && node is IInputElement inputElement)
@@ -8371,7 +9775,8 @@ public partial class MainWindow : Window
                     CloseDialogue();
                 else HidePanel(closing.Panel, closing.Border,
                     sheet: closing.Panel != SharePanel &&
-                           closing.Panel != AboutPanel);
+                           closing.Panel != AboutPanel &&
+                           closing.Panel != DonationPanel);
                 e.Handled = true;
                 return;
             }
@@ -8384,6 +9789,8 @@ public partial class MainWindow : Window
         // Update before Dialogue, matching the z-order.
         if (UpdatePanel.Visibility == Visibility.Visible)
             HidePanel(UpdatePanel, UpdateSheet, sheet: true);
+        else if (DonationPanel.Visibility == Visibility.Visible)
+            HidePanel(DonationPanel, DonationSheet, sheet: false);
         else if (DialoguePanel.Visibility == Visibility.Visible)
             CloseDialogue();
         else if (AddSubscriptionPanel.Visibility == Visibility.Visible)
@@ -8464,12 +9871,13 @@ public partial class MainWindow : Window
     {
         SettingsPanel, SharePanel, AboutPanel, CountryPanel,
         LogPanel, SpeedPanel, CleannessPanel, AddSubscriptionPanel,
-        DialoguePanel, UpdatePanel,
+        DialoguePanel, DonationPanel, UpdatePanel,
     }.Any(panel => panel.Visibility == Visibility.Visible);
 
-    // Shared completion road: Available and Latest clear the
-    // network-off memory, a direct-road transport failure sets
-    // it, every other failure leaves it exactly as it was.
+    // Shared completion road: a check that reached GitHub
+    // clears the network-off memory, a direct-road transport
+    // failure sets it, every other failure leaves it exactly as
+    // it was. The memory is a record only; nothing gates on it.
     public void ApplyUpdateResult(UpdateResult result)
     {
         var settings = _app.Settings;
@@ -8492,9 +9900,67 @@ public partial class MainWindow : Window
             result.Release is { } release &&
             UpdateCheck.ShouldShowAutomatic(
                 release, _app.Settings.DismissedUpdateVersion,
-                _app.Settings.UpdateNetworkOff, AnyOverlayOpen))
-            ShowUpdateDialogue(release);
+                overlayOpen: false))
+        {
+            // An open overlay defers the dialogue, never loses
+            // it: the release is preserved and offered when the
+            // surface frees, the announcement road's bounded
+            // retry. The update dialogue itself standing open is
+            // not a blocker; showing refreshes it in place.
+            if (!AnyOverlayOpen ||
+                UpdatePanel.Visibility == Visibility.Visible)
+                ShowUpdateDialogue(release);
+            else
+            {
+                _pendingAutomaticUpdate = release;
+                _ = OfferPendingAutomaticUpdateAsync();
+            }
+        }
         Render();
+    }
+
+    private ReleaseInfo? _pendingAutomaticUpdate;
+    private bool _pendingAutomaticUpdateOffering;
+
+    private async Task OfferPendingAutomaticUpdateAsync()
+    {
+        if (_pendingAutomaticUpdateOffering) return;
+        _pendingAutomaticUpdateOffering = true;
+        try
+        {
+            for (var tries = 0; tries < 24; tries++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(true);
+                if (_pendingAutomaticUpdate is not { } release)
+                    return;
+                // Dismissed or switched off while waiting: the
+                // preserved offer dies quietly, never resurrects
+                // a version the user already answered.
+                if (!_app.Settings.AutoUpdateCheck ||
+                    !UpdateCheck.ShouldShowAutomatic(
+                        release,
+                        _app.Settings.DismissedUpdateVersion,
+                        overlayOpen: false))
+                {
+                    _pendingAutomaticUpdate = null;
+                    return;
+                }
+                if (!AnyOverlayOpen ||
+                    UpdatePanel.Visibility == Visibility.Visible)
+                {
+                    _pendingAutomaticUpdate = null;
+                    ShowUpdateDialogue(release);
+                    return;
+                }
+            }
+            // Bounded: an overlay held open past the window drops
+            // the offer; the next launch or manual check finds it
+            // again. Nothing polls forever behind the user.
+            _pendingAutomaticUpdate = null;
+        }
+        catch { /* a deferred offer never breaks the window */ }
+        finally { _pendingAutomaticUpdateOffering = false; }
     }
 
     private async void OnUpdate(object sender, RoutedEventArgs e)
@@ -8659,13 +10125,24 @@ public partial class MainWindow : Window
         }
     }
 
-    private UIElement NoteBlockView(NoteBlock block, bool first)
+    // One block renderer for release notes and announcements.
+    // The dialogue road keeps the announcement body at the
+    // dialogue's own 16/20 (a plain announcement paragraph is
+    // the exact text block it always was); release notes keep
+    // their 14/18.2 card size. Headings, markers, depth and
+    // spacing are the same shape on both roads.
+    private UIElement NoteBlockView(
+        NoteBlock block, bool first, bool dialogue = false)
     {
         var heading = block.Kind == "heading";
         var text = new TextBlock
         {
-            FontSize = heading ? block.Level <= 2 ? 22 : 16 : 14,
-            LineHeight = heading ? block.Level <= 2 ? 28 : 21 : 18.2,
+            FontSize = heading
+                ? block.Level <= 2 ? 22 : dialogue ? 18 : 16
+                : dialogue ? 16 : 14,
+            LineHeight = heading
+                ? block.Level <= 2 ? 28 : dialogue ? 23 : 21
+                : dialogue ? 20 : 18.2,
             TextWrapping = TextWrapping.Wrap,
             Foreground = heading ? Role("Primary") : Role("OnSurface"),
             FontFamily = heading ? DisplayFont() : FontFamily,
@@ -8678,6 +10155,19 @@ public partial class MainWindow : Window
                     text.Inlines.Add(
                         new System.Windows.Documents.Run(segment.Text)
                         { FontWeight = FontWeights.Bold });
+                    break;
+                case "italic":
+                    text.Inlines.Add(
+                        new System.Windows.Documents.Run(segment.Text)
+                        { FontStyle = FontStyles.Italic });
+                    break;
+                case "bolditalic":
+                    text.Inlines.Add(
+                        new System.Windows.Documents.Run(segment.Text)
+                        {
+                            FontWeight = FontWeights.Bold,
+                            FontStyle = FontStyles.Italic,
+                        });
                     break;
                 case "code":
                     text.Inlines.Add(
@@ -8698,7 +10188,13 @@ public partial class MainWindow : Window
                                 TextDecorations.Underline,
                         };
                     var url = segment.Url;
-                    hyperlink.Click += (_, _) => OpenUrl(url);
+                    hyperlink.Click += (_, _) =>
+                    {
+                        if (!dialogue || !DialogueDismissHeld)
+                            OpenUrl(url);
+                    };
+                    if (dialogue)
+                        _dialogueBodyLinks.Add(hyperlink);
                     text.Inlines.Add(hyperlink);
                     break;
                 default:
@@ -8729,12 +10225,15 @@ public partial class MainWindow : Window
             var marker = new TextBlock
             {
                 Text = block.Kind == "bullet" ? "●" : block.Number + ".",
-                FontSize = block.Kind == "bullet" ? 8 : 14,
+                FontSize = block.Kind == "bullet"
+                    ? dialogue ? 9 : 8
+                    : dialogue ? 16 : 14,
                 FontFamily = DisplayFont(),
                 FontWeight = FontWeights.Bold,
                 Foreground = Role("Primary"),
                 TextAlignment = TextAlignment.Center,
-                Margin = new Thickness(0, 3.45, 0, 0),
+                Margin = new Thickness(
+                    0, dialogue ? 4 : 3.45, 0, 0),
             };
             grid.Children.Add(marker);
             Grid.SetColumn(text, 1);

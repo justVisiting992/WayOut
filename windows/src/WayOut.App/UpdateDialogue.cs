@@ -7,13 +7,17 @@
 // then the first nonempty section, never a blank card. The
 // parser is markdown-lite and safe by construction: headings,
 // dash, star or plus bullets with depth, numbered items,
-// paragraphs with wrapped lines joined, **bold**, `code` and
-// [label](https://...) links, and nothing else. No HTML is ever
-// parsed; unknown markup degrades to plain text with its marks
-// removed where unambiguous. A block's Text is plain words only;
-// Segments carry the marks, in the flat kinds text, bold, code
-// and link the renderer switches on. Links are https only with
-// a dotted host and no user info, the announcements road. The body is
+// paragraphs with wrapped lines joined, **bold**, *italic*,
+// _italic_, `code` and [label](https://...) links, and nothing
+// else. Announcements additionally turn a bare https address in
+// prose into a link, the road their bodies always had; release
+// notes do not. No HTML is ever parsed: a tag stands as literal
+// text, link inside its attributes included. Unknown or
+// malformed markup degrades to literal plain text. A block's
+// Text is plain words only; Segments carry the marks, in the
+// flat kinds text, bold, italic, code and link the renderer
+// switches on. Links are https only with a dotted host and no
+// user info, the announcements road. The body is
 // untrusted remote text: per-language caps run before rendering
 // so one language cannot starve the other.
 using System.Text;
@@ -173,7 +177,11 @@ public static class ReleaseNotes
 
     // Markdown-lite blocks. Blank lines separate; wrapped lines
     // join. A horizontal rule is decoration, not content.
-    public static List<NoteBlock> Parse(string section)
+    // bareLinks is the announcement road: a bare https address
+    // in prose links too. Release notes leave it off, so an
+    // address quoted in a note stays words.
+    public static List<NoteBlock> Parse(
+        string section, bool bareLinks = false)
     {
         var blocks = new List<NoteBlock>();
         StringBuilder? paragraph = null;
@@ -182,7 +190,8 @@ public static class ReleaseNotes
             if (paragraph is null) return;
             var joined = paragraph.ToString().Trim();
             if (joined.Length > 0)
-                blocks.Add(Make("paragraph", Inline(joined)));
+                blocks.Add(Make(
+                    "paragraph", Inline(joined, bareLinks)));
             paragraph = null;
         }
         foreach (var raw in section.Replace("\r\n", "\n")
@@ -208,7 +217,8 @@ public static class ReleaseNotes
                 // not a block the renderer should lay out.
                 var words = heading.Groups[2].Value.Trim();
                 if (words.Length > 0)
-                    blocks.Add(Make("heading", Inline(words),
+                    blocks.Add(Make(
+                        "heading", Inline(words, bareLinks),
                         level: heading.Groups[1].Value.Length));
                 continue;
             }
@@ -224,7 +234,8 @@ public static class ReleaseNotes
                 var indent = bullet.Groups[1].Value.Sum(
                     c => c == '\t' ? 2 : 1);
                 var depth = Math.Clamp(indent / 2, 0, 2);
-                blocks.Add(Make("bullet", Inline(words),
+                blocks.Add(Make(
+                    "bullet", Inline(words, bareLinks),
                     depth: depth));
                 continue;
             }
@@ -234,7 +245,8 @@ public static class ReleaseNotes
                 Flush();
                 var words = numbered.Groups[2].Value.Trim();
                 if (words.Length > 0)
-                    blocks.Add(Make("numbered", Inline(words),
+                    blocks.Add(Make(
+                        "numbered", Inline(words, bareLinks),
                         number: numbered.Groups[1].Value));
                 continue;
             }
@@ -247,11 +259,13 @@ public static class ReleaseNotes
                 (line.StartsWith("  ") || line.StartsWith('\t')) &&
                 last is { Kind: "bullet" or "numbered" })
             {
-                // Reparse from the marked-up form so bold, code
-                // and link segments survive the join; the block
-                // Text is then rebuilt as plain words only.
+                // Reparse from the marked-up form so bold,
+                // italic, code and link segments survive the
+                // join; the block Text is then rebuilt as plain
+                // words only.
                 var segments = Inline(
-                    Marked(last.Segments) + " " + trimmed);
+                    Marked(last.Segments) + " " + trimmed,
+                    bareLinks);
                 blocks[^1] = last with
                 {
                     Segments = segments,
@@ -284,15 +298,30 @@ public static class ReleaseNotes
         string.Concat(segments.Select(s => s.Kind switch
         {
             "bold" => "**" + s.Text + "**",
+            "bolditalic" => "***" + s.Text + "***",
+            // Reparse with whichever italic mark the words do
+            // not already carry; carrying both, the words stand
+            // plain rather than reparsing into other marks.
+            "italic" => !s.Text.Contains('*')
+                ? "*" + s.Text + "*"
+                : !s.Text.Contains('_')
+                    ? "_" + s.Text + "_"
+                    : s.Text,
             "code" => "`" + s.Text + "`",
             "link" => "[" + s.Text + "](" + s.Url + ")",
             _ => s.Text,
         }));
 
-    // Inline marks: **bold**, `code`, [label](https://url).
-    // Anything malformed stays literal text; a non-https or
-    // user-info link renders as its label only, never tappable.
-    public static List<NoteSegment> Inline(string text)
+    // Inline marks: **bold**, __bold__, *italic*, _italic_,
+    // ***both***, `code`, [label](https://url), and on the
+    // announcement road a bare https address. Anything malformed
+    // stays literal text; a non-https or user-info link renders
+    // as its label only, never tappable, and an unsafe bare
+    // address stays the literal words it was. HTML is literal:
+    // a tag is plain text whole, so an address inside an href
+    // attribute never becomes a link the author hid in markup.
+    public static List<NoteSegment> Inline(
+        string text, bool bareLinks = false)
     {
         var segments = new List<NoteSegment>();
         var plain = new StringBuilder();
@@ -305,17 +334,66 @@ public static class ReleaseNotes
         var i = 0;
         while (i < text.Length)
         {
-            if (text.AsSpan(i).StartsWith("**"))
+            if (TryHtmlTag(text, i, out var tagEnd))
+            {
+                plain.Append(text[i..tagEnd]);
+                i = tagEnd;
+            }
+            else if (bareLinks &&
+                     TryBareLink(text, i, out var bare))
+            {
+                Flush();
+                segments.Add(new NoteSegment(
+                    "link", bare.Url, bare.Url));
+                i += bare.End;
+            }
+            else if (text.AsSpan(i).StartsWith("***") ||
+                     text.AsSpan(i).StartsWith("___"))
+            {
+                var mark = text[i] == '*' ? "***" : "___";
+                var end = text.IndexOf(
+                    mark, i + 3, StringComparison.Ordinal);
+                if (end > i + 3 &&
+                    !char.IsWhiteSpace(text[i + 3]) &&
+                    !char.IsWhiteSpace(text[end - 1]))
+                {
+                    Flush();
+                    segments.Add(new NoteSegment(
+                        "bolditalic",
+                        StripInlineMarks(text[(i + 3)..end])));
+                    i = end + 3;
+                }
+                else plain.Append(text[i++]);
+            }
+            else if (TryUnderscoreBold(text, i, out var boldEnd))
+            {
+                Flush();
+                segments.Add(new NoteSegment(
+                    "bold",
+                    StripInlineMarks(text[(i + 2)..boldEnd])));
+                i = boldEnd + 2;
+            }
+            else if (text.AsSpan(i).StartsWith("**"))
             {
                 var end = text.IndexOf("**", i + 2, StringComparison.Ordinal);
                 if (end > i + 2)
                 {
                     Flush();
                     segments.Add(new NoteSegment(
-                        "bold", text[(i + 2)..end]));
+                        "bold",
+                        StripInlineMarks(text[(i + 2)..end])));
                     i = end + 2;
                 }
                 else plain.Append(text[i++]);
+            }
+            else if (text[i] is '*' or '_' &&
+                     TryItalic(text, i, out var italicEnd))
+            {
+                Flush();
+                segments.Add(new NoteSegment(
+                    "italic",
+                    StripInlineMarks(text[(i + 1)..italicEnd])));
+                i = italicEnd + 1;
             }
             else if (text[i] == '`')
             {
@@ -354,8 +432,8 @@ public static class ReleaseNotes
                     // Marks inside a label are words, not nested
                     // segments the flat contract cannot carry;
                     // show the words without the marks.
-                    var label = text[(i + 1)..close]
-                        .Replace("**", "").Replace("`", "");
+                    var label = StripInlineMarks(
+                        text[(i + 1)..close]);
                     var url = text[(close + 2)..end].Trim();
                     Flush();
                     segments.Add(IsSafeLink(url)
@@ -369,6 +447,154 @@ public static class ReleaseNotes
         }
         Flush();
         return segments;
+    }
+
+    private static bool IsWordChar(char c) =>
+        char.IsLetterOrDigit(c) || c == '_';
+
+    // Italic, fenced so ordinary writing stays literal: the
+    // opening mark cannot sit inside a word (snake_case_names
+    // and a*b stay words), cannot be followed by space (a * b
+    // is multiplication or a list of stars, not emphasis), the
+    // closing mark cannot be preceded by space or followed by
+    // a word character, and the words between carry no second
+    // mark. A glob like *.txt and *.md fails the space fence
+    // and stands literal. Persian and other scripts count as
+    // word characters through IsLetterOrDigit, so emphasis
+    // glued inside a word in any language stays literal too.
+    private static bool TryItalic(
+        string text, int i, out int close)
+    {
+        close = -1;
+        var mark = text[i];
+        if (i + 1 >= text.Length ||
+            char.IsWhiteSpace(text[i + 1]) ||
+            text[i + 1] == mark ||
+            (i > 0 && IsWordChar(text[i - 1])))
+            return false;
+        var end = text.IndexOf(mark, i + 1);
+        if (end <= i + 1 ||
+            char.IsWhiteSpace(text[end - 1]) ||
+            (end + 1 < text.Length &&
+             IsWordChar(text[end + 1])))
+            return false;
+        close = end;
+        return true;
+    }
+
+    // __bold__ under the same fences as italic: glued inside a
+    // word it is part of the word, never emphasis.
+    private static bool TryUnderscoreBold(
+        string text, int i, out int close)
+    {
+        close = -1;
+        if (text[i] != '_' ||
+            !text.AsSpan(i).StartsWith("__") ||
+            i + 2 >= text.Length ||
+            char.IsWhiteSpace(text[i + 2]) ||
+            text[i + 2] == '_' ||
+            (i > 0 && IsWordChar(text[i - 1])))
+            return false;
+        var end = text.IndexOf("__", i + 2, StringComparison.Ordinal);
+        if (end <= i + 2 ||
+            char.IsWhiteSpace(text[end - 1]) ||
+            (end + 2 < text.Length &&
+             IsWordChar(text[end + 2])))
+            return false;
+        close = end;
+        return true;
+    }
+
+    // A tag-shaped run, <b>, </b>, <a href="...">, a comment,
+    // stands literal whole. The scanner never looks inside it,
+    // so markup can neither style text nor smuggle a link.
+    // A lone less-than in prose (a < b, x <3) is not tag
+    // shaped and stays an ordinary character.
+    private static bool TryHtmlTag(
+        string text, int i, out int end)
+    {
+        end = i;
+        if (text[i] != '<' || i + 1 >= text.Length)
+            return false;
+        if (text.AsSpan(i).StartsWith("<!--"))
+        {
+            var commentEnd = text.IndexOf(
+                "-->", i + 4, StringComparison.Ordinal);
+            if (commentEnd < 0) return false;
+            end = commentEnd + 3;
+            return true;
+        }
+        var next = text[i + 1];
+        var shaped = char.IsLetter(next) || next is '!' or '?' ||
+            (next == '/' && i + 2 < text.Length &&
+             char.IsLetter(text[i + 2]));
+        if (!shaped) return false;
+        for (var j = i + 1; j < text.Length; j++)
+        {
+            if (text[j] == '<' || text[j] == '\n') return false;
+            if (text[j] == '>')
+            {
+                end = j + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A bare https address at this exact spot, judged by the
+    // announcements road itself: BodyLinks owns the scheme,
+    // user-info, dotted-host, length and sentence-punctuation
+    // rules, so the markdown road and the plain road can never
+    // disagree about what links. Glued to a word in front
+    // (xhttps://...) it is part of that word, not an address.
+    private static bool TryBareLink(
+        string text, int i, out AnnouncementBodyLink link)
+    {
+        link = null!;
+        if ((i > 0 && IsWordChar(text[i - 1])) ||
+            !text.AsSpan(i).StartsWith(
+                "https://".AsSpan(),
+                StringComparison.OrdinalIgnoreCase))
+            return false;
+        var found = Announcements.BodyLinks(text[i..]);
+        if (found.Count == 0 || found[0].Start != 0)
+            return false;
+        link = found[0];
+        return true;
+    }
+
+    private static readonly Regex NestedMarkRegex = new(
+        @"\*\*\*(.+?)\*\*\*|___(.+?)___|\*\*(.+?)\*\*" +
+        @"|(?<![\p{L}\p{N}_])__(.+?)__(?![\p{L}\p{N}_])|`([^`]+)`",
+        RegexOptions.Compiled);
+    private static readonly Regex NestedItalicRegex = new(
+        @"(?<![\p{L}\p{N}_])\*([^\s*](?:[^*]*[^\s*])?)\*" +
+        @"(?![\p{L}\p{N}_])" +
+        @"|(?<![\p{L}\p{N}_])_([^\s_](?:[^_]*[^\s_])?)_" +
+        @"(?![\p{L}\p{N}_])",
+        RegexOptions.Compiled);
+
+    // Marks nested inside a flat segment (a label, bold or
+    // italic words) are words, not segments the flat contract
+    // cannot carry: show the words without the marks, under
+    // the same word fences, so snake_case inside bold keeps
+    // its underscores. Code never passes through here: its
+    // marks are its literal content.
+    private static string StripInlineMarks(string text)
+    {
+        var stripped = NestedMarkRegex.Replace(
+            text, match =>
+            {
+                for (var g = 1; g < match.Groups.Count; g++)
+                    if (match.Groups[g].Success)
+                        return match.Groups[g].Value;
+                return match.Value;
+            });
+        return NestedItalicRegex.Replace(
+            stripped, match =>
+                match.Groups[1].Success
+                    ? match.Groups[1].Value
+                    : match.Groups[2].Value);
     }
 
     // A link the renderer may turn into a hyperlink and hand to

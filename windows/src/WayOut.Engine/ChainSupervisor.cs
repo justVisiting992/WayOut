@@ -209,6 +209,19 @@ public sealed class ChainSupervisor : IDisposable
     public string? CurrentGatewayEndpoint =>
         Volatile.Read(ref _gatewayEndpoint) ?? CurrentAttempt?.Peer;
 
+    // Standing spawn ends: its token dies and the gateway
+    // clears under the same lock capture writes under, so a
+    // late line from the dead spawn can never resurrect a
+    // stale gateway or pollute the next spawn's evidence.
+    private void InvalidateAetherSpawn()
+    {
+        lock (_evidenceLock)
+        {
+            _aetherSpawnToken = null;
+            Volatile.Write(ref _gatewayEndpoint, null);
+        }
+    }
+
     /// <summary>Both cores alive and the chain declared Running.</summary>
     public bool SpawnAlive =>
         State == ChainState.Running &&
@@ -275,7 +288,7 @@ public sealed class ChainSupervisor : IDisposable
             }
             var generation = Interlocked.Increment(ref _generation);
             lock (_deathLock) { _pendingDeath = null; }
-            Volatile.Write(ref _gatewayEndpoint, null);
+            InvalidateAetherSpawn();
             _evidenceCarrier = attempt.Carrier;
             State = ChainState.Starting;
             try
@@ -309,7 +322,7 @@ public sealed class ChainSupervisor : IDisposable
             {
                 State = ChainState.Failed;
                 CurrentAttempt = null;
-                Volatile.Write(ref _gatewayEndpoint, null);
+                InvalidateAetherSpawn();
                 CurrentCredentials = null;
                 await StopPairLockedAsync("start-failed").ConfigureAwait(false);
                 DeleteChainConfig();
@@ -334,7 +347,7 @@ public sealed class ChainSupervisor : IDisposable
             {
                 State = ChainState.Failed;
                 CurrentAttempt = null;
-                Volatile.Write(ref _gatewayEndpoint, null);
+                InvalidateAetherSpawn();
                 CurrentCredentials = null;
                 await StopPairLockedAsync("disposed").ConfigureAwait(false);
                 DeleteChainConfig();
@@ -460,7 +473,7 @@ public sealed class ChainSupervisor : IDisposable
             {
                 State = ChainState.Failed;
                 CurrentAttempt = null;
-                Volatile.Write(ref _gatewayEndpoint, null);
+                InvalidateAetherSpawn();
                 CurrentCredentials = null;
                 await StopPairLockedAsync("swap-failed").ConfigureAwait(false);
                 DeleteChainConfig();
@@ -528,7 +541,7 @@ public sealed class ChainSupervisor : IDisposable
             await StopPairLockedAsync(initiator).ConfigureAwait(false);
             DeleteChainConfig();
             CurrentAttempt = null;
-            Volatile.Write(ref _gatewayEndpoint, null);
+            InvalidateAetherSpawn();
             CurrentCredentials = null;
             State = ChainState.Stopped;
             _log.Info("chain", $"stopped initiator={initiator}");
@@ -653,8 +666,12 @@ public sealed class ChainSupervisor : IDisposable
         // secondary credentials; caller arguments carry none.
         var through = AetherArguments.ThroughSecondary(builtArguments, credentials);
         var spawnToken = new object();
-        Volatile.Write(ref _aetherSpawnToken, spawnToken);
-        lock (_evidenceLock) _evidence = AetherEvidence.Empty;
+        lock (_evidenceLock)
+        {
+            _aetherSpawnToken = spawnToken;
+            _evidence = AetherEvidence.Empty;
+            Volatile.Write(ref _gatewayEndpoint, null);
+        }
         Interlocked.Increment(ref _aetherSpawnGeneration);
         try
         {
@@ -663,15 +680,20 @@ public sealed class ChainSupervisor : IDisposable
                 line =>
                 {
                     _log.Info("aether", line);
-                    // Gateway capture, spawn-guarded: a replaced
-                    // spawn's late lines never name the standing
-                    // spawn's gateway, learned peer or ghost peer.
-                    if (!ReferenceEquals(
-                            Volatile.Read(ref _aetherSpawnToken), spawnToken))
-                        return;
-                    if (AetherEndpoint.FromLogLine(line) is { } gateway)
-                        Volatile.Write(ref _gatewayEndpoint, gateway);
-                    NoteEvidenceLine(line, generation);
+                    // Gateway and evidence capture, spawn-guarded
+                    // atomically: check and write under the lock
+                    // invalidation takes, so a replaced spawn's
+                    // late line cannot pass the check, lose the
+                    // race to a new spawn, and then write its
+                    // stale gateway or evidence over the new one.
+                    lock (_evidenceLock)
+                    {
+                        if (!ReferenceEquals(_aetherSpawnToken, spawnToken))
+                            return;
+                        if (AetherEndpoint.FromLogLine(line) is { } gateway)
+                            Volatile.Write(ref _gatewayEndpoint, gateway);
+                        NoteEvidenceLineLocked(line);
+                    }
                 }, _job);
         }
         catch (Exception ex)
@@ -687,9 +709,9 @@ public sealed class ChainSupervisor : IDisposable
 
     // Android reader strings, verbatim. 400 counting is h2-only
     // (masque_h2.rs); a 200 resets it, the core's own retry road.
-    private void NoteEvidenceLine(string line, long generation)
+    // Caller holds _evidenceLock and has proven the spawn.
+    private void NoteEvidenceLineLocked(string line)
     {
-        lock (_evidenceLock)
         {
             var e = _evidence with { SawOutput = true };
             if (line.Contains("scan mode=") && e.ScanStartedAt is null)
@@ -940,8 +962,28 @@ public sealed class ChainSupervisor : IDisposable
     // the inbound that feeds it.
     private async Task StopPairLockedAsync(string initiator)
     {
-        await StopOneLockedAsync(isAether: true, initiator).ConfigureAwait(false);
-        await StopOneLockedAsync(isAether: false, initiator).ConfigureAwait(false);
+        // Isolated legs: Aether failing to stop must never
+        // leave Xray running beside it, and the reverse.
+        try
+        {
+            await StopOneLockedAsync(isAether: true, initiator)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Incident("chain",
+                ("leg", "stop-aether"), ("error", ex.GetType().Name));
+        }
+        try
+        {
+            await StopOneLockedAsync(isAether: false, initiator)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Incident("chain",
+                ("leg", "stop-xray"), ("error", ex.GetType().Name));
+        }
     }
 
     private async Task StopOneLockedAsync(bool isAether, string initiator)
@@ -974,7 +1016,12 @@ public sealed class ChainSupervisor : IDisposable
                 ("initiator", initiator),
                 ("pidRecord", "kept"));
         }
-        core.Dispose();
+        try { core.Dispose(); }
+        catch (Exception ex)
+        {
+            _log.Incident(isAether ? "aether" : "xray",
+                ("leg", "dispose"), ("error", ex.GetType().Name));
+        }
     }
 
     // chain.json holds the secondary credentials and every exit
@@ -1023,10 +1070,26 @@ public sealed class ChainSupervisor : IDisposable
             _aether = null;
             _xray = null;
             CurrentAttempt = null;
-            Volatile.Write(ref _gatewayEndpoint, null);
+            InvalidateAetherSpawn();
             CurrentCredentials = null;
-            var aetherGone = aether?.KillAsync(KillWait).GetAwaiter().GetResult() ?? true;
-            var xrayGone = xray?.KillAsync(KillWait).GetAwaiter().GetResult() ?? true;
+            // Isolated legs: one core refusing to die or
+            // dispose must not skip the other core, the
+            // credential config delete, or the job close
+            // that kills whatever survived.
+            var aetherGone = true;
+            var xrayGone = true;
+            try
+            {
+                aetherGone = aether?.KillAsync(KillWait)
+                    .GetAwaiter().GetResult() ?? true;
+            }
+            catch { aetherGone = false; }
+            try
+            {
+                xrayGone = xray?.KillAsync(KillWait)
+                    .GetAwaiter().GetResult() ?? true;
+            }
+            catch { xrayGone = false; }
             if (aetherGone)
             {
                 CoreLeftovers.Delete(_folders.AetherPidFile);
@@ -1035,10 +1098,10 @@ public sealed class ChainSupervisor : IDisposable
             {
                 CoreLeftovers.Delete(_folders.XrayPidFile);
             }
-            aether?.Dispose();
-            xray?.Dispose();
+            try { aether?.Dispose(); } catch { /* job close below */ }
+            try { xray?.Dispose(); } catch { /* job close below */ }
             DeleteChainConfig();
-            _job?.Dispose();
+            try { _job?.Dispose(); } catch { /* last resort already */ }
             _job = null;
         }
         finally

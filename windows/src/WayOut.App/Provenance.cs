@@ -28,6 +28,10 @@ public static class Provenance
         "https://github.com/justVisiting992/WayOut";
     public const string LicenseId = "AGPL-3.0-only";
 
+    // Donation destinations live in Donations.cs, behind the
+    // About donation card. Provenance states signing facts
+    // only and carries no donation road of its own.
+
     // Public pin from scripts/pins.env, verified after signing in
     // CI. This is the self-signed WayOut certificate, like the APK.
     public const string OfficialCertificateSha256 =

@@ -47,9 +47,13 @@ public sealed record ReleaseInfo(
 public enum UpdateVerdict { Newer, NewerNoAsset, Latest, Failed }
 
 // Why a check failed decides both the words shown and whether
-// Android's network-off memory is written. Only a direct-road
+// the network-off memory is written. Only a direct-road
 // transport failure writes it; tunnel, HTTP, parse, arch and
-// refused-road failures never masquerade as no network.
+// refused-road failures never masquerade as no network. The
+// memory is a record only (user order 2026-12-21): it never
+// gates a launch check, the dialogue, or the auto toggle,
+// because one filtered direct road must not silence every
+// future check, and the tunnel road can still reach GitHub.
 public enum UpdateFailure
 {
     None, DirectNetwork, TunnelNetwork, Http, Parse, Arch, Refused,
@@ -69,6 +73,9 @@ public sealed record UpdateResult(
         _ => "Update check failed.",
     };
 }
+
+// The one road a check may take; see UpdateCheck.RoadFor.
+public enum UpdateRoad { Direct, Tunnel, Refused }
 
 public static class UpdateCheck
 {
@@ -92,13 +99,63 @@ public static class UpdateCheck
 
     // Automatic display policy, pure for tests: manual checks
     // always report, automatic checks stay quiet for a dismissed
-    // version, network-off memory, or any open overlay.
+    // version or an open overlay. Network-off memory is not an
+    // input: it must never suppress a found update.
     public static bool ShouldShowAutomatic(
         ReleaseInfo release, string dismissedVersion,
-        bool networkOff, bool overlayOpen) =>
-        !networkOff && !overlayOpen &&
+        bool overlayOpen) =>
+        !overlayOpen &&
         NormalizeVersion(release.Version) !=
             NormalizeVersion(dismissedVersion);
+
+    // The one road a check may take for a connection state,
+    // pure for tests. Direct only from a settled disconnected
+    // app (Error is settled too: the engine already tore down),
+    // tunnel SOCKS only while Connected, and Connecting or
+    // Jammed refuses rather than leaking beside a live entry
+    // or riding a tunnel that is not carrying yet.
+    public static UpdateRoad RoadFor(ConnectionState state) =>
+        state switch
+        {
+            ConnectionState.Connected => UpdateRoad.Tunnel,
+            ConnectionState.Connecting or ConnectionState.Jammed =>
+                UpdateRoad.Refused,
+            _ => UpdateRoad.Direct,
+        };
+
+    // Bounded deadlines per road: a filtered direct road must
+    // fail fast enough that the launch dialogue is not left
+    // hanging, the tunnel road gets the longer bound a chained
+    // exit needs. Neither ever blocks connecting; both run in
+    // the background behind live traffic.
+    public static TimeSpan DeadlineFor(UpdateRoad road) =>
+        road == UpdateRoad.Tunnel
+            ? TimeSpan.FromSeconds(20)
+            : TimeSpan.FromSeconds(10);
+
+    // Launch eligibility, pure for tests: the user's auto
+    // toggle alone decides. Network-off memory rides along as
+    // a named input so tests pin that it changes nothing.
+    public static bool LaunchCheckDue(
+        bool autoUpdateCheck, bool networkOff) => autoUpdateCheck;
+
+    // One connected retry per session, pure for tests: a failed
+    // or refused launch check arms it, a check that reached
+    // GitHub (newer or latest) never does, the auto toggle must
+    // still be on, and an armed or spent retry never re-arms,
+    // so the retry cannot loop.
+    public static bool ShouldArmConnectedRetry(
+        UpdateResult launchResult, bool autoUpdateCheck,
+        bool retryAlreadyArmedOrSpent) =>
+        autoUpdateCheck && !retryAlreadyArmedOrSpent &&
+        launchResult.Verdict == UpdateVerdict.Failed;
+
+    // The armed retry fires only on Connected with the toggle
+    // still on; every other state keeps it armed and waiting.
+    public static bool ConnectedRetryDue(
+        bool armed, bool autoUpdateCheck, ConnectionState state) =>
+        armed && autoUpdateCheck &&
+        state == ConnectionState.Connected;
 
     public static string CurrentVersion()
     {
@@ -350,8 +407,12 @@ public static class UpdateCheck
         return System.Text.Encoding.UTF8.GetString(copy.ToArray());
     }
 
+    // The caller names the road's deadline (DeadlineFor); the
+    // clamp here keeps every road inside the tunnel bound even
+    // if a future caller asks for more.
     public static async Task<UpdateResult> CheckAsync(
-        int? socksPort, CancellationToken ct = default)
+        int? socksPort, TimeSpan deadline,
+        CancellationToken ct = default)
     {
         var current = CurrentVersion();
         if (socksPort is int wanted && wanted is < 1 or > 65535)
@@ -365,11 +426,13 @@ public static class UpdateCheck
             // hostile answer). While connected the check rides
             // the tunnel per-call, never beside it and never
             // pooled across exits (Android rule, same words in
-            // the UI). The 20s bound is the deadline token now,
+            // the UI). The road deadline is the token bound now,
             // headers on the request, never the shared client.
-            using var deadline = CancellationTokenSource
+            using var deadlineSource = CancellationTokenSource
                 .CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(20));
+            deadlineSource.CancelAfter(
+                deadline > TimeSpan.FromSeconds(20)
+                    ? TimeSpan.FromSeconds(20) : deadline);
             using var socksClient = socksPort is int port
                 ? new HttpClient(new HttpClientHandler
                 {
@@ -390,13 +453,13 @@ public static class UpdateCheck
                 "application/vnd.github+json");
             using var response = await client.SendAsync(
                     request, HttpCompletionOption.ResponseHeadersRead,
-                    deadline.Token)
+                    deadlineSource.Token)
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 return new UpdateResult(UpdateVerdict.Failed, null, current,
                     $"GitHub answered {(int)response.StatusCode}",
                     UpdateFailure.Http);
-            var json = await ReadBoundedAsync(response.Content, deadline.Token)
+            var json = await ReadBoundedAsync(response.Content, deadlineSource.Token)
                 .ConfigureAwait(false);
             var releases = ParseReleases(json);
             string arch;

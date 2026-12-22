@@ -177,11 +177,13 @@ public sealed partial class DecisiveLog : IDisposable
             }
         }
         var (line, lineBytes) = BuildLine(source, message);
-        // External growth guard, statted outside the lock:
-        // a file that grew past the cap outside this instance
-        // (older build, restored copy) flushes and rotates on
-        // the next line instead of batching past the cap.
-        var externalLength = flushNow ? 0 : StatLength();
+        // No stat per line: core output bursts are exactly
+        // when that burns CPU beside a bad road. The tracked
+        // length decides the flush, and Flush stats once
+        // before rotating, so a file that grew past the cap
+        // outside this instance (older build, restored copy)
+        // rotates at the next flush, at most one flush
+        // interval later, instead of batching past the cap.
         var flush = false;
         lock (_gate)
         {
@@ -195,8 +197,6 @@ public sealed partial class DecisiveLog : IDisposable
                     $"identical routine line from [{suppressedSource}] repeated {suppressed} more times, thinned"));
             }
             AppendLocked((line, lineBytes));
-            if (externalLength > _fileLength)
-                _fileLength = externalLength;
             flush = flushNow
                 || _bufferedBytes >= BufferFlushBytes
                 || DateTimeOffset.UtcNow - _lastFlush >= FlushInterval

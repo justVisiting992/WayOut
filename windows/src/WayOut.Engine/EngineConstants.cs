@@ -45,6 +45,6 @@ public static class EngineConstants
 
     // scripts/pins.env, named in the log header so a shared log says
     // exactly which cores produced it. Bump only with pins.env.
-    public const string AetherVersion = "v2.5.2";
-    public const string XrayVersion = "v26.12.15";
+    public const string AetherVersion = "v2.5.4";
+    public const string XrayVersion = "v26.12.20";
 }

@@ -671,15 +671,46 @@ internal sealed class DurableJsonFile
         }
     }
 
+    // Corrupt backups are capped: at most three kept, oldest
+    // pruned before a new copy, and an oversized source is
+    // never copied whole. Without the cap every partial load
+    // added another full copy forever.
+    private const int MaxCorruptBackups = 3;
+
     /// <summary>Copies the file to a fresh backup name, never
-    /// overwriting an earlier backup. A failed copy stays pending:
-    /// persist must not replace the corrupt file until it lands.</summary>
+    /// overwriting a kept backup. A failed copy stays pending:
+    /// persist must not replace the corrupt file until it lands.
+    /// An oversized source counts as backed up: it is refused
+    /// whole already, and copying it is the disk-fill road.</summary>
     private void BackupCorrupt(string file)
     {
         try
         {
+            if (new FileInfo(file).Length > 2 * _maxBytes)
+            {
+                _corruptPendingFile = null;
+                return;
+            }
             var dir = Path.GetDirectoryName(Path.GetFullPath(file))!;
             var baseName = Path.GetFileName(_path) + ".corrupt";
+            var kept = Directory.EnumerateFiles(dir, baseName + "*")
+                .Where(path =>
+                {
+                    var name = Path.GetFileName(path);
+                    return name == baseName ||
+                        name.StartsWith(baseName + "-",
+                            StringComparison.Ordinal) &&
+                        name[(baseName.Length + 1)..]
+                            .All(char.IsAsciiDigit);
+                })
+                .OrderBy(path => new FileInfo(path)
+                    .LastWriteTimeUtc)
+                .ToList();
+            while (kept.Count >= MaxCorruptBackups)
+            {
+                File.Delete(kept[0]);
+                kept.RemoveAt(0);
+            }
             var dest = Path.Combine(dir, baseName);
             var suffix = 1;
             while (File.Exists(dest))

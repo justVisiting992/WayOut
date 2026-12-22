@@ -31,9 +31,11 @@ public sealed class Settings
     public bool TerminalEnvironment { get; set; }
     public string TerminalShell { get; set; } = "PowerShell";
     public bool AutoUpdateCheck { get; set; } = true;
-    // Android UpdatePrefs: Later postpones exactly one version,
-    // and a direct-road network failure turns automatic checks
-    // off until a manual check reaches GitHub again. The stored
+    // Later postpones exactly one version. UpdateNetworkOff is
+    // a compatibility record only (user order 2026-12-21): a
+    // direct-road failure sets it and a check that reaches
+    // GitHub clears it, but it never gates the launch check,
+    // the dialogue, or the toggle, and the stored
     // AutoUpdateCheck wish itself is never rewritten by either.
     public string DismissedUpdateVersion { get; set; } = "";
     public bool UpdateNetworkOff { get; set; }
@@ -134,13 +136,33 @@ public sealed class Settings
                 : new Settings();
         }
         catch { settings = new Settings(); /* torn settings fall back, never crash */ }
-        settings.Validate();
+        try
+        {
+            settings.Validate();
+        }
+        catch
+        {
+            // Validate is written total, but a settings file
+            // must never be a launch crash: any shape it
+            // somehow cannot judge falls back whole.
+            settings = new Settings();
+        }
         return settings;
     }
 
     // Pure field validation, unit-tested without a window.
     public void Validate()
     {
+        // Nulls from a hand-edited file read as absent, never
+        // as a crash in a pattern or a consumer downstream.
+        ThemeMode ??= "system";
+        Accent ??= "default";
+        Mode ??= nameof(ConnectionMode.Tun);
+        TerminalShell ??= "PowerShell";
+        GeoSource ??= "FDeghy/Iran-v2ray-rules";
+        LastCarrier ??= "";
+        if (Language is not (null or "en" or "fa" or "zh" or "ru"))
+            Language = null;
         if (ThemeMode is not ("system" or "light" or "dark")) ThemeMode = "system";
         if (TerminalShell is not ("PowerShell" or "Cmd" or
                 "GitBash" or "Wsl"))
@@ -202,9 +224,13 @@ public sealed class Settings
         var splitKept = new List<string>();
         var splitSeen = new HashSet<string>(
             StringComparer.OrdinalIgnoreCase);
+        // Bound the walk itself: a file full of invalid
+        // entries must not pay a validation per entry past
+        // the cap the kept list enforces.
+        var splitWalked = 0;
         foreach (var raw in SplitProcesses ?? new List<string>())
         {
-            if (splitKept.Count >= 512) break;
+            if (splitKept.Count >= 512 || ++splitWalked > 4096) break;
             var entry = (raw ?? "").Trim();
             try
             {
@@ -222,6 +248,7 @@ public sealed class Settings
         if (LastCarrier is not ("h2" or "h3-stun")) LastCarrier = "";
         if (EntryPlanOffset is < 0 or > 10000) EntryPlanOffset = 0;
         KnownMciNetworks = (KnownMciNetworks ?? new List<string>())
+            .Take(4096)
             .Select(key => (key ?? "").Trim())
             .Where(key => key.Length is > 0 and <= 128)
             .Distinct(StringComparer.Ordinal)
@@ -229,7 +256,13 @@ public sealed class Settings
         if (SocksPort is < 1024 or > 65535 ||
             SocksPort is 10819 or 10822) SocksPort = 10808;
         LanUser = (LanUser ?? "").Trim();
+        if (LanUser.Length > 64 ||
+            LanUser.Any(char.IsControl))
+            LanUser = "";
         LanPassword ??= "";
+        if (LanPassword.Length > 128 ||
+            LanPassword.Any(char.IsControl))
+            LanPassword = "";
         // Portrait one-column floor matches MainWindow MinWidth.
         WindowWidth = ClampFinite(WindowWidth, 420, 7680, 1100);
         WindowHeight = ClampFinite(WindowHeight, 480, 4320, 700);
@@ -282,9 +315,10 @@ public sealed class Settings
             error = "";
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-            or System.Security.SecurityException)
+        catch (Exception ex)
         {
+            // Save never throws into the UI, whatever the
+            // failure shape: path, serialization or IO.
             error = ex.Message;
             return false;
         }
