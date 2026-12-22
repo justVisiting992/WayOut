@@ -11754,7 +11754,8 @@ object Engine {
         // body is not a list and must never lock out the seed
         // or a fresh download (blocker 4).
         val cachedText = if (cache.isFile && cache.length() in 1..LIST_CACHE_MAX_BYTES) {
-            runCatching { cache.readText() }.getOrDefault("")
+            StoredFileGuard.readTextCapped(cache, LIST_CACHE_MAX_BYTES)
+                .orEmpty()
         } else {
             ""
         }

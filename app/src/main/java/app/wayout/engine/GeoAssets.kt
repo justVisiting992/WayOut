@@ -493,8 +493,11 @@ object GeoAssets {
     /** The standing set's origin stamp, or null when none stands. */
     fun stamp(context: Context): String? =
         runCatching {
-            File(context.applicationContext.filesDir, STAMP_FILE)
-                .takeIf { it.isFile }?.readText()?.trim()
+            // Capped: a stamp is one short line; a foreign
+            // oversized file is no stamp, never a whole read.
+            StoredFileGuard.readTextCapped(
+                File(context.applicationContext.filesDir, STAMP_FILE), 256,
+            )?.trim()
         }.getOrNull()
 
     private fun writeStamp(dir: File, value: String) {
@@ -817,7 +820,11 @@ object GeoAssets {
             return
         }
         val entries = runCatching {
-            journal.readLines().mapNotNull { line ->
+            // Capped: the journal names three files; an
+            // oversized foreign journal reads as no entries
+            // and is deleted below, never held whole.
+            (StoredFileGuard.readTextCapped(journal, 64 * 1024) ?: "")
+                .lines().mapNotNull { line ->
                 val tab = line.indexOf('\t')
                 if (tab <= 0) null else line.substring(0, tab) to line.substring(tab + 1)
             }.filter { (name, stagedName) ->

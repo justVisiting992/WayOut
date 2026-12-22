@@ -398,10 +398,15 @@ object HevBridge {
         }
     }
 
-    /** IPv4 or IPv6 literal shape only: the YAML below interpolates these values. */
+    /**
+     * A real IPv4 or IPv6 literal only: the YAML below
+     * interpolates these values, so a charset-shaped string
+     * like "999.999.999.999" or "1:2:3" must refuse here, not
+     * reach the native parser. The shared validator is a
+     * pure shape check; it never touches DNS.
+     */
     private fun isIpLiteral(value: String): Boolean =
-        value.isNotEmpty() && value.length <= 45 &&
-            value.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == '.' || it == ':' || it == '/' }
+        Cleanness.isValidIpLiteral(value)
 
     /**
      * Joins [thread] until it dies or [timeoutMs] passes, whichever
