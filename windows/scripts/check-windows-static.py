@@ -524,6 +524,15 @@ for token in ("#ifdef SignUninstaller", "SignTool=wayoutsign",
 if "signed by the pinned certificate" not in wf_text:
     fails.append(
         f"{wf_label}: signed uninstaller smoke gate missing")
+# Inno two-phase uninstall: first phase exits before the
+# temp-copy second phase deletes unins000.exe, so both
+# smoke uninstall polls must wait on unins* leftovers or
+# the leftover assert races Inno's own self-delete
+# (CI run 17, 2026-12-23).
+if wf_text.count("Test-UninsLeftovers") < 3:
+    fails.append(
+        f"{wf_label}: smoke uninstall polls must wait on "
+        "Test-UninsLeftovers (definition plus both cycles)")
 
 # Workflow checkout and SDK contracts: every job fetches the
 # exact github.sha (a moved ref must not change the tree
