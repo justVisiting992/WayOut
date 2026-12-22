@@ -441,6 +441,10 @@ jobs:
             }
             Write-Host "installer smoke: $what exited 0"
           }
+          function Test-UninsLeftovers {
+            @(Get-ChildItem $installDir -Filter 'unins*' `
+                -ErrorAction SilentlyContinue).Count -gt 0
+          }
           function Assert-Sentinel([string]$when) {
             foreach ($file in $script:sentinels) {
               if (-not (Test-Path $file.Path)) {
@@ -572,7 +576,7 @@ jobs:
             $deadline = (Get-Date).AddSeconds(60)
             while ((Get-Date) -lt $deadline -and
                    ((Test-Path $exePath) -or (Test-Path $uninstallKey) -or
-                    (Test-Path $shortcut))) {
+                    (Test-Path $shortcut) -or (Test-UninsLeftovers))) {
               Start-Sleep -Seconds 2
             }
             $uninstalled = $true
@@ -585,9 +589,8 @@ jobs:
             if (Test-Path $shortcut) {
               throw 'installer smoke: Start Menu shortcut still present after uninstall'
             }
-            $uninsLeftovers = @(Get-ChildItem $installDir -Filter 'unins*' -ErrorAction SilentlyContinue)
-            if ($uninsLeftovers.Count -gt 0) {
-              throw "installer smoke: uninstaller leftovers remain: $($uninsLeftovers.Name -join ', ')"
+            if (Test-UninsLeftovers) {
+              throw 'installer smoke: uninstaller leftovers remain after uninstall'
             }
             Assert-Sentinel 'after uninstall'
             # Persian installer road: silent install with
@@ -609,13 +612,16 @@ jobs:
               (Join-Path $env:RUNNER_TEMP 'wayout-uninstall-fa-smoke.log') 'Persian silent uninstall'
             $deadline = (Get-Date).AddSeconds(60)
             while ((Get-Date) -lt $deadline -and
-                   ((Test-Path $exePath) -or (Test-Path $uninstallKey))) {
+                   ((Test-Path $exePath) -or (Test-Path $uninstallKey) -or (Test-UninsLeftovers))) {
               Start-Sleep -Seconds 2
             }
             if (Test-Path $exePath) {
               throw 'installer smoke: WayOut.exe still present after Persian uninstall'
             }
-            Assert-Sentinel 'after Persian uninstall'
+            if (Test-UninsLeftovers) {
+            throw 'installer smoke: uninstaller leftovers remain after Persian uninstall'
+          }
+          Assert-Sentinel 'after Persian uninstall'
             Write-Host "installer smoke: $assetVersion setup install, verify, uninstall, Persian cycle and data-keep all clean"
           } finally {
             if ($installed -and -not $uninstalled) {
