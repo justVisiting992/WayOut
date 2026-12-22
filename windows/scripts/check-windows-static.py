@@ -549,12 +549,26 @@ _verify = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(_verify)
 _bin_ok = {"bin/aether/aether.exe", "bin/xray/p-xray-p.exe",
            "bin/xray/wintun.dll", "bin/xray/LICENSE.txt",
-           "bin/aether/README.md", "WayOut.exe"}
+           "bin/aether/README.md", "WayOut.exe",
+           # Aether v2.5.4 pinned zip LICENSES folder, whole.
+           "bin/aether/LICENSES/THIRD-PARTY-NOTICES.txt",
+           "bin/aether/LICENSES/aether-LICENSE.txt",
+           "bin/aether/LICENSES/lyrebird-LICENSE.txt",
+           "bin/aether/LICENSES/lyrebird-LICENSE-GPL3.txt",
+           "bin/aether/LICENSES/lyrebird-THIRD-PARTY-NOTICES.txt",
+           "bin/aether/LICENSES/psiphon-tunnel-core-LICENSE.txt",
+           "bin/aether/LICENSES/psiphon-tunnel-core-THIRD-PARTY-NOTICES.txt"}
 if _verify.check_bin_allowlist(_bin_ok) is not None:
     fails.append("verify-exe: clean bin tree refused")
 for _bad in ("bin/xray/license.exe", "bin/aether/readme.dll",
              "bin/evil/LICENSE", "bin/aether/pt/LICENSE",
-             "bin/xray/geoip.dat", "bin/aether/extra.exe"):
+             "bin/xray/geoip.dat", "bin/aether/extra.exe",
+             "bin/aether/LICENSES/evil.exe",
+             "bin/aether/LICENSES/THIRD-PARTY-NOTICES.dll",
+             "bin/aether/LICENSES/nested/LICENSE.txt",
+             "bin/aether/licenses/THIRD-PARTY-NOTICES.txt",
+             "bin/xray/LICENSES/THIRD-PARTY-NOTICES.txt",
+             "bin/aether/LICENSES/notes.txt"):
     if _verify.check_bin_allowlist(_bin_ok | {_bad}) is None:
         fails.append(f"verify-exe: bin allowlist accepts {_bad}")
 

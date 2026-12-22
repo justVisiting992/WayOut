@@ -602,12 +602,23 @@ def pe_signed(data: bytes) -> bool:
 # prefix test let license.exe and readme.dll ride as text;
 # a leaf must now full-match the text shape, and the parent
 # must be bin/aether or bin/xray exactly, so bin/evil and
-# bin/aether/pt cannot borrow the exception.
+# bin/aether/pt cannot borrow the exception. Aether v2.5.4
+# also ships its notices one folder down, under
+# bin/aether/LICENSES/ (THIRD-PARTY-NOTICES.txt and the
+# per-component *-LICENSE.txt files in the pinned zip), so
+# that one exact folder is allowed too, text leaves only:
+# no executable or library suffix, no deeper nesting, and
+# no other subfolder of bin/aether borrows the exception.
 BIN_ALLOWED = {"bin/aether/aether.exe",
                "bin/xray/p-xray-p.exe", "bin/xray/wintun.dll"}
 BIN_TEXT = re.compile(
     r"(license|notice|readme)([-_][a-z0-9]+)*"
     r"(\.[0-9]+)*(\.(txt|md))?",
+    re.IGNORECASE)
+BIN_LICENSES_TEXT = re.compile(
+    r"([a-z0-9]+([-_][a-z0-9]+)*-)?"
+    r"(license|third-party-notices|notices?)"
+    r"([-_][a-z0-9]+)*(\.[0-9]+)*(\.(txt|md))?",
     re.IGNORECASE)
 
 
@@ -621,6 +632,9 @@ def check_bin_allowlist(names):
         parent, _, leaf = name.rpartition("/")
         if parent in ("bin/aether", "bin/xray") and \
                 BIN_TEXT.fullmatch(leaf):
+            continue
+        if parent == "bin/aether/LICENSES" and \
+                BIN_LICENSES_TEXT.fullmatch(leaf):
             continue
         return f"verify-exe: {name} is not an allowed bin payload"
     return None
