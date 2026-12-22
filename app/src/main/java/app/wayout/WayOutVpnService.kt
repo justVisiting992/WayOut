@@ -2507,7 +2507,27 @@ class WayOutVpnService : VpnService() {
             var failureLogged = false
             try {
                 while (isCurrent(gen)) {
-                    val intervalMs = if (screenInteractive) STATS_INTERVAL_MS else STATS_INTERVAL_SCREEN_OFF_MS
+                    // Measured cadence: serving phases sample
+                    // every second screen-on as founded (the
+                    // graph, speeds and RX proof ride it).
+                    // Entry, list, off and failed move no
+                    // serving bytes, so screen-on sampling
+                    // there slows to the notification's own
+                    // 3 s cadence: 20 wakeups a minute instead
+                    // of 60, with the notification refresh
+                    // below still landing every 3 s and phase
+                    // changes still arriving by state listener
+                    // at once. Deltas are retrieve-and-reset,
+                    // so a slower read loses no bytes; the
+                    // next delta covers the whole span.
+                    val servingPhase = Engine.phase == Engine.Phase.CONNECTED ||
+                        Engine.phase == Engine.Phase.TESTING ||
+                        Engine.phase == Engine.Phase.PROVING
+                    val intervalMs = when {
+                        !screenInteractive -> STATS_INTERVAL_SCREEN_OFF_MS
+                        servingPhase -> STATS_INTERVAL_MS
+                        else -> STATS_INTERVAL_MS * 3
+                    }
                     try {
                         synchronized(statsWakeLock) { statsWakeLock.wait(intervalMs) }
                     } catch (e: InterruptedException) {
@@ -2518,7 +2538,13 @@ class WayOutVpnService : VpnService() {
                     try {
                         pollSpeeds(gen, forceSample = true)
                         tick++
-                        if (tick % 3 == 0) refreshNotification(gen)
+                        // Every third 1 s sample, or every
+                        // 3 s sample in a non-serving phase:
+                        // the notification refresh cadence
+                        // itself does not move.
+                        if (tick % 3 == 0 || !servingPhase) {
+                            refreshNotification(gen)
+                        }
                     } catch (e: Throwable) {
                         if (!failureLogged) {
                             failureLogged = true
@@ -2587,16 +2613,21 @@ class WayOutVpnService : VpnService() {
             setShowBadge(false)
             enableVibration(false)
             setSound(null, null)
-            // Founded lockscreen behavior, ZedSecure's
-            // VISIBILITY_PUBLIC: the notification shows whole on
-            // the lockscreen, exit country as title and exit IP
-            // as sub text included. No user order made it
-            // private, so nothing here hides it. A channel
-            // created by an earlier build keeps its stored
-            // visibility, since re-creating does not rewrite
-            // it; the per-notification visibility below is the
-            // founded public one either way.
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            // Lockscreen privacy, safest road: the channel
+            // asks private and every notification below is
+            // VISIBILITY_PRIVATE with a generic public
+            // version, so the lockscreen shows only that
+            // WayOut stands and its phase word, never the
+            // exit country, exit IP, speeds, totals or a
+            // failure reason, and offers no action to an
+            // unauthenticated hand. A channel created by an
+            // earlier build keeps its stored visibility,
+            // since re-creating does not rewrite it; the
+            // per-notification visibility and public version
+            // below are what govern the lockscreen either way.
+            // Unlocked, the shade shows the full notification
+            // exactly as before.
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         manager.createNotificationChannel(channel)
     }
@@ -2610,8 +2641,9 @@ class WayOutVpnService : VpnService() {
      * config's identity here (or anywhere in the app): the exit config
      * is internal plumbing behind the MASQUE entry, so the connected
      * title is the proven exit's country name ("WayOut" until an exit is
-     * proven) and the sub text is the exit IP, shown on the
-     * lockscreen as founded. Two actions while connected, Stop and
+     * proven) and the sub text is the exit IP, both behind
+     * unlock only: the lockscreen public version carries the
+     * phase word alone. Two actions while connected, Stop and
      * Next exit; Stop alone in every other state. It is refreshed
      * from Engine's state listener and the stats thread, and,
      * following ZedSecure's posting discipline, re-posts only when
@@ -2665,6 +2697,24 @@ class WayOutVpnService : VpnService() {
     }
 
     /**
+     * The lockscreen face of every notification this service
+     * posts: app name and phase word only. No exit country,
+     * no exit IP, no speeds or totals, no failure reason, no
+     * actions. The full notification stands behind unlock.
+     */
+    private fun publicNotification(word: String): Notification =
+        Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_power)
+            .setContentTitle("WayOut")
+            .setContentText(word)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setShowWhen(false)
+            .build()
+
+    /**
      * PattNG's ensureForeground, copied: fulfills or refreshes
      * the foreground contract before a start command can return
      * early, re-posting the standing notification when there is
@@ -2694,7 +2744,8 @@ class WayOutVpnService : VpnService() {
                         .setOngoing(true)
                         .setOnlyAlertOnce(true)
                         .setCategory(Notification.CATEGORY_SERVICE)
-                        .setVisibility(Notification.VISIBILITY_PUBLIC)
+                        .setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setPublicVersion(publicNotification(word))
                         .setShowWhen(false)
                         .addAction(
                             if (Engine.alwaysOnActive) vpnSettingsAction()
@@ -2794,10 +2845,12 @@ class WayOutVpnService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            // Founded public visibility: title and sub text,
-            // exit country and IP included, show on the
-            // lockscreen as they did before.
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            // Private with a generic public version: title
+            // and sub text, exit country and IP included,
+            // stand behind unlock; the lockscreen shows the
+            // phase word alone.
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification(phaseWord(phase)))
             // No setPriority: on every supported API (29+) the
             // channel's IMPORTANCE_LOW is the priority, and the
             // framework builder's priority field is deprecated.

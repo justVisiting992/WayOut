@@ -192,6 +192,7 @@ object Announcements {
     private const val HOST = "raw.githubusercontent.com"
     private const val PATH = "/justVisiting992/WayOut/main/announcements.json"
     private const val MAX_BODY_BYTES = 256 * 1024
+    internal const val MAX_BODY_CHARS = MAX_BODY_BYTES
     private const val MAX_ENTRIES = 20
     private const val MAX_TITLE = 120
     private const val MAX_TEXT = 2000
@@ -684,7 +685,11 @@ object AnnouncementPrefs {
 
     fun dismissed(context: Context): Set<String> =
         prefs(context).getString(KEY_DISMISSED, "").orEmpty()
-            .split("\n").filter { it.isNotEmpty() }.toSet()
+            // Bounded read: at most the kept count, each id
+            // at the parser's id shape length, however the
+            // stored value arrived.
+            .split("\n").filter { it.isNotEmpty() && it.length <= 128 }
+            .takeLast(MAX_DISMISSED).toSet()
 
     fun markDismissed(context: Context, id: String) {
         val kept = (dismissed(context) + id).toList()
@@ -741,9 +746,16 @@ object AnnouncementPrefs {
         prefs(context).edit().putLong(KEY_NEXT_CHECK, atMs).apply()
     }
 
-    /** The last fetched announcements file, verbatim, or empty. */
+    /**
+     * The last fetched announcements file, verbatim, or
+     * empty. A stored body past the fetch cap is no cache:
+     * the parser would refuse it whole anyway, and holding
+     * it only costs memory on every read.
+     */
     fun cachedBody(context: Context): String =
         prefs(context).getString(KEY_CACHED_BODY, "").orEmpty()
+            .takeIf { it.length <= Announcements.MAX_BODY_CHARS }
+            .orEmpty()
 
     /**
      * Persist a fetched file whole. commit, not apply: the
@@ -752,6 +764,7 @@ object AnnouncementPrefs {
      * before that launch's first connection.
      */
     fun saveCachedBody(context: Context, body: String) {
+        if (body.length > Announcements.MAX_BODY_CHARS) return
         prefs(context).edit().putString(KEY_CACHED_BODY, body).commit()
     }
 }

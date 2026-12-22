@@ -58,6 +58,8 @@ enum class AetherFingerprint(
     private val sessionTicket: Boolean = true,
     private val permuteExtensions: Boolean = true,
 ) {
+    // No serverPadding: December 2026 Chrome asks for none;
+    // PattNG dropped the October capture 6000 on 2026-12-20.
     CHROME(
         "chrome",
         "ALL:!aPSK:!ECDSA+SHA1:!3DES",
@@ -68,7 +70,6 @@ enum class AetherFingerprint(
         certCompression = "brotli",
         alps = "new",
         trustAnchors = CHROME_TRUST_ANCHORS,
-        serverPadding = 6000,
         echGrease = true,
     ),
     CHROME_120(

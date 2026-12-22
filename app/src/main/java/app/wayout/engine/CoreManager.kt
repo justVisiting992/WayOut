@@ -1645,9 +1645,6 @@ object CoreManager {
         }
     }
 
-    private fun fetchTraceHost(socksPort: Int, host: String, timeoutMs: Int): ExitProof? =
-        fetchTraceHostLeg(socksPort, host, timeoutMs).first
-
     private fun fetchTraceHostLeg(
         socksPort: Int, host: String, timeoutMs: Int,
     ): Pair<ExitProof?, WitnessLeg> {

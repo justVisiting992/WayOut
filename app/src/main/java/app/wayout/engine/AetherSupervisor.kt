@@ -121,7 +121,7 @@ object AetherSupervisor {
     private const val DROP_ROTATE_THRESHOLD = 2
 
     /**
-     * Aether 2.5.2's own connect-ip retry count, exact from
+     * Aether 2.5.4's own connect-ip retry count, exact from
      * masque_h2.rs CONNECT_IP_TRIES: on a 400 (or a certificate
      * verify failure) the core reconnects inside the same
      * process, up to four tries, because a 400 can come from a
@@ -174,10 +174,23 @@ object AetherSupervisor {
      */
     private const val MAX_PROVEN_PEERS = 4
 
+    // Learned store bounds and its one lock. Every read,
+    // save and ghost record of aether-networks.json runs
+    // under learnedLock: save and ghost record are
+    // read-modify-write over the whole file, and two racing
+    // writers (an RX commit beside a ghost record) would
+    // each rename over the other's update and lose it.
+    // The file cap is the load cap on every road, read,
+    // save and ghost alike; a store past it is backed up
+    // capped and reset, never read whole.
+    private const val MAX_LEARNED_FILE_BYTES = 256L * 1024
+    private const val MAX_LEARNED_NETWORKS = 32
+    private val learnedLock = Any()
+
     /**
      * The two MASQUE carriers, tested equally since v0.9.14: neither
      * holds priority. H3_STUN is Patt post 266's road (masque-h3 IPv4,
-     * opener STUN): the same 2.5.2 core, --h2 dropped and --opener stun
+     * opener STUN): the same 2.5.4 core, --h2 dropped and --opener stun
      * added in PattNG's buildArguments place, after the fingerprint
      * arguments. The opener sends two ICE-style STUN binding requests
      * on the UDP flow before the QUIC handshake, so a firewall that
@@ -414,7 +427,7 @@ object AetherSupervisor {
         @Volatile var noGatewayVerdict: Boolean = false
         @Volatile var tunnelEndedBeforeValidation: Int = 0
         // Consecutive connect-ip 400s this spawn has printed.
-        // Aether 2.5.2 retries a 400 inside the process up to
+        // Aether 2.5.4 retries a 400 inside the process up to
         // CONNECT_IP_TRIES tries (masque_h2.rs), so the count,
         // not the first 400, is the verdict: at the core's own
         // try count its retry is spent, and the start retries
@@ -688,7 +701,7 @@ object AetherSupervisor {
     var stageListener: ((String) -> Unit)? = null
 
     /**
-     * Maps one Aether 2.5.2 output line to its stage text, or null when
+     * Maps one Aether 2.5.4 output line to its stage text, or null when
      * the line carries no stage change. The patterns are the lines
      * Aether actually prints (checked against exported session logs):
      * the account ladder's registration and key-enrollment lines, the
@@ -1785,7 +1798,7 @@ object AetherSupervisor {
         val records = ArrayList<GhostEntryGuard.MemoryEvidence>()
         val array = obj.optJSONArray("ghosts")
         if (array != null) {
-            for (i in 0 until array.length()) {
+            for (i in 0 until minOf(array.length(), 256)) {
                 parseOne(array.optJSONObject(i))?.let { records.add(it) }
             }
         }
@@ -1822,28 +1835,55 @@ object AetherSupervisor {
     // IPv4 entry parses unchanged and no spelling of the same
     // IPv6 gateway can enter the list twice.
 
+    /**
+     * Corrupt learned store backup, capped and bounded: a
+     * fresh name, at most the load cap copied, only the
+     * newest few kept. Caller holds learnedLock.
+     */
+    private fun backupLearnedCorrupt(workDir: File, file: File) {
+        var backup = File(workDir, "aether-networks.json.corrupt")
+        var suffix = 1
+        while (backup.exists()) {
+            suffix++
+            backup = File(workDir, "aether-networks.json.corrupt-$suffix")
+        }
+        if (StoredFileGuard.copyCapped(file, backup, MAX_LEARNED_FILE_BYTES)) {
+            StoredFileGuard.pruneCorruptBackups(
+                workDir, "aether-networks.json",
+            )
+        }
+    }
+
     /** The learned winner for [key], or null when this network has none yet. */
-    private fun learnedFor(workDir: File, key: String): Learned? {
+    private fun learnedFor(workDir: File, key: String): Learned? =
+        synchronized(learnedLock) { learnedForLocked(workDir, key) }
+
+    private fun learnedForLocked(workDir: File, key: String): Learned? {
         val file = learnedFile(workDir)
         if (!file.exists()) return null
-        if (file.length() > 256 * 1024) {
+        if (file.length() > MAX_LEARNED_FILE_BYTES) {
             // Not a store this supervisor wrote: reset it the
             // same way as a corrupt one, never read it whole.
-            runCatching { file.copyTo(File(workDir, "aether-networks.json.corrupt"), overwrite = true) }
+            backupLearnedCorrupt(workDir, file)
             runCatching { file.delete() }
             LivingLog.log("ENTRY", "learned network store oversized, backed up and reset")
             return null
         }
-        if (runCatching { org.json.JSONObject(file.readText()) }.isFailure) {
+        // One capped read: the old road read the file twice,
+        // once to prove it parsed and once to use it.
+        val text = StoredFileGuard.readTextCapped(file, MAX_LEARNED_FILE_BYTES)
+        val root = text?.let {
+            runCatching { org.json.JSONObject(it) }.getOrNull()
+        }
+        if (root == null) {
             // Corrupt learned store (slice 3): back it up and
             // start fresh, never fail every future save on it.
-            runCatching { file.copyTo(File(workDir, "aether-networks.json.corrupt"), overwrite = true) }
+            backupLearnedCorrupt(workDir, file)
             runCatching { file.delete() }
             LivingLog.log("ENTRY", "learned network store corrupt, backed up and reset")
             return null
         }
         return runCatching {
-            val root = org.json.JSONObject(file.readText())
             val entry = root.optJSONObject(key) ?: return null
             fun parseWinner(obj: org.json.JSONObject?): LearnedWinner? {
                 if (obj == null) return null
@@ -1856,7 +1896,9 @@ object AetherSupervisor {
                 val peers = ArrayList<String>()
                 val array = obj.optJSONArray("peers")
                 if (array != null) {
-                    for (i in 0 until array.length()) {
+                    // Iteration bounded too: a hostile array
+                    // of invalid peers must not walk whole.
+                    for (i in 0 until minOf(array.length(), 64)) {
                         val gateway = canonicalGateway(array.optString(i))
                         if (gateway != null && gateway !in peers) peers.add(gateway)
                         if (peers.size >= MAX_PROVEN_PEERS) break
@@ -1896,13 +1938,22 @@ object AetherSupervisor {
 
     /** Records [fingerprint], [sni] and the serving [gateway] endpoint as the winners on the network named [key]. */
     private fun saveLearned(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String, gateway: String?, carrier: Carrier) {
+        synchronized(learnedLock) {
+            saveLearnedLocked(workDir, key, fingerprint, sni, gateway, carrier)
+        }
+    }
+
+    private fun saveLearnedLocked(workDir: File, key: String, fingerprint: AetherFingerprint, sni: String, gateway: String?, carrier: Carrier) {
         runCatching {
             val file = learnedFile(workDir)
             val root = if (file.exists()) {
-                runCatching { org.json.JSONObject(file.readText()) }.getOrElse {
-                    runCatching {
-                        file.copyTo(File(workDir, "aether-networks.json.corrupt"), overwrite = true)
-                    }
+                val parsed = StoredFileGuard.readTextCapped(
+                    file, MAX_LEARNED_FILE_BYTES,
+                )?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+                if (parsed != null) {
+                    parsed
+                } else {
+                    backupLearnedCorrupt(workDir, file)
                     LivingLog.log("ENTRY", "learned network store corrupt at save, backed up and reset")
                     org.json.JSONObject()
                 }
@@ -1923,7 +1974,7 @@ object AetherSupervisor {
             gateway?.let { canonicalGateway(it) }?.let { peers.add(it) }
             val oldArray = oldCarrierObj?.optJSONArray("peers")
             if (oldArray != null) {
-                for (i in 0 until oldArray.length()) {
+                for (i in 0 until minOf(oldArray.length(), 64)) {
                     val peer = canonicalGateway(oldArray.optString(i))
                     if (peer != null && peer !in peers) peers.add(peer)
                 }
@@ -1970,7 +2021,7 @@ object AetherSupervisor {
             // Bounded store: at most 32 networks remembered, the
             // oldest learned entries pruned first, so a life of
             // Wi-Fi names cannot grow the file without limit.
-            while (root.length() > 32) {
+            while (root.length() > MAX_LEARNED_NETWORKS) {
                 var oldestKey: String? = null
                 var oldestAt = Long.MAX_VALUE
                 val keys = root.keys()
@@ -2035,6 +2086,13 @@ object AetherSupervisor {
         context: Context,
         combo: GhostEntryGuard.Combination,
     ) {
+        synchronized(learnedLock) { noteGhostCombinationLocked(context, combo) }
+    }
+
+    private fun noteGhostCombinationLocked(
+        context: Context,
+        combo: GhostEntryGuard.Combination,
+    ) {
         val key = networkKey ?: return
         // A scan ghost with no revealed gateway records
         // name-only evidence; an uncanonical peer string
@@ -2051,8 +2109,11 @@ object AetherSupervisor {
             val workDir = File(context.filesDir, "aether").apply { mkdirs() }
             val file = learnedFile(workDir)
             val root = if (file.exists()) {
-                runCatching { org.json.JSONObject(file.readText()) }
-                    .getOrElse { org.json.JSONObject() }
+                StoredFileGuard.readTextCapped(file, MAX_LEARNED_FILE_BYTES)
+                    ?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+                    ?: org.json.JSONObject().also {
+                        backupLearnedCorrupt(workDir, file)
+                    }
             } else {
                 org.json.JSONObject()
             }
@@ -2084,6 +2145,25 @@ object AetherSupervisor {
                 entry.put("learnedAtMs", nowMs)
             }
             root.put(key, entry)
+            // Same network bound as the winner save: a ghost
+            // record must not grow the store past it either.
+            while (root.length() > MAX_LEARNED_NETWORKS) {
+                var oldestKey: String? = null
+                var oldestAt = Long.MAX_VALUE
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val candidate = keys.next()
+                    if (candidate == key) continue
+                    val at = root.optJSONObject(candidate)
+                        ?.optLong("learnedAtMs", 0L) ?: 0L
+                    if (at < oldestAt) {
+                        oldestAt = at
+                        oldestKey = candidate
+                    }
+                }
+                val prune = oldestKey ?: break
+                root.remove(prune)
+            }
             val temp = File(
                 workDir,
                 "aether-networks.json.${Thread.currentThread().id}.tmp",

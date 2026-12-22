@@ -4,6 +4,7 @@ package app.wayout.engine
 
 import android.content.Context
 import android.graphics.Color
+import app.wayout.proxy.ProxyLink
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -144,10 +145,14 @@ object Cleanness {
                     return false
                 }
             }
-            return runCatching {
-                val address = java.net.InetAddress.getByName(value)
-                address is java.net.Inet6Address
-            }.getOrDefault(false)
+            // Pure shape check, never the resolver:
+            // InetAddress.getByName on a string that is not
+            // a literal falls through to DNS, so a hostile
+            // trace value shaped like "1:2:3" could make the
+            // phone resolve a name outside the tunnel just
+            // by being validated. ProxyLink's manual IPv6
+            // check touches no resolver.
+            return ProxyLink.isValidIpv6(value)
         }
         val parts = value.split('.')
         if (parts.size != 4) return false
@@ -449,7 +454,12 @@ object Cleanness {
     /** Parsed cache, or null when the file cannot be read whole. Partial loss is backed up by the caller road. */
     private fun parseCacheFile(file: File): LinkedHashMap<String, Result>? {
         if (file.length() > MAX_CACHE_FILE_BYTES) return null
-        val root = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return null
+        val root = runCatching {
+            JSONObject(
+                StoredFileGuard.readTextCapped(file, MAX_CACHE_FILE_BYTES)
+                    ?: return@runCatching null,
+            )
+        }.getOrNull() ?: return null
         val map = LinkedHashMap<String, Result>()
         // Per-entry parse: one torn entry skips itself, it does
         // not discard every other cached score.
@@ -546,8 +556,14 @@ object Cleanness {
             suffix++
             backup = File(file.parentFile, "clean_cache.json.corrupt-$suffix")
         }
-        val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
-        if (!copied) runCatching { backup.delete() }
+        val copied = StoredFileGuard.copyCapped(
+            file, backup, MAX_CACHE_FILE_BYTES,
+        )
+        if (copied) {
+            StoredFileGuard.pruneCorruptBackups(
+                file.parentFile, "clean_cache.json",
+            )
+        }
         corruptPendingBackup = !copied
         LivingLog.log(
             "CLEAN", "cleanness cache corrupt, backed up",
