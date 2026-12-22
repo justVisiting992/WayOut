@@ -225,7 +225,7 @@ foreach ($arch in @("win-x64", "win-arm64")) {
     "-p:PublishReadyToRun=false",
     "-p:DebugType=none", "-p:DebugSymbols=false",
     "-p:Version=$numeric", "-p:FileVersion=$numeric.0",
-    "-p:SatelliteResourceLanguages=en;ru;zh-Hans",
+    "-p:SatelliteResourceLanguages=en%3Bru%3Bzh-Hans",
     "-p:InformationalVersion=$informational", "-o", $out)
   Invoke-Native dotnet @(
     "publish", "src/WayOut.App/WayOut.App.csproj", "-c", "Release",
@@ -234,7 +234,7 @@ foreach ($arch in @("win-x64", "win-arm64")) {
     "-p:PublishReadyToRun=false",
     "-p:DebugType=none", "-p:DebugSymbols=false",
     "-p:Version=$numeric", "-p:FileVersion=$numeric.0",
-    "-p:SatelliteResourceLanguages=en;ru;zh-Hans",
+    "-p:SatelliteResourceLanguages=en%3Bru%3Bzh-Hans",
     "-p:InformationalVersion=$informational", "-o", $out)
   if (-not (Test-Path "$out/WayOut.exe")) {
     throw "publish produced no WayOut.exe for $arch (AssemblyName drift?)"
