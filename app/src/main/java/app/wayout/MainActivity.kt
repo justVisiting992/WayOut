@@ -540,14 +540,25 @@ class MainActivity : Activity() {
     private val ticker = object : Runnable {
         override fun run() {
             refresh()
-            // Off and static (no overlay, no optimistic paint):
-            // nothing on screen can change at 700 ms cadence, so
-            // the poll that only watches for an outside start
-            // (tile, notification) slows down. Any live phase,
-            // overlay or painted press restores the full cadence.
-            val staticOff = Engine.phase == Engine.Phase.OFF &&
-                optimisticPhase == null && openOverlayCount == 0
-            handler.postDelayed(this, if (staticOff) 2500L else 700L)
+            // Cadence by what can actually change, measured
+            // in refreshes per minute: transitional phases,
+            // overlays and painted presses keep 700 ms (86/min).
+            // Connected and static aligns to the stats
+            // thread's one-second sample (60/min): speeds,
+            // totals and the graph move once a second, so a
+            // faster ticker only re-reads the same fields.
+            // Off or failed and static (no overlay, no
+            // optimistic paint) watches only for an outside
+            // start (tile, notification) at 2500 ms (24/min);
+            // a failure reason is static until the user acts.
+            val static = optimisticPhase == null && openOverlayCount == 0
+            val delayMs = when {
+                static && (Engine.phase == Engine.Phase.OFF ||
+                    Engine.phase == Engine.Phase.FAILED) -> 2500L
+                static && Engine.phase == Engine.Phase.CONNECTED -> 1000L
+                else -> 700L
+            }
+            handler.postDelayed(this, delayMs)
         }
     }
 

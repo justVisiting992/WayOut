@@ -180,8 +180,8 @@ WayOut 站在别人已经验证过的工作之上，复制和改编时都注明�
 | Mullvad 的 TunnelMonitor | 卡顿监测 |
 | Windscribe | 触觉反馈、kill switch 与常开 VPN 的模式 |
 
-内置组件在构建时按固定版本拉取：AndroidLibXrayLite v26.12.15、
-Aether v2.5.2、Zeptun v1.1.3 和 hev-socks5-tunnel 2.20.0
+内置组件在构建时按固定版本拉取：AndroidLibXrayLite v26.12.20、
+Aether v2.5.4、Zeptun v1.1.3 和 hev-socks5-tunnel 2.20.0
 （hev-r6）。二维码扫描使用 AndroidX CameraX 1.5.3 和 ZXing
 core 3.5.4，字体是 Vazirmatn 和 Rajdhani。它们的许可证文本在
 [`licenses/`](licenses/) 文件夹里。

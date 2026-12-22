@@ -328,8 +328,8 @@ WayOut روی کار ثابت‌شدهٔ دیگران ایستاده است، ب
 
 اجزای همراه هنگام ساخت با نسخه‌های ثابت گرفته می‌شوند:
 
-- AndroidLibXrayLite نسخهٔ v26.12.15
-- Aether نسخهٔ v2.5.2
+- AndroidLibXrayLite نسخهٔ v26.12.20
+- Aether نسخهٔ v2.5.4
 - Zeptun نسخهٔ v1.1.3
 - hev-socks5-tunnel نسخهٔ 2.20.0 (hev-r6)
 - اسکنر QR با AndroidX CameraX نسخهٔ 1.5.3 و ZXing core نسخهٔ 3.5.4
