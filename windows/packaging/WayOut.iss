@@ -603,10 +603,13 @@ end;
 function EffectiveStateDir(): String;
 begin
   { Exactly Settings.StateDir(): a portable.txt beside the exe
-    means state lives in {app}\data, otherwise
-    %LOCALAPPDATA%\WayOut. The uninstaller checks and, only on
-    the user explicit No, deletes that one directory, never
-    the other copy state. }
+    means state lives in the data folder under the app folder,
+    otherwise %LOCALAPPDATA%\WayOut. The uninstaller checks
+    and, only on the user explicit No, deletes that one
+    directory, never the other copy state. No brace constant
+    may stand inside a brace comment: its closing brace would
+    end the comment early and ISCC would read the rest as code,
+    proven by the 2026-12-23 packaging failure at this line. }
   if FileExists(ExpandConstant('{app}\portable.txt')) then
     Result := ExpandConstant('{app}\data')
   else

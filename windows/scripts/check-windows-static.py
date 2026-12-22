@@ -339,6 +339,73 @@ for isl_name, isl_pin, isl_tokens in (
             f"{isl_name}: {len(keys)} message keys, want the "
             f"full 6.5.0+ set")
 
+# Pascal [Code] lexical traps ISCC only finds at packaging
+# time, both proven in CI 2026-12-22/23: a brace constant
+# inside a brace comment closes the comment at its own
+# closing brace and the rest reads as code, and a line
+# starting with [ reads as a section header even inside
+# [Code]. Tokenize strings and both comment forms so a
+# brace inside a string literal stays legal.
+_iss_lines = iss.splitlines()
+_code_at = next(
+    (n for n, line in enumerate(_iss_lines)
+     if line.strip() == "[Code]"), None)
+if _code_at is None:
+    fails.append("WayOut.iss: [Code] section missing")
+else:
+    _state = "code"
+    for _n in range(_code_at + 1, len(_iss_lines)):
+        _line = _iss_lines[_n]
+        if _state == "code" and _line.lstrip().startswith("["):
+            fails.append(
+                f"WayOut.iss:{_n + 1}: line starts with [, "
+                "ISCC reads it as a section header")
+        _j = 0
+        while _j < len(_line):
+            _c = _line[_j]
+            _two = _line[_j:_j + 2]
+            if _state == "code":
+                if _c == "'":
+                    _state = "string"
+                elif _c == "{":
+                    _state = "brace"
+                elif _two == "(*":
+                    _state = "paren"
+                    _j += 1
+                elif _two == "//":
+                    break
+                elif _c == "}":
+                    fails.append(
+                        f"WayOut.iss:{_n + 1}: stray closing "
+                        "brace in [Code]")
+            elif _state == "string":
+                if _c == "'":
+                    if _two == "''":
+                        _j += 1
+                    else:
+                        _state = "code"
+            elif _state == "brace":
+                if _c == "}":
+                    _state = "code"
+                elif _c == "{":
+                    fails.append(
+                        f"WayOut.iss:{_n + 1}: brace inside a "
+                        "brace comment in [Code], its closing "
+                        "brace ends the comment early")
+            elif _state == "paren" and _two == "*)":
+                _state = "code"
+                _j += 1
+            _j += 1
+        if _state == "string":
+            fails.append(
+                f"WayOut.iss:{_n + 1}: unterminated string "
+                "in [Code]")
+            _state = "code"
+    if _state != "code":
+        fails.append(
+            f"WayOut.iss: unterminated {_state} comment "
+            "in [Code]")
+
 # Workflow source of truth: the live separated trio when
 # it stands beside this tree (../.github/workflows/ in the
 # WayOut repo, .github/workflows/ when windows/ is the
