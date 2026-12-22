@@ -1099,8 +1099,37 @@ public sealed class CleannessCache
     {
         try
         {
+            // Capped like the durable stores: at most three
+            // corrupt copies kept, oldest pruned, and an
+            // oversized source never copied whole.
+            if (new FileInfo(_filePath).Length >
+                2 * Cleanness.MaxCacheFileBytes)
+            {
+                _corruptPendingBackup = false;
+                return;
+            }
             var directory = Path.GetDirectoryName(_filePath) ?? ".";
             var baseName = Path.GetFileName(_filePath);
+            var kept = Directory.EnumerateFiles(
+                    directory, baseName + ".corrupt*")
+                .Where(path =>
+                {
+                    var name = Path.GetFileName(path);
+                    var stem = baseName + ".corrupt";
+                    return name == stem ||
+                        name.StartsWith(stem + "-",
+                            StringComparison.Ordinal) &&
+                        name[(stem.Length + 1)..]
+                            .All(char.IsAsciiDigit);
+                })
+                .OrderBy(path => new FileInfo(path)
+                    .LastWriteTimeUtc)
+                .ToList();
+            while (kept.Count >= 3)
+            {
+                File.Delete(kept[0]);
+                kept.RemoveAt(0);
+            }
             var backup = Path.Combine(directory, baseName + ".corrupt");
             var suffix = 1;
             while (File.Exists(backup))

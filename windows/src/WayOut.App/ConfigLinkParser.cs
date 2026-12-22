@@ -15,8 +15,10 @@
 // whose outbound JSON is complete.
 //
 // The candidate Id is a hash of the line, never the credential.
-// Country comes from the remark: a flag emoji decodes to its ISO
-// code, otherwise a country name or bare code in the remark. That
+// Country comes from the remark flag only, Android
+// ProxyLink.countryCodeOf parity: a flag emoji decodes to its
+// ISO code, a country name or bare code never counts. The
+// remark is the URI fragment, or the vmess ps field. That
 // remark country only filters the pool; serving a chosen country
 // still needs the country proof hook in the controller.
 using System.Buffers;
@@ -133,15 +135,39 @@ public static class ConfigLinkParser
 
     public static string RemarkOf(string line)
     {
-        var hash = line.IndexOf('#');
-        if (hash < 0 || hash == line.Length - 1) return "";
-        try { return Uri.UnescapeDataString(line[(hash + 1)..]); }
-        catch { return line[(hash + 1)..]; }
+        var trimmed = line.Trim();
+        // Android parity: vmess carries its name in the ps
+        // field of the base64 JSON, not a fragment. Reading
+        // only the fragment left every vmess candidate
+        // countryless in counts, pools and exact pick names.
+        if (trimmed.StartsWith("vmess://",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var payload = trimmed["vmess://".Length..]
+                    .Split('#')[0].Trim();
+                var json = Encoding.UTF8.GetString(
+                    DecodeBase64(payload));
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("ps", out var ps) &&
+                    ps.ValueKind == JsonValueKind.String)
+                    return ps.GetString() ?? "";
+                return "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+        var hash = trimmed.IndexOf('#');
+        if (hash < 0 || hash == trimmed.Length - 1) return "";
+        try { return Uri.UnescapeDataString(trimmed[(hash + 1)..]); }
+        catch { return trimmed[(hash + 1)..]; }
     }
 
-    // Flag emoji are two regional indicator symbols; decode them to
-    // the ISO code. Otherwise look for a known country name or a
-    // bare two-letter code token in the remark.
+    // Flag emoji are two regional indicator symbols; decode
+    // them to the ISO code. Flag only, Android parity.
     public static string CountryOfRemark(string remark)
     {
         var runes = remark.EnumerateRunes().ToList();

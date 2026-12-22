@@ -543,7 +543,7 @@ public static class GeoData
     // files array of name/sha256 objects, and a top-level
     // sha256 map, so packaging spelling cannot strand the
     // runtime; a manifest missing any file hash refuses whole.
-    // Packaging stamps the pinned XRAY_VERSION, v26.12.15
+    // Packaging stamps the pinned XRAY_VERSION, v26.12.20
     // shape; fold its numeric parts into one comparable
     // generation so a newer core pin replaces an older seed
     // and an older bundle never downgrades a newer stamp.

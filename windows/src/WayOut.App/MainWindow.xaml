@@ -824,6 +824,100 @@
                              TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
+              <!-- Donation card, user order 2026-12-21, Android
+                   DonationCardView exact at tablet scale:
+                   under the first About card, above Project
+                   and Updates, whole card one tap. Card radius
+                   27.6, row padding 20.7 by 18.4, heart badge
+                   69 wide radius 18.4 in onPrimary at 0.22
+                   alpha with the 39.1 heart in onPrimary,
+                   standing physically left in every language,
+                   RTL included, and spanning both text lines
+                   vertically. Texts marginStart 16.1, title
+                   22 bold, subtitle 14, both onPrimary
+                   standing still. Behind
+                   them a saturated primary into secondary into
+                   tertiary gradient flows slowly with two soft
+                   white glow spots drifting against it; stops,
+                   stroke and phase live in code, About-visible
+                   only, 20 second loop at about 20 frames. -->
+              <Button x:Name="AboutDonationCard" Click="OnAboutDonation"
+                      Style="{StaticResource DonationCardButton}"
+                      Cursor="Hand" Foreground="{DynamicResource OnPrimary}">
+                <Grid x:Name="DonationCardSurface">
+                  <Border x:Name="DonationGradientBorder" CornerRadius="27.6"
+                          BorderThickness="1">
+                    <Border.Background>
+                      <LinearGradientBrush StartPoint="0,0" EndPoint="100,10"
+                                           MappingMode="Absolute"
+                                           SpreadMethod="Reflect">
+                        <GradientStop Offset="0" Color="{DynamicResource PrimaryColor}" />
+                        <GradientStop Offset="0.25" Color="{DynamicResource SecondaryColor}" />
+                        <GradientStop Offset="0.5" Color="{DynamicResource TertiaryColor}" />
+                        <GradientStop Offset="0.75" Color="{DynamicResource SecondaryColor}" />
+                        <GradientStop Offset="1" Color="{DynamicResource PrimaryColor}" />
+                      </LinearGradientBrush>
+                    </Border.Background>
+                  </Border>
+                  <Canvas x:Name="DonationGlowCanvas" IsHitTestVisible="False">
+                    <Ellipse x:Name="DonationGlowA">
+                      <Ellipse.Fill>
+                        <RadialGradientBrush>
+                          <GradientStop Offset="0" Color="#1AFFFFFF" />
+                          <GradientStop Offset="1" Color="Transparent" />
+                        </RadialGradientBrush>
+                      </Ellipse.Fill>
+                    </Ellipse>
+                    <Ellipse x:Name="DonationGlowB">
+                      <Ellipse.Fill>
+                        <RadialGradientBrush>
+                          <GradientStop Offset="0" Color="#1AFFFFFF" />
+                          <GradientStop Offset="1" Color="Transparent" />
+                        </RadialGradientBrush>
+                      </Ellipse.Fill>
+                    </Ellipse>
+                  </Canvas>
+                  <Border CornerRadius="27.6" Opacity="0" IsHitTestVisible="False"
+                          Background="{DynamicResource OnPrimary}">
+                    <Border.Style>
+                      <Style TargetType="Border">
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button}}" Value="True">
+                            <Setter Property="Opacity" Value="0.08" />
+                          </DataTrigger>
+                          <DataTrigger Binding="{Binding IsPressed, RelativeSource={RelativeSource AncestorType=Button}}" Value="True">
+                            <Setter Property="Opacity" Value="0.12" />
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Border.Style>
+                  </Border>
+                  <Grid Margin="20.7,18.4" FlowDirection="LeftToRight">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="DonationHeartBadge" Width="69"
+                            CornerRadius="18.4" VerticalAlignment="Stretch">
+                      <Viewbox Width="39.1" Height="39.1"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center">
+                        <Canvas Width="24" Height="24">
+                          <Path Fill="{DynamicResource OnPrimary}"
+                                Data="M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78 -3.4,6.86 -8.55,11.54L12,21.35z" />
+                        </Canvas>
+                      </Viewbox>
+                    </Border>
+                    <StackPanel x:Name="DonationCardTexts" Grid.Column="1"
+                                Margin="16.1,0,0,0" VerticalAlignment="Center">
+                      <TextBlock x:Name="DonationCardTitle" FontSize="22"
+                                 TextWrapping="Wrap" />
+                      <TextBlock x:Name="DonationCardSubtitle" FontSize="14"
+                                 TextWrapping="Wrap" />
+                    </StackPanel>
+                  </Grid>
+                </Grid>
+              </Button>
               <Border x:Name="AboutProjectCard" CornerRadius="27.6" Padding="0,16.1,0,6.9"
                       BorderBrush="{DynamicResource OutlineVariant}" BorderThickness="1">
                 <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
@@ -1084,11 +1178,65 @@
       </Border>
     </Grid>
     <Grid x:Name="DialoguePanel" Visibility="Collapsed">
-      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnDialogueClose" />
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnDialogueScrim" />
+      <!-- Floating panel like the settings menu at every
+           height: centered, 9.2 margin, rounded PanelBorder,
+           never fullscreen and never docked. Height is fitted
+           to the whole message in code, capped at the
+           settings menu height; past the cap the star scroll
+           row alone shrinks and scrolls, while the Auto title
+           and button rows stay pinned. -->
       <Border x:Name="DialogueSheet" Style="{StaticResource PanelBorder}" Padding="27.6"
               Width="690" MaxWidth="690" HorizontalAlignment="Center"
               VerticalAlignment="Center" Margin="9.2">
         <Grid>
+          <!-- Announcement glow, the donation card flow behind
+               the words: the same primary into secondary into
+               tertiary gradient and two white spots, at wash
+               strength over the sheet surface so the text
+               keeps its surface roles and contrast, standing
+               constant above every layer. The negative margin
+               bleeds the wash to the sheet edge past the
+               padding; the rounded clip, stops and phase live
+               in code. Announcement dialogues only, visible
+               only, frozen hidden, minimized, covered or
+               under reduced motion, absent in high contrast.
+               Plain dialogues never show it. -->
+          <Grid x:Name="DialogueGlowSurface" Margin="-27.6"
+                IsHitTestVisible="False" Visibility="Collapsed">
+            <Border x:Name="DialogueGradientBorder" CornerRadius="32.2">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="100,10"
+                                     MappingMode="Absolute"
+                                     SpreadMethod="Reflect" Opacity="0.25">
+                  <GradientStop Offset="0" Color="{DynamicResource PrimaryColor}" />
+                  <GradientStop Offset="0.25" Color="{DynamicResource SecondaryColor}" />
+                  <GradientStop Offset="0.5" Color="{DynamicResource TertiaryColor}" />
+                  <GradientStop Offset="0.75" Color="{DynamicResource SecondaryColor}" />
+                  <GradientStop Offset="1" Color="{DynamicResource PrimaryColor}" />
+                </LinearGradientBrush>
+              </Border.Background>
+            </Border>
+            <Canvas x:Name="DialogueGlowCanvas" IsHitTestVisible="False">
+              <Ellipse x:Name="DialogueGlowA">
+                <Ellipse.Fill>
+                  <RadialGradientBrush>
+                    <GradientStop Offset="0" Color="#1AFFFFFF" />
+                    <GradientStop Offset="1" Color="Transparent" />
+                  </RadialGradientBrush>
+                </Ellipse.Fill>
+              </Ellipse>
+              <Ellipse x:Name="DialogueGlowB">
+                <Ellipse.Fill>
+                  <RadialGradientBrush>
+                    <GradientStop Offset="0" Color="#1AFFFFFF" />
+                    <GradientStop Offset="1" Color="Transparent" />
+                  </RadialGradientBrush>
+                </Ellipse.Fill>
+              </Ellipse>
+            </Canvas>
+          </Grid>
+          <Grid>
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -1100,14 +1248,58 @@
           <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" Margin="0,9.2,0,0"
                         VerticalScrollBarVisibility="Hidden"
                         HorizontalScrollBarVisibility="Disabled">
-            <TextBlock x:Name="DialogueBody" FontSize="16" LineHeight="20"
-                       TextWrapping="Wrap" />
+            <!-- One stack for both dialogue roads: an
+                 announcement fills it with markdown blocks, the
+                 first-run notice and plain messages fill it
+                 with the one exact 16/20 text block they
+                 always were. -->
+            <StackPanel x:Name="DialogueBody" />
           </ScrollViewer>
           <Grid x:Name="DialogueButtons" Grid.Row="2" HorizontalAlignment="Center">
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="18.4" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
             <Button x:Name="DialogueCloseButton" Click="OnDialogueClose" />
             <Button x:Name="DialogueLinkButton" Grid.Column="2" Click="OnDialogueLink" Visibility="Collapsed" />
           </Grid>
+          </Grid>
+        </Grid>
+      </Border>
+    </Grid>
+    <Grid x:Name="DonationPanel" Visibility="Collapsed">
+      <Border Style="{StaticResource ScrimBorder}" MouseLeftButtonUp="OnDonationClose" />
+      <!-- Floating donation dialogue, Android shape: centered
+           panel like the announcement dialogue, wrap height
+           capped at the settings menu height, content
+           scrolling only past the cap, never fullscreen.
+           Header title and close button stay pinned. -->
+      <Border x:Name="DonationSheet" Style="{StaticResource PanelBorder}" Padding="27.6"
+              Width="690" MaxWidth="690" HorizontalAlignment="Center"
+              VerticalAlignment="Center" Margin="9.2">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+          </Grid.RowDefinitions>
+          <Grid x:Name="DonationHeader">
+            <TextBlock x:Name="DonationTitle" FontSize="22"
+                       VerticalAlignment="Center"
+                       FontFamily="{StaticResource RajdhaniBold}"
+                       TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+              <Button x:Name="DonationCloseButton" Click="OnDonationClose"
+                      Style="{StaticResource PanelIconButton}">
+                <Viewbox Width="31.2" Height="31.2"><Canvas Width="24" Height="24">
+                  <Path Stroke="{DynamicResource OnSurface}" StrokeThickness="1.7"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        Data="M6,6 L18,18 M18,6 L6,18" />
+                </Canvas></Viewbox>
+              </Button>
+            </StackPanel>
+          </Grid>
+          <ScrollViewer x:Name="DonationScroll" Grid.Row="1" Margin="0,9.2,0,0"
+                        VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="DonationBody" />
+          </ScrollViewer>
         </Grid>
       </Border>
     </Grid>

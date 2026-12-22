@@ -10,8 +10,11 @@
 // Routing rules, the secondary inbound at position 0 and the
 // chained exit are never touched here; a test pins that.
 //
-// Authenticated LAN is the default: bind 0.0.0.0 with auth
-// "password" and one account. Unauthenticated LAN is the explicit
+// Authenticated LAN is the default: bind the RFC1918 LAN
+// address with auth "password" and one account. A wildcard or
+// public bind refuses here and in the spawn validator, so
+// sharing can never become an internet-facing proxy.
+// Unauthenticated LAN is the explicit
 // toggle only, and the panel carries the plain warning. LAN off
 // always returns the inbound to loopback noauth, whatever the
 // toggles say, so a stale credential can never widen the bind.
@@ -21,7 +24,7 @@ using WayOut.Engine;
 
 namespace WayOut.App;
 
-public sealed record LanSettings(bool On, bool Authenticated, string User, string Password, string Bind = "0.0.0.0");
+public sealed record LanSettings(bool On, bool Authenticated, string User, string Password, string Bind = "");
 
 public static class InboundConfig
 {
@@ -122,6 +125,11 @@ public static class InboundConfig
                     RoutingRules.LanGuestInboundTag)
                 inbounds.RemoveAt(i);
         if (!lan.On) return;
+        if (!WayOut.Windows.LanListenRoad.TryCreate(
+                "pinned", 10808, lan.Bind, out _, out _))
+            throw new InvalidOperationException(
+                "LAN sharing needs an RFC1918 bind address; " +
+                "wildcard and public binds refuse");
         if (lan.Authenticated &&
             (lan.User.Length == 0 || lan.Password.Length == 0))
             throw new InvalidOperationException(
@@ -132,8 +140,7 @@ public static class InboundConfig
         // otherwise expose an HTTP proxy beside the SOCKS road
         // the QR advertises, wider in unauthenticated mode.
         guest["protocol"] = "socks";
-        guest["listen"] = string.IsNullOrWhiteSpace(lan.Bind)
-            ? "0.0.0.0" : lan.Bind;
+        guest["listen"] = lan.Bind.Trim();
         guest["settings"] = lan.Authenticated
             ? new JsonObject
             {
