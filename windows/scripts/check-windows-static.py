@@ -246,9 +246,9 @@ for bmp_name, want_w, want_h in (
 
 
 # Installer languages: four entries, official Russian and
-# Simplified Chinese from the compiler (bundled since Inno
-# 6.5.0, pin floor 6.7.1 in pins.env), vendored Persian
-# with a pinned hash, and every custom message present in
+# Simplified Chinese vendored like Persian (the runner
+# compiler lacks ChineseSimplified.isl, proven 2026-12-22),
+# all three with pinned hashes, and every custom message in
 # all four languages with the same placeholders. A missing
 # translation would silently fall back to English chrome
 # around a translated wizard, the exact half-localized
@@ -256,9 +256,9 @@ for bmp_name, want_w, want_h in (
 for token in ('Name: "english"; MessagesFile: "compiler:Default.isl"',
               'Name: "persian"; MessagesFile: "languages\\Farsi.isl"',
               'Name: "chinesesimplified"; MessagesFile: '
-              '"compiler:Languages\\ChineseSimplified.isl"',
+              '"languages\\ChineseSimplified.isl"',
               'Name: "russian"; MessagesFile: '
-              '"compiler:Languages\\Russian.isl"',
+              '"languages\\Russian.isl"',
               "{cm:CreateDesktopShortcut}", "{cm:LaunchWayOut}",
               "CustomMessage('DowngradeRefused')",
               "{cm:StrandedRecovery}", "{cm:KeepData}"):
@@ -290,39 +290,53 @@ if len(custom) != 6:
     fails.append(
         f"WayOut.iss: {len(custom)} custom messages, want 6")
 import hashlib as _hashlib
-farsi_path = os.path.join(root, "packaging/languages/Farsi.isl")
-if not os.path.exists(farsi_path):
-    fails.append("packaging/languages/Farsi.isl missing")
-else:
-    with open(farsi_path, "rb") as handle:
-        farsi_bytes = handle.read()
-    digest = _hashlib.sha256(farsi_bytes).hexdigest()
-    if digest != ("7554d5513e72165894f2a4c1db5eb75adf0c53f"
-                  "16ba0f8ae1147aecc05153fff"):
+for isl_name, isl_pin, isl_tokens in (
+        ("Farsi.isl",
+         "7554d5513e72165894f2a4c1db5eb75adf0c53f"
+         "16ba0f8ae1147aecc05153fff",
+         ("LanguageID=$0429", "LanguageCodePage=1256",
+          "RightToLeft=yes", "Peyman Mohammadi")),
+        ("ChineseSimplified.isl",
+         "e0b0b350e2245f3c5e65586dfe43d574f6e7f06f"
+         "2261149aba284954b3fc9a8d",
+         ("LanguageID=$0804", "LanguageCodePage=936")),
+        ("Russian.isl",
+         "0def13d0a979bd3d062ef7ce960264df17f908fb"
+         "62af46bb81970e2abee53919",
+         ("LanguageID=$0419", "LanguageCodePage=1251",
+          "Dmitry Kann"))):
+    isl_path = os.path.join(
+        root, "packaging/languages", isl_name)
+    if not os.path.exists(isl_path):
+        fails.append(f"packaging/languages/{isl_name} missing")
+        continue
+    with open(isl_path, "rb") as handle:
+        isl_bytes = handle.read()
+    digest = _hashlib.sha256(isl_bytes).hexdigest()
+    if digest != isl_pin:
         fails.append(
-            f"Farsi.isl: sha256 {digest} differs from the "
+            f"{isl_name}: sha256 {digest} differs from the "
             f"vendored pin, update the pin deliberately")
-    if farsi_bytes.startswith(b"\xef\xbb\xbf"):
+    if isl_bytes.startswith(b"\xef\xbb\xbf"):
         fails.append(
-            "Farsi.isl: BOM present, official Inno "
+            f"{isl_name}: BOM present, official Inno "
             "translations are UTF-8 without BOM")
-    if b"\r\n" not in farsi_bytes or re.search(
-            rb"(?<!\r)\n", farsi_bytes):
-        fails.append("Farsi.isl: line breaks are not CRLF")
-    farsi = farsi_bytes.decode("utf-8", errors="replace")
-    if "\ufffd" in farsi:
-        fails.append("Farsi.isl: replacement character present")
-    for token in ("LanguageID=$0429", "LanguageCodePage=1256",
-                  "RightToLeft=yes", "Peyman Mohammadi"):
-        if token not in farsi:
-            fails.append(f"Farsi.isl: {token} missing")
-    keys = re.findall(r"^([A-Za-z]\w*)=", farsi, re.M)
+    if b"\r\n" not in isl_bytes or re.search(
+            rb"(?<!\r)\n", isl_bytes):
+        fails.append(f"{isl_name}: line breaks are not CRLF")
+    isl = isl_bytes.decode("utf-8", errors="replace")
+    if "\ufffd" in isl:
+        fails.append(f"{isl_name}: replacement character present")
+    for token in isl_tokens:
+        if token not in isl:
+            fails.append(f"{isl_name}: {token} missing")
+    keys = re.findall(r"^([A-Za-z]\w*)=", isl, re.M)
     dupes = sorted({k for k in keys if keys.count(k) > 1})
     if dupes:
-        fails.append(f"Farsi.isl: duplicate keys {dupes}")
+        fails.append(f"{isl_name}: duplicate keys {dupes}")
     if len(keys) < 290:
         fails.append(
-            f"Farsi.isl: {len(keys)} message keys, want the "
+            f"{isl_name}: {len(keys)} message keys, want the "
             f"full 6.5.0+ set")
 
 # Workflow source of truth: the live separated trio when

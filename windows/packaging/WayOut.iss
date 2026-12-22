@@ -144,10 +144,13 @@ SignToolRetryDelay=5000
 
 ; Four installer languages, the app four. English is the
 ; Inno default and the fallback. Russian and Simplified
-; Chinese are official Inno translations bundled with the
-; compiler since 6.5.0, which is why the pin floor in
-; scripts/pins.env stands at the runner-proven 6.7.1: an
-; older compiler has no ChineseSimplified.isl to read.
+; Chinese are the official Inno translations (jrsoftware
+; issrc Files/Languages, 6.5.0+), vendored at languages/
+; like Persian below: the GitHub runner compiler does not
+; carry ChineseSimplified.isl, proven by the 2026-12-22
+; packaging failure, so compiler-bundled copies cannot be
+; trusted to exist. Their SHA-256 pins stand in
+; scripts/check-windows-static.py beside the Persian one.
 ; Persian has no official Inno translation, so the founded
 ; unofficial file by Peyman Mohammadi (jrsoftware issrc,
 ; Files/Languages/Unofficial/Farsi.isl, 6.5.0+) is vendored
@@ -164,8 +167,8 @@ SignToolRetryDelay=5000
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "persian"; MessagesFile: "languages\Farsi.isl"
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "russian"; MessagesFile: "languages\Russian.isl"
 
 ; Every string this script itself shows, in all four
 ; languages, through the founded [CustomMessages] road.
