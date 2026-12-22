@@ -1,0 +1,10 @@
+<Project>
+  <!-- OS floor compile-enforced: Windows 10 1809 (17763), the
+       Inno MinVersion floor. Newer APIs must be guarded
+       explicitly; CA1416 names any unguarded use. Targets,
+       not props, so TargetFramework is known and the plain
+       net10.0 Core and Engine projects stay untouched. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows10.0.17763.0'">
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+  </PropertyGroup>
+</Project>

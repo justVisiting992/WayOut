@@ -14,9 +14,10 @@
     <Company>justVisiting992</Company>
     <Authors>justVisiting992</Authors>
     <Copyright>Copyright justVisiting992, AGPL-3.0</Copyright>
-    <!-- OS floor compile-enforced: Windows 10 1809 (17763), the
-         Inno MinVersion floor. Newer APIs must be guarded
-         explicitly; CA1416 names any unguarded use. -->
-    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+    <!-- OS floor lives in Directory.Build.targets beside this
+         file, conditioned on the Windows TFM: setting it here
+         also hits the plain net10.0 Core and Engine projects,
+         whose TargetPlatformVersion is 7.0, and MSBuild
+         refuses Supported above Target. -->
   </PropertyGroup>
 </Project>
