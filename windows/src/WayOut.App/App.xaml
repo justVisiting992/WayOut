@@ -2,14 +2,15 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="Flag.xaml" />
+      </ResourceDictionary.MergedDictionaries>
     <FontFamily x:Key="Vazir">pack://application:,,,/Assets/Vazirmatn-Regular.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="VazirMedium">pack://application:,,,/Assets/Vazirmatn-Medium.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="VazirBold">pack://application:,,,/Assets/Vazirmatn-Bold.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="Rajdhani">pack://application:,,,/Assets/Rajdhani-SemiBold.ttf#Rajdhani</FontFamily>
     <FontFamily x:Key="RajdhaniBold">pack://application:,,,/Assets/Rajdhani-Bold.ttf#Rajdhani</FontFamily>
-    <ResourceDictionary.MergedDictionaries>
-      <ResourceDictionary Source="Flag.xaml" />
-    </ResourceDictionary.MergedDictionaries>
 
     <!-- Theme root cause, fixed here and in MainWindow.xaml: an
          implicit Window style does not apply to the MainWindow
@@ -753,5 +754,6 @@
         </Trigger>
       </Style.Triggers>
     </Style>
+    </ResourceDictionary>
   </Application.Resources>
 </Application>
