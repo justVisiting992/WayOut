@@ -36,8 +36,33 @@
 // - A fetch that throws stamps the retry throttle and reports
 //   Failed, and the caller offers nothing that round, exactly
 //   Android's check returning null. A throttled check or a
-//   refused fetch still offers the in-memory queue, so
+//   refused fetch still offers the cached queue, so
 //   dismissing one entry surfaces the next without a refetch.
+// - The fetched queue persists in the same store file, parsed
+//   entries written back in the file's own shape and reparsed
+//   on load through the same validation. A launch can then
+//   offer an eligible entry before connecting, on the
+//   previous sessions' connection count, with no direct
+//   fetch beside the tunnel: the fetch road stays SOCKS-only
+//   after connecting, the launch road reads disk only.
+// - The donation entry also rides bundled in the build
+//   (BundledDonation, the same entry announcements.json
+//   carries), merged into the queue at its newest end
+//   whenever the persisted or freshly fetched queue holds
+//   no entry with its id. An updated install whose counter
+//   already stands at the gate therefore meets it before
+//   connecting on the first launch, even when no fetch has
+//   brought the entry down yet and the persisted queue
+//   predates it. A persisted or remote entry with the same
+//   id overrides the bundled copy whole, in its own queue
+//   position, so the maintainer can retitle, regate, expire
+//   or retire it from the file and the bundle never
+//   resurrects the old words. The bundled copy itself is
+//   never written into the store file: only the fetched
+//   queue persists, so a later build's bundled words are
+//   never shadowed by an older build's saved copy. Loading
+//   an older store file preserves its counter and dismissed
+//   ids exactly; the merge invents neither.
 // - The session generation for the connection counter is a
 //   long with a null sentinel instead of Android's Int and
 //   Int.MIN_VALUE, so no real generation can collide with the
@@ -51,12 +76,28 @@
 // entry may carry min_successful_connections and stays hidden
 // until this machine has that many successful proven
 // connections; absent means no gate, and a gated entry never
-// blocks an older ungated one behind it. The remote file is
-// untrusted input even though only the owner pushes it: plain
-// text only, length caps, id shape validated, links https only,
-// broken entries skipped, a broken file ignored silently. A
+// blocks an older ungated one behind it. An entry may also
+// carry dismiss_delay_seconds (camelCase dismissDelaySeconds
+// reads the same): the dialogue then holds every dismissal
+// road shut for that many whole seconds, 0 to 60, Got it
+// disabled under its countdown, so the message is read
+// before it can be waved away. A present but broken value in
+// either field skips the entry whole, never reads as no
+// gate and never traps the user past the cap. An entry may
+// carry action "donation": the dialogue then offers Support,
+// opening the donation dialogue, beside a secondary Not now
+// held by the dismiss delay, and scrim or Esc never dismiss
+// it. Any other action value skips the entry whole, so a
+// typo can never invent a button. The remote file is
+// untrusted input even though only the owner pushes it:
+// markdown-lite only through the release-notes parser (bold,
+// italic, code, headings, bullets, numbered items, https
+// links, bare https addresses), HTML literal, length caps, id
+// shape validated, links https only, broken entries skipped, a
+// broken file ignored silently. A
 // typo can never break connecting or trap the user in a
-// dialogue. The parsed cache is process memory only; a restart
+// dialogue. The parsed cache persists across processes for
+// the launch road; a restart offers it before connecting and
 // refetches after connecting. The body cap is compared against
 // the decoded body length in characters, a junk guard, not an
 // exact byte budget.
@@ -68,6 +109,17 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace WayOut.App;
+
+/// <summary>What an announcement's primary button does.
+/// None is the plain dialogue, Got it beside an optional
+/// link. Donation replaces the link road with Support,
+/// opening the donation dialogue, and the dismissal road
+/// becomes Not now under the dismiss delay.</summary>
+public enum AnnouncementAction
+{
+    None,
+    Donation,
+}
 
 /// <summary>One announcement, the Android Announcement value with
 /// the same fields in the same order. Title, Body and LinkLabel
@@ -97,7 +149,12 @@ public sealed record Announcement(
     // Successful proven connections this machine must have
     // before the entry may show. 0 is no gate, the shape every
     // entry written before the field existed keeps.
-    int MinSuccessfulConnections = 0)
+    int MinSuccessfulConnections = 0,
+    // Whole seconds the dialogue holds dismissal shut after
+    // it opens. 0 dismisses at once, the shape every entry
+    // written before the field existed keeps.
+    int DismissDelaySeconds = 0,
+    AnnouncementAction Action = AnnouncementAction.None)
 {
     /// <summary>Expiry as an instant, when the entry carries one.
     /// Eligibility compares against ExpiresAtMs directly.</summary>
@@ -211,6 +268,86 @@ public static class Announcements
     // neither show it early nor hide it forever in silence.
     public const int MaxMinSuccessfulConnections = 10_000;
 
+    // A dismiss delay past a minute is a typo or a trap, not
+    // a reading pause: the entry is skipped as broken rather
+    // than clamped, so nobody is held in a dialogue longer
+    // than the contract allows and the typo stays visible in
+    // the one place it can be fixed, the file.
+    public const int MaxDismissDelaySeconds = 60;
+
+    // The announcement glow wash: the donation gradient at a
+    // quarter strength over the sheet surface, spots at their
+    // usual tenth on top. The words keep their surface roles
+    // and stand constant above it; at this strength the
+    // onSurface text clears 4.5:1 at the worst point of the
+    // flow in every palette, which the tests prove stop by
+    // stop. Full strength is the donation card's, where the
+    // words are onPrimary by design.
+    public const double GlowWashOpacity = 0.25;
+
+    /// <summary>The bundled donation entry's id, the same id
+    /// announcements.json carries. A persisted or remote
+    /// entry with this id overrides BundledDonation.</summary>
+    public const string BundledDonationId = "2026-12-21-support-wayout";
+
+    /// <summary>The donation entry bundled with the build,
+    /// word for word the entry announcements.json carries:
+    /// gated at ten successful proven connections, dismissal
+    /// held five seconds, Support beside Not now. It stands
+    /// in the merged queue from the first launch of an
+    /// updated install, before any fetch could bring it, so
+    /// a counter already at the gate meets it before
+    /// connecting instead of after an eleventh connection.
+    /// </summary>
+    public static readonly Announcement BundledDonation = new(
+        Id: BundledDonationId,
+        TitleFa: "از من حمایت کنید",
+        TitleEn: "Support Me",
+        BodyFa:
+            "WayOut رایگان و مستقل است و یک توسعه‌دهنده آن را می‌سازد. زنده نگه داشتنش وقت و تلاش زیادی می‌خواهد. اگر به کارتان آمده، لطفاً کمک مالی را در نظر بگیرید.",
+        BodyEn:
+            "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation.",
+        LinkUrl: "",
+        LinkLabelFa: "",
+        LinkLabelEn: "",
+        TitleZh: "支持我",
+        BodyZh:
+            "WayOut 免费且独立，由一位开发者制作。维护它需要很多时间和精力。如果它帮到了你，请考虑捐赠支持。",
+        TitleRu: "Поддержите меня",
+        BodyRu:
+            "WayOut бесплатный и независимый, его делает один разработчик. Поддерживать проект требует много времени и сил. Если он вам помог, пожалуйста, подумайте о пожертвовании.",
+        MinSuccessfulConnections: 10,
+        DismissDelaySeconds: 5,
+        Action: AnnouncementAction.Donation);
+
+    /// <summary>Pure merge, unit-tested: the queue with the
+    /// bundled donation entry standing in it. A queue already
+    /// holding an entry with the bundled id (persisted from
+    /// an earlier fetch, or freshly fetched) stands exactly
+    /// as it is, that entry overriding the bundled copy in
+    /// its own position, duplicates included. Otherwise the
+    /// bundled copy joins at the newest end, the position it
+    /// holds in announcements.json after the older entries,
+    /// so it shows before them and drains ahead of them. It
+    /// rides past the parser's entry cap rather than evicting
+    /// a fetched entry to fit: the cap bounds what one remote
+    /// file may claim, and dropping a real entry to seat the
+    /// bundle would lose it for good. Dismissal, expiry,
+    /// version targeting and the connection gate still decide
+    /// whether it may show, exactly as for a fetched entry.
+    /// </summary>
+    public static IReadOnlyList<Announcement> WithBundledDonation(
+        IReadOnlyList<Announcement>? entries)
+    {
+        var queue = entries is null
+            ? new List<Announcement>()
+            : entries.Where(entry => entry is not null).ToList();
+        if (queue.Any(entry => entry.Id == BundledDonationId))
+            return queue;
+        queue.Add(BundledDonation);
+        return queue;
+    }
+
     private static readonly Regex IdShape = new(
         @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z",
         RegexOptions.CultureInvariant);
@@ -283,14 +420,24 @@ public static class Announcements
             return null;
         var link = Text(entry, "link_url").Trim();
         if (!IsHttps(link)) link = "";
-        // The connection gate: absent is no gate. A present
-        // value must be a whole number inside the cap, in the
-        // file's snake_case or the camelCase alias; anything
-        // else (text, fraction, negative, over the cap, both
+        // The connection gate and the dismiss delay: absent
+        // is no gate and no delay. A present value must be a
+        // whole number inside its cap, in the file's
+        // snake_case or the camelCase alias; anything else
+        // (text, fraction, negative, over the cap, both
         // spellings disagreeing) makes the entry broken and
-        // skipped, never silently ungated.
-        var minConnections = ParseMinSuccessfulConnections(entry);
+        // skipped, never silently ungated or undelayed.
+        var minConnections = ParseWholeField(entry,
+            "min_successful_connections",
+            "minSuccessfulConnections",
+            MaxMinSuccessfulConnections);
         if (minConnections is null) return null;
+        var dismissDelay = ParseWholeField(entry,
+            "dismiss_delay_seconds", "dismissDelaySeconds",
+            MaxDismissDelaySeconds);
+        if (dismissDelay is null) return null;
+        var action = ParseAction(entry);
+        if (action is null) return null;
         return new Announcement(
             Id: id,
             TitleFa: Clean(Text(entry, "title_fa"), MaxTitleChars),
@@ -313,7 +460,9 @@ public static class Announcements
             ExpiresAtMs: ParseExpiry(Text(entry, "expires_at").Trim()),
             MinVersion: Clean(Text(entry, "min_version"), 32),
             MaxVersion: Clean(Text(entry, "max_version"), 32),
-            MinSuccessfulConnections: minConnections.Value);
+            MinSuccessfulConnections: minConnections.Value,
+            DismissDelaySeconds: dismissDelay.Value,
+            Action: action.Value);
     }
 
     // org.json optString road: missing and null read as empty,
@@ -333,17 +482,22 @@ public static class Announcements
         };
     }
 
-    /// <summary>Pure gate parse, unit-tested through Parse.
-    /// Returns 0 for no gate, the threshold for a valid value,
-    /// and null for a present but invalid one. An explicit JSON
-    /// null is the field saying nothing, the same as absent,
-    /// not a broken value. An integral double like 5.0 is the
-    /// same whole number a maintainer meant, a fraction is
-    /// not.</summary>
-    private static int? ParseMinSuccessfulConnections(JsonElement entry)
+    /// <summary>Pure whole-number field parse, unit-tested
+    /// through Parse, one road for the connection gate and
+    /// the dismiss delay so the two can never drift. Returns
+    /// 0 when the field is absent, the value when it is a
+    /// whole number inside the cap, and null for a present
+    /// but invalid one. An explicit JSON null is the field
+    /// saying nothing, the same as absent, not a broken
+    /// value. An integral double like 5.0 is the same whole
+    /// number a maintainer meant, a fraction is not. Both
+    /// spellings present must agree.</summary>
+    private static int? ParseWholeField(
+        JsonElement entry, string snakeName, string camelName,
+        int max)
     {
-        var snake = Present(entry, "min_successful_connections");
-        var camel = Present(entry, "minSuccessfulConnections");
+        var snake = Present(entry, snakeName);
+        var camel = Present(entry, camelName);
         if (snake is null && camel is null) return 0;
         int? snakeValue = null;
         int? camelValue = null;
@@ -361,8 +515,30 @@ public static class Announcements
             snakeValue != camelValue)
             return null;
         var value = snakeValue ?? camelValue ?? 0;
-        return value is >= 0 and <= MaxMinSuccessfulConnections
-            ? value : null;
+        return value >= 0 && value <= max ? value : null;
+    }
+
+    /// <summary>Pure action parse, unit-tested through Parse.
+    /// Absent, null and empty say nothing and read as no
+    /// action. "donation" is the one action the dialogue
+    /// knows. Anything else present, a word this build does
+    /// not know or a value that is not text at all, makes the
+    /// entry broken and skipped, never a guessed button.</summary>
+    private static AnnouncementAction? ParseAction(
+        JsonElement entry)
+    {
+        var present = Present(entry, "action");
+        if (present is null) return AnnouncementAction.None;
+        if (present.Value.ValueKind != JsonValueKind.String)
+            return null;
+        var word = (present.Value.GetString() ?? "")
+            .Trim().ToLowerInvariant();
+        return word switch
+        {
+            "" => AnnouncementAction.None,
+            "donation" => AnnouncementAction.Donation,
+            _ => null,
+        };
     }
 
     private static JsonElement? Present(JsonElement entry, string name) =>
@@ -432,13 +608,54 @@ public static class Announcements
         return null;
     }
 
+    /// <summary>The dialogue body as markdown-lite blocks,
+    /// unit-tested: the release-notes parser with the bare
+    /// https road on, so headings, bullets, numbered items,
+    /// bold, italic, code and [label](https://...) links style
+    /// the announcement exactly as they style a release note,
+    /// and a bare address in prose still links as it always
+    /// did. HTML stands literal, unsafe links stand plain,
+    /// malformed marks stand literal. At most MaxBodyLinks
+    /// links stay tappable across the whole body, markdown and
+    /// bare together; past the cap a link demotes to its plain
+    /// words, so a body cannot become a wall of tappable text.
+    /// An empty or blank body is no blocks; the dialogue keeps
+    /// its plain fallback for a body that parses to nothing.
+    /// </summary>
+    public static IReadOnlyList<NoteBlock> ParseBodyMarkdown(
+        string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return Array.Empty<NoteBlock>();
+        var blocks = ReleaseNotes.Parse(body, bareLinks: true);
+        var links = 0;
+        for (var b = 0; b < blocks.Count; b++)
+        {
+            var segments = blocks[b].Segments;
+            List<NoteSegment>? demoted = null;
+            for (var s = 0; s < segments.Count; s++)
+            {
+                if (segments[s].Kind != "link") continue;
+                links++;
+                if (links <= MaxBodyLinks) continue;
+                demoted ??= segments.ToList();
+                demoted[s] = new NoteSegment(
+                    "text", segments[s].Text);
+            }
+            if (demoted is not null)
+                blocks[b] = blocks[b] with { Segments = demoted };
+        }
+        return blocks;
+    }
+
     /// <summary>Pure link detection for the dialogue body,
     /// unit-tested. Only https URLs become clickable, never
     /// http, javascript, file or any other scheme, and never a
     /// URL carrying user info or a host without a dot. Sentence
     /// punctuation stuck to the end of a link in prose is
-    /// trimmed back out of the clickable range. The body itself
-    /// stays plain text: no HTML is ever parsed.</summary>
+    /// trimmed back out of the clickable range. No HTML is ever
+    /// parsed: the markdown road above keeps a tag literal
+    /// whole, address in its attributes included.</summary>
     public static IReadOnlyList<AnnouncementBodyLink> BodyLinks(string? body)
     {
         var links = new List<AnnouncementBodyLink>();
@@ -592,20 +809,65 @@ public static class Announcements
         current >= MaxMinSuccessfulConnections
             ? MaxMinSuccessfulConnections
             : Math.Max(current, 0) + 1;
+
+    /// <summary>The countdown number Got it carries while
+    /// the dismiss delay holds: whole seconds still to wait,
+    /// rounded up, so a five second delay reads 5, 4, 3, 2, 1
+    /// and the button frees exactly when the wait is over,
+    /// never a beat early and never showing 0. Anything past
+    /// the cap clamps to it; no wait left is 0, the free
+    /// state. Reduced motion changes nothing here: the delay
+    /// is a reading pause, not an animation.</summary>
+    public static int DismissRemainingSeconds(TimeSpan remaining)
+    {
+        if (remaining <= TimeSpan.Zero) return 0;
+        var seconds = (int)Math.Ceiling(remaining.TotalSeconds);
+        return Math.Min(seconds, MaxDismissDelaySeconds);
+    }
+
+    /// <summary>Whether any dismissal road may act: button,
+    /// link, body link, scrim and Esc all ask this one gate,
+    /// so no road can slip past the delay another road
+    /// honors.</summary>
+    public static bool CanDismiss(TimeSpan remaining) =>
+        remaining <= TimeSpan.Zero;
+
+    /// <summary>The announcement glow runs only while the
+    /// announcement itself is the surface on screen: an
+    /// announcement dialogue open, window shown, not
+    /// minimized, nothing covering it, system animation on,
+    /// and no high contrast palette the wash would paint
+    /// over. Every other state freezes the flow where it
+    /// stands, the donation card gate with the announcement
+    /// in the About seat; reduced motion and high contrast
+    /// leave the wash standing still or absent, never
+    /// animated against the user's setting.</summary>
+    public static bool ShouldAnimateGlow(
+        bool announcementOpen, bool windowVisible,
+        bool minimized, bool covered, bool reducedMotion,
+        bool highContrast) =>
+        announcementOpen && windowVisible && !minimized &&
+        !covered && !reducedMotion && !highContrast;
 }
 
 /// <summary>Dismissed ids, the check throttle, the successful
 /// connection counter and the welcome flag, persisted in one
 /// JSON file, plus the process-memory queue of parsed entries.
 ///
-/// The counter starts at zero when this version first runs: no
-/// earlier version recorded connections, so there is no honest
-/// number to migrate from, and inventing one from side evidence
-/// would guess at a fact. An existing user who already
-/// dismissed an entry stays dismissed whatever the counter
-/// says; one who has not seen a gated entry yet meets it after
-/// that many further proven connections, the same rule a new
-/// user gets.
+/// A store file an earlier version wrote loads with its
+/// counter and dismissed ids preserved exactly, migration
+/// inventing and resetting nothing, and the bundled donation
+/// entry merges over its queue, so a counter already at ten
+/// meets that entry before connecting on the first launch of
+/// the updated build even when the persisted queue predates
+/// it and no fetch has run yet. Where no earlier version
+/// recorded connections the counter starts at zero: there is
+/// no honest number to migrate from, and inventing one from
+/// side evidence would guess at a fact. An existing user who
+/// already dismissed an entry stays dismissed whatever the
+/// counter says; one who has not seen a gated entry yet meets
+/// it after that many further proven connections, the same
+/// rule a new user gets.
 ///
 /// Every mutation saves atomically before it reports, and no
 /// road here throws into the connect path except a null fetch
@@ -700,11 +962,21 @@ public sealed class AnnouncementStore
         get { lock (_gate) return _dismissed.ToArray(); }
     }
 
-    /// <summary>The parsed queue this process fetched, in file
-    /// order. Process memory only, as on Android.</summary>
+    /// <summary>The queue on offer, in file order with the
+    /// bundled donation entry merged in: fetched through the
+    /// tunnel after connecting, persisted in the store file,
+    /// and loaded back at launch so an eligible entry can
+    /// stand before the first connect with no direct fetch.
+    /// A persisted or fetched entry with the bundled id
+    /// overrides the bundled copy; the bundled copy itself is
+    /// never persisted, only the fetched queue is.</summary>
     public IReadOnlyList<Announcement> CachedEntries
     {
-        get { lock (_gate) return _cache.ToArray(); }
+        get
+        {
+            lock (_gate)
+                return Announcements.WithBundledDonation(_cache);
+        }
     }
 
     public bool IsDismissed(string? id)
@@ -802,21 +1074,29 @@ public sealed class AnnouncementStore
         }
     }
 
-    /// <summary>Replaces the in-memory queue, capped at the
-    /// parser's entry limit. For seeding from a fetch the
-    /// caller ran itself; FetchIfDueAsync does this on its own
-    /// road. Nothing here persists: a restart refetches.</summary>
+    /// <summary>Replaces the fetched queue, capped at the
+    /// parser's entry limit, and persists it with the store.
+    /// For seeding from a fetch the caller ran itself;
+    /// FetchIfDueAsync does this on its own road. The bundled
+    /// donation entry still merges over the replaced queue
+    /// unless it carries the same id itself. A failed save
+    /// keeps the queue for this session.</summary>
     public void ReplaceCache(IEnumerable<Announcement>? entries)
     {
         lock (_gate)
+        {
             _cache = entries is null
                 ? new List<Announcement>()
                 : entries.Where(e => e is not null)
                     .Take(Announcements.MaxEntries).ToList();
+            SaveLocked();
+        }
     }
 
     /// <summary>The next announcement to show from the
-    /// in-memory queue, or null for none. Language does not
+    /// merged queue, fetched entries with the bundled
+    /// donation entry standing among them, or null for none.
+    /// Language does not
     /// filter eligibility (the fallback order means any body
     /// shows in every language); it is part of the call so the
     /// caller hands the same triple to the dialogue, which
@@ -837,8 +1117,8 @@ public sealed class AnnouncementStore
             connections = _successfulConnections;
         }
         return Announcements.Eligible(
-            cache, dismissed, version,
-            now.ToUnixTimeMilliseconds(), connections);
+            Announcements.WithBundledDonation(cache), dismissed,
+            version, now.ToUnixTimeMilliseconds(), connections);
     }
 
     /// <summary>Fetches through the caller's SOCKS delegate
@@ -968,11 +1248,27 @@ public sealed class AnnouncementStore
                     countValue, 0, Announcements.MaxMinSuccessfulConnections);
             var welcome = root.TryGetProperty("welcome_seen", out var seen) &&
                           seen.ValueKind == JsonValueKind.True;
+            // The persisted queue reparses through the same
+            // validation as a fetched file: a hand-mangled
+            // entry skips, a mangled field reads as no queue,
+            // and eligibility still decides what may show.
+            var cache = new List<Announcement>();
+            if (root.TryGetProperty("cached_announcements",
+                    out var cached) &&
+                cached.ValueKind == JsonValueKind.Array)
+            {
+                var raw = cached.GetRawText();
+                if (raw.Length <= 512 * 1024)
+                    cache = Announcements.Parse(
+                        "{\"announcements\":" + raw + "}")
+                        .ToList();
+            }
             _dismissed.AddRange(dismissed);
             foreach (var id in dismissed) _dismissedSet.Add(id);
             _nextCheckMs = nextCheck;
             _successfulConnections = connections;
             _welcomeSeen = welcome;
+            _cache = cache;
         }
         catch (Exception)
         {
@@ -999,6 +1295,53 @@ public sealed class AnnouncementStore
         return false;
     }
 
+    // The queue written back in the announcements file's own
+    // shape, so load reparses it through the one validation
+    // road and a field added later rides the same contract.
+    // Caller holds _gate.
+    private JsonArray CacheJsonLocked()
+    {
+        var array = new JsonArray();
+        foreach (var entry in _cache)
+        {
+            var item = new JsonObject
+            {
+                ["id"] = entry.Id,
+                ["title_fa"] = entry.TitleFa,
+                ["title_en"] = entry.TitleEn,
+                ["title_zh"] = entry.TitleZh,
+                ["title_ru"] = entry.TitleRu,
+                ["body_fa"] = entry.BodyFa,
+                ["body_en"] = entry.BodyEn,
+                ["body_zh"] = entry.BodyZh,
+                ["body_ru"] = entry.BodyRu,
+                ["link_url"] = entry.LinkUrl,
+                ["link_label_fa"] = entry.LinkLabelFa,
+                ["link_label_en"] = entry.LinkLabelEn,
+                ["link_label_zh"] = entry.LinkLabelZh,
+                ["link_label_ru"] = entry.LinkLabelRu,
+            };
+            if (entry.ExpiresAt is { } expires)
+                item["expires_at"] = expires.UtcDateTime
+                    .ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
+                        CultureInfo.InvariantCulture);
+            if (entry.MinVersion.Length > 0)
+                item["min_version"] = entry.MinVersion;
+            if (entry.MaxVersion.Length > 0)
+                item["max_version"] = entry.MaxVersion;
+            if (entry.MinSuccessfulConnections > 0)
+                item["min_successful_connections"] =
+                    entry.MinSuccessfulConnections;
+            if (entry.DismissDelaySeconds > 0)
+                item["dismiss_delay_seconds"] =
+                    entry.DismissDelaySeconds;
+            if (entry.Action == AnnouncementAction.Donation)
+                item["action"] = "donation";
+            array.Add(item);
+        }
+        return array;
+    }
+
     // Atomic save: temp file in the same folder, flushed to
     // disk, moved over the store. A crash mid-save leaves the
     // old file or the new one, never a torn one. Caller holds
@@ -1022,6 +1365,7 @@ public sealed class AnnouncementStore
                 ["next_check_ms"] = _nextCheckMs,
                 ["successful_connections"] = _successfulConnections,
                 ["welcome_seen"] = _welcomeSeen,
+                ["cached_announcements"] = CacheJsonLocked(),
             };
             var bytes = Encoding.UTF8.GetBytes(root.ToJsonString(
                 new JsonSerializerOptions { WriteIndented = true }));

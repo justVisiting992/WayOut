@@ -249,7 +249,6 @@ public sealed partial class AppController : IDisposable
     private XrayStatsClient? _tunStatsClient;
     private ParsedCandidate? _serving;
     private SecondaryCredentials? _credentials;
-    private string? _updatePreviousDir;
     private readonly Queue<ParsedCandidate> _spares = new();
     // Verification stamp per spare candidate id, the take-time
     // expiry evidence. The queue shape stays for the watcher
@@ -265,18 +264,29 @@ public sealed partial class AppController : IDisposable
     private readonly Dictionary<string, string> _spareProvenCountry =
         new(StringComparer.Ordinal);
     private IReadOnlyList<string> _poolLines = Array.Empty<string>();
-    // One parsed pool, keyed by PoolContentKey over the pool
+    // Parsed pools, keyed by PoolContentKey over the pool
     // identity and its exact lines: any content move, at any
-    // count, re-parses; identical content never does. One entry
-    // is the memory bound.
+    // count, re-parses; identical content never does. Four
+    // entries bound memory (Automatic plus the countries a
+    // user actually alternates), oldest evicted; a single
+    // entry re-parsed fourteen thousand lines on every
+    // country switch back. The last lines reference plus
+    // pool is the fast path: the standing list object is
+    // the same object between builds, so its content key
+    // is not re-hashed over every line each time.
+    private readonly Dictionary<string, List<ParsedCandidate>>
+        _poolCache = new(StringComparer.Ordinal);
+    private readonly Queue<string> _poolCacheOrder = new();
+    private IReadOnlyList<string>? _poolCacheLines;
+    private string _poolCachePool = "";
     private string _poolCacheKey = "";
-    private List<ParsedCandidate> _poolCache = new();
     // One list bootstrap for the app lifetime, each road passing
     // its own download, so its parsed-list cache spans startup
     // counts, connect, refresh and recovery instead of each road
     // re-parsing the whole list on a fresh instance.
     private ListBootstrap? _listBootstrap;
     private string _countryCountsKey = "";
+    private IReadOnlyList<string>? _countryCountsLines;
     // Standing TUN shape from the last successful TUN core start,
     // the exit-switch light road's evidence (TunSwitchCost).
     // Read only by a switch restart while _tunUp stands; a fresh
@@ -462,10 +472,8 @@ public sealed partial class AppController : IDisposable
             File.Exists(CacheFile)
                 ? $"{(DateTime.UtcNow - File.GetLastWriteTimeUtc(CacheFile)).TotalHours:0.0}h"
                 : "no-cache");
-        // Launch recovery first: an interrupted update swap is
-        // finished or rolled back by its journal rule before this
-        // build trusts its own folder, and a credential-bearing
-        // TUN config a crash left behind is deleted, never reused.
+        // A credential-bearing TUN config a crash left
+        // behind is deleted at launch, never reused.
         DeleteTunConfigFile();
         // Credential-bearing supervisor chain config a crash
         // left behind dies at launch too, same road as TUN.
@@ -481,9 +489,7 @@ public sealed partial class AppController : IDisposable
                 ("error", ex.GetType().Name));
         }
         DetectStrandedKillSwitch();
-        RecoverUpdateSwapOnLaunch();
-        // Bundled geo seed after the update-swap recovery, so
-        // the exe folder it reads is the settled one: a fresh
+        // Bundled geo seed at launch: a fresh
         // install routes from the trimmed seed at once instead
         // of waiting serially on a geo download, and a corrupt
         // or missing standing file heals before first connect.
@@ -704,65 +710,6 @@ public sealed partial class AppController : IDisposable
         return true;
     }
 
-    private void RecoverUpdateSwapOnLaunch()
-    {
-        try
-        {
-            var journal = VerifiedUpdate.ReadJournal(_exeDir);
-            var recovery = VerifiedUpdate.RecoverInterruptedSwap(_exeDir);
-            switch (recovery)
-            {
-                case SwapRecovery.None:
-                    break;
-                case SwapRecovery.AlreadySwapped:
-                case SwapRecovery.FinishSwap:
-                    // New build is in place but not proven: keep
-                    // the previous folder until this build connects
-                    // once, then CleanPrevious runs (ConnectAsync).
-                    _updatePreviousDir = journal?.PreviousDir;
-                    AddStep("Update installed; previous version kept until connected");
-                    break;
-                case SwapRecovery.RollBack:
-                    AddStep("Interrupted update rolled back");
-                    break;
-                case SwapRecovery.DiscardJournal:
-                    AddLog("stale update journal discarded");
-                    break;
-                case SwapRecovery.NeedsUser:
-                    AddStep("An interrupted update needs your ruling");
-                    _log.Incident("update", ("leg", "swap-recovery"),
-                        ("verdict", "needs-user"));
-                    break;
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.Incident("update", ("leg", "swap-recovery"),
-                ("error", ex.GetType().Name), ("detail", ex.Message));
-            AddLog($"update swap recovery failed: {ex.Message}");
-        }
-    }
-
-    // First proven connect of a swapped-in build: the previous
-    // folder and its journal go together. Failure keeps both, so
-    // the next launch or connect retries instead of guessing.
-    private void CleanPreviousAfterConnect()
-    {
-        if (_updatePreviousDir is null) return;
-        try
-        {
-            VerifiedUpdate.CleanPrevious(_exeDir, _updatePreviousDir);
-            _updatePreviousDir = null;
-            AddLog("previous version cleaned after first connect");
-        }
-        catch (Exception ex)
-        {
-            _log.Incident("update", ("leg", "clean-previous"),
-                ("error", ex.GetType().Name), ("detail", ex.Message));
-            AddLog($"previous version cleanup failed: {ex.Message}");
-        }
-    }
-
     // The one shared bootstrap; its constructor download is the
     // direct road, tunnel and entry roads pass theirs per call.
     private ListBootstrap ListRoad => _listBootstrap ??= new ListBootstrap(
@@ -786,9 +733,16 @@ public sealed partial class AppController : IDisposable
         // content key skips the remark walk when the same list
         // is counted again (startup, then connect, then a
         // refresh that landed identical content).
+        if (ReferenceEquals(lines, _countryCountsLines))
+            return;
         var key = PoolContentKey.Compute("country-counts", lines);
-        if (key == _countryCountsKey) return;
+        if (key == _countryCountsKey)
+        {
+            _countryCountsLines = lines;
+            return;
+        }
         _countryCountsKey = key;
+        _countryCountsLines = lines;
         var counts = new Dictionary<string, int>();
         foreach (var line in lines)
         {
@@ -1061,7 +1015,7 @@ public sealed partial class AppController : IDisposable
             on,
             _settings.LanAuthenticated,
             _settings.LanUser, _settings.LanPassword,
-            snapshot?.Ip ?? "0.0.0.0");
+            snapshot?.Ip ?? "");
     }
 
     // The one kill switch install request shape, both install
@@ -1475,7 +1429,6 @@ public sealed partial class AppController : IDisposable
                     AddStep("Sharing could not start on this network");
                 }
             }
-            CleanPreviousAfterConnect();
             StartSessionLoop();
             Notify(causedByUser);
             // Background roads stagger behind received traffic
@@ -1894,17 +1847,19 @@ public sealed partial class AppController : IDisposable
         }
         var pool = _settings.PoolSelection;
         var lines = PoolLines(pool);
-        var key = PoolContentKey.Compute(pool, lines);
-        if (key != _poolCacheKey)
+        var key = ReferenceEquals(lines, _poolCacheLines) &&
+                pool == _poolCachePool
+            ? _poolCacheKey
+            : PoolContentKey.Compute(pool, lines);
+        _poolCacheLines = lines;
+        _poolCachePool = pool;
+        _poolCacheKey = key;
+        if (!_poolCache.TryGetValue(key, out var cached))
         {
-            _poolCacheKey = key;
-            _poolCache = new List<ParsedCandidate>();
+            cached = new List<ParsedCandidate>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var line in lines)
             {
-                // Dedupe on the trimmed line, the parser's own
-                // shape, without a trimmed copy for the common
-                // already-trimmed list line.
                 var dedupeKey = line.Length > 0 &&
                         (char.IsWhiteSpace(line[0]) ||
                          char.IsWhiteSpace(line[^1]))
@@ -1915,10 +1870,15 @@ public sealed partial class AppController : IDisposable
                 if (parsed is null) continue;
                 if (pool.Length == 2 && parsed.CountryCode != pool)
                     continue;
-                _poolCache.Add(parsed);
+                cached.Add(parsed);
             }
+            _poolCache[key] = cached;
+            _poolCacheOrder.Enqueue(key);
+            while (_poolCache.Count > 4 &&
+                   _poolCacheOrder.TryDequeue(out var evicted))
+                _poolCache.Remove(evicted);
         }
-        var shuffled = _poolCache.ToList();
+        var shuffled = cached.ToList();
         // Candidate order is not a secret. Android shuffles with
         // ThreadLocalRandom; Random.Shared is the same road and
         // avoids a crypto call per swap on a five-figure pool.
@@ -3597,7 +3557,14 @@ public sealed partial class AppController : IDisposable
         }
         finally
         {
-            _helper.Dispose();
+            // Dispose isolated and state cleared regardless:
+            // a throwing dispose must not leave a dead helper
+            // standing as the session every later road trusts.
+            try { _helper.Dispose(); }
+            catch (Exception ex)
+            {
+                AddLog($"helper dispose failed: {ex.Message}");
+            }
             _helper = null;
             _tunUp = false;
             _tunStanding = null;
@@ -4753,8 +4720,8 @@ public sealed partial class AppController : IDisposable
     }
 
     // Teardown order, fail closed throughout: session roads
-    // cancel, the TUN core stops, the system proxy restores,
-    // the chain stops, and only then do kill-switch filters
+    // cancel, the TUN core stops, the chain stops, the
+    // system proxy restores, and only then do kill-switch filters
     // fall. Filters never drop before the chain stop, so no
     // window exists where direct traffic is unblocked while a
     // half-torn chain still stands; the helper removal road
@@ -4763,13 +4730,30 @@ public sealed partial class AppController : IDisposable
     // by the operation cancel that summoned it.
     private async Task TeardownLockedAsync(string initiator)
     {
-        _sessionCts?.Cancel();
-        _sessionCts?.Dispose();
+        // Every leg isolated: one failing leg never skips
+        // the rest. Order is fail-closed: session roads
+        // cancel, TUN core stops, chain stops, only then
+        // the system proxy restores (restoring it while the
+        // chain still stood opened a direct window for
+        // proxy-aware apps with TUN already down), and
+        // kill-switch filters fall last.
+        try { _sessionCts?.Cancel(); }
+        catch (Exception ex) { AddLog($"session cancel failed: {ex.Message}"); }
+        try { _sessionCts?.Dispose(); }
+        catch (Exception ex) { AddLog($"session dispose failed: {ex.Message}"); }
         _sessionCts = null;
         _pendingListRefresh = false;
         if (_tunUp || _helper is not null)
-            await StopTunCoreOnlyLockedAsync().ConfigureAwait(false);
-        RestoreSystemProxyLocked(restoreEnvironment: true);
+        {
+            try
+            {
+                await StopTunCoreOnlyLockedAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AddLog($"TUN core stop failed: {ex.Message}");
+            }
+        }
         try
         {
             await _supervisor.StopAsync(initiator).ConfigureAwait(false);
@@ -4778,23 +4762,54 @@ public sealed partial class AppController : IDisposable
         {
             AddLog($"chain stop failed: {ex.Message}");
         }
+        try
+        {
+            RestoreSystemProxyLocked(restoreEnvironment: true);
+        }
+        catch (Exception ex)
+        {
+            _state.ProxyRecoveryPending = true;
+            AddLog($"system proxy restore failed: {ex.Message}");
+        }
         if (_helper is not null)
-            await StopHelperLockedAsync(removeKillSwitch: true)
-                .ConfigureAwait(false);
+        {
+            try
+            {
+                await StopHelperLockedAsync(removeKillSwitch: true)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AddLog($"helper stop failed: {ex.Message}");
+            }
+        }
         // Filters still stranded after the helper road (removal
         // failed, or they predated this session and TUN was never
         // picked): the elevated sweep is the disconnect road.
         if (_strandedKillSwitch && _helper is null &&
             initiator is "user" or "quit")
-            await SweepStrandedLockedAsync(CancellationToken.None)
-                .ConfigureAwait(false);
-        _statsClient?.Dispose();
+        {
+            try
+            {
+                await SweepStrandedLockedAsync(CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AddLog($"stranded sweep failed: {ex.Message}");
+            }
+        }
+        try { _statsClient?.Dispose(); }
+        catch (Exception ex) { AddLog($"stats dispose failed: {ex.Message}"); }
         _statsClient = null;
-        _tunStatsClient?.Dispose();
+        try { _tunStatsClient?.Dispose(); }
+        catch (Exception ex) { AddLog($"TUN stats dispose failed: {ex.Message}"); }
         _tunStatsClient = null;
         _serving = null;
-        ClearWatcherState();
-        ClearExitFacts();
+        try { ClearWatcherState(); }
+        catch (Exception ex) { AddLog($"watcher clear failed: {ex.Message}"); }
+        try { ClearExitFacts(); }
+        catch (Exception ex) { AddLog($"exit facts clear failed: {ex.Message}"); }
         _credentials = null;
         _spares.Clear();
         _spareVerifiedAtMs.Clear();
@@ -5121,11 +5136,18 @@ public sealed partial class AppController : IDisposable
     private readonly SemaphoreSlim _updateGate = new(1, 1);
 
     // One check at a time, manual and launch alike, Android's
-    // single checking flag. Road discipline: connected rides the
-    // tunnel; a live connecting or jammed engine with no tunnel
-    // ready refuses instead of leaking beside the entry; only a
-    // settled disconnected app checks direct, which is the one
+    // single checking flag. Road discipline (UpdateCheck.RoadFor):
+    // connected rides the tunnel SOCKS, a connecting or jammed
+    // engine refuses instead of leaking beside the entry, and
+    // only a settled disconnected app checks direct, the one
     // road whose transport failure may write network-off memory.
+    // The road is held for the whole flight: if the state leaves
+    // it mid-check (connect pressed during a direct check,
+    // disconnect during a tunnel check) the check is cancelled
+    // and reads Refused, never a direct answer gathered beside
+    // a tunnel and never network-off memory for a road the user
+    // themselves interrupted. The launch road arms its one
+    // connected retry off that Refused.
     public async Task<UpdateResult> CheckUpdateAsync(
         CancellationToken ct = default)
     {
@@ -5135,17 +5157,58 @@ public sealed partial class AppController : IDisposable
                 UpdateFailure.Refused);
         try
         {
-            if (_state.State == ConnectionState.Connected)
-                return await UpdateCheck.CheckAsync(_state.SocksPort, ct)
-                    .ConfigureAwait(false);
-            if (_state.State is ConnectionState.Connecting
-                or ConnectionState.Jammed)
+            var road = UpdateCheck.RoadFor(_state.State);
+            if (road == UpdateRoad.Refused)
                 return new UpdateResult(UpdateVerdict.Failed, null,
                     UpdateCheck.CurrentVersion(),
                     "tunnel not ready for update check",
                     UpdateFailure.Refused);
-            return await UpdateCheck.CheckAsync(null, ct)
-                .ConfigureAwait(false);
+            using var roadLeft = new CancellationTokenSource();
+            void OnStateChanged(bool _)
+            {
+                if (UpdateCheck.RoadFor(_state.State) == road)
+                    return;
+                // A notify already in flight can land after the
+                // check finished and the source is disposed;
+                // cancelling then is a no-op, never a throw into
+                // whoever raised the state change.
+                try { roadLeft.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+            StateChanged += OnStateChanged;
+            try
+            {
+                // The state may have moved between the road read
+                // and the subscription; re-prove before dialing.
+                OnStateChanged(false);
+                using var linked = CancellationTokenSource
+                    .CreateLinkedTokenSource(ct, roadLeft.Token);
+                var result = await UpdateCheck.CheckAsync(
+                        road == UpdateRoad.Tunnel
+                            ? _state.SocksPort : null,
+                        UpdateCheck.DeadlineFor(road), linked.Token)
+                    .ConfigureAwait(false);
+                // A result that landed in the same instant the
+                // road was left is still a road-left check: the
+                // answer was gathered while the state was moving.
+                return roadLeft.IsCancellationRequested &&
+                       !ct.IsCancellationRequested
+                    ? RoadLeftResult()
+                    : result;
+            }
+            catch (OperationCanceledException)
+                when (roadLeft.IsCancellationRequested &&
+                      !ct.IsCancellationRequested)
+            {
+                return RoadLeftResult();
+            }
+            finally { StateChanged -= OnStateChanged; }
+
+            static UpdateResult RoadLeftResult() => new(
+                UpdateVerdict.Failed, null,
+                UpdateCheck.CurrentVersion(),
+                "connection state changed during update check",
+                UpdateFailure.Refused);
         }
         finally { _updateGate.Release(); }
     }
@@ -5191,6 +5254,23 @@ public sealed partial class AppController : IDisposable
     }
 
     public void MarkWelcomeSeen() => _announcements.MarkWelcomeSeen();
+
+    /// <summary>The announcement a launch offers before
+    /// connecting, from the persisted queue with the bundled
+    /// donation entry merged in: no fetch, never direct, and
+    /// the connection count is the one previous sessions
+    /// recorded, so the donation entry gated at ten proven
+    /// connections stands before the power on the first
+    /// launch of an updated install whose counter already
+    /// stands at the gate, even when no fetch has brought
+    /// the entry down yet, not after an eleventh connect it
+    /// was meant to precede. A persisted entry with the same
+    /// id overrides the bundled copy. Null when nothing
+    /// stands eligible.</summary>
+    public Announcement? LaunchAnnouncement() =>
+        _announcements.NextEligible(
+            L10n.Language, UpdateCheck.CurrentVersion(),
+            DateTimeOffset.UtcNow);
 
     public void DismissAnnouncement(string id)
     {

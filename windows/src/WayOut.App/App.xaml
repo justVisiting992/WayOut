@@ -629,6 +629,50 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <!-- Donation card: the About card radius 27.6, whole card
+         one button. The glowing gradient and its text ride in
+         the content, with the hover and pressed tint between
+         them, so the words never shift or tint. Focus takes
+         the on-surface ring, readable over every glow color
+         in both themes. -->
+    <Style x:Key="DonationCardButton" TargetType="Button"
+           BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Stretch" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+              <Border x:Name="Chrome" CornerRadius="27.6"
+                      Background="{TemplateBinding Background}"
+                      BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}" />
+              <ContentPresenter Margin="{TemplateBinding Padding}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+              <!-- The content fills the card edge to edge, so
+                   the focus ring rides on top of it; under
+                   the gradient it would never be seen. -->
+              <Border x:Name="FocusRing" CornerRadius="27.6" Opacity="0"
+                      BorderBrush="{DynamicResource OnSurface}"
+                      BorderThickness="2" IsHitTestVisible="False" />
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="FocusRing" Property="Opacity" Value="1" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style x:Key="ChipButton" TargetType="Button"
            BasedOn="{StaticResource {x:Type Button}}">
       <Setter Property="Padding" Value="14,7" />

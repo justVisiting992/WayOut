@@ -261,7 +261,24 @@ public sealed class AppIntents
     public event Action<string>? RefreshSubscriptionRequested;
     public event Action<string, bool>? SubscriptionAutoUpdateRequested;
     public event Action? QuitRequested;
-    public void Connect() => ConnectRequested?.Invoke();
+    // Power block: while an announcement dialogue or the
+    // support flow it opened stands, every connect road
+    // (hero, tray, second launch, connect-on-start) is held
+    // at this one gate, so no road slips past the modal the
+    // eye sees. Disconnect is never blocked: leaving is
+    // always allowed. The window owns the flag; volatile
+    // because the tray asks from its own thread.
+    private volatile bool _powerBlocked;
+    public bool PowerBlocked
+    {
+        get => _powerBlocked;
+        set => _powerBlocked = value;
+    }
+    public void Connect()
+    {
+        if (_powerBlocked) return;
+        ConnectRequested?.Invoke();
+    }
     public void Disconnect() => DisconnectRequested?.Invoke();
     public void NextExit() => NextExitRequested?.Invoke();
     public void SetMode(ConnectionMode mode) => ModeRequested?.Invoke(mode);

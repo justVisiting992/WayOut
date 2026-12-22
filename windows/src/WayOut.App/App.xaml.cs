@@ -132,6 +132,12 @@ public partial class App : Application
         }
 
         Controller = new AppController(Settings, State, Intents);
+        // The one connected update retry: armed only by a failed
+        // launch check, fired only by a later Connected. The
+        // handler runs on whatever thread raised the state, so
+        // it only claims the armed flag and starts the staggered
+        // task; all window work returns through the dispatcher.
+        Controller.StateChanged += _ => TryFireConnectedUpdateRetry();
         Tray = new Tray(Intents, () => Dispatcher.Invoke(RestoreWindow));
         Controller.StateChanged += causedByUser =>
         {
@@ -163,30 +169,66 @@ public partial class App : Application
         _window.Render();
         Tray.SetState(State.State, State.Mode, causedByUser: true, Palette);
         _window.Show();
-        // Connect on start means any launch, manual included, not
-        // only the autostart argument: the toggle alone must work
-        // with Start on login off. The explicit argument connects
-        // even with the toggle off.
-        if (!Settings.FirstRunNoticeShown)
-        {
-            // Welcome first, exactly Android: connect-on-start
-            // waits for the one first-run dialogue dismissal.
-            _window.ShowFirstRunNotice(() =>
-            {
-                if (wantsConnect || Settings.ConnectOnStart)
-                    Intents.Connect();
-                // Android checks on launch regardless of connect;
-                // the controller road refuses beside a live entry
-                // and rides the tunnel once connected.
-                _ = CheckUpdateOnLaunchAsync();
-            });
-        }
-        else
+        // Launch order, one gate at a time: welcome, then any
+        // eligible announcement from the persisted queue with
+        // the bundled donation entry merged in, then
+        // power and the update check. Connect on start means
+        // any launch, manual included, not only the autostart
+        // argument: the toggle alone must work with Start on
+        // login off. The explicit argument connects even with
+        // the toggle off. Neither fires while an announcement
+        // or the support flow stands; the update dialogue
+        // never covers either.
+        void AfterLaunchGates()
         {
             if (wantsConnect || Settings.ConnectOnStart)
                 Intents.Connect();
+            // The launch check runs regardless of connect:
+            // direct while settled disconnected, the tunnel
+            // once connected, never beside a live entry.
             _ = CheckUpdateOnLaunchAsync();
         }
+        if (!Settings.FirstRunNoticeShown)
+        {
+            // Welcome first, exactly Android: everything else
+            // waits for the one first-run dialogue dismissal.
+            _window.ShowFirstRunNotice(() =>
+                ShowLaunchAnnouncementOr(AfterLaunchGates));
+        }
+        else ShowLaunchAnnouncementOr(AfterLaunchGates);
+    }
+
+    // The persisted queue, bundled donation entry merged in,
+    // before power: an eligible entry,
+    // gated on previous sessions' proven connections, stands
+    // before connect-on-start and the update check, draining
+    // one at a time newest first. No fetch here and never
+    // direct; the tunnel fetch after connecting refreshes
+    // the queue for the next launch. Power stays blocked in
+    // the intents gate until the last announcement and any
+    // support flow close. An overlay somehow standing at
+    // launch refuses the announcement and the launch
+    // proceeds; the entry stays undismissed for the
+    // connected check, never a trapped start.
+    private void ShowLaunchAnnouncementOr(Action next)
+    {
+        if (_window is null || Controller is null)
+        {
+            next();
+            return;
+        }
+        var announcement = Controller.LaunchAnnouncement();
+        if (announcement is null)
+        {
+            next();
+            return;
+        }
+        if (!_window.ShowAnnouncement(
+                announcement, Controller,
+                flowClosed: () =>
+                    ShowLaunchAnnouncementOr(next),
+                replaceClosingDialogue: true))
+            next();
     }
 
     private void OnUserPreferenceChanged(
@@ -293,30 +335,135 @@ public partial class App : Application
         }
     }
 
+    // Launch check (user order 2026-12-21): opening the app with
+    // no connection checks GitHub direct at once and shows the
+    // dialogue if a newer version stands; connect-on-start waits
+    // in the background for the road to settle, bounded, then
+    // checks through the tunnel. Network-off memory never gates
+    // it, and nothing here ever blocks connecting or the window:
+    // every wait and check is async behind live traffic. A check
+    // that fails or is refused (filtered direct road, still
+    // connecting at the bound, connect pressed mid-flight) arms
+    // exactly one retry for the next Connected this session.
     private async Task CheckUpdateOnLaunchAsync()
     {
         try
         {
-            if (!Settings.AutoUpdateCheck || Settings.UpdateNetworkOff)
+            if (Controller is null || _window is null ||
+                !UpdateCheck.LaunchCheckDue(
+                    Settings.AutoUpdateCheck,
+                    Settings.UpdateNetworkOff))
                 return;
-            await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
-            // A slow connect-on-start must not silently lose the
-            // launch check: wait for the road to settle, bounded,
-            // then check once. Connecting or Jammed refuses in
-            // the controller, so waiting here is the retry road.
-            for (var waited = 0; waited < 24 &&
+            // Settle wait only while a connect is actually in
+            // flight; a settled disconnected app checks now.
+            for (var waited = 0; waited < 120 &&
                  State.State is ConnectionState.Connecting
                      or ConnectionState.Jammed; waited++)
-                await Task.Delay(TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1))
                     .ConfigureAwait(true);
+                if (!Settings.AutoUpdateCheck || _quitting)
+                    return;
+            }
             if (Controller is null || _window is null ||
-                !Settings.AutoUpdateCheck || Settings.UpdateNetworkOff)
+                !Settings.AutoUpdateCheck)
                 return;
+            if (State.State is ConnectionState.Connecting
+                    or ConnectionState.Jammed)
+            {
+                // Still connecting at the bound: refused without
+                // dialing, and the connected retry is the road.
+                ArmConnectedUpdateRetry(new UpdateResult(
+                    UpdateVerdict.Failed, null,
+                    UpdateCheck.CurrentVersion(),
+                    "still connecting at launch-check bound",
+                    UpdateFailure.Refused));
+                return;
+            }
             var result = await Controller.CheckUpdateAsync()
                 .ConfigureAwait(true);
             _window.HandleAutomaticUpdate(result);
+            ArmConnectedUpdateRetry(result);
         }
         catch { /* a failed launch check stays silent */ }
+    }
+
+    // One retry per session, never a loop: armed and spent are
+    // claimed with interlocked exchanges because StateChanged
+    // fires from engine threads while arming happens here.
+    private int _updateRetryArmed;
+    private int _updateRetrySpent;
+
+    private void ArmConnectedUpdateRetry(UpdateResult launchResult)
+    {
+        if (!UpdateCheck.ShouldArmConnectedRetry(
+                launchResult, Settings.AutoUpdateCheck,
+                Volatile.Read(ref _updateRetryArmed) == 1 ||
+                Volatile.Read(ref _updateRetrySpent) == 1))
+            return;
+        if (Interlocked.CompareExchange(
+                ref _updateRetryArmed, 1, 0) != 0)
+            return;
+        // The Connected transition can already have passed while
+        // a direct or refused launch check was finishing (connect
+        // pressed mid-flight cancels it, then connects fast):
+        // fire now instead of waiting for a transition that
+        // already happened. A tunnel-road failure while already
+        // connected waits for the next Connected, so a dead
+        // GitHub road is not retried fifteen seconds later.
+        if (launchResult.Failure is UpdateFailure.DirectNetwork
+                or UpdateFailure.Refused)
+            TryFireConnectedUpdateRetry();
+    }
+
+    private void TryFireConnectedUpdateRetry()
+    {
+        if (!UpdateCheck.ConnectedRetryDue(
+                Volatile.Read(ref _updateRetryArmed) == 1,
+                Settings.AutoUpdateCheck, State.State))
+            return;
+        // Exactly one claim wins, however many state changes
+        // race through Connected.
+        if (Interlocked.CompareExchange(
+                ref _updateRetryArmed, 0, 1) != 1)
+            return;
+        _ = ConnectedUpdateRetryAsync();
+    }
+
+    private async Task ConnectedUpdateRetryAsync()
+    {
+        try
+        {
+            // Staggered behind the traffic that just connected:
+            // the user's first seconds on the tunnel are theirs.
+            await Task.Delay(TimeSpan.FromSeconds(15))
+                .ConfigureAwait(false);
+            if (_quitting || Controller is null || _window is null)
+                return;
+            if (!Settings.AutoUpdateCheck)
+            {
+                Interlocked.Exchange(ref _updateRetrySpent, 1);
+                return;
+            }
+            if (State.State != ConnectionState.Connected)
+            {
+                // Disconnected during the stagger: the one retry
+                // has not run yet, so it re-arms for the next
+                // Connected instead of spending itself on a road
+                // that no longer stands.
+                Interlocked.Exchange(ref _updateRetryArmed, 1);
+                TryFireConnectedUpdateRetry();
+                return;
+            }
+            Interlocked.Exchange(ref _updateRetrySpent, 1);
+            var result = await Controller.CheckUpdateAsync()
+                .ConfigureAwait(false);
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                _window?.HandleAutomaticUpdate(result);
+            });
+        }
+        catch { /* a failed retry stays silent, and spent */ }
     }
 
     public void ApplyTheme()

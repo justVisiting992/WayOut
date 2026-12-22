@@ -325,25 +325,35 @@ else:
             f"Farsi.isl: {len(keys)} message keys, want the "
             f"full 6.5.0+ set")
 
-# Workflow source of truth: the live workflow when it
-# stands beside this tree (../.github/workflows/build.yml
-# in the WayOut repo, .github/workflows/build.yml when
-# windows/ is the repo root), else the hand-paste proposal.
-# Gating the proposal while CI runs a drifted live file
-# would prove nothing; gating the live file once it exists
-# is the whole point, and the proposal is only the road
-# until the paste lands.
-wf_candidates = [
-    os.path.join(root, "..", ".github", "workflows", "build.yml"),
-    os.path.join(root, ".github", "workflows", "build.yml"),
-    os.path.join(root, "workflow-proposal", "build.yml"),
+# Workflow source of truth: the live separated trio when
+# it stands beside this tree (../.github/workflows/ in the
+# WayOut repo, .github/workflows/ when windows/ is the
+# repo root), else the proposal copies. Ordinary pushes
+# build Android and Windows separately (android.yml,
+# windows.yml, each path-filtered); build.yml is the
+# release coordinator only, calling the chosen platform
+# workflows at one commit and publishing one bot-authored
+# release. Gating the proposal while CI runs a drifted
+# live trio would prove nothing; gating the live trio
+# once it exists is the whole point.
+wf_names = ("build.yml", "android.yml", "windows.yml")
+wf_dirs = [
+    os.path.join(root, "..", ".github", "workflows"),
+    os.path.join(root, ".github", "workflows"),
+    os.path.join(root, "workflow-proposal"),
 ]
-wf_path = next((p for p in wf_candidates if os.path.exists(p)),
-               wf_candidates[-1])
-wf_label = os.path.relpath(wf_path, root)
-wf_text = read(wf_path) if os.path.exists(wf_path) else ""
-if not wf_text:
-    fails.append(f"{wf_label}: workflow missing")
+wf_dir = next(
+    (d for d in wf_dirs
+     if all(os.path.exists(os.path.join(d, n)) for n in wf_names)),
+    wf_dirs[-1])
+wf_label = os.path.relpath(wf_dir, root)
+wf_texts = {}
+for _name in wf_names:
+    _path = os.path.join(wf_dir, _name)
+    wf_texts[_name] = read(_path) if os.path.exists(_path) else ""
+    if not wf_texts[_name]:
+        fails.append(f"{wf_label}/{_name}: workflow missing")
+wf_text = "\n".join(wf_texts.values())
 
 # .NET SDK pin agreement: pins.env, global.json and the
 # workflow setup-dotnet literal must name one version, or a
@@ -436,16 +446,17 @@ if "signed by the pinned certificate" not in wf_text:
 
 # Workflow checkout and SDK contracts: every job fetches the
 # exact github.sha (a moved ref must not change the tree
-# under a run, and the three jobs must build one commit),
-# the SDK assert runs dotnet --version inside windows/, and
-# the test steps run there too so global.json pins the SDK.
-# dotnet test from the repo root resolves no global.json and
-# silently uses the runner default SDK.
+# under a run, and coordinator, Android, Windows and publish
+# must build one commit), the SDK assert runs dotnet
+# --version inside windows/, and the test steps run there
+# too so global.json pins the SDK. dotnet test from the repo
+# root resolves no global.json and silently uses the runner
+# default SDK.
 if wf_text.count(
         'git fetch --depth=1 origin "${{ github.sha }}"') != 4:
     fails.append(
         f"{wf_label}: want 4 checkout fetches of github.sha "
-        f"(mode, Android, Windows, publish), "
+        f"(coordinator mode, Android, Windows, publish), "
         f"found {wf_text.count('git fetch --depth=1')}")
 if re.search(r"git fetch[^\n]*github\.ref", wf_text):
     fails.append(
@@ -635,17 +646,62 @@ for token in ("IsPortableInstall()",
               "UpdateAssetName"):
     if token not in _update_cs:
         fails.append(f"UpdateCheck.cs: {token} missing")
-# Windows builds parallel to Android behind the mode job:
-# build-windows must never need the Android build job, and
-# publish is the only job waiting on both.
-if re.search(r"build-windows:.*?^\s+needs: build$",
-             wf_text, re.M | re.S):
+# Separated-build contract (user ruling 2026-12-21):
+# ordinary pushes build each platform alone on its own
+# paths, so one red run never blocks the other's artifact;
+# the coordinator is release-only, calls the chosen
+# platform workflows at the same commit, and publish is
+# the only job waiting on both. A reusable workflow and
+# its caller must never share a concurrency group: the
+# first Android-only publish run deadlocked on exactly
+# that, so the coordinator group stands apart by name.
+_coord = wf_texts["build.yml"]
+for token in ("name: Build WayOut",
+              "group: wayout-release-coordinator",
+              "options: [android, both]",
+              "  mode:\n",
+              "  android:\n    needs: mode\n"
+              "    uses: ./.github/workflows/android.yml",
+              "  windows:\n    needs: mode\n"
+              "    if: needs.mode.outputs.platforms == 'both'\n"
+              "    uses: ./.github/workflows/windows.yml",
+              "needs: [mode, android, windows]",
+              "needs.android.result == 'success'",
+              "needs.windows.result == 'success'",
+              "secrets: inherit"):
+    if token not in _coord:
+        fails.append(
+            f"{wf_label}/build.yml: {token.strip()} missing")
+if "branches:" in _coord:
     fails.append(
-        f"{wf_label}: build-windows needs build, Windows "
-        "CI is serial behind Android again")
-for token in ("  mode:\n", "    needs: mode\n",
-              "needs: [mode, build, build-windows]",
-              "SHA256SUMS.txt carries CRLF",
+        f"{wf_label}/build.yml: coordinator runs on branch "
+        "pushes again, ordinary pushes belong to the "
+        "platform workflows")
+for _name, _own in (("android.yml", "'app/**'"),
+                    ("windows.yml", "'windows/**'")):
+    _text = wf_texts[_name]
+    for token in ("workflow_call:", "workflow_dispatch:",
+                  _own, f"'.github/workflows/{_name}'"):
+        if token not in _text:
+            fails.append(
+                f"{wf_label}/{_name}: {token} missing")
+    if "wayout-release-coordinator" in _text:
+        fails.append(
+            f"{wf_label}/{_name}: shares the coordinator "
+            "concurrency group, publish deadlocks")
+# The two platform release groups must also stand apart:
+# one shared group serializes a both-platform publish
+# behind whichever platform starts first, undoing the
+# separation the coordinator exists for.
+if "'wayout-release-windows'" not in wf_texts["windows.yml"]:
+    fails.append(
+        f"{wf_label}/windows.yml: release concurrency "
+        "group is not wayout-release-windows")
+if "'wayout-release'" not in wf_texts["android.yml"]:
+    fails.append(
+        f"{wf_label}/android.yml: release concurrency "
+        "group is not wayout-release")
+for token in ("SHA256SUMS.txt carries CRLF",
               "--staging --installed",
               "sha256sum --strict -c",
               "actual_sums",
@@ -653,10 +709,10 @@ for token in ("  mode:\n", "    needs: mode\n",
               "$sig.Status -ne 'NotTrusted'"):
     if token not in wf_text:
         fails.append(f"{wf_label}: {token.strip()} missing")
-if "needs.build.outputs" in wf_text:
+if "build-windows:" in wf_text or "needs.build.outputs" in wf_text:
     fails.append(
-        f"{wf_label}: needs.build.outputs remains, mode "
-        "job owns release and version")
+        f"{wf_label}: monolithic build-windows shape "
+        "remains, builds are separated")
 
 # Synthetic verify-exe and seedcheck fixtures.
 import tempfile as _tempfile
@@ -844,6 +900,121 @@ if "if (_settings.LanOn) _guestBindCheckPending = true;" \
     fails.append(
         "AppController: address event arms the guest check "
         "while sharing is off")
+
+# Donation card (2026-12-21): visible card under the first
+# About card and above Project and Updates, old hidden row
+# and its URL road gone, Arman's four checksum-verified
+# entries exact, glow gated on About visibility, window
+# state and reduced motion, dialogue floating above About
+# in z-order.
+_donation_xaml = read(os.path.join(
+    root, "src/WayOut.App/MainWindow.xaml"))
+if not (0 <= _donation_xaml.find('x:Name="AboutExplainCard"')
+        < _donation_xaml.find('x:Name="AboutDonationCard"')
+        < _donation_xaml.find('x:Name="AboutProjectCard"')):
+    fails.append(
+        "AboutPanel: donation card is not between the "
+        "explanation and project cards")
+if not (0 <= _donation_xaml.find('x:Name="DialoguePanel"')
+        < _donation_xaml.find('x:Name="DonationPanel"')
+        < _donation_xaml.find('x:Name="UpdatePanel"')):
+    fails.append(
+        "DonationPanel: not floating above About in z-order")
+for _gone in ("AboutDonationButton", "SafeDonationUrl",
+              "DonationUrl"):
+    if _gone in _main or _gone in _donation_xaml:
+        fails.append(f"Donation: old hidden road {_gone} remains")
+_donations = read(os.path.join(
+    root, "src/WayOut.App/Donations.cs"))
+for _entry in (
+        '"USDT", "TRC20",\n'
+        '                "TM1af8sE86r61wqwpuicD46EK622FWDnut"',
+        '"USDT", "BEP20",\n'
+        '                "0xfbd156D521455C7438BB13112dDaEF7dD172a3e2"',
+        '"TON (GRAM)", "TON",\n'
+        '                "UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5"'):
+    if _entry not in _donations:
+        fails.append(
+            "Donations: supplied entry missing or altered: "
+            + _entry.splitlines()[0])
+if "http" in _donations:
+    fails.append("Donations: invented link in the entries file")
+for _token in ("Donations.ShouldAnimate(",
+               "WindowState == WindowState.Minimized",
+               "ReducedMotion",
+               "TimeSpan.FromMilliseconds(50)",
+               "Donations.ValidEntries()",
+               "Check the network before sending. ",
+               "WayOut is free and independent, made by one developer. Keeping it alive takes a lot of time and effort. If it helped you, please consider a donation.",
+               "Donations.CopyText(entry)"):
+    if _token not in _main:
+        fails.append(f"Donation: {_token} missing")
+# No QR codes in the donation dialogue (user order
+# 2026-12-21), message first, network caution last, after
+# the entry list.
+for _gone in ("Donations.QrPayload",
+              "QR code for the donation address",
+              "_donationQrGeneration"):
+    if _gone in _main or _gone in _donations:
+        fails.append(f"Donation: QR road {_gone} remains")
+if not (0 <= _main.find("WayOut is free and independent, made")
+        < _main.find("DonationEntryCard(entries[i], i, blockTop)")
+        < _main.find("Check the network before sending. ")):
+    fails.append(
+        "Donation: message, entries, caution order broken")
+
+# Announcement dismiss delay and glow (2026-12-21): the
+# generic field parses whole inside its cap with the camel
+# alias, every dismissal road asks the one gate, Got it
+# stands disabled under the countdown, the timers stop on
+# close, and the donation flow washes behind the words only
+# while the announcement is on screen.
+_announcements = read(os.path.join(
+    root, "src/WayOut.App/Announcements.cs"))
+for _token in ('"dismiss_delay_seconds", "dismissDelaySeconds"',
+               "MaxDismissDelaySeconds = 60",
+               "DismissRemainingSeconds",
+               "ShouldAnimateGlow",
+               "GlowWashOpacity = 0.25"):
+    if _token not in _announcements:
+        fails.append(f"Announcements: {_token} missing")
+for _token in ("announcement.DismissDelaySeconds",
+               "DialogueDismissHeld",
+               "DialogueCloseButton.IsEnabled = !held",
+               "DialogueLinkButton.IsEnabled = !held",
+               "_dialogueCountdownTimer.Stop()",
+               "Announcements.ShouldAnimateGlow(",
+               "SystemParameters.HighContrast",
+               "_announcementGlowTimer.Stop()"):
+    if _token not in _main:
+        fails.append(f"Announcement dialogue: {_token} missing")
+if not (0 <= _donation_xaml.find('x:Name="DialogueGlowSurface"')
+        < _donation_xaml.find('x:Name="DialogueTitle"')):
+    fails.append(
+        "DialoguePanel: glow wash is not behind the words")
+
+# Donation action announcement (2026-12-21): generic action
+# field, Support beside the held Not now, scrim and Esc no
+# bypass, persisted queue offered before power on the
+# previous sessions' count, support flow holding the power
+# gate until the donation modal closes.
+for _token in ('"action"', "AnnouncementAction.Donation",
+               "cached_announcements"):
+    if _token not in _announcements:
+        fails.append(f"Announcements: {_token} missing")
+for _token in ('L10n.T("Support")', 'L10n.T("Not now")',
+               "OpenSupportFlow", "OnDialogueScrim",
+               "SyncPowerBlock", "_supportFlowOpen"):
+    if _token not in _main:
+        fails.append(f"Announcement dialogue: {_token} missing")
+_app = read(os.path.join(root, "src/WayOut.App/App.xaml.cs"))
+for _token in ("ShowLaunchAnnouncementOr",
+               "Controller.LaunchAnnouncement()"):
+    if _token not in _app:
+        fails.append(f"Launch order: {_token} missing")
+_state = read(os.path.join(root, "src/WayOut.App/AppState.cs"))
+if "PowerBlocked" not in _state:
+    fails.append("AppIntents: power block gate missing")
 
 if fails:
     print("check-windows-static FAILED:")
