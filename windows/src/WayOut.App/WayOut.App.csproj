@@ -50,6 +50,10 @@
     <Using Remove="System.Windows.Shapes" />
     <Using Remove="System.Drawing" />
     <Using Remove="System.Windows.Forms" />
+    <!-- WPF implicit usings omit IO and Net.Http, which the
+         app head uses throughout (streams, pooled HTTP). -->
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
   </ItemGroup>
   <ItemGroup>
     <!-- App tests drive internal seams (split picker, network key
