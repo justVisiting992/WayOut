@@ -256,6 +256,36 @@ class LivingLogRedactTest {
     }
 
     @Test
+    fun jwtMacPathAndBareDestinationAreRedacted() {
+        val jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." +
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        assertAbsent(LivingLog.redact("auth $jwt done"), "eyJhbGci", "SflKxw")
+        assertAbsent(
+            LivingLog.redact("bssid aa-bb-cc-dd-ee-ff seen"),
+            "aa-bb-cc",
+        )
+        assertAbsent(
+            LivingLog.redact("wrote /storage/emulated/0/DCIM/secret.jpg ok"),
+            "DCIM", "secret.jpg",
+        )
+        assertAbsent(
+            LivingLog.redact("lookup node.example.net failed"),
+            "node.example.net",
+        )
+        assertAbsent(
+            LivingLog.redact("dial gw.example.org now"),
+            "gw.example.org",
+        )
+        val fields = LivingLog.redact(
+            "{\"imei\":\"353095051716654\",\"bssid\":\"aa:bb:cc:dd:ee:ff\"," +
+                "\"country\":\"CH\"}",
+        )
+        assertAbsent(fields, "353095051716654", "aa:bb")
+        assertTrue(fields.contains("\"country\":\"CH\""))
+        assertValidJson(fields)
+    }
+
+    @Test
     fun manufacturerBrandModelAreRedacted() {
         val line = """{"manufacturer":"Xiaomi","brand":"Xiaomi","model":"2506BPN68G"}"""
         val redacted = LivingLog.redact(line)

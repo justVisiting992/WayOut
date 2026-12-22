@@ -69,6 +69,24 @@ class L10nLanguageTest {
     }
 
     @Test
+    fun subscriptionChipLabelsReadNaturally() {
+        // The subscription card's three chips and the auto
+        // toggle's state line, in every language.
+        assertEquals("به‌روزرسانی", L10n.translate("Refresh", L10n.PERSIAN))
+        assertEquals("به‌روزرسانی خودکار", L10n.translate("Auto update", L10n.PERSIAN))
+        assertEquals("حذف", L10n.translate("Remove", L10n.PERSIAN))
+        assertEquals("روشن", L10n.translate("On", L10n.PERSIAN))
+        assertEquals("更新", L10n.translate("Refresh", L10n.CHINESE))
+        assertEquals("自动更新", L10n.translate("Auto update", L10n.CHINESE))
+        assertEquals("移除", L10n.translate("Remove", L10n.CHINESE))
+        assertEquals("已开启", L10n.translate("On", L10n.CHINESE))
+        assertEquals("Обновить", L10n.translate("Refresh", L10n.RUSSIAN))
+        assertEquals("Автообновление", L10n.translate("Auto update", L10n.RUSSIAN))
+        assertEquals("Удалить", L10n.translate("Remove", L10n.RUSSIAN))
+        assertEquals("Вкл.", L10n.translate("On", L10n.RUSSIAN))
+    }
+
+    @Test
     fun dynamicSentencesReadNaturally() {
         assertEquals("12 个配置", L10n.translate("12 configs", L10n.CHINESE))
         assertEquals("1 конфиг", L10n.translate("1 configs", L10n.RUSSIAN))

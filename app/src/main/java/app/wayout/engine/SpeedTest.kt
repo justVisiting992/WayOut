@@ -1429,11 +1429,41 @@ object SpeedTest {
                 if (line.isEmpty()) break
                 val colon = line.indexOf(':')
                 if (colon > 0) {
-                    headers[line.substring(0, colon).trim().lowercase()] =
-                        line.substring(colon + 1).trim()
+                    val name = line.substring(0, colon).trim().lowercase()
+                    val value = line.substring(colon + 1).trim()
+                    if (name in setOf(
+                            "content-length", "transfer-encoding",
+                            "content-encoding", "location",
+                        ) && headers[name] != null && headers[name] != value
+                    ) {
+                        throw IOException("duplicate framing header")
+                    }
+                    headers[name] = value
                 }
             }
             return headers
+        }
+
+        /**
+         * Transfer codings as a token list: true only when
+         * chunked stands last behind identity alone, false
+         * for identity or no coding, and any other coding
+         * throws instead of being misread by substring.
+         */
+        private fun chunkedFraming(head: Head): Boolean {
+            val tokens = head.headers["transfer-encoding"]
+                ?.split(',')?.map {
+                    it.trim().lowercase().substringBefore(';').trim()
+                }?.filter { it.isNotEmpty() }.orEmpty()
+            if (tokens.isEmpty() || tokens.all { it == "identity" }) {
+                return false
+            }
+            if (tokens.last() == "chunked" &&
+                tokens.dropLast(1).all { it == "identity" }
+            ) {
+                return true
+            }
+            throw IOException("unsupported transfer encoding")
         }
 
         fun readBodyBytes(head: Head, limit: Int): ByteArray {
@@ -1464,7 +1494,7 @@ object SpeedTest {
             onBytes: (Long) -> Unit,
         ) {
             if (head.status == 204 || head.status == 205 || head.status == 304) return
-            val encoding = head.headers["transfer-encoding"]?.lowercase().orEmpty()
+            val chunked = chunkedFraming(head)
             val scratch = ByteArray(64 * 1024)
             fun readClaimed(max: Long): Int {
                 val claimed = claim(max)
@@ -1478,7 +1508,7 @@ object SpeedTest {
                 if (n > 0) onBytes(n.toLong())
                 return n
             }
-            if (encoding.contains("chunked")) {
+            if (chunked) {
                 while (true) {
                     val sizeLine = readLine() ?: throw IOException("chunk cut short")
                     val size = sizeLine.trim().substringBefore(';').toIntOrNull(16)
@@ -1525,7 +1555,7 @@ object SpeedTest {
             // framing junk that must not eat the next response
             // on this keep-alive road.
             if (head.status == 204 || head.status == 205 || head.status == 304) return
-            val encoding = head.headers["transfer-encoding"]?.lowercase().orEmpty()
+            val chunked = chunkedFraming(head)
             val scratch = ByteArray(64 * 1024)
             var total = 0L
             fun emit(n: Int) {
@@ -1533,7 +1563,7 @@ object SpeedTest {
                 if (total > cap) throw IOException("body over cap")
                 sink(scratch, n)
             }
-            if (encoding.contains("chunked")) {
+            if (chunked) {
                 while (true) {
                     val sizeLine = readLine() ?: throw IOException("chunk cut short")
                     val size = sizeLine.trim().substringBefore(';').toIntOrNull(16)

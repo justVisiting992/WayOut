@@ -63,6 +63,7 @@ object SocksHttp {
     // Total head cap beside the per-line cap: 200 lines at the
     // line cap would otherwise be a 12 MiB header.
     private const val MAX_HEADER_BYTES = 256 * 1024
+    private const val MAX_INTERIM_HEADS = 8
 
     /** Total fetch deadline, monotonic; every read re-arms the socket timeout to what remains. */
     private class Deadline(timeoutMs: Int) {
@@ -122,7 +123,7 @@ object SocksHttp {
                 val tlsOut = ssl.getOutputStream()
                 val hostHeader = if (currentPort == 443) currentHost else "$currentHost:$currentPort"
                 val httpRequest =
-                    "GET $currentPath HTTP/1.1\r\nHost: $hostHeader\r\nUser-Agent: $userAgent\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                    "GET $currentPath HTTP/1.1\r\nHost: $hostHeader\r\nUser-Agent: $userAgent\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
                 deadline.arm(ssl)
                 tlsOut.write(httpRequest.toByteArray(Charsets.UTF_8))
                 tlsOut.flush()
@@ -211,7 +212,7 @@ object SocksHttp {
                 val out = socket.getOutputStream()
                 val hostHeader = if (port == 443) host else "$host:$port"
                 val request =
-                    "GET $target HTTP/1.1\r\nHost: $hostHeader\r\nUser-Agent: WayOut\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                    "GET $target HTTP/1.1\r\nHost: $hostHeader\r\nUser-Agent: WayOut\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
                 deadline.arm(socket)
                 out.write(request.toByteArray(Charsets.UTF_8))
                 out.flush()
@@ -241,6 +242,9 @@ object SocksHttp {
     }
 
     private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
+    private val FRAMING_HEADERS = setOf(
+        "content-length", "transfer-encoding", "content-encoding", "location",
+    )
     private const val MAX_REDIRECTS = 5
 
     private data class ResponseHead(val status: Int, val headers: Map<String, String>)
@@ -363,8 +367,27 @@ object SocksHttp {
         }
     }
 
-    /** Reads the status line and headers of one HTTP response, leaving the stream at the body's first byte. */
+    /**
+     * Reads the status line and headers of one HTTP response,
+     * leaving the stream at the body's first byte. Interim 1xx
+     * heads (100 Continue, 103 Early Hints) are consumed and
+     * skipped, bounded: they carry no body and are never the
+     * final answer, so returning one would hand the caller an
+     * empty success while the real response still sits unread
+     * on the wire. 101 Switching Protocols is final here and
+     * refused by the body reader: this client asked for no
+     * upgrade.
+     */
     private fun readResponseHead(socket: Socket, input: InputStream, deadline: Deadline): ResponseHead? {
+        var interim = 0
+        while (true) {
+            val head = readOneHead(socket, input, deadline) ?: return null
+            if (head.status !in 100..199 || head.status == 101) return head
+            if (++interim > MAX_INTERIM_HEADS) return null
+        }
+    }
+
+    private fun readOneHead(socket: Socket, input: InputStream, deadline: Deadline): ResponseHead? {
         val statusLine = readLine(socket, input, deadline) ?: return null
         val status = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             ?.takeIf { it in 100..599 } ?: return null
@@ -381,9 +404,14 @@ object SocksHttp {
             if (colon > 0) {
                 val name = line.substring(0, colon).trim().lowercase()
                 val value = line.substring(colon + 1).trim()
-                // Two different content-length values are a
-                // framing disagreement, never a body to guess at.
-                if (name == "content-length" && headers[name] != null && headers[name] != value) {
+                // Two different values for a framing or routing
+                // header are a disagreement, never a body or a
+                // redirect to guess at: content-length,
+                // transfer-encoding and content-encoding frame
+                // the body, location picks the next road.
+                if (name in FRAMING_HEADERS &&
+                    headers[name] != null && headers[name] != value
+                ) {
                     return null
                 }
                 headers[name] = value
@@ -401,14 +429,44 @@ object SocksHttp {
         deadline: Deadline,
         capBytes: Long,
     ): Boolean {
-        // 1xx, 204 and 304 carry no body whatever their framing
+        // 204 and 304 carry no body whatever their framing
         // headers claim: a content-length on a 204 names the
         // would-be body of a 200, and reading for it waits for
-        // bytes the server will never send.
-        if (head.status in 100..199 || head.status == 204 || head.status == 304) return true
+        // bytes the server will never send. Interim 1xx heads
+        // never reach here (readResponseHead skips them); a
+        // 101 that does is an upgrade this client never asked
+        // for, refused rather than read as an empty success.
+        if (head.status == 204 || head.status == 304) return true
+        if (head.status in 100..199) return false
         val headers = head.headers
-        val encoding = headers["transfer-encoding"]?.lowercase().orEmpty()
-        if (encoding.contains("chunked")) return writeChunked(socket, input, output, deadline, capBytes)
+        // Identity is the only content coding this client
+        // accepts, and it asks for it by name: a gzip or
+        // br body handed to callers as text or written to a
+        // geo file would be corrupt data wearing a 200.
+        val contentEncoding = headers["content-encoding"]
+            ?.split(',')?.map { it.trim().lowercase().substringBefore(';').trim() }
+            ?.filter { it.isNotEmpty() }.orEmpty()
+        if (contentEncoding.any { it != "identity" }) return false
+        // Transfer codings judged as a token list, not a
+        // substring: identity alone frames by content-length
+        // or connection close, chunked must stand last with
+        // only identity before it, and any other coding
+        // (gzip, deflate, a chunked that is not last) is a
+        // framing this reader cannot honor, refused whole
+        // instead of misread.
+        val transferEncoding = headers["transfer-encoding"]
+            ?.split(',')?.map { it.trim().lowercase().substringBefore(';').trim() }
+            ?.filter { it.isNotEmpty() }.orEmpty()
+        if (transferEncoding.isNotEmpty()) {
+            val chunkedLast = transferEncoding.last() == "chunked" &&
+                transferEncoding.dropLast(1).all { it == "identity" }
+            val identityOnly = transferEncoding.all { it == "identity" }
+            when {
+                chunkedLast -> return writeChunked(socket, input, output, deadline, capBytes)
+                identityOnly -> Unit
+                else -> return false
+            }
+        }
         val length = headers["content-length"]?.toLongOrNull()
         if (length != null) {
             if (length < 0 || length > capBytes) return false

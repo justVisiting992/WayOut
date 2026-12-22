@@ -216,7 +216,8 @@ object LivingLog {
                 val dir = File(context.applicationContext.filesDir, "logs").apply { mkdirs() }
                 val saltFile = File(dir, "livinglog.salt")
                 val stored = if (saltFile.isFile) {
-                    val hex = saltFile.readText().trim()
+                    val hex = StoredFileGuard.readTextCapped(saltFile, 128)
+                        ?.trim().orEmpty()
                     if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) {
                         ByteArray(32) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                     } else {
@@ -321,6 +322,9 @@ object LivingLog {
         "subscription", "subscriptionurl", "ip", "ipv4", "ipv6", "ssid",
         "ssidname", "operator", "username", "user", "login", "account",
         "manufacturer", "brand", "model", "device", "location",
+        "bssid", "mac", "macaddress", "imei", "imsi", "iccid",
+        "androidid", "serial", "phone", "email", "latitude",
+        "longitude", "lat", "lng", "cellid", "lac", "tac",
     )
 
     private val secretParts = setOf(
@@ -333,7 +337,8 @@ object LivingLog {
         "host", "hostname", "server", "endpoint", "address", "peer",
         "gateway", "target", "destination", "url", "link", "uri", "ip",
         "ssid", "username", "operator", "manufacturer", "brand", "model",
-        "device", "subscription",
+        "device", "subscription", "bssid", "mac", "imei", "imsi",
+        "iccid", "email", "phone", "serial", "latitude", "longitude",
     )
 
     private fun normalizeKey(key: String): String =
@@ -417,9 +422,18 @@ object LivingLog {
                 if (isCountLikeKey(key) && isNumericValue(value)) value else null
             KeyClass.IDENTITY -> when {
                 value.isEmpty() || value.lowercase(Locale.ROOT) in enumValues -> value
-                // A bare count survives; a dotted quad is an address
-                // even when an octet is out of range.
-                value.all { it in '0'..'9' || it == '-' } && value.isNotEmpty() -> value
+                // A short bare count survives (a target count,
+                // a port); a long digit string under an
+                // identity key is an IMEI, a phone or a cell
+                // id and never survives, whatever the key.
+                // Count-like and port keys keep their numbers
+                // at any length: they are timing, not identity.
+                // A dotted quad is an address even when an
+                // octet is out of range.
+                value.isNotEmpty() &&
+                    value.all { it in '0'..'9' || it == '-' } &&
+                    (value.length <= 6 || isCountLikeKey(key) ||
+                        normalizeKey(key).endsWith("port")) -> value
                 redactedIpShape.matches(value) -> value
                 else -> null
             }
@@ -481,6 +495,9 @@ object LivingLog {
         "address", "peer", "gateway", "target", "destination", "dest",
         "subscription", "url", "link", "uri", "username", "user", "login",
         "ip", "manufacturer", "brand", "model", "device",
+        "bssid", "mac[-_]?address", "mac", "imei", "imsi", "iccid",
+        "android[-_]?id", "serial", "phone", "email", "latitude",
+        "longitude", "cell[-_]?id",
     ).joinToString("|")
 
     // key=value, key: value, "key": "value with \" escaped quote",
@@ -515,6 +532,35 @@ object LivingLog {
         """\b[^\s@:"',;|)\]}]+@[^\s@:"',;|)\]}]+\.[A-Za-z]{2,}\b""",
     )
 
+    // A JWT: three base64url segments, the first naming the
+    // header. Each segment alone can sit under the long-token
+    // cap, so the dotted whole needs its own shape.
+    private val jwtReg = Regex(
+        """\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""",
+    )
+
+    // A MAC address in dash spelling; the colon spelling is
+    // already address-shaped for ipv6Reg.
+    private val macDashReg = Regex(
+        """(?<![0-9A-Fa-f-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f-])""",
+    )
+
+    // Device file paths name the user, the app data layout or
+    // the files themselves; none of it is connection evidence.
+    private val devicePathReg = Regex(
+        """(?<![A-Za-z0-9_])/(?:data|storage|sdcard|home|Users)/[^\s"'<>\])}]+""",
+    )
+
+    // A bare hostname after a dialing verb: "lookup
+    // node.example.net failed" carries the destination with
+    // no port and no key for the other shapes to see. The SNI
+    // field itself stays kept evidence; a destination in
+    // prose does not.
+    private val verbHostReg = Regex(
+        """(?i)\b(dial|lookup|resolve|connect(?:ing)? to|reach)\s+""" +
+            """((?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,})\b""",
+    )
+
     private val uuidReg = Regex(
         """\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""",
     )
@@ -546,6 +592,7 @@ object LivingLog {
         "host", "server", "endpoint", "address", "network", "operator",
         "ssid", "uuid", "auth", "pbk", "sid", "credential", "model",
         "device", "brand", "manufacturer", "subscription", "login",
+        "bssid", "mac", "imei", "email", "phone", "serial",
     )
 
     private val proseValues = setOf(
@@ -587,7 +634,7 @@ object LivingLog {
         val lower = text.lowercase(Locale.ROOT)
         val hasMarker = "://" in text || ":\\" in text || '@' in text ||
             '.' in text || '-' in text || ':' in text || '=' in text ||
-            '{' in text || '[' in text || '%' in text ||
+            '{' in text || '[' in text || '%' in text || '/' in text ||
             assignFragments.any { it in lower } ||
             "bearer" in lower || "basic" in lower || "begin" in lower ||
             text.length >= 40 ||
@@ -697,6 +744,23 @@ object LivingLog {
         }
         if ('@' in result) {
             result = emailReg.replace(result, "[redacted]")
+        }
+        if ("eyJ" in result) {
+            result = jwtReg.replace(result, "[redacted]")
+        }
+        if ('-' in result) {
+            result = macDashReg.replace(result, "[redacted]")
+        }
+        if ('/' in result) {
+            result = devicePathReg.replace(result, "[path]")
+        }
+        if ('.' in result) {
+            result = verbHostReg.replace(result) { match ->
+                val suffix = match.groupValues[2]
+                    .substringAfterLast('.').lowercase(Locale.ROOT)
+                if (suffix in fileExtensions) match.value
+                else match.groupValues[1] + " [destination]"
+            }
         }
         if ('-' in result) {
             result = uuidReg.replace(result, "[uuid]")

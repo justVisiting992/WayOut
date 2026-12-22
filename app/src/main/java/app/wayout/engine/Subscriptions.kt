@@ -1165,7 +1165,10 @@ object Subscriptions {
     private fun parseStoredFile(file: File): Pair<MutableList<Stored>, Int>? {
         if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
         return runCatching {
-            val root = JSONObject(file.readText())
+            val root = JSONObject(
+                StoredFileGuard.readTextCapped(file, MAX_FILE_BYTES)
+                    ?: return@runCatching null,
+            )
             val array = root.optJSONArray("entries") ?: JSONArray()
             val parsed = ArrayList<Stored>()
             val seenIds = HashSet<String>()
@@ -1255,8 +1258,10 @@ object Subscriptions {
             suffix++
             backup = File(file.parentFile, "$FILE_NAME.corrupt-$suffix")
         }
-        val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
-        if (!copied) runCatching { backup.delete() }
+        val copied = StoredFileGuard.copyCapped(file, backup, MAX_FILE_BYTES)
+        if (copied) {
+            StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
+        }
         corruptPendingBackup = !copied
         corruptPendingFile = if (copied) null else file
         LivingLog.log(
@@ -1999,8 +2004,20 @@ object Subscriptions {
             if (line.isEmpty()) break
             val colon = line.indexOf(':')
             if (colon > 0) {
-                headers[line.substring(0, colon).trim().lowercase(Locale.ROOT)] =
-                    line.substring(colon + 1).trim()
+                val name = line.substring(0, colon).trim()
+                    .lowercase(Locale.ROOT)
+                val value = line.substring(colon + 1).trim()
+                // Duplicate framing or routing headers with
+                // different values are a disagreement, never
+                // a body or redirect to guess at.
+                if (name in setOf(
+                        "content-length", "transfer-encoding",
+                        "content-encoding", "location",
+                    ) && headers[name] != null && headers[name] != value
+                ) {
+                    return null
+                }
+                headers[name] = value
             }
         }
         if (status in 100..199) {
@@ -2018,8 +2035,24 @@ object Subscriptions {
         output: OutputStream,
         deadline: Deadline,
     ): Boolean {
-        val encoding = headers["transfer-encoding"]?.lowercase(Locale.ROOT).orEmpty()
-        if (encoding.contains("chunked")) return writeChunked(socket, input, output, deadline)
+        // Transfer codings as a token list: identity alone
+        // frames by length or close, chunked must stand
+        // last, any other coding is refused whole instead
+        // of misread by substring.
+        val transferEncoding = headers["transfer-encoding"]
+            ?.split(',')?.map {
+                it.trim().lowercase(Locale.ROOT).substringBefore(';').trim()
+            }?.filter { it.isNotEmpty() }.orEmpty()
+        if (transferEncoding.isNotEmpty()) {
+            val chunkedLast = transferEncoding.last() == "chunked" &&
+                transferEncoding.dropLast(1).all { it == "identity" }
+            when {
+                chunkedLast ->
+                    return writeChunked(socket, input, output, deadline)
+                transferEncoding.all { it == "identity" } -> Unit
+                else -> return false
+            }
+        }
         val length = headers["content-length"]?.toLongOrNull()
         if (length != null) {
             if (length < 0 || length > MAX_BODY_BYTES) return false

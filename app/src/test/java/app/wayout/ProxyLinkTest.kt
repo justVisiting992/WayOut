@@ -103,6 +103,35 @@ class ProxyLinkTest {
     }
 
     @Test
+    fun xhttpExtraForbiddenKeysRejectInAnyCase() {
+        // The Go core binds JSON keys case-insensitively, so a
+        // respelled downloadSettings or sockopt inside xhttp
+        // extra must reject exactly like the canonical key:
+        // honored, it would dial around the Aether entry.
+        fun link(extraJson: String): String {
+            val encoded = java.net.URLEncoder.encode(extraJson, "UTF-8")
+            return "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443" +
+                "?security=tls&type=xhttp&extra=$encoded#X"
+        }
+        for (extra in listOf(
+            """{"downloadSettings":{"address":"example.org"}}""",
+            """{"DownloadSettings":{"address":"example.org"}}""",
+            """{"DOWNLOADSETTINGS":{"address":"example.org"}}""",
+            """{"nested":{"SockOpt":{"dialerProxy":"direct"}}}""",
+            """{"nested":[{"DIALERPROXY":"direct"}]}""",
+        )) {
+            val candidate = ProxyLink.parse(link(extra))
+            assertNotNull(candidate)
+            val built = OutboundBuilder.buildOutboundChecked(candidate!!)
+            assertNull("extra $extra must reject", built.outbound)
+        }
+        // A benign tuning extra still builds.
+        val benign = ProxyLink.parse(link("""{"xPaddingBytes":"100-1000"}"""))
+        assertNotNull(benign)
+        assertNotNull(OutboundBuilder.buildOutboundChecked(benign!!).outbound)
+    }
+
+    @Test
     fun rejectsMalformedLinks() {
         assertNull(ProxyLink.parse("not a link"))
         assertNull(ProxyLink.parse("http://example.com:443#x"))

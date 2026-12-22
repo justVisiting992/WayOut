@@ -4,6 +4,7 @@ package app.wayout.proxy
 
 import android.content.Context
 import app.wayout.L10n
+import app.wayout.engine.StoredFileGuard
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -274,7 +275,8 @@ object Countries {
             // instead of caching the default list under this
             // stamp forever. An absent or empty cache is not a
             // failure: the seed, or the default 23, stand.
-            cache.readText()
+            StoredFileGuard.readTextCapped(cache, 16L * 1024 * 1024)
+                ?: throw java.io.IOException("list cache unreadable")
         } else {
             null
         }

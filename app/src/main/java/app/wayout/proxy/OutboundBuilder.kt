@@ -968,6 +968,14 @@ object OutboundBuilder {
                             // is not one rejects the candidate
                             // instead of being dropped.
                             params["extra"]?.takeIf { it.isNotEmpty() }?.let { extra ->
+                                // Bounded before parsing: a hostile
+                                // extra is untrusted JSON, and its
+                                // parse plus the guard walk below
+                                // are recursive. Real extras are
+                                // small tuning objects.
+                                if (extra.length > 16_384) {
+                                    reject("xhttp extra too large")
+                                }
                                 val parsed = runCatching {
                                     Json.parseToJsonElement(extra) as? JsonObject
                                 }.getOrNull() ?: reject("xhttp extra is not a JSON object")
@@ -1059,9 +1067,15 @@ object OutboundBuilder {
         }
     }
 
+    // Case-insensitive on purpose: the core is Go, and Go's
+    // JSON decoder matches object keys to struct fields
+    // case-insensitively, so "DownloadSettings" or "SOCKOPT"
+    // in an untrusted extra would bind exactly like the
+    // canonical spelling and dial around the Aether entry.
+    // The guard must judge the key the way the core reads it.
     private fun containsForbiddenExtraKey(element: JsonElement): Boolean = when (element) {
         is JsonObject -> element.any { (key, value) ->
-            key in setOf("downloadSettings", "sockopt", "dialerProxy") ||
+            key.lowercase() in setOf("downloadsettings", "sockopt", "dialerproxy") ||
                 containsForbiddenExtraKey(value)
         }
         is JsonArray -> element.any { containsForbiddenExtraKey(it) }

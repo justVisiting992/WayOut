@@ -112,7 +112,7 @@ class GeoRoadPolicyTest {
 
     @Test
     fun bundledExtractionStampDecisions() {
-        val gen = "v26.12.15"
+        val gen = "v26.12.20"
         // Fresh install: nothing standing, extract from APK.
         assertEquals(
             GeoRoadPolicy.StampDecision.EXTRACT,

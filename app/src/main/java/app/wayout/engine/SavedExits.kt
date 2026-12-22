@@ -190,7 +190,10 @@ object SavedExits {
     private fun parseStoredFile(file: File): LoadedState? {
         if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
         return runCatching {
-            val root = JSONObject(file.readText())
+            val root = JSONObject(
+                StoredFileGuard.readTextCapped(file, MAX_FILE_BYTES.toLong())
+                    ?: return@runCatching null,
+            )
             var skipped = 0
             // Grandfathered caps: entry count and name length
             // bind new stars, never trim stored ones. Link
@@ -247,8 +250,15 @@ object SavedExits {
             suffix++
             backup = File(file.parentFile, "$FILE_NAME.corrupt-$suffix")
         }
-        val copied = runCatching { file.copyTo(backup, overwrite = false) }.isSuccess
-        if (!copied) runCatching { backup.delete() }
+        // Capped copy, bounded count: an oversized corrupt
+        // file backs up its head at the load cap, and only
+        // the newest few corrupt backups survive.
+        val copied = StoredFileGuard.copyCapped(
+            file, backup, MAX_FILE_BYTES.toLong(),
+        )
+        if (copied) {
+            StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
+        }
         corruptPendingBackup = !copied
         corruptPendingFile = if (copied) null else file
         LivingLog.log(
