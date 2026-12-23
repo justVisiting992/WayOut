@@ -828,12 +828,19 @@ public sealed class HeroKey : FrameworkElement
                         : FlowDirection.LeftToRight,
                     new Typeface(FontFamily, FontStyles.Normal,
                         FontWeights.Bold, FontStretches.Normal),
-                    22 * unit, Brush(labelColor), dpi);
+                    22 * unit, Brush(labelColor), dpi)
+                {
+                    // RTL FormattedText origin is not its left
+                    // edge; centered alignment in a fixed box
+                    // keeps the label centered in both languages.
+                    TextAlignment = TextAlignment.Center,
+                    MaxTextWidth = discR * 2,
+                };
             }
             var baseline = glyphCenter.Y + 29 * unit + 22 * unit;
             dc.PushOpacity(Math.Clamp(glyphAlpha, 0, 255) / 255);
             dc.DrawText(_labelText, new Point(
-                center.X - _labelText.Width / 2,
+                center.X - discR,
                 baseline - _labelText.Baseline));
             dc.Pop();
         }

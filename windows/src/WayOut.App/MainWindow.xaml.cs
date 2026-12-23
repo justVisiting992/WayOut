@@ -705,9 +705,7 @@ public partial class MainWindow : Window
             var height = block.FontSize * 0.75;
             var flag = FlagElement(code, height * 1.5, height);
             if (flag is FrameworkElement element)
-                element.Margin = L10n.IsRtl
-                    ? new Thickness(6, 0, 0, 0)
-                    : new Thickness(0, 0, 6, 0);
+                element.Margin = new Thickness(0, 0, 6, 0);
             block.Inlines.Add(new InlineUIContainer(flag)
                 { BaselineAlignment = BaselineAlignment.Center });
         }
@@ -1072,12 +1070,8 @@ public partial class MainWindow : Window
         var tileGap = ClientWidth * 0.015;
         SpeedTilesTop.Margin = blockTop;
         SpeedTilesBottom.Margin = blockTop;
-        var gapEnd = L10n.IsRtl
-            ? new Thickness(tileGap, 0, 0, 0)
-            : new Thickness(0, 0, tileGap, 0);
-        var gapStart = L10n.IsRtl
-            ? new Thickness(0, 0, tileGap, 0)
-            : new Thickness(tileGap, 0, 0, 0);
+        var gapEnd = new Thickness(0, 0, tileGap, 0);
+        var gapStart = new Thickness(tileGap, 0, 0, 0);
         SpeedDownTile.Margin = gapEnd;
         SpeedUpTile.Margin = gapStart;
         DelayTile.Margin = gapEnd;
@@ -1090,9 +1084,7 @@ public partial class MainWindow : Window
         foreach (var label in new[] { SpeedExitLabel,
                      SpeedConfigLabel, SpeedRouteLabel,
                      SpeedServerLabel })
-            label.Margin = L10n.IsRtl
-                ? new Thickness(ClientWidth * 0.03, rowPad, 0, rowPad)
-                : new Thickness(0, rowPad, ClientWidth * 0.03, rowPad);
+            label.Margin = new Thickness(0, rowPad, ClientWidth * 0.03, rowPad);
         foreach (var value in new[] { SpeedExitValue,
                      SpeedConfigValue, SpeedRouteValue,
                      SpeedServerValue })
@@ -1124,7 +1116,12 @@ public partial class MainWindow : Window
         {
             var flow = L10n.IsRtl
                 ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
-            if (FlowDirection != flow) FlowDirection = flow;
+            // Window stays LeftToRight so title-bar controls keep
+            // physical order; content and panels mirror instead.
+            if (FlowDirection != FlowDirection.LeftToRight)
+                FlowDirection = FlowDirection.LeftToRight;
+            if (ContentGrid.FlowDirection != flow)
+                ContentGrid.FlowDirection = flow;
             if (RightColumn.FlowDirection != flow)
                 RightColumn.FlowDirection = flow;
             foreach (var panel in new Grid[]
@@ -1298,20 +1295,17 @@ public partial class MainWindow : Window
         finally { _rendering = false; }
     }
 
-    // Persian mirroring: WPF Left and Right alignment and margins
-    // are physical, so start and end chrome is placed by language
-    // here. Grid columns and stack order already mirror through
-    // FlowDirection; the hero column stays physical left.
+    // Persian mirroring: FlowDirection mirrors grid columns,
+    // stack order, alignment and margins; Left stays start.
+    // Only glyph flips are manual. Hero column physical left.
     private void MirrorChrome()
     {
         // Mirroring depends on language alone; re-placing every
         // margin on a traffic tick is pure layout churn.
         if (_mirroredLanguage == L10n.Language) return;
         _mirroredLanguage = L10n.Language;
-        var start = L10n.IsRtl
-            ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-        var end = L10n.IsRtl
-            ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+        var start = HorizontalAlignment.Left;
+        var end = HorizontalAlignment.Right;
         HeaderTitle.HorizontalAlignment = start;
         HeaderButtons.HorizontalAlignment = end;
         SettingsHeaderButtons.HorizontalAlignment = end;
@@ -1319,43 +1313,33 @@ public partial class MainWindow : Window
         AboutHeaderButtons.HorizontalAlignment = end;
         CountryChevron.HorizontalAlignment = end;
         ShareCopyButton.HorizontalAlignment = HorizontalAlignment.Center;
-        var gapAfter = L10n.IsRtl
-            ? new Thickness(8, 0, 0, 0) : new Thickness(0, 0, 8, 0);
+        var gapAfter = new Thickness(0, 0, 8, 0);
         ShareButton.Margin = gapAfter;
         InfoButton.Margin = gapAfter;
         // Live dot marginEnd 8, Android layoutDp: the gap sits
         // between dot and line 2 in both directions.
         StatusDot.Margin = gapAfter;
-        SettingsCloseButton.Margin = L10n.IsRtl
-            ? new Thickness(9.2, 0, 0, 0) : new Thickness(0, 0, 9.2, 0);
+        SettingsCloseButton.Margin = new Thickness(0, 0, 9.2, 0);
         // Share-log texts marginStart dp8, logical.
-        LogExportTexts.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 9.2, 0) : new Thickness(9.2, 0, 0, 0);
-        UpdateVersionChip.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 18.4, 0) : new Thickness(18.4, 0, 0, 0);
+        LogExportTexts.Margin = new Thickness(9.2, 0, 0, 0);
+        UpdateVersionChip.Margin = new Thickness(18.4, 0, 0, 0);
         // Dialogue gap lives in the spacer column alone; a
         // second margin doubled it and pushed single buttons
         // off center.
         DialogueLinkButton.Margin = new Thickness(0);
-        NextExitButton.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 12, 0) : new Thickness(12, 0, 0, 0);
-        NextExitText.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 6, 0) : new Thickness(6, 0, 0, 0);
-        LevelText.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 8, 0) : new Thickness(8, 0, 0, 0);
-        GaugeCanvas.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 12, 0) : new Thickness(12, 0, 0, 0);
+        NextExitButton.Margin = new Thickness(12, 0, 0, 0);
+        NextExitText.Margin = new Thickness(6, 0, 0, 0);
+        LevelText.Margin = new Thickness(8, 0, 0, 0);
+        GaugeCanvas.Margin = new Thickness(12, 0, 0, 0);
         // Footer flag after the sentence in reading order, gap on
         // the sentence side in both languages.
-        FooterFlag.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 6, 0) : new Thickness(6, 0, 0, 0);
+        FooterFlag.Margin = new Thickness(6, 0, 0, 0);
         // Split Apps row title at the start, staged count at
         // the end; the picker Back row text gap is logical and
         // its chevron flips in Persian, Android ic_back road.
         SplitAppsTitle.HorizontalAlignment = start;
         SplitAppsState.HorizontalAlignment = end;
-        SplitBackText.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 9.2, 0) : new Thickness(9.2, 0, 0, 0);
+        SplitBackText.Margin = new Thickness(9.2, 0, 0, 0);
         _settingsChevrons ??=
             FindTaggedBorders(SettingsSheet, "chevron").ToArray();
         foreach (var chevron in _settingsChevrons)
@@ -1517,7 +1501,9 @@ public partial class MainWindow : Window
         var latest = state.Steps.Count > 0 ? L10n.T(state.Steps[^1].Text) : "";
         SetText(StatusText, state.State switch
         {
-            ConnectionState.Connected => latest.Length > 0
+            ConnectionState.Connected => state.TunDegraded
+                ? L10n.T("Connected without VPN, proxy only")
+                : latest.Length > 0
                 ? latest : L10n.T("Connected"),
             ConnectionState.Connecting => latest.Length > 0
                 ? latest : L10n.T("Connecting"),
@@ -2328,9 +2314,7 @@ public partial class MainWindow : Window
         if (leading is not null)
         {
             if (leading is FrameworkElement element)
-                element.Margin = L10n.IsRtl
-                    ? new Thickness(9.2, 0, 0, 0)
-                    : new Thickness(0, 0, 9.2, 0);
+                element.Margin = new Thickness(0, 0, 9.2, 0);
             grid.Children.Add(leading);
         }
         var text = new TextBlock
@@ -2428,9 +2412,7 @@ public partial class MainWindow : Window
             row.Children.Add(new System.Windows.Shapes.Ellipse
             {
                 Width = 16.1, Height = 16.1,
-                Margin = L10n.IsRtl
-                    ? new Thickness(4.6, 0, 0, 0)
-                    : new Thickness(0, 0, 4.6, 0),
+                Margin = new Thickness(0, 0, 4.6, 0),
                 Fill = new SolidColorBrush(color),
                 Stroke = new SolidColorBrush(p.OutlineVariant),
                 StrokeThickness = 1,
@@ -2875,7 +2857,10 @@ public partial class MainWindow : Window
         _stagedTheme = s.ThemeMode;
         _stagedAccent = Enum.TryParse<Accent>(s.Accent, true, out var a)
             ? a : Accent.Default;
-        _stagedMode = _app.State.Mode;
+        // Staged from the saved choice, not the live
+        // fallback state: a session TUN fallback must not
+        // present proxy as the user's setting.
+        _stagedMode = s.ConnectionMode;
         _stagedGeoSource = s.GeoSource;
         _settingsOpen = true;
         _rendering = true;
@@ -2992,7 +2977,7 @@ public partial class MainWindow : Window
             s.LanAuthenticated != (LanAuthToggle.IsChecked == true) ||
             s.LanUser != LanUserBox.Text.Trim() ||
             s.LanPassword != LanPasswordBox.Password;
-        var modeChanged = _stagedMode != _app.State.Mode;
+        var modeChanged = _stagedMode != s.ConnectionMode;
         var newAutostart = AutostartToggle.IsChecked == true;
         var newConnectOnStart =
             ConnectOnStartToggle.IsChecked == true;
@@ -3539,9 +3524,7 @@ public partial class MainWindow : Window
             grid.Children.Add(icon);
             var texts = new StackPanel
             {
-                Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, 18.4, 0)
-                    : new Thickness(18.4, 0, 0, 0),
+                Margin = new Thickness(18.4, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
             texts.Children.Add(new TextBlock
@@ -4077,9 +4060,7 @@ public partial class MainWindow : Window
         grid.Children.Add(badge);
         var texts = new StackPanel
         {
-            Margin = L10n.IsRtl
-                ? new Thickness(0, 0, 13.8, 0)
-                : new Thickness(13.8, 0, 0, 0),
+            Margin = new Thickness(13.8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
         texts.Children.Add(new TextBlock
@@ -4214,9 +4195,7 @@ public partial class MainWindow : Window
         // and provenance start dp18 bottom dp4, logical sides.
         AboutTitle.Text = Spaced(L10n.T("ABOUT WAYOUT"));
         AboutTitle.FontFamily = display;
-        AboutTitle.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 2.3, 9.2)
-            : new Thickness(2.3, 0, 0, 9.2);
+        AboutTitle.Margin = new Thickness(2.3, 0, 0, 9.2);
         AboutText.Text = L10n.T(
             "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel.");
         // Donation card words, constant above the glow: the
@@ -4266,9 +4245,7 @@ public partial class MainWindow : Window
             + ". " + L10n.T("WayOut needs your love"));
         ProjectTitle.Text = Spaced(L10n.T("PROJECT AND UPDATES"));
         ProjectTitle.FontFamily = display;
-        ProjectTitle.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 20.7, 4.6)
-            : new Thickness(20.7, 0, 0, 4.6);
+        ProjectTitle.Margin = new Thickness(20.7, 0, 0, 4.6);
         AboutGitHubButton.Content = AboutRowContent(
             AboutCodeIcon, L10n.T("GitHub"),
             L10n.T("Source code, issues and the project page"),
@@ -4325,9 +4302,7 @@ public partial class MainWindow : Window
         if (autoToggleHadFocus) autoToggle.Focus();
         ProvenanceTitle.Text = Spaced(L10n.T("PROVENANCE"));
         ProvenanceTitle.FontFamily = display;
-        ProvenanceTitle.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 20.7, 4.6)
-            : new Thickness(20.7, 0, 0, 4.6);
+        ProvenanceTitle.Margin = new Thickness(20.7, 0, 0, 4.6);
         var provenance = _provenance;
         AboutUpstreamButton.Content = AboutRowContent(
             AboutCodeIcon, L10n.T("Upstream"),
@@ -5120,9 +5095,7 @@ public partial class MainWindow : Window
             {
                 Content = content,
                 Style = (Style)FindResource("RowButton"),
-                Padding = L10n.IsRtl
-                    ? new Thickness(9.2, 13.8, 9.2 + indent, 13.8)
-                    : new Thickness(9.2 + indent, 13.8, 9.2, 13.8),
+                Padding = new Thickness(9.2 + indent, 13.8, 9.2, 13.8),
                 MinHeight = 55.2,
                 Tag = rowTag.Length > 0 ? rowTag : null,
             };
@@ -5216,9 +5189,7 @@ public partial class MainWindow : Window
                 Background = Role("SurfaceContainerHigh"),
                 Width = 55.2, Height = 55.2, MinHeight = 55.2,
                 Margin = !marginStart ? new Thickness(0)
-                    : L10n.IsRtl
-                        ? new Thickness(0, 0, 9.2, 0)
-                        : new Thickness(9.2, 0, 0, 0),
+                    : new Thickness(9.2, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Tag = rowTag.Length > 0 ? rowTag : null,
                 Focusable = focusable,
@@ -5250,9 +5221,7 @@ public partial class MainWindow : Window
             var grid = new Grid
             {
                 MinHeight = 55.2,
-                Margin = L10n.IsRtl
-                    ? new Thickness(9.2, 0, 0, 0)
-                    : new Thickness(0, 0, 9.2, 0),
+                Margin = new Thickness(0, 0, 9.2, 0),
             };
             if (selected)
                 grid.ColumnDefinitions.Add(new ColumnDefinition
@@ -5381,9 +5350,7 @@ public partial class MainWindow : Window
         TextBlock EmptyNote(string text) => new()
         {
             Text = text, FontSize = 14,
-            Margin = L10n.IsRtl
-                ? new Thickness(9.2, 12, 9.2, 12)
-                : new Thickness(9.2, 12, 9.2, 12),
+            Margin = new Thickness(9.2, 12, 9.2, 12),
             Foreground = Role("OnSurfaceVariant"),
             TextWrapping = TextWrapping.Wrap,
         };
@@ -5394,9 +5361,7 @@ public partial class MainWindow : Window
         {
             var body = new StackPanel
             {
-                Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, 18.4, 9.2)
-                    : new Thickness(18.4, 0, 0, 9.2),
+                Margin = new Thickness(18.4, 0, 0, 9.2),
             };
             return body;
         }
@@ -5732,9 +5697,7 @@ public partial class MainWindow : Window
                 if (selected)
                 {
                     var check = Check();
-                    check.Margin = L10n.IsRtl
-                        ? new Thickness(0, 0, 9.2, 0)
-                        : new Thickness(9.2, 0, 0, 0);
+                    check.Margin = new Thickness(9.2, 0, 0, 0);
                     Grid.SetColumn(check, headerColumn++);
                     headerGrid.Children.Add(check);
                 }
@@ -5767,9 +5730,7 @@ public partial class MainWindow : Window
                         BuildCountryRows();
                     },
                     "subscription-open:" + entry.Id);
-                openButton.Margin = L10n.IsRtl
-                    ? new Thickness(18.4, 0, 0, 0)
-                    : new Thickness(0, 0, 18.4, 0);
+                openButton.Margin = new Thickness(0, 0, 18.4, 0);
                 openButton.RenderTransform =
                     new RotateTransform(open ? 180 : 0);
                 openButton.RenderTransformOrigin =
@@ -5876,9 +5837,7 @@ public partial class MainWindow : Window
                             picked.Id, !picked.AutoUpdate);
                     },
                     opacity: entry.IsUrlSubscription ? 1 : 0.45);
-                autoChip.Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, 9.2, 0)
-                    : new Thickness(9.2, 0, 0, 0);
+                autoChip.Margin = new Thickness(9.2, 0, 0, 0);
                 Grid.SetColumn(autoChip, 1);
                 chipsGrid.Children.Add(autoChip);
                 var removeChip = ActionChip(
@@ -5895,9 +5854,7 @@ public partial class MainWindow : Window
                         ? Role("Error")
                         : Role("OnSurfaceVariant"),
                     RemoveEntry);
-                removeChip.Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, 9.2, 0)
-                    : new Thickness(9.2, 0, 0, 0);
+                removeChip.Margin = new Thickness(9.2, 0, 0, 0);
                 Grid.SetColumn(removeChip, 2);
                 chipsGrid.Children.Add(removeChip);
                 cardStack.Children.Add(chipsGrid);
@@ -6150,9 +6107,7 @@ public partial class MainWindow : Window
         row.Children.Add(new Viewbox
         {
             Width = 20.7, Height = 20.7, Child = canvas,
-            Margin = L10n.IsRtl
-                ? new Thickness(9.2, 0, 0, 0)
-                : new Thickness(0, 0, 9.2, 0),
+            Margin = new Thickness(0, 0, 9.2, 0),
         });
         row.Children.Add(new TextBlock
         {
@@ -7270,7 +7225,7 @@ public partial class MainWindow : Window
         return _stagedLanguage != L10n.Language ||
             _stagedTheme != s.ThemeMode ||
             _stagedAccent.ToString() != s.Accent ||
-            _stagedMode != _app.State.Mode ||
+            _stagedMode != _app.Settings.ConnectionMode ||
             _stagedGeoSource != s.GeoSource ||
             PureBlackToggle.IsChecked != s.PureBlack ||
             LanToggle.IsChecked != _app.State.LanOn ||
@@ -7505,21 +7460,16 @@ public partial class MainWindow : Window
                      SpeedRouteValue, SpeedServerValue })
         {
             value.FontFamily = SemiDisplayFont();
-            value.TextAlignment = L10n.IsRtl
-                ? TextAlignment.Left : TextAlignment.Right;
+            value.TextAlignment = TextAlignment.Right;
         }
         // Legend: dot marginEnd dp4, label paddingEnd dp16 on
         // every label including the last, logical sides.
         foreach (var dot in new[] { SpeedLegendDelayDot,
                      SpeedLegendDownDot, SpeedLegendUpDot })
-            dot.Margin = L10n.IsRtl
-                ? new Thickness(4.6, 0, 0, 0)
-                : new Thickness(0, 0, 4.6, 0);
+            dot.Margin = new Thickness(0, 0, 4.6, 0);
         foreach (var label in new[] { SpeedLegendDelay,
                      SpeedLegendDown, SpeedLegendUp })
-            label.Margin = L10n.IsRtl
-                ? new Thickness(18.4, 0, 0, 0)
-                : new Thickness(0, 0, 18.4, 0);
+            label.Margin = new Thickness(0, 0, 18.4, 0);
         SetText(SpeedDownTitle, "↓ " + L10n.T("Download"));
         SetText(SpeedUpTitle, "↑ " + L10n.T("Upload"));
         SetText(DelayTitle, L10n.T("Delay"));
@@ -7667,6 +7617,7 @@ public partial class MainWindow : Window
             ? Visibility.Collapsed : Visibility.Visible;
         SetText(SpeedNoteText, L10n.T(
             "Speed test servers are provided by public third parties. Special thanks to Apple, Cloudflare and Speedtest by Ookla."));
+        StyleSpeedTabs();
         DrawSpeedGauge();
     }
 
@@ -7831,6 +7782,257 @@ public partial class MainWindow : Window
 
     private void OnSpeedClose(object sender, RoutedEventArgs e) =>
         HidePanel(SpeedPanel, SpeedSheet, sheet: true);
+
+    // ---- connections tab, Android/Bettbox parity ----
+    // Speed plot sheet two tabs: Speed Test first untouched,
+    // Connections second. Poll 1s only while sheet and tab are
+    // foreground, Bettbox road; destinations memory-only.
+    private bool _connectionsTab;
+    private int _connectionsFilter;
+    private bool _connectionsUdpOnly;
+    private DispatcherTimer? _connectionsTimer;
+    private readonly List<Button> _connectionsFilterChips = new();
+
+    private void OnSpeedTab(object sender, RoutedEventArgs e) =>
+        ShowSpeedTab(connections: false);
+
+    private void OnConnectionsTab(object sender, RoutedEventArgs e) =>
+        ShowSpeedTab(connections: true);
+
+    private void ShowSpeedTab(bool connections)
+    {
+        _connectionsTab = connections;
+        SpeedScroll.Visibility = connections
+            ? Visibility.Collapsed : Visibility.Visible;
+        ConnectionsScroll.Visibility = connections
+            ? Visibility.Visible : Visibility.Collapsed;
+        StyleSpeedTabs();
+        if (connections)
+        {
+            RenderConnections();
+            _connectionsTimer ??= new DispatcherTimer
+            {
+                Interval = TimeSpan.FromSeconds(1),
+            };
+            _connectionsTimer.Tick -= OnConnectionsTick;
+            _connectionsTimer.Tick += OnConnectionsTick;
+            _connectionsTimer.Start();
+        }
+        else _connectionsTimer?.Stop();
+    }
+
+    private void OnConnectionsTick(object? sender, EventArgs e)
+    {
+        if (SpeedPanel.Visibility != Visibility.Visible ||
+            !_connectionsTab)
+        {
+            _connectionsTimer?.Stop();
+            return;
+        }
+        RenderConnections();
+    }
+
+    private void StyleSpeedTabs()
+    {
+        var display = DisplayFont();
+        foreach (var (button, label, selected) in new[]
+                 {
+                     (SpeedTabButton, "Speed Test", !_connectionsTab),
+                     (ConnectionsTabButton, "Connections",
+                         _connectionsTab),
+                 })
+        {
+            SetContent(button, L10n.T(label));
+            SetName(button, L10n.T(label) +
+                SelectedSuffix(selected));
+            button.FontFamily = display;
+            button.Background = selected
+                ? Role("Primary") : Role("SurfaceContainerHigh");
+            button.Foreground = selected
+                ? Role("OnPrimary") : Role("OnSurfaceVariant");
+        }
+        SetText(SpeedSheetTitle, L10n.T(_connectionsTab
+            ? "Connections" : "Speed Test"));
+    }
+
+    private void RenderConnections()
+    {
+        StyleSpeedTabs();
+        var (active, closed) =
+            Connections.Snapshot(_app.State.SocksPort);
+        var shown = Connections.Filter(active, closed,
+            _connectionsFilter, _connectionsUdpOnly);
+        ConnectionsContent.Children.Clear();
+        var filters = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        _connectionsFilterChips.Clear();
+        var labels = new[]
+        {
+            $"{L10n.T("Active")} {active.Count}",
+            $"{L10n.T("Closed")} {closed.Count}",
+            L10n.T("All"), "UDP",
+        };
+        for (var i = 0; i < labels.Length; i++)
+        {
+            var index = i;
+            var on = index < 3
+                ? _connectionsFilter == index : _connectionsUdpOnly;
+            var chip = new Button
+            {
+                Style = (Style)FindResource("ChipButton"),
+                FontFamily = DisplayFont(),
+                Margin = new Thickness(4.6, 0, 4.6, 0),
+                Background = on
+                    ? Role("Primary") : Role("SurfaceContainerHigh"),
+                Foreground = on
+                    ? Role("OnPrimary") : Role("OnSurfaceVariant"),
+            };
+            SetContent(chip, labels[index]);
+            SetName(chip, labels[index] + SelectedSuffix(on));
+            chip.Click += (_, _) =>
+            {
+                if (index < 3) _connectionsFilter = index;
+                else _connectionsUdpOnly = !_connectionsUdpOnly;
+                RenderConnections();
+            };
+            _connectionsFilterChips.Add(chip);
+            filters.Children.Add(chip);
+        }
+        ConnectionsContent.Children.Add(filters);
+        ConnectionsContent.Children.Add(new TextBlock
+        {
+            Text = L10n.T(
+                "Rates are per process. Connections stay in memory only."),
+            FontSize = 14,
+            TextAlignment = TextAlignment.Center,
+            Foreground = Role("OnSurfaceVariant"),
+            Margin = new Thickness(0, 9.2, 0, 9.2),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (shown.Count == 0)
+        {
+            ConnectionsContent.Children.Add(new TextBlock
+            {
+                Text = L10n.T("No connections"),
+                FontSize = 16,
+                TextAlignment = TextAlignment.Center,
+                Foreground = Role("OnSurfaceVariant"),
+                Margin = new Thickness(0, 27.6, 0, 27.6),
+            });
+            return;
+        }
+        var state = _app.State;
+        var exitChip = string.Join(" · ", new[]
+            {
+                state.ExitCountryCode.Length > 0
+                    ? L10n.CountryName(state.ExitCountryCode,
+                        Countries.Of(state.ExitCountryCode)
+                            ?.EnglishName ?? state.ExitCountryCode)
+                    : "",
+                state.ServingConfigName,
+            }.Where(s => s.Length > 0));
+        foreach (var entry in shown)
+        {
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(23),
+                Background = Role("SurfaceContainerHigh"),
+                BorderBrush = Role("OutlineVariant"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(18.4, 13.8, 18.4, 13.8),
+                Margin = new Thickness(0, 4.6, 0, 4.6),
+                Opacity = entry.Closed ? 0.6 : 1,
+            };
+            var stack = new StackPanel();
+            var top = new Grid();
+            top.ColumnDefinitions.Add(
+                new ColumnDefinition { Width = GridLength.Auto });
+            top.ColumnDefinitions.Add(new ColumnDefinition());
+            top.ColumnDefinitions.Add(
+                new ColumnDefinition { Width = GridLength.Auto });
+            var icon = new Image
+            {
+                Width = 38, Height = 38,
+                Margin = new Thickness(0, 0, 13.8, 0),
+                Source = SplitIconOf(entry.ExePath),
+            };
+            top.Children.Add(icon);
+            var texts = new StackPanel();
+            Grid.SetColumn(texts, 1);
+            texts.Children.Add(new TextBlock
+            {
+                Text = $"{entry.Network}://{entry.RemoteHost}" +
+                    $":{entry.RemotePort}",
+                FontSize = 16,
+                FontFamily = SemiDisplayFont(),
+                Foreground = Role("OnSurface"),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                FlowDirection = FlowDirection.LeftToRight,
+            });
+            var rate = $"{FormatRate(entry.ProcessUpRate)} ↑  " +
+                $"{FormatRate(entry.ProcessDownRate)} ↓";
+            texts.Children.Add(new TextBlock
+            {
+                Text = string.Join(" · ", new[]
+                    { entry.ProcessName, L10n.Counter(rate) }
+                    .Where(s => s.Length > 0)),
+                FontSize = 14,
+                Foreground = Role("OnSurfaceVariant"),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            top.Children.Add(texts);
+            var when = new TextBlock
+            {
+                Text = entry.Closed
+                    ? L10n.T("Closed")
+                    : RelativeTime(entry.FirstSeen),
+                FontSize = 14,
+                Foreground = Role("OnSurfaceVariant"),
+                Margin = new Thickness(13.8, 0, 0, 0),
+            };
+            Grid.SetColumn(when, 2);
+            top.Children.Add(when);
+            stack.Children.Add(top);
+            if (exitChip.Length > 0)
+            {
+                var chipText = new TextBlock
+                {
+                    FontSize = 14,
+                    Foreground = Role("OnSurfaceVariant"),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                };
+                SetFlagText(chipText, "",
+                    state.ExitCountryCode, exitChip);
+                stack.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(14),
+                    Background = Role("SurfaceContainer"),
+                    Padding = new Thickness(13.8, 4.6, 13.8, 4.6),
+                    Margin = new Thickness(0, 9.2, 0, 0),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Child = chipText,
+                });
+            }
+            card.Child = stack;
+            ConnectionsContent.Children.Add(card);
+        }
+    }
+
+    private static string RelativeTime(DateTime firstSeen)
+    {
+        var seconds = Math.Max(0,
+            (DateTime.UtcNow - firstSeen).TotalSeconds);
+        return seconds switch
+        {
+            < 5 => L10n.T("Just now"),
+            < 60 => $"{(int)seconds}s",
+            < 3600 => $"{(int)(seconds / 60)}m",
+            _ => $"{(int)(seconds / 3600)}h",
+        };
+    }
 
     private async void OnSpeedTest(object sender, RoutedEventArgs e)
     {
@@ -8144,9 +8346,7 @@ public partial class MainWindow : Window
             var texts = new StackPanel
             {
                 // Android texts paddingStart pctW 0.035 uncapped.
-                Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, ClientWidth * 0.035, 0)
-                    : new Thickness(ClientWidth * 0.035, 0, 0, 0),
+                Margin = new Thickness(ClientWidth * 0.035, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
             texts.Children.Add(Eyebrow(L10n.T("IP ADDRESS")));
@@ -8175,9 +8375,7 @@ public partial class MainWindow : Window
             grid.Children.Add(IconChip(palette.Primary));
             var texts = new StackPanel
             {
-                Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, ClientWidth * 0.035, 0)
-                    : new Thickness(ClientWidth * 0.035, 0, 0, 0),
+                Margin = new Thickness(ClientWidth * 0.035, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
             texts.Children.Add(new TextBlock
@@ -8279,9 +8477,7 @@ public partial class MainWindow : Window
             var right = new StackPanel
             {
                 VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = L10n.IsRtl
-                    ? HorizontalAlignment.Left
-                    : HorizontalAlignment.Right,
+                HorizontalAlignment = HorizontalAlignment.Right,
             };
             right.Children.Add(new Border
             {
@@ -8290,9 +8486,7 @@ public partial class MainWindow : Window
                 Background = AlphaBrush(scoreColor, 41),
                 BorderBrush = AlphaBrush(scoreColor, 128),
                 BorderThickness = new Thickness(1),
-                HorizontalAlignment = L10n.IsRtl
-                    ? HorizontalAlignment.Left
-                    : HorizontalAlignment.Right,
+                HorizontalAlignment = HorizontalAlignment.Right,
                 Child = new TextBlock
                 {
                     Text = L10n.T(level), FontSize = 14,
@@ -8305,12 +8499,8 @@ public partial class MainWindow : Window
                 Text = L10n.T(
                     $"Fraud score {result.FraudScore}"),
                 FontSize = 12,
-                Margin = L10n.IsRtl
-                    ? new Thickness(2.3, 6.9, 0, 0)
-                    : new Thickness(0, 6.9, 2.3, 0),
-                HorizontalAlignment = L10n.IsRtl
-                    ? HorizontalAlignment.Left
-                    : HorizontalAlignment.Right,
+                Margin = new Thickness(0, 6.9, 2.3, 0),
+                HorizontalAlignment = HorizontalAlignment.Right,
                 Foreground = Role("OnSurfaceVariant"),
             });
             Grid.SetColumn(right, 1);
@@ -8333,9 +8523,7 @@ public partial class MainWindow : Window
             var low = new TextBlock
             {
                 Text = L10n.T("Low risk"), FontSize = 12,
-                HorizontalAlignment = L10n.IsRtl
-                    ? HorizontalAlignment.Left
-                    : HorizontalAlignment.Right,
+                HorizontalAlignment = HorizontalAlignment.Right,
                 Foreground = Role("OnSurfaceVariant"),
             };
             Grid.SetColumn(low, 1);
@@ -8483,9 +8671,7 @@ public partial class MainWindow : Window
                 row.ColumnDefinitions.Add(new ColumnDefinition());
                 row.Children.Add(Cell("Country", country, flag));
                 var province = Cell("Province / City", place);
-                province.Margin = L10n.IsRtl
-                    ? new Thickness(0, 0, ClientWidth * 0.04, 0)
-                    : new Thickness(ClientWidth * 0.04, 0, 0, 0);
+                province.Margin = new Thickness(ClientWidth * 0.04, 0, 0, 0);
                 Grid.SetColumn(province, 1);
                 row.Children.Add(province);
                 blocks.Add(row);
@@ -8526,13 +8712,8 @@ public partial class MainWindow : Window
             {
                 Text = L10n.T("Source: Scamalytics"),
                 FontSize = 12, Opacity = 0.8,
-                HorizontalAlignment = L10n.IsRtl
-                    ? HorizontalAlignment.Left
-                    : HorizontalAlignment.Right,
-                Margin = L10n.IsRtl
-                    ? new Thickness(ClientWidth * 0.01,
-                        ClientHeight * 0.012, 0, 0)
-                    : new Thickness(0, ClientHeight * 0.012,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, ClientHeight * 0.012,
                         ClientWidth * 0.01, 0),
                 Foreground = Role("OnSurfaceVariant"),
             });
@@ -8604,9 +8785,7 @@ public partial class MainWindow : Window
         var text = new TextBlock
         {
             Text = label, FontSize = 14,
-            Margin = L10n.IsRtl
-                ? new Thickness(0, 0, 5.75, 0)
-                : new Thickness(5.75, 0, 0, 0),
+            Margin = new Thickness(5.75, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = strong
                 ? AlphaBrush(Tone(hitColor), 255)
@@ -8618,12 +8797,8 @@ public partial class MainWindow : Window
         return new Border
         {
             CornerRadius = new CornerRadius(17),
-            Padding = L10n.IsRtl
-                ? new Thickness(12.65, 6.9, 10.35, 6.9)
-                : new Thickness(10.35, 6.9, 12.65, 6.9),
-            Margin = L10n.IsRtl
-                ? new Thickness(6.9, 0, 0, 6.9)
-                : new Thickness(0, 0, 6.9, 6.9),
+            Padding = new Thickness(10.35, 6.9, 12.65, 6.9),
+            Margin = new Thickness(0, 0, 6.9, 6.9),
             Background = strong
                 ? AlphaBrush(hitColor, 41)
                 : AlphaBrush(palette.OnSurface, 13),
@@ -9900,7 +10075,6 @@ public partial class MainWindow : Window
         var settings = _app.Settings;
         var before = settings.UpdateNetworkOff;
         if (result.Verdict is UpdateVerdict.Newer
-                or UpdateVerdict.NewerNoAsset
                 or UpdateVerdict.Latest)
             settings.UpdateNetworkOff = false;
         else if (result.NoNetwork)
@@ -9912,8 +10086,7 @@ public partial class MainWindow : Window
     public void HandleAutomaticUpdate(UpdateResult result)
     {
         ApplyUpdateResult(result);
-        if (result.Verdict is UpdateVerdict.Newer
-                or UpdateVerdict.NewerNoAsset &&
+        if (result.Verdict is UpdateVerdict.Newer &&
             result.Release is { } release &&
             UpdateCheck.ShouldShowAutomatic(
                 release, _app.Settings.DismissedUpdateVersion,
@@ -9994,7 +10167,7 @@ public partial class MainWindow : Window
             // no message dialogue replaces it.
             switch (result.Verdict)
             {
-                case UpdateVerdict.Newer or UpdateVerdict.NewerNoAsset
+                case UpdateVerdict.Newer
                     when result.Release is not null:
                     _updateStatusKey = "";
                     _updateStatusVersion =
@@ -10073,9 +10246,7 @@ public partial class MainWindow : Window
         SetAccess(UpdateLaterButton, "Alt+L", L10n.T("Later"));
         SetAccess(UpdateOpenButton, "Alt+O",
             L10n.T("Open release"));
-        UpdateVersionChip.Margin = L10n.IsRtl
-            ? new Thickness(0, 0, 18.4, 0)
-            : new Thickness(18.4, 0, 0, 0);
+        UpdateVersionChip.Margin = new Thickness(18.4, 0, 0, 0);
         UpdateTitle.Text = L10n.T("Update available");
         UpdateTitle.FontFamily = DisplayFont();
         UpdateVersionText.Text = "v" + version;
@@ -10229,9 +10400,7 @@ public partial class MainWindow : Window
             // right in RTL, between marker and text.
             var indent = block.Kind == "bullet"
                 ? block.Depth * 18.4 : 0;
-            text.Margin = L10n.IsRtl
-                ? new Thickness(0, 0, indent, 0)
-                : new Thickness(indent, 0, 0, 0);
+            text.Margin = new Thickness(indent, 0, 0, 0);
             var grid = new Grid
             {
                 Margin = new Thickness(0, top, 0, 0),

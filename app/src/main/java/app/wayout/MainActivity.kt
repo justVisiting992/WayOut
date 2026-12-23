@@ -79,6 +79,7 @@ import app.wayout.engine.Announcement
 import app.wayout.engine.AnnouncementPrefs
 import app.wayout.engine.Announcements
 import app.wayout.engine.Cleanness
+import app.wayout.engine.Connections
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
@@ -11625,8 +11626,238 @@ class MainActivity : Activity() {
             speedSheetOpen = false
             unregisterOverlay(OverlayKind.SPEED)
         }
+        // Two tabs (user order 2026-12-23): Speed Test first,
+        // Connections second, Bettbox's screen adapted in
+        // engine/Connections.kt. Existing speed views move
+        // whole into page one, untouched.
+        val speedPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        while (content.childCount > 1) {
+            val child = content.getChildAt(1)
+            content.removeViewAt(1)
+            speedPage.addView(child)
+        }
+        val connectionsPage = buildConnectionsPage(session)
+        connectionsPage.visibility = View.GONE
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val tabViews = ArrayList<TextView>()
+        fun styleTabs(selected: Int) {
+            tabViews.forEachIndexed { index, tab ->
+                val on = index == selected
+                tab.setTextColor(if (on) palette.onPrimary else palette.onSurfaceVariant)
+                tab.background = rounded(
+                    if (on) palette.primary else palette.surfaceContainerHigh,
+                    DesignTokens.Radius.Full,
+                )
+            }
+            speedPage.visibility = if (selected == 0) View.VISIBLE else View.GONE
+            connectionsPage.visibility = if (selected == 1) View.VISIBLE else View.GONE
+        }
+        for ((index, label) in listOf("Speed Test", "Connections").withIndex()) {
+            val tab = TextView(this).apply {
+                text = L10n.t(label)
+                textSize = DesignTokens.Type.Detail
+                typeface = rajdhaniBold
+                gravity = Gravity.CENTER
+                setPadding(pctW(0.05f), pctH(0.008f), pctW(0.05f), pctH(0.008f))
+                minHeight = dp(DesignTokens.Component.MinTouchDp)
+                isClickable = true
+                setOnClickListener { styleTabs(index) }
+            }
+            tabViews.add(tab)
+            tabRow.addView(tab, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(pctW(0.01f), 0, pctW(0.01f), 0) })
+        }
+        styleTabs(0)
+        content.addView(tabRow, topMarginParams())
+        content.addView(speedPage)
+        content.addView(connectionsPage)
         finishSheet(session, content, OverlayKind.SPEED)
         staggerIn(content)
+    }
+
+    /**
+     * Bettbox Connections page (user order 2026-12-23), second
+     * tab of the speed sheet. Bettbox polls its core every
+     * second only while the page shows; same cadence here,
+     * handler stops on dismiss and while the tab is hidden.
+     * Data road and its honest limits: engine/Connections.kt.
+     */
+    private fun buildConnectionsPage(session: SheetSession): LinearLayout {
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var filter = 0 // 0 active, 1 closed, 2 all
+        var udpOnly = false
+        val filterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val filterViews = ArrayList<TextView>()
+        fun chip(label: String, onTap: () -> Unit): TextView = TextView(this).apply {
+            text = L10n.t(label)
+            textSize = DesignTokens.Type.Detail
+            typeface = rajdhaniBold
+            gravity = Gravity.CENTER
+            setPadding(pctW(0.035f), pctH(0.007f), pctW(0.035f), pctH(0.007f))
+            minHeight = dp(DesignTokens.Component.MinTouchDp)
+            isClickable = true
+            setOnClickListener { onTap() }
+        }
+        fun styleFilters(activeCount: Int, closedCount: Int) {
+            val labels = listOf(
+                "${L10n.t("Active")} $activeCount",
+                "${L10n.t("Closed")} $closedCount",
+                L10n.t("All"),
+                "UDP",
+            )
+            filterViews.forEachIndexed { index, view ->
+                view.text = labels[index]
+                val on = if (index < 3) filter == index else udpOnly
+                view.setTextColor(if (on) palette.onPrimary else palette.onSurfaceVariant)
+                view.background = rounded(
+                    if (on) palette.primary else palette.surfaceContainerHigh,
+                    DesignTokens.Radius.Full,
+                )
+            }
+        }
+        for (index in 0..2) {
+            val view = chip("") { filter = index }
+            filterViews.add(view)
+            filterRow.addView(view, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(pctW(0.008f), 0, pctW(0.008f), 0) })
+        }
+        val udpView = chip("UDP") { udpOnly = !udpOnly }
+        filterViews.add(udpView)
+        filterRow.addView(udpView, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { setMargins(pctW(0.02f), 0, pctW(0.008f), 0) })
+        page.addView(filterRow, topMarginParams())
+        val note = TextView(this).apply {
+            text = L10n.t("Rates are per app. Connections stay in memory only.")
+            textSize = DesignTokens.Type.Detail
+            gravity = Gravity.CENTER
+            setTextColor(palette.onSurfaceVariant)
+        }
+        page.addView(note, topMarginParams())
+        page.addView(listBox)
+
+        fun relativeTime(ms: Long): String {
+            val seconds = ((System.currentTimeMillis() - ms) / 1000).coerceAtLeast(0)
+            return when {
+                seconds < 5 -> L10n.t("Just now")
+                seconds < 60 -> "${seconds}s"
+                seconds < 3600 -> "${seconds / 60}m"
+                else -> "${seconds / 3600}h"
+            }
+        }
+        fun rateText(entry: Connections.Entry): String {
+            val up = formatRate(entry.appUpRate)
+            val down = formatRate(entry.appDownRate)
+            return "${up.first} ${up.second} ↑  ${down.first} ${down.second} ↓"
+        }
+        fun render() {
+            val (active, closed) = Connections.snapshot(this)
+            styleFilters(active.size, closed.size)
+            val shown = when (filter) {
+                0 -> active
+                1 -> closed
+                else -> active + closed
+            }.filter { !udpOnly || it.network == "udp" }.take(60)
+            listBox.removeAllViews()
+            if (shown.isEmpty()) {
+                listBox.addView(TextView(this).apply {
+                    text = L10n.t("No connections")
+                    textSize = DesignTokens.Type.Body
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(0, pctH(0.03f), 0, pctH(0.03f))
+                })
+                return
+            }
+            val exitChip = buildString {
+                if (Engine.exitCountry.isNotEmpty()) {
+                    append(Countries.flagOf(Engine.exitCountry)).append(' ')
+                    append(Countries.nameOf(Engine.exitCountry))
+                }
+                if (Engine.activeName.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(Engine.activeName)
+                }
+            }
+            for (entry in shown) {
+                val card = cleanCard()
+                if (entry.closed) card.alpha = 0.6f
+                val top = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val icon = ImageView(this).apply {
+                    val drawable = runCatching {
+                        if (entry.packageName.isNotEmpty()) {
+                            packageManager.getApplicationIcon(entry.packageName)
+                        } else null
+                    }.getOrNull()
+                    if (drawable != null) setImageDrawable(drawable)
+                }
+                top.addView(icon, LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                    marginEnd = pctW(0.03f)
+                })
+                val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                texts.addView(TextView(this).apply {
+                    text = "${entry.network}://${entry.remoteHost}:${entry.remotePort}"
+                    textSize = DesignTokens.Type.Body
+                    typeface = rajdhaniSemiBold
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(palette.onSurface)
+                })
+                texts.addView(TextView(this).apply {
+                    text = listOf(entry.packageName, rateText(entry))
+                        .filter { it.isNotEmpty() }.joinToString(" · ")
+                    textSize = DesignTokens.Type.Detail
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(palette.onSurfaceVariant)
+                })
+                top.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                top.addView(TextView(this).apply {
+                    text = if (entry.closed) L10n.t("Closed") else relativeTime(entry.firstSeenMs)
+                    textSize = DesignTokens.Type.Detail
+                    setTextColor(palette.onSurfaceVariant)
+                })
+                card.addView(top)
+                if (exitChip.isNotEmpty()) {
+                    card.addView(TextView(this).apply {
+                        text = exitChip
+                        textSize = DesignTokens.Type.Detail
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(palette.onSurfaceVariant)
+                        background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip + 4)
+                        setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), pctH(0.005f))
+                    }, topMarginParams())
+                }
+                listBox.addView(card, topMarginParams())
+            }
+        }
+        val handler = Handler(Looper.getMainLooper())
+        val tick = object : Runnable {
+            override fun run() {
+                if (session.isDismissed) return
+                if (page.visibility == View.VISIBLE) render()
+                handler.postDelayed(this, 1000)
+            }
+        }
+        handler.post(tick)
+        session.addOnDismissStarted { handler.removeCallbacks(tick) }
+        return page
     }
 
     /**

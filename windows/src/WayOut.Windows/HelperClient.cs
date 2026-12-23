@@ -48,6 +48,13 @@ namespace WayOut.Windows;
 
 public sealed class HelperClient : IDisposable
 {
+    // PattN has no helper, so no failure leg can hide there.
+    // WayOut adaptation: every helper refusal names its leg here
+    // for the file log, never one generic HelperFailed.
+    public string LastFailureLeg { get; private set; } = "none";
+    private ElevationOutcome Fail(string leg)
+    { LastFailureLeg = leg; return ElevationOutcome.HelperFailed; }
+
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(30);
     // Witness worst case, sequential by design: two rounds of
@@ -251,17 +258,17 @@ public sealed class HelperClient : IDisposable
     public async Task<ElevationOutcome> StartAsync(
         string helperExePath, string stateDir, CancellationToken ct = default)
     {
-        if (!File.Exists(helperExePath) ||
-            !helperExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-            !HelperProtocol.TryValidateRoot(stateDir, out var cleanState, out _) ||
-            cleanState is null ||
-            !HelperTrustRoad(helperExePath))
-        {
-            return ElevationOutcome.HelperFailed;
-        }
+        if (!File.Exists(helperExePath)) return Fail("helper-missing");
+        if (!helperExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return Fail("helper-not-exe");
+        if (!HelperProtocol.TryValidateRoot(stateDir, out var cleanState, out _) ||
+            cleanState is null)
+            return Fail("state-root-refused");
+        if (!HelperTrustRoad(helperExePath, out var trustLeg))
+            return Fail(trustLeg);
         if (!TryAcquireUse())
         {
-            return ElevationOutcome.HelperFailed;
+            return Fail("helper-disposed");
         }
         try
         {
@@ -292,36 +299,40 @@ public sealed class HelperClient : IDisposable
     // component in its path, and it carries this GUI's exact
     // signing identity (SignerTrust). A swapped helper in a
     // user-writable folder refuses here, never at UAC.
-    private static bool HelperTrustRoad(string helperExePath)
+    private static bool HelperTrustRoad(string helperExePath, out string leg)
     {
+        leg = "trust-road";
         var guiPath = Environment.ProcessPath;
         if (guiPath is null ||
             !string.Equals(Path.GetFileName(guiPath), "WayOut.exe",
                 StringComparison.OrdinalIgnoreCase))
-            return false;
+        { leg = "gui-name-not-wayout"; return false; }
         var expected = Path.Combine(
             Path.GetDirectoryName(Path.GetFullPath(guiPath))!,
             "WayOut.Helper.exe");
         if (!string.Equals(Path.GetFullPath(helperExePath), expected,
                 StringComparison.OrdinalIgnoreCase))
-            return false;
+        { leg = "helper-not-sibling"; return false; }
         var current = expected;
-        while (current is not null && current.Length > 3)
+        while (current is not null && current.Length > 3 &&
+               string.Equals(current, expected, StringComparison.OrdinalIgnoreCase))
         {
             try
             {
                 if ((File.GetAttributes(current) &
                      FileAttributes.ReparsePoint) != 0)
-                    return false;
+                { leg = "helper-reparse"; return false; }
             }
             catch (Exception ex) when (ex is IOException
                 or UnauthorizedAccessException)
             {
-                return false;
+                leg = "helper-attributes-unreadable"; return false;
             }
             current = Path.GetDirectoryName(current);
         }
-        return SignerTrust.SameSigner(guiPath, expected);
+        if (!SignerTrust.SameSigner(guiPath, expected))
+        { leg = "signer-mismatch"; return false; }
+        leg = "none"; return true;
     }
 
     /// <summary>Process.Start with the runas verb blocks until
@@ -418,7 +429,7 @@ public sealed class HelperClient : IDisposable
                 catch (OperationCanceledException)
                     when (ct.IsCancellationRequested)
                 {
-                    return ElevationOutcome.HelperFailed;
+                    return Fail("helper-start-line-432");
                 }
                 if (ping.Ok && !_disposed &&
                     ReferenceEquals(CurrentSession(), standing) &&
@@ -433,7 +444,7 @@ public sealed class HelperClient : IDisposable
             Poison(standing);
             if (_disposed)
             {
-                return ElevationOutcome.HelperFailed;
+                return Fail("helper-start-line-447");
             }
         }
         else
@@ -449,7 +460,7 @@ public sealed class HelperClient : IDisposable
         {
             // The SID leg is part of the identity the helper
             // verifies; without it there is no launch.
-            return ElevationOutcome.HelperFailed;
+            return Fail("helper-start-line-463");
         }
         var pipeName = HelperIdentity.NewPipeName();
         // The pipe exists before the UAC prompt: a name collision
@@ -463,7 +474,7 @@ public sealed class HelperClient : IDisposable
         catch (Exception ex) when (ex is IOException
             or UnauthorizedAccessException)
         {
-            return ElevationOutcome.HelperFailed;
+            return Fail("helper-start-line-477");
         }
         var session = new Session(pipe)
         {
@@ -479,7 +490,7 @@ public sealed class HelperClient : IDisposable
         if (_disposed)
         {
             Poison(session);
-            return ElevationOutcome.HelperFailed;
+            return Fail("helper-start-line-493");
         }
         try
         {
@@ -514,7 +525,7 @@ public sealed class HelperClient : IDisposable
                 if (cleanState.Contains('"') || helperFull.Contains('"'))
                 {
                     Poison(session);
-                    return ElevationOutcome.HelperFailed;
+                    return Fail("helper-start-line-528");
                 }
                 var startInfo = new ProcessStartInfo
                 {
@@ -533,7 +544,7 @@ public sealed class HelperClient : IDisposable
             if (process is null)
             {
                 Poison(session);
-                return ElevationOutcome.HelperFailed;
+                return Fail("helper-start-line-547");
             }
             // The session owns the handle from here; every failure
             // road below poisons the session and disposes it. The
@@ -553,7 +564,7 @@ public sealed class HelperClient : IDisposable
             if (claimed)
             {
                 process.Dispose();
-                return ElevationOutcome.HelperFailed;
+                return Fail("helper-start-line-567");
             }
             int launchedPid;
             try
@@ -567,7 +578,7 @@ public sealed class HelperClient : IDisposable
                 // unreadable launched PID fails closed, never
                 // degrades to image-only trust.
                 Poison(session);
-                return ElevationOutcome.HelperFailed;
+                return Fail("helper-start-line-581");
             }
             try
             {
@@ -607,7 +618,7 @@ public sealed class HelperClient : IDisposable
                     or ObjectDisposedException)
                 {
                     Poison(session);
-                    return ElevationOutcome.HelperFailed;
+                    return Fail("helper-start-line-621");
                 }
                 await Task.Delay(AcceptRejectDelay, acceptCts.Token)
                     .ConfigureAwait(false);
@@ -632,7 +643,7 @@ public sealed class HelperClient : IDisposable
             if (reply is not { Ok: true })
             {
                 Poison(session);
-                return ElevationOutcome.HelperFailed;
+                return Fail("helper-start-line-646");
             }
             lock (_sync)
             {
@@ -640,7 +651,7 @@ public sealed class HelperClient : IDisposable
                 {
                     // Dispose won the race while Ping flew; its
                     // poison claim already closed the pipe.
-                    return ElevationOutcome.HelperFailed;
+                    return Fail("helper-start-line-654");
                 }
                 session.Verified = true;
                 _session = session;
@@ -665,7 +676,7 @@ public sealed class HelperClient : IDisposable
             // its own connect timeout. Either way this session is
             // poisoned and never reused.
             Poison(session);
-            return ElevationOutcome.HelperFailed;
+            return Fail("helper-start-line-679");
         }
     }
 

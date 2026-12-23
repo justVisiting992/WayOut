@@ -407,8 +407,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="LanguageBody">
-                    <Grid><TextBlock x:Name="LanguageSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="LanguageSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -431,8 +430,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="AppearanceBody">
-                    <Grid><TextBlock x:Name="AppearanceSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="AppearanceSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -459,8 +457,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="ModeBody">
-                    <Grid><TextBlock x:Name="ModeTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="ModeTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -490,8 +487,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="LanBody">
-                    <Grid><TextBlock x:Name="LanSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="LanSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -531,8 +527,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="RoutingBody">
-                    <Grid><TextBlock x:Name="RoutingSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="RoutingSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -566,8 +561,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="SplitBody">
-                    <Grid><TextBlock x:Name="SplitSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="SplitSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -598,9 +592,10 @@
                             MinHeight="55.2" Padding="9.2,13.8"
                             Margin="0,9.2,0,0">
                       <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                         <TextBlock x:Name="SplitAppsTitle" FontSize="16"
-                                   VerticalAlignment="Center" />
-                        <TextBlock x:Name="SplitAppsState" FontSize="14"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" />
+                        <TextBlock x:Name="SplitAppsState" Grid.Column="1" FontSize="14"
                                    HorizontalAlignment="Right"
                                    VerticalAlignment="Center"
                                    Foreground="{DynamicResource OnSurfaceVariant}" />
@@ -612,8 +607,7 @@
               <Border Style="{StaticResource SectionCard}">
                 <StackPanel>
                   <Button Style="{StaticResource RowButton}" Click="OnSection" Tag="WindowsBody">
-                    <Grid><TextBlock x:Name="WindowsSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" />
-                    <Border Tag="chevron" Width="55.2" Height="55.2" CornerRadius="27.6"
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock x:Name="WindowsSectionTitle" FontSize="16" FontFamily="{StaticResource RajdhaniBold}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,9.2,0" /><Border Tag="chevron" Grid.Column="1" Width="55.2" Height="55.2" CornerRadius="27.6"
                             HorizontalAlignment="Right" VerticalAlignment="Center"
                             Background="{DynamicResource SurfaceContainerHigh}"
                             RenderTransformOrigin="0.5,0.5">
@@ -1013,13 +1007,22 @@
               Width="736" MaxWidth="736" HorizontalAlignment="Center"
               VerticalAlignment="Bottom" Margin="0,18.4,0,18.4">
         <Grid>
-          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+          <Grid.RowDefinitions><RowDefinition Height="27.6" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
           <Border Width="73.6" Height="4.6" CornerRadius="2.3" Margin="0,9.2,0,0"
                   HorizontalAlignment="Center" VerticalAlignment="Top"
                   Background="{DynamicResource OutlineVariant}" />
           <TextBlock x:Name="SpeedSheetTitle" Grid.Row="1" FontSize="22"
                      FontFamily="{StaticResource RajdhaniBold}" />
-          <ScrollViewer x:Name="SpeedScroll" Grid.Row="2" VerticalScrollBarVisibility="Hidden"
+          <!-- Two tabs, Android parity 2026-12-23: Speed Test
+               first untouched, Connections second. -->
+          <StackPanel x:Name="SpeedTabRow" Grid.Row="2" Orientation="Horizontal"
+                      HorizontalAlignment="Center" Margin="0,9.2,0,9.2">
+            <Button x:Name="SpeedTabButton" Click="OnSpeedTab"
+                    Style="{StaticResource ChipButton}" Margin="4.6,0" />
+            <Button x:Name="ConnectionsTabButton" Click="OnConnectionsTab"
+                    Style="{StaticResource ChipButton}" Margin="4.6,0" />
+          </StackPanel>
+          <ScrollViewer x:Name="SpeedScroll" Grid.Row="3" VerticalScrollBarVisibility="Hidden"
                         HorizontalScrollBarVisibility="Disabled">
             <StackPanel x:Name="SpeedContent">
               <Border x:Name="SpeedExitCard" CornerRadius="23"
@@ -1104,6 +1107,12 @@
               <TextBlock x:Name="SpeedNoteText" FontSize="14" TextWrapping="Wrap" LineHeight="18.2"
                          Foreground="{DynamicResource OnSurfaceVariant}" />
             </StackPanel>
+          </ScrollViewer>
+          <ScrollViewer x:Name="ConnectionsScroll" Grid.Row="3"
+                        VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled"
+                        Visibility="Collapsed">
+            <StackPanel x:Name="ConnectionsContent" />
           </ScrollViewer>
         </Grid>
       </Border>

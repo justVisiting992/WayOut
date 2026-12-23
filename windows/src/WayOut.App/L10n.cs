@@ -510,7 +510,7 @@ public static class L10n
 
     // Traffic counter: LTR isolate, Persian digits, English unit.
     public static string Counter(string text) =>
-        IsFa ? "\u2066" + FaNum(text).Replace('.', '٫') + "\u2069" : text;
+        IsFa ? "\u202A" + FaNum(text).Replace('.', '٫') + "\u202C" : text; // LRE/PDF: number then unit, bidi must not swap KB/s
 
     public static string CountryName(string code, string english)
     {
@@ -801,6 +801,13 @@ public static class L10n
         ["Camera permission is needed to scan."] = "برای اسکن، اجازهٔ دوربین لازم است.",
         ["Camera could not start."] = "دوربین راه نیفتاد.",
         ["Speed Test"] = "تست سرعت",
+        ["Connections"] = "اتصال‌ها",
+        ["Active"] = "فعال",
+        ["Closed"] = "بسته‌شده",
+        ["All"] = "همه",
+        ["Just now"] = "همین حالا",
+        ["No connections"] = "اتصالی نیست",
+        ["Rates are per process. Connections stay in memory only."] = "سرعت‌ها به‌ازای هر پردازش است. اتصال‌ها فقط در حافظه می‌مانند.",
         ["Light test"] = "تست سبک",
         ["Light test uses up to 12 MB download and 6 MB upload, 18 MB in total."] = "تست سبک حداکثر 12 MB دانلود و 6 MB آپلود مصرف می‌کند، در مجموع 18 MB.",
         ["Start speed test"] = "شروع تست سرعت",
@@ -993,6 +1000,7 @@ public static class L10n
         ["No supported config found"] = "کانفیگ پشتیبانی‌شده‌ای پیدا نشد",
         ["Local port was busy, using another"] = "پورت محلی مشغول بود، از پورت دیگری استفاده می‌شود",
         ["TUN stays off; SOCKS and system proxy keep working"] = "TUN خاموش می‌ماند؛ SOCKS و پروکسی سیستم کار می‌کنند",
+        ["Connected without VPN, proxy only"] = "بدون VPN متصل است، فقط پروکسی",
         ["System proxy failed, SOCKS only"] = "پروکسی سیستم نشد، فقط SOCKS",
         ["Sharing is off"] = "اشتراک‌گذاری خاموش است",
         ["Windows"] = "ویندوز",
@@ -1345,6 +1353,13 @@ public static class L10n
         ["Camera permission is needed to scan."] = "扫描需要相机权限。",
         ["Camera could not start."] = "相机无法启动。",
         ["Speed Test"] = "测速",
+        ["Connections"] = "连接",
+        ["Active"] = "活动",
+        ["Closed"] = "已关闭",
+        ["All"] = "全部",
+        ["Just now"] = "刚刚",
+        ["No connections"] = "暂无连接",
+        ["Rates are per process. Connections stay in memory only."] = "速率按进程统计。连接仅保存在内存中。",
         ["Light test"] = "轻量测速",
         ["Light test uses up to 12 MB download and 6 MB upload, 18 MB in total."] = "轻量测速最多使用 12 MB 下载和 6 MB 上传流量，合计 18 MB。",
         ["Start speed test"] = "开始测速",
@@ -1537,6 +1552,7 @@ public static class L10n
         ["No supported config found"] = "未找到受支持的配置",
         ["Local port was busy, using another"] = "本地端口被占用，正在使用另一个",
         ["TUN stays off; SOCKS and system proxy keep working"] = "TUN 保持关闭；SOCKS 和系统代理继续工作",
+        ["Connected without VPN, proxy only"] = "已连接但无 VPN，仅代理",
         ["System proxy failed, SOCKS only"] = "系统代理失败，仅 SOCKS",
         ["Sharing is off"] = "分享未开启",
         ["Windows"] = "Windows",
@@ -1889,6 +1905,13 @@ public static class L10n
         ["Camera permission is needed to scan."] = "Для сканирования нужно разрешение на камеру.",
         ["Camera could not start."] = "Не удалось запустить камеру.",
         ["Speed Test"] = "Тест скорости",
+        ["Connections"] = "Соединения",
+        ["Active"] = "Активные",
+        ["Closed"] = "Закрытые",
+        ["All"] = "Все",
+        ["Just now"] = "Только что",
+        ["No connections"] = "Нет соединений",
+        ["Rates are per process. Connections stay in memory only."] = "Скорость считается по процессу. Подключения хранятся только в памяти.",
         ["Light test"] = "Лёгкий тест",
         ["Light test uses up to 12 MB download and 6 MB upload, 18 MB in total."] = "Лёгкий тест использует до 12 МБ на скачивание и 6 МБ на отдачу, всего 18 МБ.",
         ["Start speed test"] = "Запустить тест скорости",
@@ -2081,6 +2104,7 @@ public static class L10n
         ["No supported config found"] = "Поддерживаемый конфиг не найден",
         ["Local port was busy, using another"] = "Локальный порт был занят, использую другой",
         ["TUN stays off; SOCKS and system proxy keep working"] = "TUN остаётся выключенным; SOCKS и системный прокси продолжают работать",
+        ["Connected without VPN, proxy only"] = "Подключено без VPN, только прокси",
         ["System proxy failed, SOCKS only"] = "Системный прокси не сработал, только SOCKS",
         ["Sharing is off"] = "Общий доступ выключен",
         ["Windows"] = "Windows",

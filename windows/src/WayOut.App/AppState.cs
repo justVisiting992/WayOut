@@ -94,7 +94,8 @@ public sealed record SessionStep(
             "Tunnel failed" or "Core failed" or
             "System proxy failed, SOCKS only" =>
                 (StepKind.Chain, StepTone.Bad),
-            "TUN stays off; SOCKS and system proxy keep working" =>
+            "TUN stays off; SOCKS and system proxy keep working" or
+            "Connected without VPN, proxy only" =>
                 (StepKind.Chain, StepTone.Warn),
             "Checking network outside tunnel" =>
                 (StepKind.Net, StepTone.Neutral),
@@ -158,6 +159,9 @@ public sealed class AppState
 {
     public ConnectionState State { get; set; } = ConnectionState.Disconnected;
     public ConnectionMode Mode { get; set; } = ConnectionMode.Tun;
+    // Saved mode is VPN but TUN failed and proxy fallback stands:
+    // status must say so, never plain Connected (2026-12-23).
+    public bool TunDegraded { get; set; }
     public bool KillSwitchUp { get; set; }
     public bool KillSwitchEnabled { get; set; }
     public bool RoutingEnabled { get; set; } = true;

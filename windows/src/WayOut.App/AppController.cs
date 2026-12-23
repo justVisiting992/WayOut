@@ -699,6 +699,9 @@ public sealed partial class AppController : IDisposable
         var (allowed, _, narration) = ElevationRoad.Decide(outcome);
         AddLog(narration);
         if (!allowed)
+            _log.Incident("tun", ("leg", _helper.LastFailureLeg),
+                ("outcome", outcome.ToString()));
+        if (!allowed)
         {
             // Keep the client: a cancelled UAC prompt may still be
             // standing, and its in-flight launch record is what
@@ -844,6 +847,11 @@ public sealed partial class AppController : IDisposable
             { DecisiveLog.Redact(line) };
         if (lines.Count > 200) lines.RemoveAt(0);
         _state.LogLines = lines;
+        // File log too: AddLog lines name the exact failure leg
+        // (helper, TUN, proxy) and the exported log is the
+        // decisive evidence; UI-only lines left the 2026-12-23
+        // TUN failure unnamed in the file Arman sent.
+        _log.Info("app", DecisiveLog.Redact(line));
     }
 
     private bool SaveSettings()
@@ -1399,7 +1407,9 @@ public sealed partial class AppController : IDisposable
             ApplyTerminalEnvironmentLocked();
             _announcements.RecordSuccessfulConnection(
                 _sessionGeneration);
-            AddStep("Connected");
+            AddStep(_state.TunDegraded
+                ? "Connected without VPN, proxy only"
+                : "Connected");
             var firewallWasBlocked = _lanFirewallBlocked;
             if (await EnsureLanFirewallLockedAsync(
                     userAction: false, ct).ConfigureAwait(false) &&
@@ -1447,6 +1457,7 @@ public sealed partial class AppController : IDisposable
         {
             await TeardownLockedAsync("cancelled").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
+        _state.TunDegraded = false;
             AddStep("Disconnected");
             Notify(causedByUser);
         }
@@ -2891,6 +2902,7 @@ public sealed partial class AppController : IDisposable
                 if (await StartTunLockedAsync(ct).ConfigureAwait(false))
                 {
                     _state.Mode = ConnectionMode.Tun;
+                    _state.TunDegraded = false;
                     RestoreSystemProxyLocked();
                     return;
                 }
@@ -2907,26 +2919,28 @@ public sealed partial class AppController : IDisposable
                 }
                 // TUN failed with the chain alive: the old road
                 // was never dropped, so keep it and say so. The
-                // fallback is persisted: the next connect goes
-                // straight to the working mode instead of
-                // prompting UAC again every time. Picking TUN
-                // explicitly in the panel is the retry road.
+                // fallback is session-only (user ruling
+                // 2026-12-23): persisting it silently overwrote
+                // the VPN choice he set, so disconnect and
+                // reconnect came back in proxy mode. The saved
+                // mode stays his; the next connect retries TUN.
                 var fallback = _systemProxy.IsApplied
                     || ApplySystemProxyLocked()
                     ? ConnectionMode.SystemProxy
                     : ConnectionMode.SocksOnly;
                 _state.Mode = fallback;
-                _settings.Mode = fallback.ToString();
-                SaveSettings();
+                _state.TunDegraded = true;
                 AddStep("TUN stays off; SOCKS and system proxy keep working");
-                AddLog($"TUN fallback saved as {fallback}; the old " +
-                       "road was kept, no elevation prompt next " +
-                       "connect, pick TUN again to retry");
+                AddLog($"TUN fallback {fallback} this session only; " +
+                       "saved mode stays " +
+                       $"{_settings.ConnectionMode}, next connect " +
+                       "retries it");
                 return;
             case ConnectionMode.SystemProxy:
                 if (ApplySystemProxyLocked())
                 {
                     _state.Mode = ConnectionMode.SystemProxy;
+                    _state.TunDegraded = false;
                     if (_tunUp)
                         await StopTunLockedAsync().ConfigureAwait(false);
                     return;
@@ -3076,11 +3090,15 @@ public sealed partial class AppController : IDisposable
                        $"existing egress bind {_boundInterface}");
                 return true;
             }
-            AddLog("TUN refused: no physical uplink interface found; " +
-                   "egress would loop into the tunnel");
+            // PattN has no such precondition: autoOutboundsInterface
+            // auto in the TUN core picks the uplink. Named
+            // adaptation: proceed unbound and let TUN verification
+            // data leg judge, instead of refusing TUN outright.
+            AddLog("physical uplink not resolved; proceeding PattN-style " +
+                   "auto, verification data leg decides");
             _log.Incident("tun", ("leg", "physical-interface"),
-                ("verdict", "none-found"));
-            return false;
+                ("verdict", "unresolved-proceed-auto"));
+            return true;
         }
         _egressInterface = physical;
         if (_boundInterface == physical) return true;
@@ -3123,7 +3141,11 @@ public sealed partial class AppController : IDisposable
                 ("verdict", "no-effective-apps"));
             return false;
         }
-        if (_serving is null) return false;
+        if (_serving is null)
+        {
+            AddLog("TUN refused: no serving exit standing");
+            return false;
+        }
         if (!File.Exists(HelperExe))
         {
             AddLog($"helper missing at {HelperExe}");
@@ -3593,7 +3615,7 @@ public sealed partial class AppController : IDisposable
     // shape rides into the start so an unchanged adapter, routes
     // and filter set are not rebuilt (TunSwitchCost); a light
     // failure retries the full road once, filters still up,
-    // before TUN is given up and the fallback persisted.
+    // before TUN is given up and the session fallback.
     private async Task RestartTunCoreLockedAsync(CancellationToken ct)
     {
         if (!_tunUp || _helper is null) return;
@@ -3602,9 +3624,9 @@ public sealed partial class AppController : IDisposable
             AddStep("Select apps for split tunneling first");
             AddLog("split tunneling only-listed selection " +
                    "emptied mid-session; TUN stops and the " +
-                   "fallback persists, never tunnel-all");
+                   "fallback stands, never tunnel-all");
             await StopTunLockedAsync().ConfigureAwait(false);
-            PersistTunFallbackLocked();
+            ApplyTunFallbackLocked();
             return;
         }
         // Re-bind supervisor egress first if the uplink changed
@@ -3615,7 +3637,7 @@ public sealed partial class AppController : IDisposable
         {
             AddStep("Tunnel failed");
             await StopTunLockedAsync().ConfigureAwait(false);
-            PersistTunFallbackLocked();
+            ApplyTunFallbackLocked();
             return;
         }
         var standing = _tunStanding;
@@ -3626,7 +3648,7 @@ public sealed partial class AppController : IDisposable
         {
             // Old core may still be healthy and standing: a
             // start now would refuse as already running and the
-            // fallback road would persist TUN off over a working
+            // fallback road would claim TUN off over a working
             // tunnel. Keep the standing TUN and narrate.
             AddLog($"TUN core stop refused: {stopReply.Message}; " +
                    "standing TUN kept");
@@ -3645,22 +3667,23 @@ public sealed partial class AppController : IDisposable
         {
             AddStep("Tunnel failed");
             await StopTunLockedAsync().ConfigureAwait(false);
-            PersistTunFallbackLocked();
+            ApplyTunFallbackLocked();
         }
     }
 
-    // TUN fell back mid-session: persist the working mode so the
-    // next connect does not prompt UAC into the same failure.
-    private void PersistTunFallbackLocked()
+    // TUN fell back mid-session: session-only fallback, the
+    // saved mode stays the user's choice (2026-12-23 ruling
+    // above), so the next connect retries TUN.
+    private void ApplyTunFallbackLocked()
     {
         var fallback = ApplySystemProxyLocked()
             ? ConnectionMode.SystemProxy
             : ConnectionMode.SocksOnly;
         _state.Mode = fallback;
-        _settings.Mode = fallback.ToString();
-        SaveSettings();
+        _state.TunDegraded = true;
         AddStep("TUN stays off; SOCKS and system proxy keep working");
-        AddLog($"TUN fallback saved as {fallback}; pick TUN again to retry");
+        AddLog($"TUN fallback {fallback} this session only; " +
+               $"saved mode stays {_settings.ConnectionMode}");
     }
 
     // ---- next exit, country, LAN ---------------------------------
@@ -4688,6 +4711,7 @@ public sealed partial class AppController : IDisposable
                     await TeardownLockedAsync("user")
                         .ConfigureAwait(false);
                     _state.State = ConnectionState.Disconnected;
+        _state.TunDegraded = false;
                     _state.DownloadBps = 0;
                     _state.UploadBps = 0;
                     AddStep("Disconnected");
@@ -4725,6 +4749,7 @@ public sealed partial class AppController : IDisposable
             _operating = true;
             await TeardownLockedAsync("user").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
+        _state.TunDegraded = false;
             _state.DownloadBps = 0;
             _state.UploadBps = 0;
             AddStep("Disconnected");
@@ -5658,6 +5683,7 @@ public sealed partial class AppController : IDisposable
             _helper = null;
             _supervisor.Dispose();
             _state.State = ConnectionState.Disconnected;
+        _state.TunDegraded = false;
             return;
         }
         try
@@ -5665,6 +5691,7 @@ public sealed partial class AppController : IDisposable
             _operating = true;
             await TeardownLockedAsync("quit").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
+        _state.TunDegraded = false;
         }
         finally
         {
@@ -5681,6 +5708,15 @@ public sealed partial class AppController : IDisposable
             .NetworkAddressChanged -= OnNetworkAddressChanged;
         _operations.CancelAll();
         SafeCancel(_sessionCts);
+        // Dispose is also the OS-shutdown road (App.OnExit with
+        // no quit teardown before it): restore the prior system
+        // proxy and terminal variables synchronously here, or
+        // the machine keeps pointing at a dead port until the
+        // next launch recovery. After a clean teardown this is
+        // a no-op (not applied). Kill-switch filters stay by
+        // design, fail closed, swept on next launch/disconnect.
+        try { RestoreSystemProxyLocked(restoreEnvironment: true); }
+        catch { /* recovery record stands for launch road */ }
         _helper?.Dispose();
         _statsClient?.Dispose();
         _tunStatsClient?.Dispose();

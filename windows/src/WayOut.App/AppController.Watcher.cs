@@ -1259,7 +1259,7 @@ public sealed partial class AppController
             }
             else if (_state.IsConnected)
             {
-                PersistTunFallbackLocked();
+                ApplyTunFallbackLocked();
             }
             Notify(causedByUser: false);
         }

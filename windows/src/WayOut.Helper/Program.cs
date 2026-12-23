@@ -616,6 +616,10 @@ sealed class HelperState(LaunchBinding launch)
             return new HelperReply(false,
                 $"TUN config refused: {ex.Message}");
         }
+        // PattN CoreManager/WindowsUtils.RemoveTunDevice copied:
+        // remove stale xray_tun device before TUN start, pnputil
+        // GUID is MD5 of device name, no-such-device ignored.
+        RemoveStaleTunDevice();
         // Spawn discipline copied from PattN: ArgumentList, no shell,
         // stdin closed. Paths were whitelist-checked already.
         var startInfo = new ProcessStartInfo
@@ -682,6 +686,27 @@ sealed class HelperState(LaunchBinding launch)
                 CoreExitCode: _coreExitCode);
         }
         return new HelperReply(true, "TUN core started", CorePid: core.Id);
+    }
+
+    private static void RemoveStaleTunDevice()
+    {
+        try
+        {
+            var hash = System.Security.Cryptography.MD5.HashData(
+                System.Text.Encoding.UTF8.GetBytes("xray_tun"));
+            var guid = new Guid(hash);
+            var psi = new ProcessStartInfo
+            {
+                FileName = "pnputil.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("/remove-device");
+            psi.ArgumentList.Add($@"SWD\Wintun\{{{guid}}}");
+            using var proc = Process.Start(psi);
+            proc?.WaitForExit(5000);
+        }
+        catch { /* PattN logs and continues; core start decides */ }
     }
 
     private void NoteCoreOutput(string? line)

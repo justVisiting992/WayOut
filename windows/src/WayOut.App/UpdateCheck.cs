@@ -41,10 +41,10 @@ public sealed record ReleaseInfo(
     public string? UpdateAssetName { get; init; }
 }
 
-// NewerNoAsset: a newer release exists but carries no Windows
-// asset for this arch. Never rendered as "latest version";
-// the dialogue still opens the release page, Android shape.
-public enum UpdateVerdict { Newer, NewerNoAsset, Latest, Failed }
+// Windows only (user ruling 2026-12-23): a newer Android-only
+// release is not a Windows update and must never open the
+// dialogue. It reads Latest, exactly like no newer release.
+public enum UpdateVerdict { Newer, Latest, Failed }
 
 // Why a check failed decides both the words shown and whether
 // the network-off memory is written. Only a direct-road
@@ -347,7 +347,7 @@ public static class UpdateCheck
     // and neither is the other road's asset. A release
     // carrying only the setup exe is no update for a portable
     // copy, and one carrying only the zip is none for an
-    // installed copy; both read NewerNoAsset, never a wrong
+    // installed copy; both read Latest, never a wrong
     // download. Pure, so tests pin it. The portable default
     // keeps older callers on the zip road they named.
     public static ReleaseInfo? PickNewer(
@@ -372,13 +372,22 @@ public static class UpdateCheck
             };
     }
 
-    public static ReleaseInfo? PickNewerAny(
-        IReadOnlyList<ReleaseInfo> releases, string currentVersion) =>
-        releases
-            .Where(r => CompareVersions(r.Version, currentVersion) > 0)
-            .OrderByDescending(r => r.Version,
-                Comparer<string>.Create(CompareVersions))
-            .FirstOrDefault();
+    // Pure verdict over parsed releases, so fixtures pin the
+    // platform filter without network: only a newer release
+    // carrying this arch and road's exact Windows asset is
+    // Newer. Android-only, other-arch and other-road releases
+    // are Latest and carry no release to render.
+    public static UpdateResult Evaluate(
+        IReadOnlyList<ReleaseInfo> releases, string currentVersion,
+        string arch, bool portable)
+    {
+        var newer = PickNewer(releases, currentVersion, arch, portable);
+        return newer is not null
+            ? new UpdateResult(
+                UpdateVerdict.Newer, newer, currentVersion, "")
+            : new UpdateResult(UpdateVerdict.Latest, null,
+                currentVersion, "no newer Windows release");
+    }
 
     // Ten releases with capped bodies fit far inside this; the
     // bound exists so a hostile or broken answer cannot grow
@@ -469,20 +478,8 @@ public static class UpdateCheck
                 return new UpdateResult(UpdateVerdict.Failed, null, current,
                     ex.Message, UpdateFailure.Arch);
             }
-            var portable = IsPortableInstall();
-            var newer = PickNewer(releases, current, arch, portable);
-            if (newer is not null)
-                return new UpdateResult(
-                    UpdateVerdict.Newer, newer, current, "");
-            var anyNewer = PickNewerAny(releases, current);
-            return anyNewer is not null
-                ? new UpdateResult(UpdateVerdict.NewerNoAsset,
-                    anyNewer, current,
-                    "newer release has no Windows " +
-                    (portable ? "portable zip" : "setup") +
-                    " asset for " + arch)
-                : new UpdateResult(UpdateVerdict.Latest, null,
-                    current, "no newer release");
+            return Evaluate(
+                releases, current, arch, IsPortableInstall());
         }
         catch (JsonException ex)
         {

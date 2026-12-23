@@ -2,15 +2,14 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Application.Resources>
-    <ResourceDictionary>
-      <ResourceDictionary.MergedDictionaries>
-        <ResourceDictionary Source="Flag.xaml" />
-      </ResourceDictionary.MergedDictionaries>
     <FontFamily x:Key="Vazir">pack://application:,,,/Assets/Vazirmatn-Regular.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="VazirMedium">pack://application:,,,/Assets/Vazirmatn-Medium.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="VazirBold">pack://application:,,,/Assets/Vazirmatn-Bold.ttf#Vazirmatn</FontFamily>
     <FontFamily x:Key="Rajdhani">pack://application:,,,/Assets/Rajdhani-SemiBold.ttf#Rajdhani</FontFamily>
     <FontFamily x:Key="RajdhaniBold">pack://application:,,,/Assets/Rajdhani-Bold.ttf#Rajdhani</FontFamily>
+    <ResourceDictionary.MergedDictionaries>
+      <ResourceDictionary Source="Flag.xaml" />
+    </ResourceDictionary.MergedDictionaries>
 
     <!-- Theme root cause, fixed here and in MainWindow.xaml: an
          implicit Window style does not apply to the MainWindow
@@ -226,15 +225,10 @@
               </Border>
             </Grid>
             <ControlTemplate.Triggers>
-              <!-- RTL mirrors the switch like Android: off rests
-                   at the physical right, on lands at the
-                   physical left. Alignment and mark coordinates
-                   are physical in WPF, so both flip here; the
-                   checked RTL trigger stands last and wins. -->
-              <Trigger Property="FlowDirection" Value="RightToLeft">
-                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
-                <Setter TargetName="Thumb" Property="Margin" Value="0,0,6,0" />
-              </Trigger>
+              <!-- FlowDirection mirrors thumb alignment and
+                   margin itself: off rests physical right in
+                   Persian, on lands physical left. Only mark
+                   path coordinates are physical and flip. -->
               <Trigger Property="IsChecked" Value="True">
                 <Setter TargetName="Track" Property="Background" Value="{DynamicResource Primary}" />
                 <Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource Primary}" />
@@ -250,8 +244,6 @@
                   <Condition Property="IsChecked" Value="True" />
                   <Condition Property="FlowDirection" Value="RightToLeft" />
                 </MultiTrigger.Conditions>
-                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Left" />
-                <Setter TargetName="Thumb" Property="Margin" Value="2,0,0,0" />
                 <Setter TargetName="Mark" Property="Data" Value="M 19,16 L 15,20 L 8,11" />
               </MultiTrigger>
               <Trigger Property="IsKeyboardFocused" Value="True">
@@ -755,6 +747,5 @@
         </Trigger>
       </Style.Triggers>
     </Style>
-    </ResourceDictionary>
   </Application.Resources>
 </Application>

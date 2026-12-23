@@ -561,18 +561,44 @@ public class UpdateCheckTests
     }
 
     [Fact]
-    public void ParseReleasesSkipsNonObjectsAndFindsNewerAny()
+    public void AndroidOnlyReleaseNeverPromptsWindows()
     {
         var releases = UpdateCheck.ParseReleases(
             "[42,\"x\",{\"tag_name\":\"v0.9.20-beta\"," +
-            "\"body\":\"a\\u202Eb\",\"html_url\":\"\"," +
-            "\"assets\":[\"junk\",{\"name\":\"WayOut-v0.9.20-beta-arm64-v8a.apk\"}]}]");
+            "\"body\":\"a\u202Eb\",\"html_url\":\"\"," +
+            "\"assets\":[\"junk\"," +
+            "{\"name\":\"WayOut-v0.9.20-beta-arm64-v8a.apk\"}," +
+            "{\"name\":\"WayOut-v0.9.20-beta-armeabi-v7a.apk\"}]}]");
         Assert.Single(releases);
         Assert.DoesNotContain('\u202E', releases[0].Body);
-        Assert.Null(UpdateCheck.PickNewer(
-            releases, "v0.9.18-beta", "win-x64"));
-        Assert.Equal("0.9.20-beta", UpdateCheck.PickNewerAny(
-            releases, "v0.9.18-beta")!.Version);
+        foreach (var portable in new[] { true, false })
+        {
+            var result = UpdateCheck.Evaluate(
+                releases, "v0.9.18-beta", "win-x64", portable);
+            Assert.Equal(UpdateVerdict.Latest, result.Verdict);
+            Assert.Null(result.Release);
+        }
+    }
+
+    [Fact]
+    public void WindowsAssetReleasePromptsWindows()
+    {
+        var releases = UpdateCheck.ParseReleases(
+            "[{\"tag_name\":\"v0.9.20-beta\",\"body\":\"\"," +
+            "\"html_url\":\"\",\"assets\":[" +
+            "{\"name\":\"WayOut-v0.9.20-beta-arm64-v8a.apk\"}," +
+            "{\"name\":\"WayOut-v0.9.20-beta-win-x64-setup.exe\"}]}]");
+        var installed = UpdateCheck.Evaluate(
+            releases, "v0.9.19-beta", "win-x64", portable: false);
+        Assert.Equal(UpdateVerdict.Newer, installed.Verdict);
+        Assert.Equal("0.9.20-beta", installed.Release!.Version);
+        Assert.Equal("WayOut-v0.9.20-beta-win-x64-setup.exe",
+            installed.Release.UpdateAssetName);
+        // Same release, portable road has no asset: no prompt.
+        var portable = UpdateCheck.Evaluate(
+            releases, "v0.9.19-beta", "win-x64", portable: true);
+        Assert.Equal(UpdateVerdict.Latest, portable.Verdict);
+        Assert.Null(portable.Release);
     }
 }
 

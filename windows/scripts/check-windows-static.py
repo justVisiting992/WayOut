@@ -748,7 +748,8 @@ for token in ("AssetNameFor", "SetupAssetName",
     if token not in _verified_cs and token not in _update_cs:
         fails.append(f"update selection: {token} missing")
 for token in ("IsPortableInstall()",
-              "PickNewer(releases, current, arch, portable)",
+              "PickNewer(releases, currentVersion, arch, portable)",
+              "Evaluate(", "IsPortableInstall())",
               "UpdateAssetName"):
     if token not in _update_cs:
         fails.append(f"UpdateCheck.cs: {token} missing")
