@@ -600,11 +600,15 @@ sealed class HelperState(LaunchBinding launch)
         {
             return new HelperReply(false, "TUN core path refused: file not found");
         }
-        if (HasReparseComponent(request.XrayPath!) ||
-            HasReparseComponent(request.ConfigPath!))
+        if (HasReparseComponent(request.XrayPath!))
         {
             return new HelperReply(false,
-                "TUN core path refused: reparse point in path");
+                "TUN core path refused: reparse point in core path");
+        }
+        if (HasReparseComponent(request.ConfigPath!))
+        {
+            return new HelperReply(false,
+                "TUN core path refused: reparse point in config path");
         }
         try
         {

@@ -7905,7 +7905,7 @@ public partial class MainWindow : Window
         ConnectionsContent.Children.Add(new TextBlock
         {
             Text = L10n.T(
-                "Rates are per process. Connections stay in memory only."),
+                "Connections stay in memory only."),
             FontSize = 14,
             TextAlignment = TextAlignment.Center,
             Foreground = Role("OnSurfaceVariant"),

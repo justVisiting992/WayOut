@@ -78,14 +78,30 @@ public class EngineTests
             "\"port\": 10999");
         Assert.Equal(credentials, ChainConfig.ValidateBuiltShape(moved));
 
+        // PattN SampleTunInbound traffic fields, exact: the dns
+        // pair pointing the OS resolver into the TUN and
+        // autoOutboundsInterface auto binding the helper core's
+        // outbounds to the physical road. MTU is PattN's fresh
+        // 1280, not the sample's 9000.
+        Assert.Contains("\"MTU\": 1280", moved);
+        Assert.Contains("\"8.8.8.8\"", moved);
+        Assert.Contains("\"8.8.4.4\"", moved);
+        Assert.Contains("\"autoOutboundsInterface\": \"auto\"", moved);
+
         // The elevated TUN shape refuses a renamed adapter, a
-        // dropped WFP leak block and a widened route table.
+        // dropped WFP leak block, a widened route table, a
+        // swapped adapter DNS resolver and a named outbound
+        // interface in place of PattN auto.
         foreach (var tampered in new[]
                  {
                      moved.Replace("\"name\": \"xray_tun\"",
                          "\"name\": \"other_tun\""),
                      moved.Replace("\"misconfigtun\"", "\"other\""),
-                     moved.Replace("\"MTU\": 9000", "\"MTU\": 1500"),
+                     moved.Replace("\"MTU\": 1280", "\"MTU\": 9000"),
+                     moved.Replace("\"8.8.8.8\"", "\"1.1.1.1\""),
+                     moved.Replace(
+                         "\"autoOutboundsInterface\": \"auto\"",
+                         "\"autoOutboundsInterface\": \"Ethernet\""),
                  })
         {
             Assert.Throws<ChainConfigException>(

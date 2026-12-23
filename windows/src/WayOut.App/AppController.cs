@@ -1404,6 +1404,7 @@ public sealed partial class AppController : IDisposable
                 return;
             }
             _state.State = ConnectionState.Connected;
+            Connections.StartRecorder(() => _state.SocksPort);
             ApplyTerminalEnvironmentLocked();
             _announcements.RecordSuccessfulConnection(
                 _sessionGeneration);
@@ -2972,7 +2973,7 @@ public sealed partial class AppController : IDisposable
             _systemProxy.IsEnvironmentApplied)
             return;
         var outcome = _systemProxy.ApplyEnvironmentToggle(
-            _state.SocksPort);
+            ProxyClientPort());
         if (outcome.Ok)
             AddLog("terminal environment applied; " +
                    TerminalProxy.AlreadyOpenWarning);
@@ -3034,10 +3035,20 @@ public sealed partial class AppController : IDisposable
         }
     }
 
+    // Proxy clients dial the Connections tap when it binds
+    // (destinations and per-connection rates, Android road);
+    // tap failure keeps the direct road to Xray, the tunnel
+    // never breaks for a list.
+    private int ProxyClientPort() =>
+        Connections.EnsureTap(_state.SocksPort) is var tap
+            && tap > 0 ? tap : _state.SocksPort;
+
     private bool ApplySystemProxyLocked()
     {
+        var clientPort = ProxyClientPort();
+        Connections.StartRecorder(() => _state.SocksPort);
         if (_systemProxy.IsApplied
-            && _systemProxy.AppliedPort == _state.SocksPort)
+            && _systemProxy.AppliedPort == clientPort)
             return true;
         var environmentWasApplied =
             _systemProxy.IsEnvironmentApplied;
@@ -3056,7 +3067,7 @@ public sealed partial class AppController : IDisposable
             RestoreSystemProxyLocked();
             if (_systemProxy.IsApplied) return false;
         }
-        var outcome = _systemProxy.Apply(_state.SocksPort);
+        var outcome = _systemProxy.Apply(clientPort);
         if (environmentWasApplied &&
             _settings.TerminalEnvironment)
             ApplyTerminalEnvironmentLocked();
@@ -3090,15 +3101,21 @@ public sealed partial class AppController : IDisposable
                        $"existing egress bind {_boundInterface}");
                 return true;
             }
-            // PattN has no such precondition: autoOutboundsInterface
-            // auto in the TUN core picks the uplink. Named
-            // adaptation: proceed unbound and let TUN verification
-            // data leg judge, instead of refusing TUN outright.
-            AddLog("physical uplink not resolved; proceeding PattN-style " +
-                   "auto, verification data leg decides");
+            // PattN has no such precondition: its one core binds
+            // its own outbounds through the TUN inbound's
+            // autoOutboundsInterface auto, now copied into the
+            // helper core. Named adaptation for the split GUI:
+            // Aether egress rides this supervisor core, which has
+            // no TUN inbound and no auto road, so an unresolved
+            // uplink refuses TUN here, before any UAC prompt,
+            // instead of looping egress into the TUN and failing
+            // verification after the prompt was spent.
+            AddLog("physical uplink not resolved; TUN refused " +
+                   "before elevation, supervisor egress cannot " +
+                   "bind outside the TUN");
             _log.Incident("tun", ("leg", "physical-interface"),
-                ("verdict", "unresolved-proceed-auto"));
-            return true;
+                ("verdict", "unresolved-refused-before-uac"));
+            return false;
         }
         _egressInterface = physical;
         if (_boundInterface == physical) return true;
@@ -3403,8 +3420,10 @@ public sealed partial class AppController : IDisposable
             {
                 if (!lightAttempted) AddStep("Tunnel failed");
                 AddLog(verification.Narration);
+                AddLog($"TUN verification legs: {verification.Detail}");
                 _log.Incident("tun",
-                    ("leg", verification.FirstFailure?.ToString() ?? "unknown"));
+                    ("leg", verification.FirstFailure?.ToString() ?? "unknown"),
+                    ("detail", verification.Detail));
                 await _helper.SendAsync(
                     new HelperRequest(HelperOp.StopTunCore), ct)
                     .ConfigureAwait(false);
@@ -3414,6 +3433,7 @@ public sealed partial class AppController : IDisposable
                     : TunStartOutcome.Failed;
             }
             AddLog(verification.Narration);
+            AddLog($"TUN verification legs: {verification.Detail}");
             if (decision.DataPlaneOnlyVerification)
                 AddLog("TUN exit switch: standing adapter, routes, " +
                        "filters and ports reused; data plane " +
@@ -4773,6 +4793,7 @@ public sealed partial class AppController : IDisposable
     // by the operation cancel that summoned it.
     private async Task TeardownLockedAsync(string initiator)
     {
+        Connections.StopRecorder();
         // Every leg isolated: one failing leg never skips
         // the rest. Order is fail-closed: session roads
         // cancel, TUN core stops, chain stops, only then

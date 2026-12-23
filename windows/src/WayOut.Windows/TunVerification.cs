@@ -62,17 +62,21 @@ public static class TunVerificationRunner
             && DefaultRouteOnAdapter(adapter!);
         var routesTie = adapterPresent && !routesStrict
             && DefaultRouteTiesOnAdapter(adapter!);
-        var dns = await WithTimeout(
-            token => DnsLegAsync(localSocksPort, token), DnsTimeout, ct);
-        var data = await WithTimeout(
-            token => DataCrossingAsync(localSocksPort, token), DataTimeout, ct);
+        var (dns, dnsDetail) = await WithTimeoutDetail(
+            token => DnsLegAsync(adapter, localSocksPort, token),
+            DnsTimeout, ct);
+        var (data, dataDetail) = await WithTimeoutDetail(
+            token => DataCrossingAsync(localSocksPort, token),
+            DataTimeout, ct);
         var ipv6 = IPv6Shape(adapter, tunCarriesIPv6, UplinkHasIPv6());
         // Metric tie is unknown, not a win: effective metric adds
         // the interface metric this table does not carry. A tie
         // passes only when DNS and data legs prove OS traffic
         // really crossed the TUN.
         var routes = routesStrict || (routesTie && dns && data);
-        return new TunVerification(adapterPresent, routes, dns, data, ipv6);
+        return new TunVerification(adapterPresent, routes, dns, data,
+            ipv6, Detail(adapterPresent, routesStrict, routesTie,
+                dnsDetail, dataDetail, ipv6));
     }
 
     /// <summary>Exit-switch re-proof, the data-plane road of
@@ -98,19 +102,27 @@ public static class TunVerificationRunner
             && DefaultRouteOnAdapter(adapter!);
         var routesTie = adapterPresent && !routesStrict
             && DefaultRouteTiesOnAdapter(adapter!);
-        var dns = await WithTimeout(
-            token => DnsLegAsync(localSocksPort, token,
+        var (dns, dnsDetail) = await WithTimeoutDetail(
+            token => DnsLegAsync(adapter, localSocksPort, token,
                 socksProof: false), DnsTimeout, ct);
-        var data = await WithTimeout(
+        var (data, dataDetail) = await WithTimeoutDetail(
             token => DataCrossingAsync(localSocksPort, token,
                 socksProof: false), DataTimeout, ct);
         var ipv6 = IPv6Shape(adapter, tunCarriesIPv6, UplinkHasIPv6());
         var routes = routesStrict || (routesTie && dns && data);
-        return new TunVerification(adapterPresent, routes, dns, data, ipv6);
+        return new TunVerification(adapterPresent, routes, dns, data,
+            ipv6, Detail(adapterPresent, routesStrict, routesTie,
+                dnsDetail, dataDetail, ipv6));
     }
 
-    private static async Task<bool> WithTimeout(
-        Func<CancellationToken, Task<bool>> leg,
+    private static string Detail(
+        bool adapterPresent, bool routesStrict, bool routesTie,
+        string dnsDetail, string dataDetail, bool ipv6) =>
+        $"adapter={adapterPresent} routesStrict={routesStrict} " +
+        $"routesTie={routesTie} {dnsDetail} {dataDetail} ipv6={ipv6}";
+
+    private static async Task<(bool, string)> WithTimeoutDetail(
+        Func<CancellationToken, Task<(bool, string)>> leg,
         TimeSpan timeout, CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -121,7 +133,7 @@ public static class TunVerificationRunner
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return false;
+            return (false, "timeout");
         }
     }
 
@@ -1032,22 +1044,54 @@ public static class TunVerificationRunner
         return false;
     }
 
-    private static async Task<bool> DnsLegAsync(
-        int localSocksPort, CancellationToken ct,
-        bool socksProof = true)
+    // The adapter DNS road, PattN SampleTunInbound dns pair: the
+    // core must have pointed the OS resolver at a resolver the
+    // TUN routes, or the WFP dns leak block kills the browser's
+    // router DNS while every packet proof here still passes.
+    // That exact gap shipped until 2026-12-23: TUN standing,
+    // verification green, browser dead. Adapter DNS addresses
+    // are read from the OS, never assumed from the config.
+    internal static (bool Ok, string Detail) AdapterDns(
+        NetworkInterface? adapter)
     {
-        // Two proofs: a DNS packet over OS routing, and resolution
-        // on the far side of the chain by SOCKS domain connect.
-        // Either failing fails the leg. The switch road keeps the
-        // OS packet, which only answers from inside the TUN, and
-        // drops the SOCKS duplicate (RunSwitchAsync).
-        var packet = await DnsPacketThroughOsAsync(ct);
-        if (!packet || !socksProof)
+        if (adapter is null)
+            return (false, "adapterDns=none");
+        try
         {
-            return packet;
+            var addresses = adapter.GetIPProperties().DnsAddresses
+                .Select(a => a.ToString()).ToArray();
+            var ok = addresses.Any(a =>
+                TunInbound.DnsServers.Contains(a));
+            return (ok,
+                $"adapterDns=[{string.Join(",", addresses)}]");
         }
-        return await SocksConnectAsync(
+        catch (NetworkInformationException)
+        {
+            return (false, "adapterDns=unreadable");
+        }
+    }
+
+    private static async Task<(bool, string)> DnsLegAsync(
+        NetworkInterface? adapter, int localSocksPort,
+        CancellationToken ct, bool socksProof = true)
+    {
+        // Three proofs: adapter DNS pointing into the TUN, a DNS
+        // packet over OS routing, and resolution on the far side
+        // of the chain by SOCKS domain connect. Any failing fails
+        // the leg. The switch road keeps the adapter and OS
+        // packet proofs and drops the SOCKS duplicate
+        // (RunSwitchAsync).
+        var (adapterDns, adapterDetail) = AdapterDns(adapter);
+        var packet = await DnsPacketThroughOsAsync(ct);
+        if (!adapterDns || !packet || !socksProof)
+        {
+            return (adapterDns && packet,
+                $"{adapterDetail} dnsPacket={packet}");
+        }
+        var socks = await SocksConnectAsync(
             localSocksPort, "www.gstatic.com", 443, ct);
+        return (socks,
+            $"{adapterDetail} dnsPacket={packet} dnsSocks={socks}");
     }
 
     private static async Task<bool> DnsPacketThroughOsAsync(CancellationToken ct)
@@ -1088,19 +1132,23 @@ public static class TunVerificationRunner
         return false;
     }
 
-    private static async Task<bool> DataCrossingAsync(
+    private static async Task<(bool, string)> DataCrossingAsync(
         int localSocksPort, CancellationToken ct,
         bool socksProof = true)
     {
         // OS-routing data first: this is the TUN data plane itself.
-        if (!await HttpGenerate204Async(
-                useSocksPort: null, localSocksPort, ct))
+        // Its hostname connect rides the OS resolver, so it also
+        // proves the resolver road the browser takes.
+        var os = await HttpGenerate204Async(
+            useSocksPort: null, localSocksPort, ct);
+        if (!os || !socksProof)
         {
-            return false;
+            return (os, $"dataOs={os}");
         }
-        if (!socksProof) return true;
         // Then the chain beside it, same status check.
-        return await HttpGenerate204Async(localSocksPort, localSocksPort, ct);
+        var socks = await HttpGenerate204Async(
+            localSocksPort, localSocksPort, ct);
+        return (socks, $"dataOs={os} dataSocks={socks}");
     }
 
     private static async Task<bool> HttpGenerate204Async(

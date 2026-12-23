@@ -25,7 +25,13 @@ public sealed record TunVerification(
     bool RoutesInstalled,
     bool DnsThroughTunnel,
     bool DataCrossing,
-    bool IPv6TunneledOrBlocked)
+    bool IPv6TunneledOrBlocked,
+    // Every leg and sub-leg as read from the OS, for the file
+    // log: adapter DNS addresses, route strict/tie, DNS packet
+    // and SOCKS sub-proofs, OS and SOCKS data sub-proofs. A
+    // failure names its exact leg from this line alone, no
+    // second log round-trip (2026-12-23 dead-browser lesson).
+    string Detail = "")
 {
     public TunLeg? FirstFailure =>
         !AdapterPresent ? TunLeg.AdapterPresent :

@@ -765,13 +765,18 @@ public static class ChainConfig
     {
         var settings = inbound["settings"] as JsonObject;
         var gateway = StringsOf(settings?["gateway"]);
+        var dns = StringsOf(settings?["dns"]);
         var routes = StringsOf(settings?["autoSystemRoutingTable"]);
         var leak = StringsOf(settings?["autoSystemWfpBlockLeak"]);
         var ipv6 = gateway is { Count: 2 };
         if (inbound.Count != 4 || settings is null ||
-            settings.Count != 5 ||
+            settings.Count != 7 ||
             TextOf(settings["name"]) != TunInbound.AdapterName ||
             IntOf(settings["MTU"]) != TunInbound.Mtu ||
+            dns is not { Count: 2 } ||
+            dns[0] != TunInbound.DnsServers[0] ||
+            dns[1] != TunInbound.DnsServers[1] ||
+            TextOf(settings["autoOutboundsInterface"]) != "auto" ||
             gateway is null ||
             !(gateway.Count == 1 &&
               gateway[0] == TunInbound.Gateway4 ||

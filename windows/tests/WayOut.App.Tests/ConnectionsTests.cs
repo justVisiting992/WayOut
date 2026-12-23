@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Connections tab pure logic: Bettbox filter tabs, UDP toggle,
-// history fold into closed capped. Native socket table and
-// process attribution remain device proof on Windows.
+// history fold into closed capped, tap HTTP destination parse.
+// Native socket table, tap relay and process attribution
+// remain device proof on Windows.
 using WayOut.App;
 using Xunit;
 
@@ -53,6 +54,28 @@ public class ConnectionsTests
         Assert.Empty(gone);
         Assert.Single(history);
         Assert.True(history[0].Closed);
+    }
+
+    [Fact]
+    public void HttpDestinationConnectAbsoluteAndHost()
+    {
+        Assert.Equal(("example.com", 443),
+            Connections.HttpDestination("CONNECT",
+                "example.com:443", Array.Empty<string>()));
+        Assert.Equal(("example.com", 8080),
+            Connections.HttpDestination("GET",
+                "http://example.com:8080/path",
+                Array.Empty<string>()));
+        Assert.Equal(("example.com", 80),
+            Connections.HttpDestination("GET", "/path",
+                new[] { "GET /path HTTP/1.1",
+                    "Host: example.com" }));
+        Assert.Equal(("2001:db8::1", 443),
+            Connections.HttpDestination("CONNECT",
+                "[2001:db8::1]:443", Array.Empty<string>()));
+        Assert.Equal(("", 0),
+            Connections.HttpDestination("GET", "/path",
+                Array.Empty<string>()));
     }
 
     [Fact]

@@ -11740,7 +11740,7 @@ class MainActivity : Activity() {
         ).apply { setMargins(pctW(0.02f), 0, pctW(0.008f), 0) })
         page.addView(filterRow, topMarginParams())
         val note = TextView(this).apply {
-            text = L10n.t("Rates are per app. Connections stay in memory only.")
+            text = L10n.t("Connections stay in memory only.")
             textSize = DesignTokens.Type.Detail
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
@@ -11758,12 +11758,12 @@ class MainActivity : Activity() {
             }
         }
         fun rateText(entry: Connections.Entry): String {
-            val up = formatRate(entry.appUpRate)
-            val down = formatRate(entry.appDownRate)
+            val up = formatRate(entry.upRate)
+            val down = formatRate(entry.downRate)
             return "${up.first} ${up.second} ↑  ${down.first} ${down.second} ↓"
         }
         fun render() {
-            val (active, closed) = Connections.snapshot(this)
+            val (active, closed) = Connections.snapshot()
             styleFilters(active.size, closed.size)
             val shown = when (filter) {
                 0 -> active

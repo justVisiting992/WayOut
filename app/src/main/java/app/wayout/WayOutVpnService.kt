@@ -27,6 +27,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import app.wayout.engine.AetherSupervisor
+import app.wayout.engine.Connections
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
 import app.wayout.engine.HevBridge
@@ -1347,7 +1348,7 @@ class WayOutVpnService : VpnService() {
         var started = false
         val worker = Thread({
             started = runCatching {
-                HevBridge.start(this, tun.fd, CoreManager.SOCKS_PORT, TUN_MTU, TUN_ADDRESS, TUN_IPV6, reason)
+                HevBridge.start(this, tun.fd, Connections.bridgePort(), TUN_MTU, TUN_ADDRESS, TUN_IPV6, reason)
             }.getOrDefault(false)
         }, "hev-start")
         worker.isDaemon = true
@@ -1773,7 +1774,7 @@ class WayOutVpnService : VpnService() {
             appendLine("kind = \"socks5\"")
             appendLine()
             appendLine("[handler.socks5]")
-            appendLine("server = \"127.0.0.1:${CoreManager.SOCKS_PORT}\"")
+            appendLine("server = \"127.0.0.1:${Connections.bridgePort()}\"")
             appendLine("udp = true")
             appendLine("udp_mode = \"udp\"")
             appendLine("pipeline = true")
