@@ -97,6 +97,10 @@ public sealed class ChainSupervisor : IDisposable
     private bool _gateDisposed;
     private CoreJobObject? _job;
     private CoreProcess? _xray;
+    // Last Xray failure line this spawn printed, so a start
+    // exception can carry the core exact rejection instead of
+    // a generic died verdict selection must bisect blind.
+    private volatile string? _lastXrayFailure;
     private CoreProcess? _aether;
     private long _generation;
     private int _disposed;
@@ -570,7 +574,9 @@ public sealed class ChainSupervisor : IDisposable
         if (pending is { } death && death.Generation == generation)
         {
             throw new ChainStartException(death.Layer,
-                $"{death.Layer} core died during start or swap, exit code {death.ExitCode}");
+                $"{death.Layer} core died during start or swap, exit code {death.ExitCode}" +
+                (death.Layer == "xray" && _lastXrayFailure is { } failure
+                    ? $": {failure}" : ""));
         }
     }
 
@@ -640,11 +646,18 @@ public sealed class ChainSupervisor : IDisposable
                 // Deletion on stop is the credential road; mode is depth.
             }
         }
+        _lastXrayFailure = null;
         try
         {
             _xray = CoreProcess.Start(
                 CoreProcess.XrayStartInfo(_folders, _folders.XrayConfigFile),
-                line => _log.Info("xray", line), _job);
+                line =>
+                {
+                    _log.Info("xray", line);
+                    if (line.Contains("Failed to start",
+                            StringComparison.Ordinal))
+                        _lastXrayFailure = line;
+                }, _job);
         }
         catch (Exception ex)
         {
@@ -786,7 +799,9 @@ public sealed class ChainSupervisor : IDisposable
         if (_xray == null || _xray.HasExited)
         {
             _log.Incident("xray", ("problem", "died-before-secondary"), ("generation", generation.ToString()));
-            throw new ChainStartException("xray", "Xray ended before the secondary inbound listened");
+            throw new ChainStartException("xray",
+                "Xray ended before the secondary inbound listened" +
+                (_lastXrayFailure is { } failure ? $": {failure}" : ""));
         }
         if (!listens)
         {

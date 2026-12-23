@@ -1697,6 +1697,16 @@ class WayOutVpnService : VpnService() {
                 builder.addRoute(parts[0], parts[1].toInt())
             }
             builder.addRoute("2000::", 3)
+            // Discovery apps (Quick Share, LocalSend) bind their
+            // sockets to the Wi-Fi network for mDNS/multicast;
+            // without allowBypass Android refuses that binding
+            // while a VPN stands, so the phone is never
+            // discoverable even though LAN routes stay outside
+            // the TUN. Bettbox's allowBypass road, tied to the
+            // same bypass-LAN setting: kill switch already
+            // turned bypassLan off above, so no bypass is
+            // allowed while it stands.
+            builder.allowBypass()
         } else {
             builder.addRoute("0.0.0.0", 0)
             builder.addRoute("::", 0)
@@ -3552,9 +3562,15 @@ class WayOutVpnService : VpnService() {
         // PattNG's fc00:: pattern for the TUN's IPv6 client address.
         private const val TUN_IPV6 = "fc00::172:19:0:1"
 
-        // PattNG's AppConfig.ROUTED_IP_LIST verbatim: the public
-        // IPv4 space with every private and reserved block carved
-        // out, routed into the TUN when bypass LAN is on.
+        // PattNG's AppConfig.ROUTED_IP_LIST, one named
+        // adaptation: 240.0.0.0/4 dropped. That reserved block
+        // carries no internet traffic, but it contains
+        // 255.255.255.255, so routing it pulled LAN broadcast
+        // discovery (LocalSend fallback) into the TUN where
+        // the bridge drops it. Multicast 224.0.0.0/4 was
+        // already outside the list. Public IPv4 space with
+        // every private and reserved block carved out, routed
+        // into the TUN when bypass LAN is on.
         private val ROUTED_IP_LIST = listOf(
             "0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8", "12.0.0.0/6",
             "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/3",
@@ -3564,7 +3580,6 @@ class WayOutVpnService : VpnService() {
             "192.169.0.0/16", "192.170.0.0/15", "192.172.0.0/14",
             "192.176.0.0/12", "192.192.0.0/10", "193.0.0.0/8",
             "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5", "208.0.0.0/4",
-            "240.0.0.0/4",
         )
     }
 }

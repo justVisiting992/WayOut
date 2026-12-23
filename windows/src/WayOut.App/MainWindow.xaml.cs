@@ -1837,6 +1837,7 @@ public partial class MainWindow : Window
             {
                 Color = _app.Palette.Primary, Direction = 270,
                 ShadowDepth = 2.3, BlurRadius = 13.8, Opacity = 0.55,
+                RenderingBias = RenderingBias.Performance,
             };
             if (shapes.Fill.Effect is DropShadowEffect fillGlow)
                 fillGlow.Color = _app.Palette.Primary;
@@ -1890,6 +1891,7 @@ public partial class MainWindow : Window
         static DropShadowEffect Glow(double blur) => new()
         {
             Direction = 270, ShadowDepth = 0, BlurRadius = blur,
+            RenderingBias = RenderingBias.Performance,
         };
         _trafficWordPrimaryGlow ??= Glow(5.75);
         _trafficWordSecondaryGlow ??= Glow(5.75);
@@ -2232,6 +2234,7 @@ public partial class MainWindow : Window
                 {
                     Direction = 270, ShadowDepth = 0,
                     BlurRadius = 5.75, Opacity = 0.5,
+                RenderingBias = RenderingBias.Performance,
                 };
                 if (_graphPrimaryGlow.Color != color)
                     _graphPrimaryGlow.Color = color;
@@ -2243,6 +2246,7 @@ public partial class MainWindow : Window
                 {
                     Direction = 270, ShadowDepth = 0,
                     BlurRadius = 5.75, Opacity = 0.5,
+                RenderingBias = RenderingBias.Performance,
                 };
                 if (_graphSecondaryGlow.Color != color)
                     _graphSecondaryGlow.Color = color;
@@ -2276,6 +2280,7 @@ public partial class MainWindow : Window
             {
                 Direction = 270, ShadowDepth = 0, BlurRadius = 6.9,
                 Opacity = 0.5,
+                RenderingBias = RenderingBias.Performance,
             };
             if (_peakGlow.Color != palette.Tertiary)
                 _peakGlow.Color = palette.Tertiary;
@@ -4592,7 +4597,7 @@ public partial class MainWindow : Window
         });
         var network = new Border
         {
-            CornerRadius = new CornerRadius(999),
+            CornerRadius = new CornerRadius(14.5),
             Padding = new Thickness(11.5, 4.6, 11.5, 4.6),
             Background = Role("PrimaryContainer"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -7969,6 +7974,7 @@ public partial class MainWindow : Window
             {
                 Color = Colors.Black, Direction = 270,
                 ShadowDepth = 1.15, BlurRadius = 6.9, Opacity = 0.18,
+                RenderingBias = RenderingBias.Performance,
             };
             _cleanShadows[card] = shadow;
         }
@@ -8279,7 +8285,7 @@ public partial class MainWindow : Window
             };
             right.Children.Add(new Border
             {
-                CornerRadius = new CornerRadius(999),
+                CornerRadius = new CornerRadius(17),
                 Padding = new Thickness(13.8, 6.9, 13.8, 6.9),
                 Background = AlphaBrush(scoreColor, 41),
                 BorderBrush = AlphaBrush(scoreColor, 128),
@@ -8611,7 +8617,7 @@ public partial class MainWindow : Window
         grid.Children.Add(text);
         return new Border
         {
-            CornerRadius = new CornerRadius(999),
+            CornerRadius = new CornerRadius(17),
             Padding = L10n.IsRtl
                 ? new Thickness(12.65, 6.9, 10.35, 6.9)
                 : new Thickness(10.35, 6.9, 12.65, 6.9),
@@ -8758,16 +8764,14 @@ public partial class MainWindow : Window
         ? new Duration(TimeSpan.FromMilliseconds(450))
         : new Duration(TimeSpan.FromMilliseconds(1));
 
-    // Android SheetSession geometry: landscape sheets open
-    // stretched to the top with the same space above as below,
-    // portrait sheets open at 0.55 of the window; either drags
-    // up to completely fullscreen, margins, width cap and top
-    // radius morphing away over the last stretch of travel.
-    // The modal add-subscription sheet is SheetSession(0.5,
-    // 0.5, modal) on Android: portrait it opens at half the
-    // window, and grow equals rest in both orientations, so
-    // it never grows and never docks; landscape keeps the
-    // stretch-to-top rest every sheet shares. Modal already
+    // Sheet geometry: landscape sheets open stretched to the
+    // top with the same space above as below, portrait sheets
+    // open at 0.55 of the window. User ruling 2026-12-23:
+    // openable menus keep that default width and height, they
+    // never grow or dock fullscreen on scroll or drag; wheel
+    // and touch scroll the content inside instead. The modal
+    // add-subscription sheet opens at half the window portrait
+    // and keeps the stretch-to-top rest landscape. Modal also
     // means no scrim tap and no handle tap dismissal here.
     internal static double SheetRestHeightFor(
         bool modal, double width, double height) =>
@@ -8780,11 +8784,10 @@ public partial class MainWindow : Window
             sheet is not null && _modalSheets.Contains(sheet),
             ClientWidth, ClientHeight);
 
-    private double SheetMaxLift(Border sheet) =>
-        _modalSheets.Contains(sheet) ? 0 : Math.Max(0,
-            ClientHeight - 18.4 -
-            _sheetRestHeight.GetValueOrDefault(
-                sheet, SheetRestHeight(sheet)));
+    // Zero lift above rest for every sheet: scrolling and
+    // upward drags move content, never the sheet geometry.
+    // Negative lift still pulls a sheet toward closing.
+    private static double SheetMaxLift(Border sheet) => 0;
 
     private Border? ScrimOf(Grid panel) =>
         panel.Children.OfType<Border>().FirstOrDefault();
@@ -8816,6 +8819,7 @@ public partial class MainWindow : Window
             {
                 Color = Colors.Black, Direction = 270,
                 ShadowDepth = 4.6, BlurRadius = 18.4, Opacity = 0.28,
+                RenderingBias = RenderingBias.Performance,
             };
             _sheetShadows[sheet] = shadow;
         }
@@ -8831,6 +8835,7 @@ public partial class MainWindow : Window
             {
                 Color = Colors.Black, Direction = 270,
                 ShadowDepth = 4.6, BlurRadius = 18.4, Opacity = 0.28,
+                RenderingBias = RenderingBias.Performance,
             };
             _panelShadows[border] = shadow;
         }
@@ -9033,6 +9038,12 @@ public partial class MainWindow : Window
             panel.Opacity = 1;
         }
         else travel = 9.2;
+        // Bitmap cache for the motion only: the sheet subtree
+        // with its blur shadow rasterizes once and the slide
+        // composites the bitmap, instead of repainting shadow
+        // and content every frame on the CPU. Cleared on
+        // arrival so live content and text stay crisp.
+        border.CacheMode = new BitmapCache();
         panel.Visibility = Visibility.Visible;
         // About opening starts the donation glow, the donation
         // dialogue opening over it parks it, one gate decides.
@@ -9056,9 +9067,13 @@ public partial class MainWindow : Window
         var duration = new Duration(
             TimeSpan.FromMilliseconds(durationMs));
         slide.Y = startY;
-        slide.BeginAnimation(TranslateTransform.YProperty,
-            new DoubleAnimation(startY, 0, duration)
-                { EasingFunction = EmphasizedDecelerate.Instance });
+        var slideIn = new DoubleAnimation(startY, 0, duration)
+            { EasingFunction = EmphasizedDecelerate.Instance };
+        slideIn.Completed += (_, _) =>
+        {
+            if (Math.Abs(slide.Y) < 0.5) border.CacheMode = null;
+        };
+        slide.BeginAnimation(TranslateTransform.YProperty, slideIn);
         if (sheet)
         {
             // Sheet stays opaque; only the scrim rises with it.
@@ -9174,10 +9189,12 @@ public partial class MainWindow : Window
         var generation = _hideGeneration.GetValueOrDefault(panel) + 1;
         _hideGeneration[panel] = generation;
         var (scale, translate) = EnsureTransforms(border, sheet);
+        border.CacheMode = new BitmapCache();
         void Complete()
         {
             if (_hideGeneration.GetValueOrDefault(panel) != generation)
                 return;
+            border.CacheMode = null;
             panel.Visibility = Visibility.Collapsed;
             panel.Opacity = 1;
             border.IsHitTestVisible = true;

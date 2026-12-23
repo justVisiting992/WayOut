@@ -270,8 +270,13 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "portable.txt,data\*"; Fla
 ; identity path appears here, on install, upgrade or uninstall.
 
 [Icons]
-Name: "{autoprograms}\WayOut"; Filename: "{app}\WayOut.exe"
-Name: "{autodesktop}\WayOut"; Filename: "{app}\WayOut.exe"; Tasks: desktopicon
+; IconFilename explicit on both shortcuts: implicit shortcut
+; icons ride the shell icon cache, and a stale power-symbol
+; icon from an early build survived upgrades on the desktop
+; (user photo 2026-12-23). The exe carries the designed bird
+; ICO at every size, verified by verify-exe.py hash gate.
+Name: "{autoprograms}\WayOut"; Filename: "{app}\WayOut.exe"; IconFilename: "{app}\WayOut.exe"
+Name: "{autodesktop}\WayOut"; Filename: "{app}\WayOut.exe"; IconFilename: "{app}\WayOut.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\WayOut.exe"; Description: "{cm:LaunchWayOut}"; Flags: nowait postinstall skipifsilent runasoriginaluser

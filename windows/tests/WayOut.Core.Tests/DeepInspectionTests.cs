@@ -12,7 +12,7 @@ public class DeepInspectionValidatorTests
     private static ExitCandidate Candidate(JsonObject? extra = null)
     {
         var outbound = JsonNode.Parse(
-            """{"protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443}]}}""")
+            """{"protocol":"vless","settings":{"address":"example.com","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}""")
             as JsonObject ?? throw new InvalidOperationException();
         if (extra is not null)
             foreach (var pair in extra)

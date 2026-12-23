@@ -345,10 +345,11 @@ public sealed class HeroKey : FrameworkElement
     private void OnFrame(object? sender, EventArgs e)
     {
         var now = DateTime.UtcNow;
-        // Optimization 25: the 2.6s heartbeat and orbit read
-        // the same at about 30fps; rendering every display
-        // frame only burns the battery the axiom protects.
-        if ((now - _lastFrame).TotalMilliseconds < 33)
+        // The 2.6s heartbeat and orbit read the same at
+        // 20fps; full redraws every display frame burned CPU
+        // for the whole connected session, user report
+        // 2026-12-23. 50ms keeps the pulse smooth.
+        if ((now - _lastFrame).TotalMilliseconds < 50)
         {
             if (!NeedsLoop(now))
             {

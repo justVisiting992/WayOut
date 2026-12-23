@@ -61,6 +61,49 @@ public class ConfigLinkParserTests
     }
 
     [Fact]
+    public void EveryProtocolEmitsFlatSettingsNoNestedArrays()
+    {
+        // Xray v26.12.20 removed settings.vnext and
+        // settings.servers; the 2026-12-23 Windows log died
+        // exit 23 on every candidate. Flat address and port
+        // directly in settings, Android parity, all protocols.
+        var vmess = "vmess://" + B64(
+            "{\"v\":\"2\",\"add\":\"example.de\",\"port\":\"443\"," +
+            "\"id\":\"11111111-2222-3333-4444-555555555555\",\"aid\":\"0\"," +
+            "\"net\":\"tcp\",\"tls\":\"tls\"}");
+        var lines = new[]
+        {
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls",
+            vmess,
+            "trojan://secret@example.com:443?sni=example.com",
+            "ss://" + B64("aes-256-gcm:secret") + "@example.com:8388",
+            "hy2://secret@example.com:443?sni=example.com",
+            "socks5://user:pass@example.com:1080",
+        };
+        foreach (var line in lines)
+        {
+            var parsed = ConfigLinkParser.TryParse(line, false);
+            Assert.NotNull(parsed);
+            var settings = parsed!.Candidate.Outbound["settings"]!.AsObject();
+            Assert.Null(settings["vnext"]);
+            Assert.Null(settings["servers"]);
+            Assert.Equal("example.com".Replace("com",
+                    line.StartsWith("vmess") ? "de" : "com"),
+                settings["address"]!.GetValue<string>());
+            Assert.True(settings["port"]!.GetValue<int>() > 0);
+        }
+        var vless = ConfigLinkParser.TryParse(lines[0], false)!
+            .Candidate.Outbound["settings"]!.AsObject();
+        Assert.Equal("11111111-2222-3333-4444-555555555555",
+            vless["id"]!.GetValue<string>());
+        Assert.Equal("none", vless["encryption"]!.GetValue<string>());
+        var socks = ConfigLinkParser.TryParse(lines[5], false)!
+            .Candidate.Outbound["settings"]!.AsObject();
+        Assert.Equal("user", socks["user"]!.GetValue<string>());
+        Assert.Equal("pass", socks["pass"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void UnsupportedAndBrokenLinesAreSkipped()
     {
         Assert.Null(ConfigLinkParser.TryParse("tuic://x@example.com:443", false));

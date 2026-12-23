@@ -1325,7 +1325,7 @@
               <StackPanel Orientation="Horizontal">
                 <TextBlock x:Name="UpdateTitle" FontSize="22" VerticalAlignment="Center"
                            FontFamily="{StaticResource RajdhaniBold}" />
-                <Border x:Name="UpdateVersionChip" CornerRadius="999" Padding="13.8,4.6"
+                <Border x:Name="UpdateVersionChip" CornerRadius="14" Padding="13.8,4.6"
                         Margin="18.4,0,0,0" VerticalAlignment="Center" FlowDirection="LeftToRight"
                         Background="{DynamicResource PrimaryContainer}">
                   <TextBlock x:Name="UpdateVersionText" FontSize="14" FontFamily="{StaticResource RajdhaniBold}"

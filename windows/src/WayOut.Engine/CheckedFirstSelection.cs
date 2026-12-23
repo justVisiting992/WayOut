@@ -149,12 +149,28 @@ public sealed class CheckedFirstSelection
     /// local faults no candidate rotation repairs.
     /// </summary>
     public static ChainFailureClass ClassifyChainFailure(string layer) =>
-        layer switch
-        {
-            "xray" => ChainFailureClass.CandidatePoison,
-            "aether" or "secondary" => ChainFailureClass.EntryOrCore,
-            _ => ChainFailureClass.Systemic,
-        };
+        ClassifyChainFailure(layer, null);
+
+    /// <summary>
+    /// The core naming a removed config feature migrated to
+    /// flat settings is a builder fault every candidate shares,
+    /// systemic on its first exact rejection: bisecting it
+    /// brands the whole pool poison one leaf at a time and
+    /// loops batch after batch, the 2026-12-23 Windows log.
+    /// </summary>
+    public static ChainFailureClass ClassifyChainFailure(
+        string layer, string? message) =>
+        layer == "systemic-config" ||
+        message is not null && message.Contains(
+            "has been removed and migrated to flat",
+            StringComparison.Ordinal)
+            ? ChainFailureClass.Systemic
+            : layer switch
+            {
+                "xray" => ChainFailureClass.CandidatePoison,
+                "aether" or "secondary" => ChainFailureClass.EntryOrCore,
+                _ => ChainFailureClass.Systemic,
+            };
 
     /// <summary>
     /// Tests one batch of at most 15 candidates behind Aether. The
@@ -192,6 +208,7 @@ public sealed class CheckedFirstSelection
         // the batch around it or read as a systemic failure.
         var clean = new List<ExitCandidate>();
         var poison = new List<string>();
+        var poisonDetails = new List<string>();
         foreach (var candidate in batch)
         {
             try
@@ -209,11 +226,28 @@ public sealed class CheckedFirstSelection
             catch (ChainConfigException ex)
             {
                 poison.Add(candidate.Id);
+                poisonDetails.Add(ex.Message);
                 _log.Incident("selection",
                     ("id", candidate.Id),
                     ("problem", "poison-candidate-shape"),
                     ("detail", ex.Message));
             }
+        }
+        if (clean.Count == 0 && batch.Count > 1 &&
+            poisonDetails.Distinct(StringComparer.Ordinal).Count() == 1)
+        {
+            // Every candidate in the batch breaks the built
+            // shape with the exact same detail: that is the
+            // builder, not the candidates. Stop systemic on
+            // this verdict instead of returning poison and
+            // letting the caller burn the next batch the same
+            // way. Nobody is branded.
+            _log.Incident("selection",
+                ("problem", "systemic-config-shape"),
+                ("batch", batch.Count.ToString()),
+                ("detail", poisonDetails[0]));
+            throw new ChainStartException(
+                "systemic-config", poisonDetails[0]);
         }
         if (clean.Count == 0)
         {
@@ -281,7 +315,7 @@ public sealed class CheckedFirstSelection
                 .ConfigureAwait(false);
         }
         catch (ChainStartException ex)
-            when (ClassifyChainFailure(ex.Layer)
+            when (ClassifyChainFailure(ex.Layer, ex.Message)
                     == ChainFailureClass.CandidatePoison
                   && batch.Count > 1
                   && !ct.IsCancellationRequested)
@@ -336,7 +370,7 @@ public sealed class CheckedFirstSelection
                 .ConfigureAwait(false);
         }
         catch (ChainStartException ex)
-            when (ClassifyChainFailure(ex.Layer)
+            when (ClassifyChainFailure(ex.Layer, ex.Message)
                     == ChainFailureClass.CandidatePoison
                   && !ct.IsCancellationRequested)
         {
@@ -615,7 +649,7 @@ public sealed class CheckedFirstSelection
                 }
             }
             catch (ChainStartException ex)
-                when (ClassifyChainFailure(ex.Layer)
+                when (ClassifyChainFailure(ex.Layer, ex.Message)
                         == ChainFailureClass.CandidatePoison
                       && !ct.IsCancellationRequested)
             {
@@ -628,7 +662,7 @@ public sealed class CheckedFirstSelection
                 continue;
             }
             catch (ChainStartException ex)
-                when (ClassifyChainFailure(ex.Layer)
+                when (ClassifyChainFailure(ex.Layer, ex.Message)
                         == ChainFailureClass.EntryOrCore
                       && !ct.IsCancellationRequested)
             {

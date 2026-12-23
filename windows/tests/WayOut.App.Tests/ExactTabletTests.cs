@@ -169,22 +169,10 @@ public class ExactTabletTests
                 ["protocol"] = "vless",
                 ["settings"] = new JsonObject
                 {
-                    ["vnext"] = new JsonArray
-                    {
-                        new JsonObject
-                        {
-                            ["address"] = "example.com",
-                            ["port"] = 443,
-                            ["users"] = new JsonArray
-                            {
-                                new JsonObject
-                                {
-                                    ["id"] =
-                                        "00000000-0000-4000-8000-000000000001",
-                                },
-                            },
-                        },
-                    },
+                    ["address"] = "example.com",
+                    ["port"] = 443,
+                    ["id"] = "00000000-0000-4000-8000-000000000001",
+                    ["encryption"] = "none",
                 },
             }),
             10808, SecondaryCredentials.New());

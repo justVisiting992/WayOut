@@ -215,7 +215,9 @@ with open(os.path.join(root, "packaging/WayOut.iss"), "rb") as _h:
         fails.append(
             "WayOut.iss: missing UTF-8 BOM, custom messages "
             "would compile as mojibake")
-for token in ("WizardImageFile=", "WizardSmallImageFile=",
+for token in ("SetupIconFile=", "UninstallDisplayIcon=",
+              'IconFilename: "{app}\\WayOut.exe"',
+              "WizardImageFile=", "WizardSmallImageFile=",
               "WizardImageBackColor=", "WizardSmallImageBackColor=",
               "VersionInfoCopyright=", "VersionInfoProductName=",
               "VersionInfoProductVersion=", "VersionInfoTextVersion=",

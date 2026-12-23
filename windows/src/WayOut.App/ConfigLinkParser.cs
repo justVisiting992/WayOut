@@ -6,6 +6,12 @@
 // surface, kept in the app head because Engine and Core are out of
 // the M6 edit scope.
 //
+// Outbound settings are the fork core flat single-endpoint shape
+// (address and port directly in settings, Android OutboundBuilder
+// parity): Xray v26.12.20 removed settings.vnext and
+// settings.servers and refuses the whole config, exit 23, when
+// they appear. Never reintroduce the nested arrays.
+//
 // Supported, because Xray runs them as outbounds: vless, vmess,
 // trojan, shadowsocks (ss), hysteria2 (hy2), socks5/socks. tuic
 // and wireguard lines are counted as unsupported and skipped,
@@ -421,8 +427,10 @@ public static class ConfigLinkParser
             !encryption.StartsWith("mlkem768x25519plus.",
                 StringComparison.Ordinal))
             return null;
-        var user = new JsonObject
+        var settings = new JsonObject
         {
+            ["address"] = uri.Host,
+            ["port"] = port,
             ["id"] = id,
             ["encryption"] = encryption,
         };
@@ -436,23 +444,12 @@ public static class ConfigLinkParser
             var sec = (Get("security") ?? "none").ToLowerInvariant();
             if (net is not ("tcp" or "raw") || sec is not ("tls" or "reality"))
                 return null;
-            user["flow"] = flow;
+            settings["flow"] = flow;
         }
         return new JsonObject
         {
             ["protocol"] = "vless",
-            ["settings"] = new JsonObject
-            {
-                ["vnext"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["address"] = uri.Host,
-                        ["port"] = port,
-                        ["users"] = new JsonArray { user },
-                    },
-                },
-            },
+            ["settings"] = settings,
             ["streamSettings"] = stream,
         };
     }
@@ -481,10 +478,7 @@ public static class ConfigLinkParser
         return new JsonObject
         {
             ["protocol"] = "trojan",
-            ["settings"] = new JsonObject
-            {
-                ["servers"] = new JsonArray { trojanServer },
-            },
+            ["settings"] = trojanServer,
             ["streamSettings"] = stream,
         };
     }
@@ -529,27 +523,19 @@ public static class ConfigLinkParser
             tlsField == "tls" ? "tls" : "none", Get, address,
             fallbackSni: Text("host").Length > 0 ? Text("host") : null);
         if (stream is null) return null;
-        var user = new JsonObject
+        // Flat settings, Android parity: no alterId field, the
+        // core is AEAD only and nonzero aid refused above.
+        var settings = new JsonObject
         {
+            ["address"] = address,
+            ["port"] = port,
             ["id"] = Text("id"),
-            ["alterId"] = 0,
             ["security"] = Text("scy").Length > 0 ? Text("scy") : "auto",
         };
         return new JsonObject
         {
             ["protocol"] = "vmess",
-            ["settings"] = new JsonObject
-            {
-                ["vnext"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["address"] = address,
-                        ["port"] = port,
-                        ["users"] = new JsonArray { user },
-                    },
-                },
-            },
+            ["settings"] = settings,
             ["streamSettings"] = stream,
         };
     }
@@ -597,16 +583,10 @@ public static class ConfigLinkParser
             ["protocol"] = "shadowsocks",
             ["settings"] = new JsonObject
             {
-                ["servers"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["address"] = host,
-                        ["port"] = port,
-                        ["method"] = method.ToLowerInvariant(),
-                        ["password"] = password,
-                    },
-                },
+                ["address"] = host,
+                ["port"] = port,
+                ["method"] = method.ToLowerInvariant(),
+                ["password"] = password,
             },
         };
     }
@@ -806,7 +786,8 @@ public static class ConfigLinkParser
     {
         var uri = new Uri(line);
         if (!ValidEndpoint(uri.Host, uri.Port)) return null;
-        var server = new JsonObject
+        // Flat settings: address, port, user, pass directly.
+        var settings = new JsonObject
         {
             ["address"] = uri.Host,
             ["port"] = uri.Port,
@@ -814,22 +795,13 @@ public static class ConfigLinkParser
         if (uri.UserInfo.Length > 0)
         {
             var parts = Uri.UnescapeDataString(uri.UserInfo).Split(':', 2);
-            server["users"] = new JsonArray
-            {
-                new JsonObject
-                {
-                    ["user"] = parts[0],
-                    ["pass"] = parts.Length > 1 ? parts[1] : "",
-                },
-            };
+            settings["user"] = parts[0];
+            settings["pass"] = parts.Length > 1 ? parts[1] : "";
         }
         return new JsonObject
         {
             ["protocol"] = "socks",
-            ["settings"] = new JsonObject
-            {
-                ["servers"] = new JsonArray { server },
-            },
+            ["settings"] = settings,
         };
     }
 

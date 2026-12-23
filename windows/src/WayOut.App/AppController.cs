@@ -1978,6 +1978,10 @@ public sealed partial class AppController : IDisposable
         PoisonIsolated,
         CoreDied,
         ChainFailed,
+        // Builder or core config-shape fault every candidate
+        // shares: stop selection whole, never rotate entries
+        // or batches against a verdict no candidate can change.
+        SystemicConfig,
     }
 
     // Entry rotation over the learned plan: each carrier's winner
@@ -2259,6 +2263,12 @@ public sealed partial class AppController : IDisposable
                         : "core died mid-probe; retrying the same candidates");
                     continue;
                 }
+                if (outcome == BatchOutcome.SystemicConfig)
+                {
+                    AddLog("systemic config fault; selection stops, " +
+                           "candidates are not poison");
+                    return false;
+                }
                 if (outcome == BatchOutcome.ChainFailed)
                 {
                     if (_consecutiveChainFailures
@@ -2456,7 +2466,8 @@ public sealed partial class AppController : IDisposable
         {
             _boundInterface = null;
             var failureClass =
-                CheckedFirstSelection.ClassifyChainFailure(ex.Layer);
+                CheckedFirstSelection.ClassifyChainFailure(
+                    ex.Layer, ex.Message);
             _log.Incident("selection", ("problem", "chain-start-failed"),
                 ("layer", ex.Layer), ("class", failureClass.ToString()),
                 ("detail", ex.Message));
@@ -2477,7 +2488,12 @@ public sealed partial class AppController : IDisposable
             AddStep("Core failed");
             AddLog($"chain start failed layer={ex.Layer} " +
                    $"class={failureClass}: {ex.Message}");
-            return (failureClass == ChainFailureClass.EntryOrCore
+            return (ex.Layer == "systemic-config" ||
+                    ex.Message.Contains(
+                        "has been removed and migrated to flat",
+                        StringComparison.Ordinal)
+                    ? BatchOutcome.SystemicConfig
+                    : failureClass == ChainFailureClass.EntryOrCore
                     ? BatchOutcome.CoreDied
                     : BatchOutcome.ChainFailed,
                 Array.Empty<string>(), 0);
@@ -3847,6 +3863,8 @@ public sealed partial class AppController : IDisposable
             }
             cursor.Remove(candidate =>
                 _poisonIds.Contains(candidate.Candidate.Id));
+            if (outcome == BatchOutcome.SystemicConfig)
+                break;
             if (outcome == BatchOutcome.ChainFailed &&
                 _consecutiveChainFailures >= MaxConsecutiveChainFailures)
                 break;

@@ -54,9 +54,10 @@
 
     <!-- Press scale is PressScale.cs, Android timing and pointer
          semantics; templates carry only the state layer here.
-         Tonal full-round button, Android shape: min height 40,
-         corner radius past half the height so the border clamps
-         to a pill at any height. -->
+         Tonal button, Android shape: fixed radius 24, half the
+         48 pill height. A past-height radius clamps into a
+         stretched ellipse when a layout stretches the button,
+         user photo 2026-12-23, so the radius stays fixed. -->
     <Style TargetType="Button">
       <Setter Property="FontSize" Value="14" />
       <Setter Property="Background" Value="{DynamicResource SurfaceContainerHigh}" />
@@ -70,11 +71,11 @@
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
-              <Border x:Name="Chrome" CornerRadius="999"
+              <Border x:Name="Chrome" CornerRadius="24"
                       Background="{TemplateBinding Background}"
                       BorderBrush="{TemplateBinding BorderBrush}"
                       BorderThickness="{TemplateBinding BorderThickness}" />
-              <Border x:Name="StateLayer" CornerRadius="999" Opacity="0"
+              <Border x:Name="StateLayer" CornerRadius="24" Opacity="0"
                       Background="{DynamicResource OnSurface}" />
               <ContentPresenter Margin="{TemplateBinding Padding}"
                                 HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
@@ -696,9 +697,9 @@
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
-              <Border x:Name="Chrome" CornerRadius="999"
+              <Border x:Name="Chrome" CornerRadius="27.6"
                       Background="{TemplateBinding Background}" />
-              <Border x:Name="StateLayer" CornerRadius="999" Opacity="0"
+              <Border x:Name="StateLayer" CornerRadius="27.6" Opacity="0"
                       Background="{DynamicResource OnSurface}" />
               <ContentPresenter HorizontalAlignment="Center"
                                 VerticalAlignment="Center" />

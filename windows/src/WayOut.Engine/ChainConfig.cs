@@ -572,6 +572,24 @@ public static class ChainConfig
                 throw new ChainConfigException(
                     $"chain outbound {tag} is not dialed through Aether");
             }
+            // Flat settings only: Xray v26.12.20 removed the
+            // nested settings.vnext and settings.servers arrays
+            // and refuses the whole config at spawn. Catch the
+            // legacy shape here, before any core starts, with a
+            // detail identical for every candidate so selection
+            // can read a whole batch failing this way as the
+            // systemic builder fault it is, never fifteen poison
+            // candidates. The tag stays out of the detail for
+            // exactly that identity.
+            var exitSettings = outbound["settings"] as JsonObject;
+            if (exitSettings is not null &&
+                (exitSettings["vnext"] is not null ||
+                 exitSettings["servers"] is not null))
+            {
+                throw new ChainConfigException(
+                    "chain exit settings carries removed nested " +
+                    "vnext/servers; flat settings required");
+            }
             chainedTags.Add(tag);
         }
         if (!sawAetherEntry || !sawExitNode || chainedTags.Count == 0)

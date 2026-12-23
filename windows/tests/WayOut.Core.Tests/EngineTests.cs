@@ -14,7 +14,7 @@ public class EngineTests
     private static ExitCandidate Candidate(string id = "cand-1") => new(
         id,
         JsonNode.Parse(
-            """{"protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443}]}}""")
+            """{"protocol":"vless","settings":{"address":"example.com","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}""")
             as JsonObject ?? throw new InvalidOperationException());
 
     [Fact]
@@ -575,6 +575,47 @@ public class EngineTests
             CheckedFirstSelection.ClassifyChainFailure("preflight"));
         Assert.Equal(ChainFailureClass.Systemic,
             CheckedFirstSelection.ClassifyChainFailure("job"));
+        // The core naming a removed feature migrated to flat
+        // settings is systemic on first rejection, never
+        // candidate poison to bisect.
+        Assert.Equal(ChainFailureClass.Systemic,
+            CheckedFirstSelection.ClassifyChainFailure("xray",
+                "The feature VLESS outbound settings.vnext has " +
+                "been removed and migrated to flat settings"));
+        Assert.Equal(ChainFailureClass.Systemic,
+            CheckedFirstSelection.ClassifyChainFailure(
+                "systemic-config", "anything"));
+    }
+
+    [Fact]
+    public async Task IdenticalShapeFailureWholeBatchIsSystemic()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            using var log = new DecisiveLog(Path.Combine(dir.FullName, "wayout.log"));
+            using var supervisor = new ChainSupervisor(
+                new EngineFolders(dir.FullName, dir.FullName), log);
+            var selection = new CheckedFirstSelection(supervisor, log);
+            // Legacy nested settings on every candidate: one
+            // builder fault, systemic verdict, nobody poison.
+            ExitCandidate Legacy(string id) => new(id,
+                JsonNode.Parse(
+                    "{\"protocol\":\"vless\",\"settings\":" +
+                    "{\"vnext\":[{\"address\":\"example.com\"}]}}")
+                as JsonObject ?? throw new InvalidOperationException());
+            var ex = await Assert.ThrowsAsync<ChainStartException>(
+                () => selection.SelectAndServeAsync(
+                    new[] { Legacy("a"), Legacy("b") }, 10808,
+                    new EntryAttempt(AetherCarrier.H2, "chatgpt.com", "firefox"),
+                    new SelectionOptions(TimeSpan.FromSeconds(1))));
+            Assert.Equal("systemic-config", ex.Layer);
+            Assert.Contains("flat settings required", ex.Message);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
     }
 
     [Fact]
@@ -691,7 +732,7 @@ public class EgressBindTests
     private static ExitCandidate Candidate(string id = "cand-1") => new(
         id,
         JsonNode.Parse(
-            """{"protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443}]}}""")
+            """{"protocol":"vless","settings":{"address":"example.com","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}""")
             as JsonObject ?? throw new InvalidOperationException());
 
     [Fact]
