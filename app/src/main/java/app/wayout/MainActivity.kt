@@ -60,6 +60,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -227,6 +228,20 @@ class MainActivity : Activity() {
     private var pulseAnimator: ObjectAnimator? = null
     private var burstAnimator: ObjectAnimator? = null
     private var lastRingPhase: Engine.Phase = Engine.Phase.OFF
+    // The landscape field (user order, 2026-12-23): broken arc
+    // lines at four diameters covering the wide space around the
+    // key in the two-column landscape shape. Static layers moved
+    // by rotation, scale and alpha only; empty in portrait, where
+    // the space does not exist and the calm pulse is enough.
+    private val fieldRings = mutableListOf<PulseRingView>()
+    private val fieldAnimators = mutableListOf<ObjectAnimator>()
+    // Largest field diameter as a multiple of the key size, from
+    // the key section's real bounds: the outer ring may spill a
+    // little past the section into the gap, never deep over the
+    // right column's cards.
+    private var fieldFitScale: Float = 1.6f
+    private enum class FieldMode { OFF, CONNECTING, CONNECTED }
+    private var fieldMode: FieldMode = FieldMode.OFF
     // Windscribe copy: ConnectionViewmodel drops the first state, then
     // a Connected or Disconnected state plays LongPress on the connect
     // button. Null until the first refresh, so opening the app on an
@@ -927,6 +942,41 @@ class MainActivity : Activity() {
         glowFront.alpha = 1f
         glowBack.alpha = 0f
         glowColorShown = palette.primary
+        // The landscape field rings, under everything but the
+        // glow: broken arc lines at four diameters. Only the
+        // two-column landscape shape has the space for them;
+        // portrait keeps the calm pulse alone. Each ring is laid
+        // out at the key's size and reaches its diameter through
+        // its scale transform, so a resize is one layout pass and
+        // the motion itself never touches layout or draw.
+        if (mainTwoColumn) {
+            // segments, sweep, stroke units per ring, inner first:
+            // fewer, longer, bolder arcs near the key, more and
+            // finer lines farther out, like orbit tracks.
+            val fieldShapes = listOf(
+                Triple(3, 74f, 2.0f),
+                Triple(5, 42f, 1.5f),
+                Triple(4, 56f, 1.1f),
+                Triple(7, 30f, 0.8f),
+            )
+            for ((segments, sweep, stroke) in fieldShapes) {
+                val ring = PulseRingView(this).apply {
+                    this.segments = segments
+                    sweepDegrees = sweep
+                    strokeUnits = stroke
+                    radiusFraction = 0.96f
+                    ringColor = palette.secondary
+                    visibility = View.GONE
+                }
+                fieldRings.add(ring)
+                keySection.addView(
+                    ring,
+                    FrameLayout.LayoutParams(keySize, keySize).apply {
+                        gravity = Gravity.CENTER
+                    },
+                )
+            }
+        }
         // The connected rings, under the key column: same size, same
         // center. Hidden until refresh() runs them; they draw one
         // static circle each and are animated by properties only.
@@ -985,9 +1035,27 @@ class MainActivity : Activity() {
                 val cap = layoutDp(if (mainTwoColumn) 240 else 208)
                 val size = minOf(sectionWidth, sectionHeight, cap)
                     .coerceAtLeast(layoutDp(96))
+                // The field's outer diameter: cover the section
+                // and spill a little into the gap beside it, but
+                // stay clear of the right column's cards and the
+                // window's top and bottom edges.
+                if (fieldRings.isNotEmpty()) {
+                    val fit = minOf(sectionWidth * 1.30f, sectionHeight * 1.18f) / size
+                    val clamped = fit.coerceIn(1.25f, 2.60f)
+                    if (kotlin.math.abs(clamped - fieldFitScale) > 0.08f) {
+                        fieldFitScale = clamped
+                        // A real bounds change (split drag, fold)
+                        // re-aims the running field at the new fit.
+                        if (fieldMode != FieldMode.OFF) {
+                            val mode = fieldMode
+                            fieldMode = FieldMode.OFF
+                            startField(mode)
+                        }
+                    }
+                }
                 if (size != keySizePx) {
                     keySizePx = size
-                    for (view in listOf(glowBack, glowFront, pulseRing, burstRing, heroKey)) {
+                    for (view in listOf(glowBack, glowFront, pulseRing, burstRing, heroKey) + fieldRings) {
                         val params = view.layoutParams
                         params.width = size
                         params.height = size
@@ -1866,6 +1934,8 @@ class MainActivity : Activity() {
         pendingScanTarget = null
         pulseAnimator?.cancel()
         burstAnimator?.cancel()
+        fieldAnimators.forEach { it.cancel() }
+        fieldAnimators.clear()
         dotAnimator?.cancel()
         glowAnimator?.cancel()
         pingAnimator?.cancel()
@@ -1885,6 +1955,7 @@ class MainActivity : Activity() {
         pulseAnimator = null
         burstAnimator?.cancel()
         burstAnimator = null
+        stopField()
         dotAnimator?.cancel()
         dotAnimator = null
         // Nothing animates while the activity is paused: the key's
@@ -1910,12 +1981,16 @@ class MainActivity : Activity() {
     // ------------------------------------------------- rings, dot, press
 
     /**
-     * Drives the two key rings from the phase. CONNECTED (which means
-     * proven) is the only state they run in: entering it fires the
-     * one-shot burst once, then the heartbeat pulse owns the state,
-     * on the same 2.6 s double-beat cycle as the key itself.
-     * Both animate view properties only (scale and alpha, composited),
-     * so the cost is the compositor's, not the app's.
+     * Drives the key rings from the phase. CONNECTED (which means
+     * proven) is the only state the pulse and burst run in:
+     * entering it fires the one-shot burst once, then the
+     * heartbeat pulse owns the state, on the same 2.6 s
+     * double-beat cycle as the key itself. The landscape field
+     * additionally orbits while connecting and carries the
+     * heartbeat outward while connected. Everything animates
+     * view properties only (rotation, scale and alpha,
+     * composited), so the cost is the compositor's, not the
+     * app's, and nothing redraws or lays out per frame.
      */
     private fun updateRings(
         force: Boolean = false,
@@ -1924,23 +1999,178 @@ class MainActivity : Activity() {
         if (!::pulseRing.isInitialized) return
         val phase = displayPhase
         val entering = phase == Engine.Phase.CONNECTED && lastRingPhase != Engine.Phase.CONNECTED
-        if (!force && !entering && phase == lastRingPhase) return
+        val fieldTarget = when (phase) {
+            Engine.Phase.CONNECTED -> FieldMode.CONNECTED
+            Engine.Phase.ENTRY, Engine.Phase.LIST,
+            Engine.Phase.TESTING, Engine.Phase.PROVING -> FieldMode.CONNECTING
+            else -> FieldMode.OFF
+        }
+        if (!force && !entering && phase == lastRingPhase &&
+            fieldTarget == fieldMode
+        ) return
         lastRingPhase = phase
         if (phase != Engine.Phase.CONNECTED) {
             stopPulse()
+        } else {
+            if (entering) {
+                fireBurst()
+                // Connected and proven: the announcement check rides
+                // the tunnel now, behind live traffic, never in the
+                // connect path itself. The one update retry a
+                // failed launch check armed rides the same moment,
+                // staggered further behind live traffic inside.
+                scheduleUpdateRetryIfConnected()
+                handler.post { maybeCheckAnnouncements() }
+            }
+            startPulse()
+        }
+        if (force || fieldTarget != fieldMode) startField(fieldTarget)
+    }
+
+    /**
+     * The landscape field of broken arc lines. Connecting: the
+     * four diameters counter-rotate at different periods, inner
+     * fastest, each breathing in alpha and scale on the key's
+     * own 2.4 s orbit cycle, staggered outward so the motion
+     * ripples away from the key. Connected: rotation settles
+     * where it landed and the 2.6 s double heartbeat travels
+     * outward ring by ring, each diameter swelling and brightening
+     * a beat after the one inside it. RTL mirrors every orbit
+     * direction, like the key's own connecting arcs. Reduced
+     * motion stands the field still at rest alpha. Portrait has
+     * no field rings at all, so this is a no-op there.
+     */
+    private fun startField(mode: FieldMode) {
+        fieldAnimators.forEach { it.cancel() }
+        fieldAnimators.clear()
+        fieldMode = mode
+        if (fieldRings.isEmpty()) return
+        if (mode == FieldMode.OFF) {
+            for (ring in fieldRings) {
+                ring.visibility = View.GONE
+                ring.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
             return
         }
-        if (entering) {
-            fireBurst()
-            // Connected and proven: the announcement check rides
-            // the tunnel now, behind live traffic, never in the
-            // connect path itself. The one update retry a
-            // failed launch check armed rides the same moment,
-            // staggered further behind live traffic inside.
-            scheduleUpdateRetryIfConnected()
-            handler.post { maybeCheckAnnouncements() }
+        val connecting = mode == FieldMode.CONNECTING
+        val color = if (connecting) palette.secondary else palette.primary
+        // Diameter of each ring as a fraction of the fitted outer
+        // diameter, and its rest alpha, inner first.
+        val diameters = floatArrayOf(0.54f, 0.70f, 0.86f, 1.00f)
+        val restAlphas = if (connecting) {
+            floatArrayOf(0.55f, 0.42f, 0.32f, 0.24f)
+        } else {
+            floatArrayOf(0.40f, 0.30f, 0.22f, 0.16f)
         }
-        startPulse()
+        val rtl = L10n.isFa
+        for ((index, ring) in fieldRings.withIndex()) {
+            val diameter = diameters[index] * fieldFitScale
+            ring.ringColor = color
+            ring.visibility = View.VISIBLE
+            // One recorded hardware layer per ring; the GPU
+            // transforms it, the app never redraws it per frame.
+            ring.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            ring.scaleX = diameter
+            ring.scaleY = diameter
+            ring.alpha = restAlphas[index]
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                // Reduced motion: the dashed field stands still,
+                // arcs staggered so it still reads as orbit tracks.
+                ring.rotation = index * 37f
+                continue
+            }
+            if (connecting) {
+                // Counter-rotating orbits, inner fastest. Periods
+                // are long on purpose: the field is ambience
+                // behind a live connect attempt, never a spinner
+                // demanding frames, and the compositor carries it.
+                val periods = longArrayOf(9000, 14000, 20000, 28000)
+                val direction = (if (index % 2 == 0) 1f else -1f) *
+                    (if (rtl) -1f else 1f)
+                val from = ring.rotation
+                fieldAnimators += ObjectAnimator.ofFloat(
+                    ring, View.ROTATION, from, from + direction * 360f,
+                ).apply {
+                    duration = periods[index]
+                    interpolator = LinearInterpolator()
+                    repeatCount = ObjectAnimator.INFINITE
+                    repeatMode = ObjectAnimator.RESTART
+                    start()
+                }
+                // Alpha and scale breathe on the key's 2.4 s orbit
+                // cycle, each ring a step later than the last.
+                val breathMs = 2400L
+                fieldAnimators += ObjectAnimator.ofPropertyValuesHolder(
+                    ring,
+                    PropertyValuesHolder.ofKeyframe(
+                        View.ALPHA,
+                        Keyframe.ofFloat(0f, restAlphas[index]),
+                        Keyframe.ofFloat(0.5f, restAlphas[index] + 0.28f),
+                        Keyframe.ofFloat(1f, restAlphas[index]),
+                    ),
+                    PropertyValuesHolder.ofKeyframe(
+                        View.SCALE_X,
+                        Keyframe.ofFloat(0f, diameter),
+                        Keyframe.ofFloat(0.5f, diameter * 1.035f),
+                        Keyframe.ofFloat(1f, diameter),
+                    ),
+                    PropertyValuesHolder.ofKeyframe(
+                        View.SCALE_Y,
+                        Keyframe.ofFloat(0f, diameter),
+                        Keyframe.ofFloat(0.5f, diameter * 1.035f),
+                        Keyframe.ofFloat(1f, diameter),
+                    ),
+                ).apply {
+                    duration = breathMs
+                    startDelay = index * 300L
+                    interpolator = DecelerateInterpolator()
+                    repeatCount = ObjectAnimator.INFINITE
+                    repeatMode = ObjectAnimator.RESTART
+                    start()
+                }
+            } else {
+                // The double heartbeat travels outward: the same
+                // lub-dub fractions as the key and pulse, each
+                // ring peaking a step after the one inside it.
+                val shift = index * 0.045f
+                fun beatHolder(
+                    property: android.util.Property<View, Float>,
+                    rest: Float,
+                    first: Float,
+                    second: Float,
+                ) = PropertyValuesHolder.ofKeyframe(
+                    property,
+                    Keyframe.ofFloat(0f, rest),
+                    Keyframe.ofFloat(0.11f + shift, first),
+                    Keyframe.ofFloat(0.23f + shift, rest + (first - rest) * 0.25f),
+                    Keyframe.ofFloat(0.33f + shift, second),
+                    Keyframe.ofFloat(0.58f + shift, rest),
+                    Keyframe.ofFloat(1f, rest),
+                )
+                fieldAnimators += ObjectAnimator.ofPropertyValuesHolder(
+                    ring,
+                    beatHolder(View.SCALE_X, diameter, diameter * 1.045f, diameter * 1.028f),
+                    beatHolder(View.SCALE_Y, diameter, diameter * 1.045f, diameter * 1.028f),
+                    beatHolder(
+                        View.ALPHA,
+                        restAlphas[index],
+                        restAlphas[index] + 0.30f,
+                        restAlphas[index] + 0.18f,
+                    ),
+                ).apply {
+                    duration = 2600
+                    interpolator = DecelerateInterpolator()
+                    repeatCount = ObjectAnimator.INFINITE
+                    repeatMode = ObjectAnimator.RESTART
+                    start()
+                }
+            }
+        }
+    }
+
+    private fun stopField() {
+        if (fieldMode == FieldMode.OFF && fieldAnimators.isEmpty()) return
+        startField(FieldMode.OFF)
     }
 
     private fun startPulse() {
