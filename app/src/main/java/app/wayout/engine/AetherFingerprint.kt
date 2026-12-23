@@ -60,6 +60,14 @@ enum class AetherFingerprint(
 ) {
     // No serverPadding: December 2026 Chrome asks for none;
     // PattNG dropped the October capture 6000 on 2026-12-20.
+    // No extension permutation on either Chrome shape, PattNG
+    // P85 2026-12-23: the firewall before Cloudflare's gateways
+    // passes a handshake only when its first packet shows an
+    // allowed server name, and Chrome's two-packet ClientHello
+    // put the name in the second packet in about half of
+    // shuffled orders, so the handshake went unanswered for
+    // 30 seconds and looked like a dead gateway. BoringSSL's
+    // fixed order puts the server name first.
     CHROME(
         "chrome",
         "ALL:!aPSK:!ECDSA+SHA1:!3DES",
@@ -71,6 +79,7 @@ enum class AetherFingerprint(
         alps = "new",
         trustAnchors = CHROME_TRUST_ANCHORS,
         echGrease = true,
+        permuteExtensions = false,
     ),
     CHROME_120(
         "chrome-120",
@@ -81,6 +90,7 @@ enum class AetherFingerprint(
         certCompression = "brotli",
         alps = "old",
         echGrease = true,
+        permuteExtensions = false,
     ),
     FIREFOX(
         "firefox",

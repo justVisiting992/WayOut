@@ -6,7 +6,12 @@
 // brain-constants.json (firefox, chrome-120, go, semi-python, chrome)
 // instead of PattN order; FromString defaulting to Chrome replaced by
 // TryFromString returning null. The five fingerprint tables and the
-// Arguments construction are copied verbatim.
+// Arguments construction are copied verbatim, with one later Patt
+// change folded in: PattN P51 (2026-12-23) disables extension
+// permutation on the Chrome shapes too, because the firewall before
+// Cloudflare's gateways passes a handshake only when its first packet
+// shows an allowed server name, and Chrome's two-packet ClientHello
+// put the name in the second packet in about half of shuffled orders.
 
 namespace WayOut.Engine;
 
@@ -43,7 +48,7 @@ public sealed record AetherFingerprint
     /// brotli certificate compression; ALPS for HTTP/2 under the new codepoint; a GREASE ECH, where its capture went with
     /// Cloudflare's ECH key; its 28 trust anchors; no server padding (December 2026 Chrome asks for none, PattN dropped
     /// the 6000 of the October capture on 2026-12-20); OCSP, signed certificate
-    /// timestamps and a session ticket; and a new order on each handshake, as Chrome's since its version 110.
+    /// timestamps and a session ticket; and, since PattN P51, one fixed extension order with the server name first, not Chrome's shuffle since version 110, because the firewall before Cloudflare's gateways reads only the first packet.
     /// </para>
     /// </summary>
     public static readonly AetherFingerprint Chrome = new(
@@ -56,7 +61,8 @@ public sealed record AetherFingerprint
         certCompression: "brotli",
         alps: "new",
         trustAnchors: ChromeTrustAnchors,
-        echGrease: true);
+        echGrease: true,
+        permuteExtensions: false);
 
     /// <summary>
     /// Chrome 120's, as its ClientHello was captured: Chrome's own rule, which gives the TLS 1.2 suites of Chrome's of
@@ -64,7 +70,7 @@ public sealed record AetherFingerprint
     /// are X25519, P-256 and P-384, none of them post-quantum, with a key share for X25519, which BoringSSL sends of
     /// itself. GREASE as Chrome's, but none among its signature algorithms, which are Chrome's eight without ML-DSA.
     /// Brotli certificate compression, ALPS for HTTP/2 under the old codepoint, a GREASE ECH, OCSP, signed certificate
-    /// timestamps, a session ticket and a new order on each handshake; neither trust anchors nor server padding.
+    /// timestamps, a session ticket and one fixed extension order with the server name first (PattN P51); neither trust anchors nor server padding.
     /// </summary>
     public static readonly AetherFingerprint Chrome120 = new(
         "chrome-120",
@@ -74,7 +80,8 @@ public sealed record AetherFingerprint
         sigalgs: ChromeEightSigalgs,
         certCompression: "brotli",
         alps: "old",
-        echGrease: true);
+        echGrease: true,
+        permuteExtensions: false);
 
     /// <summary>
     /// <para>
