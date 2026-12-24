@@ -219,6 +219,47 @@ object AetherSupervisor {
      */
     private const val LEAD_ATTEMPT_BUDGET_MS = 60_000L
 
+    /**
+     * Selected-gateway dial corpse window: Aether's own
+     * --validate-secs default. The clock starts only on the
+     * h2 connecting-tcp line for a selected gateway, never
+     * during remembered verify or scan, and TLS established
+     * clears it. Deep pass retests without this cut.
+     * Adaptation named: PattNG waits unbounded; WayOut's
+     * existing rotation stops waiting out a dead dial
+     * (2026-12-24 ghost log, 27 s silent selected dial).
+     */
+    private const val SELECTED_DIAL_TLS_MS = 10_000L
+
+    /**
+     * Spawn-road policy, pure for tests. PattNG copy:
+     * session spawns keep --quick-reconnect, manual scan
+     * spawns send --no-quick-reconnect. Adaptation named:
+     * WayOut has no manual scan; ghost-escape, selection
+     * rescan and forget-remembered spawns are its scan
+     * road, so the core remembered ring cannot re-lead a
+     * condemned ghost. Verified scan is escape-only and
+     * lead-pass only; normal and deep stay balanced, so a
+     * sparse road still gets the wider scan. A pinned peer
+     * skips ring and scan in the core, so it keeps the
+     * session shape.
+     */
+    object EntrySpawnPolicy {
+        fun scanMode(scanRoad: Boolean, verifiedScan: Boolean, pass: Int, pinned: Boolean): String =
+            if (scanRoad && verifiedScan && pass == 0 && !pinned) "verified" else "balanced"
+
+        fun reconnectFlag(scanRoad: Boolean, pinned: Boolean): String =
+            if (scanRoad && !pinned) "--no-quick-reconnect" else "--quick-reconnect"
+
+        fun selectedDialExpired(
+            dialStartedAtMs: Long,
+            tlsEstablished: Boolean,
+            nowMs: Long,
+            pass: Int,
+        ): Boolean = pass == 0 && dialStartedAtMs != 0L && !tlsEstablished &&
+            nowMs - dialStartedAtMs >= SELECTED_DIAL_TLS_MS
+    }
+
     /** One planned rotation attempt; peers ride only a carrier's first plan. */
     private class AttemptPlan(
         val carrier: Carrier,
@@ -424,6 +465,10 @@ object AetherSupervisor {
         @Volatile var firstCandidateAtMs: Long = 0L
         @Volatile var candidateCount: Int = 0
         @Volatile var tlsEstablished: Boolean = false
+        // Selected h2 gateway dial clock, see
+        // SELECTED_DIAL_TLS_MS. Zero until the connecting
+        // line; TLS established clears it.
+        @Volatile var selectedDialStartedAtMs: Long = 0L
         @Volatile var noGatewayVerdict: Boolean = false
         @Volatile var tunnelEndedBeforeValidation: Int = 0
         // Consecutive connect-ip 400s this spawn has printed.
@@ -847,6 +892,8 @@ object AetherSupervisor {
         forgetRememberedGateway: Boolean = false,
         avoidance: GhostEntryGuard.Avoidance = GhostEntryGuard.Avoidance.EMPTY,
         escapeLeadCarrier: Carrier? = null,
+        scanRoad: Boolean = false,
+        verifiedScan: Boolean = false,
     ): Boolean {
         val callerFn = LivingLog.callerName(1)
         val seq = startSeq.incrementAndGet()
@@ -893,7 +940,10 @@ object AetherSupervisor {
             }
             currentStartSeq = seq
             startInProgress = true
-            val started = startBody(context, seq, reason, callerFn, forgetRememberedGateway, avoidance, escapeLeadCarrier)
+            val started = startBody(
+                context, seq, reason, callerFn, forgetRememberedGateway,
+                avoidance, escapeLeadCarrier, scanRoad, verifiedScan,
+            )
             // A process that died during the start, after the
             // greeting but before this return, had its death
             // suppressed by the reader's startInProgress gate.
@@ -984,6 +1034,8 @@ object AetherSupervisor {
         forgetRememberedGateway: Boolean = false,
         avoidance: GhostEntryGuard.Avoidance = GhostEntryGuard.Avoidance.EMPTY,
         escapeLeadCarrier: Carrier? = null,
+        scanRoad: Boolean = false,
+        verifiedScan: Boolean = false,
     ): Boolean {
         val startStartedAt = SystemClock.elapsedRealtime()
         // Captured before the stop clears it: a condemned-road
@@ -1369,6 +1421,12 @@ object AetherSupervisor {
                 val spawned = spawn(
                     context, binary, workDir, sni, fingerprint, peer, startNetworkKey, carrier,
                     seq, attempt, reason, callerFn, avoidance,
+                    scanMode = EntrySpawnPolicy.scanMode(
+                        scanRoad, verifiedScan, pass, peer != null,
+                    ),
+                    reconnectFlag = EntrySpawnPolicy.reconnectFlag(
+                        scanRoad, peer != null,
+                    ),
                 ) ?: run {
                     // A spawn failure is local (binary, resources),
                     // not a fingerprint or SNI refusal: rotating
@@ -1403,6 +1461,7 @@ object AetherSupervisor {
                     noCandidateMs = if (pass == 0) NO_CANDIDATE_QUICK_MS else NO_CANDIDATE_DEEP_MS,
                     noEvidenceMs = if (pass == 0 && peer == null) NO_EVIDENCE_QUICK_MS else attemptBudgetMs,
                     dropThreshold = if (pass == 0) 1 else DROP_ROTATE_THRESHOLD,
+                    pass = pass,
                 )
                 if (end == AttemptEnd.DIED && !proc.isAlive) {
                     // Judge the death on drained evidence: the
@@ -1676,7 +1735,7 @@ object AetherSupervisor {
     }
 
     /** How one greeting wait ended; every value but GREETING rotates to the next attempt. */
-    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED, REFUSED, NO_CANDIDATE, CONNECT_IP_400 }
+    private enum class AttemptEnd { GREETING, DIED, CANCELLED, BUDGET, DROPPED, REFUSED, NO_CANDIDATE, CONNECT_IP_400, SELECTED_DIAL_TIMEOUT }
 
     // ------------------------------------------------------------ per-network learning
 
@@ -2210,6 +2269,8 @@ object AetherSupervisor {
         reason: String = "unspecified",
         callerFn: String = "unknown",
         avoidance: GhostEntryGuard.Avoidance = GhostEntryGuard.Avoidance.EMPTY,
+        scanMode: String = "balanced",
+        reconnectFlag: String = "--quick-reconnect",
     ): Pair<Process, SpawnState>? {
         var spawnedProc: Process? = null
         var spawnedState: SpawnState? = null
@@ -2242,7 +2303,7 @@ object AetherSupervisor {
                         listOf(
                             "--bind", "127.0.0.1:$PORT",
                             "--protocol", "masque",
-                            "--scan", "balanced",
+                            "--scan", scanMode,
                             "--ip", "both",
                             "--masque-sni", sni,
                         ),
@@ -2269,7 +2330,7 @@ object AetherSupervisor {
                     // quick-reconnect. Named, the core skips the scan
                     // and connects straight to the remembered gateway.
                     if (peer != null) addAll(listOf("--peer", peer))
-                    addAll(listOf("--quick-reconnect", "--log-level", "info"))
+                    addAll(listOf(reconnectFlag, "--log-level", "info"))
                 },
             )
             builder.directory(workDir)
@@ -2288,7 +2349,11 @@ object AetherSupervisor {
                     "carrier" to carrier.type,
                     "fingerprint" to fingerprint.name,
                     "peer" to if (peer != null) "remembered" else "scan",
-                    "args" to if (carrier == Carrier.H2) "bind,masque,scan-balanced,ip-both,masque-sni,h2,fingerprint,quick-reconnect" else "bind,masque,scan-balanced,ip-both,masque-sni,fingerprint,opener-stun,quick-reconnect",
+                    "args" to "bind,masque,scan-$scanMode,ip-both,masque-sni," +
+                        (if (carrier == Carrier.H2) "h2," else "") +
+                        "fingerprint," +
+                        (if (carrier == Carrier.H3_STUN) "opener-stun," else "") +
+                        reconnectFlag.removePrefix("--"),
                     "startSeq" to seq.toString(), "attempt" to attempt.toString(),
                     "reason" to reason, "callerFn" to callerFn,
                 ),
@@ -2428,8 +2493,15 @@ object AetherSupervisor {
                                     state.firstCandidateAtMs = SystemClock.elapsedRealtime()
                                 }
                             }
+                            if (line.contains("connecting tcp to") &&
+                                state.selectedDialStartedAtMs == 0L
+                            ) {
+                                state.selectedDialStartedAtMs =
+                                    SystemClock.elapsedRealtime()
+                            }
                             if (line.contains("tls established")) {
                                 state.tlsEstablished = true
+                                state.selectedDialStartedAtMs = 0L
                             }
                             if (line.contains("no usable MASQUE gateway found") ||
                                 line.contains("scan deadline reached")
@@ -2590,6 +2662,7 @@ object AetherSupervisor {
         noCandidateMs: Long = NO_CANDIDATE_QUICK_MS,
         noEvidenceMs: Long = NO_EVIDENCE_QUICK_MS,
         dropThreshold: Int = DROP_ROTATE_THRESHOLD,
+        pass: Int = 0,
     ): AttemptEnd {
         // Monotonic deadline (slice 3): a wall-clock jump must
         // not stretch or shrink an attempt budget. Every socket
@@ -2626,6 +2699,13 @@ object AetherSupervisor {
                 if (state.connectIp400Count >= CONNECT_IP_TRIES) return AttemptEnd.CONNECT_IP_400
                 if (state.tunnelEndedBeforeValidation >= 2) return AttemptEnd.REFUSED
                 val nowMs = SystemClock.elapsedRealtime()
+                if (EntrySpawnPolicy.selectedDialExpired(
+                        state.selectedDialStartedAtMs,
+                        state.tlsEstablished, nowMs, pass,
+                    )
+                ) {
+                    return AttemptEnd.SELECTED_DIAL_TIMEOUT
+                }
                 if (state.scanStartedAtMs != 0L && state.candidateCount == 0 &&
                     !state.tlsEstablished &&
                     nowMs - state.scanStartedAtMs >= noCandidateMs
@@ -2785,6 +2865,31 @@ object AetherSupervisor {
      * start and is spent if that start takes ownership. Cleanup never
      * waits unbounded and never kills a newer session's entry.
      */
+    /**
+     * Cancel the in-flight entry start without taking the
+     * lifecycle lock or killing anything: generation-scoped
+     * cancel only, the same flag stop() sets first. User
+     * shutdown calls this before waiting on the rebuild
+     * lock, so recovery releases that lock instead of
+     * verifying remembered gateways behind a stop the user
+     * already pressed (2026-12-24 log, about 16 s to OFF).
+     * The later stop() still owns the kill and its newer
+     * session guards.
+     */
+    fun cancelInFlightStart(reason: String = "unspecified") {
+        val target = startSeq.get()
+        if (target == 0 || !startInProgress) return
+        cancelUpTo.accumulateAndGet(target) { a, b -> maxOf(a, b) }
+        LivingLog.log(
+            "ENTRY", "aether in-flight start cancelled before rebuild lock wait",
+            mapOf(
+                "reason" to reason,
+                "startSeq" to target.toString(),
+                "callerFn" to LivingLog.callerName(1),
+            ),
+        )
+    }
+
     fun stop(reason: String = "unspecified") {
         val callerFn = LivingLog.callerName(1)
         LivingLog.log(

@@ -2153,12 +2153,20 @@ public sealed partial class AppController : IDisposable
                    $"peer={(peer is null ? "scan" : "remembered")} " +
                    $"knownMci={_knownMci}");
             Notify(causedByUser: true);
+            // Ghost escape scan road, Android parity: an
+            // incident avoidance standing means this spawn
+            // looks afresh, no remembered ring, verified
+            // scan on lead pass only. Normal connect and
+            // plain recovery keep balanced quick-reconnect.
+            var escapeScan = !avoidance.IsEmpty;
             _entryAttempt = new EntryAttempt(
                 planned.Carrier == Carrier.H2
                     ? AetherCarrier.H2 : AetherCarrier.H3,
                 planned.Sni, planned.Fingerprint,
                 Peer: peer,
-                KnownIrMci: _knownMci);
+                KnownIrMci: _knownMci,
+                ScanRoad: escapeScan,
+                VerifiedScan: escapeScan && planned.Pass == 0);
             _aetherArguments = AetherArguments.Build(_entryAttempt);
             var attemptStarted = DateTimeOffset.UtcNow;
             var attemptDeadline = attemptStarted
@@ -2321,6 +2329,12 @@ public sealed partial class AppController : IDisposable
                 // 12s no candidate quick, 45s deep or no evidence.
                 var entryEvidence = _supervisor.Evidence;
                 var dropThreshold = planned.Pass == 0 ? 1 : 2;
+                if (entryEvidence.SelectedDialExpired(planned.Pass))
+                {
+                    AddLog("selected gateway dial silent past " +
+                           "10s without TLS; rotating");
+                    break;
+                }
                 if (entryEvidence.NoGatewayVerdict
                     || entryEvidence.TunnelEndedBeforeValidation >= 2
                     || entryEvidence.DataPlaneDrops >= dropThreshold

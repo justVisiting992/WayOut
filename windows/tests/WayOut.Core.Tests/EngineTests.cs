@@ -163,6 +163,57 @@ public class EngineTests
     }
 
     [Fact]
+    public void GhostEscapeSpawnShapeAndSelectedDialOutcome()
+    {
+        // Normal connect: balanced session road.
+        var normal = AetherArguments.Build(new EntryAttempt(
+            AetherCarrier.H2, "chatgpt.com", "firefox"));
+        Assert.Contains("balanced", normal);
+        Assert.Contains("--quick-reconnect", normal);
+        Assert.DoesNotContain("--no-quick-reconnect", normal);
+
+        // Ghost escape lead: verified, no remembered ring.
+        var escapeAttempt = new EntryAttempt(
+            AetherCarrier.H2, "chatgpt.com", "firefox",
+            ScanRoad: true, VerifiedScan: true);
+        var escape = AetherArguments.Build(escapeAttempt);
+        Assert.Contains("verified", escape);
+        Assert.Contains("--no-quick-reconnect", escape);
+        AetherArguments.RequireBuiltShape(escape, escapeAttempt);
+        Assert.True(AetherArguments.TryParseBuiltShape(
+            escape, out var parsed));
+        Assert.Equal(escapeAttempt, parsed);
+
+        // Deep pass caller clears VerifiedScan: balanced,
+        // still no ring. Pinned peer keeps session shape.
+        var deep = AetherArguments.Build(escapeAttempt with
+        {
+            VerifiedScan = false,
+        });
+        Assert.Contains("balanced", deep);
+        Assert.Contains("--no-quick-reconnect", deep);
+        var pinned = AetherArguments.Build(escapeAttempt with
+        {
+            Peer = "162.159.199.1:443",
+        });
+        Assert.Contains("balanced", pinned);
+        Assert.Contains("--quick-reconnect", pinned);
+
+        // Selected dial corpse: 10 s, lead pass only,
+        // never before connecting, never after TLS.
+        var dialing = AetherEvidence.Empty with
+        {
+            SelectedDialStartedAt =
+                DateTimeOffset.UtcNow - TimeSpan.FromSeconds(11),
+        };
+        Assert.True(dialing.SelectedDialExpired(pass: 0));
+        Assert.False(dialing.SelectedDialExpired(pass: 1));
+        Assert.False(AetherEvidence.Empty.SelectedDialExpired(0));
+        Assert.False((dialing with { TlsEstablished = true })
+            .SelectedDialExpired(0));
+    }
+
+    [Fact]
     public void RedactionCoversHy2BareCredentialsTokensAndControls()
     {
         var cases = new[]

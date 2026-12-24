@@ -59,10 +59,23 @@ public sealed record AetherEvidence(
     bool SawOutput, DateTimeOffset? ScanStartedAt, int CandidateCount,
     bool TlsEstablished, bool NoGatewayVerdict, int DataPlaneDrops,
     int TunnelEndedBeforeValidation, int ConnectIp400Count,
-    int TunnelDeathCount, int TunnelValidatedCount, bool BindFailed)
+    int TunnelDeathCount, int TunnelValidatedCount, bool BindFailed,
+    DateTimeOffset? SelectedDialStartedAt = null)
 {
     public static readonly AetherEvidence Empty = new(
         false, null, 0, false, false, 0, 0, 0, 0, 0, false);
+
+    // Selected-gateway dial corpse, Android
+    // SELECTED_DIAL_TLS_MS parity: Aether's own
+    // --validate-secs default, clock only from the h2
+    // connecting-tcp line, TLS established clears it,
+    // deep pass retests without the cut. Adaptation
+    // named: PattNG waits unbounded; WayOut rotation
+    // stops waiting out a dead dial (2026-12-24 log).
+    public bool SelectedDialExpired(int pass) =>
+        pass == 0 && SelectedDialStartedAt is { } started
+        && !TlsEstablished
+        && DateTimeOffset.UtcNow - started >= TimeSpan.FromSeconds(10);
     public bool Positive => CandidateCount > 0 || TlsEstablished
         || TunnelValidatedCount > 0;
 }
@@ -731,8 +744,18 @@ public sealed class ChainSupervisor : IDisposable
                 e = e with { ScanStartedAt = DateTimeOffset.UtcNow };
             if (line.Contains("candidate ok"))
                 e = e with { CandidateCount = e.CandidateCount + 1 };
+            if (line.Contains("connecting tcp to")
+                && e.SelectedDialStartedAt is null)
+                e = e with
+                {
+                    SelectedDialStartedAt = DateTimeOffset.UtcNow,
+                };
             if (line.Contains("tls established"))
-                e = e with { TlsEstablished = true };
+                e = e with
+                {
+                    TlsEstablished = true,
+                    SelectedDialStartedAt = null,
+                };
             if (line.Contains("no usable MASQUE gateway found")
                 || line.Contains("scan deadline reached"))
                 e = e with { NoGatewayVerdict = true };

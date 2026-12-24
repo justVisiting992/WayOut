@@ -25,7 +25,18 @@ public sealed record EntryAttempt(
     string Sni,
     string Fingerprint,
     string? Peer = null,
-    bool KnownIrMci = false);
+    bool KnownIrMci = false,
+    // Ghost recovery scan road (2026-12-24 audit), Android
+    // EntrySpawnPolicy parity. PattNG copy: session spawns
+    // keep --quick-reconnect, manual scan spawns send
+    // --no-quick-reconnect. Adaptation named: WayOut has
+    // no manual scan; ghost-escape and selection rescan
+    // spawns are its scan road. VerifiedScan is escape
+    // lead pass only; the caller clears it on deep pass.
+    // A pinned peer skips ring and scan in the core, so
+    // Build keeps the session shape for it either way.
+    bool ScanRoad = false,
+    bool VerifiedScan = false);
 
 public static class AetherArguments
 {
@@ -58,7 +69,9 @@ public static class AetherArguments
         {
             "--bind", $"{EngineConstants.Loopback}:{EngineConstants.AetherListenPort}",
             "--protocol", "masque",
-            "--scan", "balanced",
+            "--scan", attempt.ScanRoad && attempt.VerifiedScan
+                && string.IsNullOrWhiteSpace(attempt.Peer)
+                ? "verified" : "balanced",
             "--ip", "both",
             "--masque-sni", attempt.Sni,
         };
@@ -75,7 +88,9 @@ public static class AetherArguments
         {
             arguments.AddRange(["--peer", attempt.Peer]);
         }
-        arguments.Add("--quick-reconnect");
+        arguments.Add(attempt.ScanRoad
+            && string.IsNullOrWhiteSpace(attempt.Peer)
+            ? "--no-quick-reconnect" : "--quick-reconnect");
         arguments.AddRange(["--log-level", "info"]);
         return Array.AsReadOnly(arguments.ToArray());
     }
@@ -130,9 +145,12 @@ public static class AetherArguments
         foreach (var fingerprint in AetherFingerprint.All)
         {
             foreach (var knownMci in new[] { false, true })
+            foreach (var scanRoad in new[] { false, true })
+            foreach (var verifiedScan in new[] { false, true })
             {
                 var candidate = new EntryAttempt(
-                    carrier, sni, fingerprint.Type, peer, knownMci);
+                    carrier, sni, fingerprint.Type, peer, knownMci,
+                    scanRoad, verifiedScan);
                 try
                 {
                     if (arguments.SequenceEqual(Build(candidate), StringComparer.Ordinal))

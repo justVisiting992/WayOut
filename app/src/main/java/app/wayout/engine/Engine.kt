@@ -2066,6 +2066,8 @@ object Engine {
         context: Context,
         reason: String,
         forgetRememberedGateway: Boolean = false,
+        scanRoad: Boolean = false,
+        verifiedScan: Boolean = false,
     ): Boolean {
         if (!sessionAlive(gen)) return false
         entryOwnerGen = gen
@@ -2087,6 +2089,16 @@ object Engine {
                     forgetRememberedGateway && ghostIncident.avoidance.isEmpty,
                 avoidance = ghostIncident.avoidance,
                 escapeLeadCarrier = ghostLeadCarrier,
+                // Scan road, PattNG session-versus-scan split
+                // adapted: ghost escape, selection rescan and
+                // forget-remembered look afresh with
+                // --no-quick-reconnect; normal connect and
+                // plain recovery keep the remembered ring.
+                // Verified scan only on a ghost escape.
+                scanRoad = scanRoad || forgetRememberedGateway ||
+                    !ghostIncident.avoidance.isEmpty,
+                verifiedScan = verifiedScan ||
+                    !ghostIncident.avoidance.isEmpty,
             )
         }
             .getOrElse { e ->
@@ -4309,6 +4321,8 @@ object Engine {
                 // poor road, pool suspect, defer and outside
                 // recovery rescan plain.
                 forgetRememberedGateway = forget,
+                scanRoad = true,
+                verifiedScan = forget,
             )
             if (!sessionAlive(gen)) return false
             if (!started) return false
@@ -11650,6 +11664,16 @@ object Engine {
             if (dyingPrepare != null && dyingPrepare !== Thread.currentThread()) {
                 dyingPrepare.interrupt()
             }
+        }
+        // User stop cancels the in-flight entry start
+        // before the rebuild lock wait below: recovery
+        // holding that lock sees the generation-scoped
+        // cancel, ends its greeting wait and releases the
+        // lock, instead of teardown waiting out its bound
+        // behind remembered-gateway verifies. Kill and
+        // newer-session guards stay with the stop below.
+        runCatching {
+            AetherSupervisor.cancelInFlightStart("engine shutdown, $initiator")
         }
         var rebuildHeld = false
         try {

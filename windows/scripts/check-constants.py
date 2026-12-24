@@ -67,12 +67,26 @@ check("android entry port", kt_const(sup, 'PORT'), 10819)
 check("brain entry bind", cs_const(brain, 'EntryBind'), c['entry']['bind'])
 check("engine aether port", cs_const(enginecs, 'AetherListenPort'), 10819)
 for label, needle in [
-        ("protocol", '"--protocol", "masque"'), ("scan", '"--scan", "balanced"'),
+        ("protocol", '"--protocol", "masque"'), ("scan", '"--scan", scanMode'),
         ("ip", '"--ip", "both"'), ("masque-sni explicit", '"--masque-sni", sni'),
-        ("quick-reconnect", '"--quick-reconnect"'), ("log level", '"--log-level", "info"'),
+        ("quick-reconnect", '"--quick-reconnect"'),
+        ("no-quick-reconnect", '"--no-quick-reconnect"'),
+        ("verified scan", '"verified"'), ("balanced scan", '"balanced"'),
+        ("log level", '"--log-level", "info"'),
         ("h3 opener", 'listOf("--opener", "stun")')]:
     if needle not in sup:
         fails.append(f"android entry {label} shape not found: {needle}")
+# Ghost recovery batch 2026-12-24: selected dial silence bound is
+# one number on both platforms, 10 seconds.
+check("android selected dial TLS ms", kt_const(sup, 'SELECTED_DIAL_TLS_MS'), 10000)
+chaincs = read(os.path.join(root, 'src/WayOut.Engine/ChainSupervisor.cs'))
+if 'TimeSpan.FromSeconds(10)' not in chaincs:
+    fails.append("windows selected dial TLS timeout 10s not found")
+argscs = read(os.path.join(root, 'src/WayOut.Engine/AetherArguments.cs'))
+for needle in ['"--no-quick-reconnect"', '"--scan", attempt.ScanRoad',
+               '? "verified" : "balanced"', '"--quick-reconnect"']:
+    if needle not in argscs:
+        fails.append(f"windows entry shape not found: {needle}")
 if '"--fragment"' in sup:
     fails.append("android entry names --fragment")
 for name, key in [('EntryProtocol', 'protocol'), ('EntryScan', 'scan'),
