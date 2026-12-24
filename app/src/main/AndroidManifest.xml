@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Permission map. Every permission below names the one
          road that needs it; nothing is declared for a
@@ -44,6 +45,19 @@
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
+    <!-- GPS spoofing only: ACCESS_MOCK_LOCATION is a
+         signature level permission a third party app is
+         never granted and never requests at runtime.
+         Declaring it is what lists WayOut in the Developer
+         options mock location app picker; the actual
+         authorization is the android:mock_location app-op
+         the system sets for the one package the user picks
+         there. No fine or coarse location permission: mock
+         injection needs none and WayOut never reads the
+         real GPS position. -->
+    <uses-permission
+        android:name="android.permission.ACCESS_MOCK_LOCATION"
+        tools:ignore="MockLocation,ProtectedPermissions" />
 
     <!-- Application security shape: allowBackup off keeps
          the saved WARP identity, configs and settings out

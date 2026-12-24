@@ -30,6 +30,7 @@ import app.wayout.engine.AetherSupervisor
 import app.wayout.engine.Connections
 import app.wayout.engine.CoreManager
 import app.wayout.engine.Engine
+import app.wayout.engine.GpsSpoof
 import app.wayout.engine.HevBridge
 import app.wayout.engine.LivingLog
 import app.wayout.engine.formatBytes
@@ -276,6 +277,7 @@ class WayOutVpnService : VpnService() {
     // This session's engine listeners, kept by identity so a
     // teardown clears only its own, never a newer session's.
     private var ownStateListener: (() -> Unit)? = null
+    private var ownGpsListener: (() -> Unit)? = null
     private var ownReloadListener: (() -> Unit)? = null
     private var ownBridgeListener: (() -> Unit)? = null
 
@@ -494,6 +496,35 @@ class WayOutVpnService : VpnService() {
             if (working && !destroyed) refreshNotification(serviceGen.get())
             return START_STICKY
         }
+        if (intent?.action == ACTION_GPS_RECONCILE) {
+            // Settings tick live apply: the staged contract
+            // stands, and the tick reconciles GPS against the
+            // standing session at once instead of waiting for
+            // the next connection. With no session standing
+            // this is a shell: restore any leftover, then stop
+            // without leaving a foreground zombie.
+            var liveGen = 0
+            var guardSeq = 0
+            synchronized(lifecycleLock) {
+                guardSeq = claimSeq.incrementAndGet()
+                if (working && !destroyed) {
+                    sessionStartId = startId
+                    liveGen = serviceGen.get()
+                }
+            }
+            if (liveGen != 0) {
+                reconcileGpsAsync(liveGen)
+                return START_STICKY
+            }
+            runCatching {
+                deferred.execute {
+                    runCatching { GpsSpoof.reconcileNoSession(this) }
+                }
+            }.onFailure { runCatching { GpsSpoof.reconcileNoSession(this) } }
+            stopForegroundAndClear(guardSeq)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_RETRY) {
             Engine.claimPowerIntent(
                 true,
@@ -574,6 +605,10 @@ class WayOutVpnService : VpnService() {
                 }
             }
             if (shell) {
+                // A stop with no session still reconciles the
+                // GPS journal: a leftover applied state is
+                // restored, never left for the next connect.
+                runCatching { GpsSpoof.reconcileNoSession(this) }
                 stopForegroundAndClear(guardSeq)
                 stopSelf(startId)
             } else if (liveGen != 0) {
@@ -891,6 +926,11 @@ class WayOutVpnService : VpnService() {
             return
         }
         Engine.enterBlockingHold()
+        // The hold clears exit identity and holds traffic:
+        // GPS restores the real location with it, named in
+        // the Location section, never a point traffic no
+        // longer proves.
+        reconcileGpsAsync(gen)
         synchronized(notifyLock) { lastShownKey = null }
         refreshNotification(gen)
         refreshTile()
@@ -1044,12 +1084,26 @@ class WayOutVpnService : VpnService() {
                 bridgePublishedAtMs = 0L
             }
         }
-        val stateListener: () -> Unit = { refreshNotificationAsync(gen) }
+        // GPS journal recovery before this session can
+        // apply: a leftover from a killed or crashed process
+        // is restored first, never adopted. A retry keeps
+        // its own session ownership and reconciles below.
+        if (!retry) runCatching { GpsSpoof.recoverLeftover(this, gen) }
+        val stateListener: () -> Unit = {
+            refreshNotificationAsync(gen)
+            // Phase is a GPS fact too: CONNECTED with the
+            // country still unknown waits, proof landing
+            // applies, leaving CONNECTED restores.
+            reconcileGpsAsync(gen)
+        }
+        val gpsListener: () -> Unit = { reconcileGpsAsync(gen) }
         val reloadListener: () -> Unit = { onReloadFailure(gen) }
         val bridgeListener: () -> Unit = { onBridgeDead(gen) }
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return false
             ownStateListener = stateListener
+            ownGpsListener = gpsListener
+            Engine.exitIdentityListener = gpsListener
             ownReloadListener = reloadListener
             ownBridgeListener = bridgeListener
             Engine.stateListener = stateListener
@@ -1060,6 +1114,7 @@ class WayOutVpnService : VpnService() {
             Engine.bridgeFailureListener = bridgeListener
         }
         refreshNotification(gen)
+        reconcileGpsAsync(gen)
         registerNetworkCallback(gen)
         registerWakeReceiver(gen)
         if (isCurrent(gen)) {
@@ -1086,6 +1141,44 @@ class WayOutVpnService : VpnService() {
             acquireLanWakeLock(gen)
         }
         return isCurrent(gen)
+    }
+
+    /**
+     * GPS reconcile off the caller's thread, generation
+     * judged at execution: exit identity fires on engine
+     * threads and the settings tick arrives on the main
+     * thread, neither waits on binder calls, and a queued
+     * reconcile can never land in the session after a stop
+     * and a fresh start. GPS failure never fails the
+     * session; GpsSpoof names its own standing state.
+     */
+    private fun reconcileGpsAsync(gen: Int) {
+        val queued = runCatching {
+            deferred.execute {
+                if (isCurrent(gen)) {
+                    runCatching {
+                        GpsSpoof.reconcile(
+                            context = this,
+                            sessionStanding = true,
+                            connected = Engine.phase == Engine.Phase.CONNECTED,
+                            blockingHold = blockingGen == gen,
+                            gen = gen,
+                        )
+                    }
+                }
+            }
+        }.isSuccess
+        if (!queued && isCurrent(gen)) {
+            runCatching {
+                GpsSpoof.reconcile(
+                    context = this,
+                    sessionStanding = true,
+                    connected = Engine.phase == Engine.Phase.CONNECTED,
+                    blockingHold = blockingGen == gen,
+                    gen = gen,
+                )
+            }
+        }
     }
 
     /**
@@ -3320,6 +3413,11 @@ class WayOutVpnService : VpnService() {
         initiator: String = "internal",
         reason: String,
     ) {
+        // Real location back first: stop, failure, revoke
+        // and destroy all funnel here, and GPS restore is
+        // one guarded stage so nothing after it is skipped
+        // and it is never skipped by anything before it.
+        runCatching { GpsSpoof.restore(this, reason) }
         // Destinations, apps and totals clear on disconnect.
         runCatching { Connections.endSession() }
         releaseLanWakeLock()
@@ -3428,6 +3526,10 @@ class WayOutVpnService : VpnService() {
     private fun clearOwnListeners() {
         synchronized(lifecycleLock) {
             if (Engine.stateListener === ownStateListener) Engine.stateListener = null
+            if (Engine.exitIdentityListener === ownGpsListener) {
+                Engine.exitIdentityListener = null
+            }
+            ownGpsListener = null
             if (Engine.reloadFailureListener === ownReloadListener) Engine.reloadFailureListener = null
             if (Engine.bridgeFailureListener === ownBridgeListener) Engine.bridgeFailureListener = null
             ownStateListener = null
@@ -3532,6 +3634,7 @@ class WayOutVpnService : VpnService() {
         const val ACTION_STOP = "app.wayout.STOP"
         const val ACTION_NEXT_EXIT = "app.wayout.NEXT_EXIT"
         const val ACTION_RETRY = "app.wayout.RETRY"
+        const val ACTION_GPS_RECONCILE = "app.wayout.GPS_RECONCILE"
         const val EXTRA_POWER_GENERATION = "app.wayout.POWER_GENERATION"
         const val EXTRA_STOP_SOURCE = "app.wayout.STOP_SOURCE"
         private const val ACTION_REPOST_NOTIFICATION = "app.wayout.REPOST_NOTIFICATION"

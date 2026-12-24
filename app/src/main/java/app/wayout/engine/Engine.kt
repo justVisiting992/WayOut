@@ -91,9 +91,26 @@ object Engine {
     var exitIp: String = ""
         private set
 
+    /**
+     * Proven exit country, empty while unknown. The setter
+     * fires the exit identity listener on every real change,
+     * set or cleared, because GPS spoofing reconciles on
+     * identity and some assignments ride no phase change or
+     * narration after them. The state listener keeps its
+     * single notification job untouched.
+     */
     @Volatile
     var exitCountry: String = ""
-        private set
+        private set(value) {
+            if (field == value) return
+            field = value
+            val listener = exitIdentityListener
+            if (listener != null) runCatching { listener() }
+        }
+
+    /** GPS reconcile hook, owned by the service, cleared by identity. */
+    @Volatile
+    var exitIdentityListener: (() -> Unit)? = null
 
     /** Last watcher ping reply delay, PattNG real delay method. */
     @Volatile
@@ -3527,6 +3544,65 @@ object Engine {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_KILL_SWITCH, enabled).apply()
         LivingLog.log("APP", if (enabled) "kill switch turned on" else "kill switch turned off")
+    }
+
+    // GPS spoofing (GpsSpoof): desired state only. The
+    // service owns applying and restoring, reconciling on
+    // exit identity, the settings tick and teardown. The
+    // picked point is stored as the text the user typed,
+    // validated on every read: an unknown source reads as
+    // follow-exit and an out of range point reads as no
+    // picked point, never a guessed place. Coordinates are
+    // location data and are never logged, only mode and
+    // source, the manual bypass counts-only rule.
+    fun gpsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_GPS_ENABLED, false)
+
+    fun gpsSource(context: Context): GpsSpoofPolicy.Source =
+        GpsSpoofPolicy.sourceOf(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_GPS_SOURCE, null),
+        )
+
+    fun gpsPickedLatitude(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_GPS_PICKED_LAT, "") ?: ""
+
+    fun gpsPickedLongitude(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_GPS_PICKED_LNG, "") ?: ""
+
+    fun gpsDesired(context: Context): GpsSpoofPolicy.Desired =
+        GpsSpoofPolicy.Desired(
+            enabled = gpsEnabled(context),
+            source = gpsSource(context),
+            picked = GpsSpoofPolicy.parsePoint(
+                gpsPickedLatitude(context),
+                gpsPickedLongitude(context),
+            ),
+        )
+
+    fun setGpsSpoofing(
+        context: Context,
+        enabled: Boolean,
+        source: GpsSpoofPolicy.Source,
+        pickedLatitude: String,
+        pickedLongitude: String,
+    ) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_GPS_ENABLED, enabled)
+            .putString(KEY_GPS_SOURCE, GpsSpoofPolicy.storedSource(source))
+            .putString(KEY_GPS_PICKED_LAT, pickedLatitude.trim())
+            .putString(KEY_GPS_PICKED_LNG, pickedLongitude.trim())
+            .apply()
+        LivingLog.log(
+            "APP", "gps spoofing settings saved",
+            mapOf(
+                "enabled" to enabled.toString(),
+                "source" to GpsSpoofPolicy.storedSource(source),
+            ),
+        )
     }
 
     // PattNG proxy sharing copy: PREF_PROXY_SHARING gates the LAN
@@ -12173,6 +12249,10 @@ object Engine {
     private const val KEY_BYPASS_LAN = "bypass_lan"
     private const val KEY_MODE = "pref_mode"
     private const val KEY_KILL_SWITCH = "pref_kill_switch"
+    private const val KEY_GPS_ENABLED = "gps_spoof_enabled"
+    private const val KEY_GPS_SOURCE = "gps_spoof_source"
+    private const val KEY_GPS_PICKED_LAT = "gps_spoof_picked_lat"
+    private const val KEY_GPS_PICKED_LNG = "gps_spoof_picked_lng"
     private const val KEY_LAN_SHARING = "pref_proxy_sharing_enabled"
     private const val KEY_LAN_AUTH = "pref_socks_auth_enabled"
     private const val KEY_LAN_USERNAME = "pref_socks_username"

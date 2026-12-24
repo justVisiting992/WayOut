@@ -275,4 +275,7 @@ object CountryNames {
     )
 
     fun nameOf(code: String): String? = NAMES[code.uppercase()]
+
+    /** Every code the table carries, for coordinate coverage tests. */
+    fun codes(): Set<String> = NAMES.keys
 }

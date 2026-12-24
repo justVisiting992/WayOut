@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 the WayOut project
+package app.wayout
+
+import app.wayout.engine.GpsSpoofPolicy
+import app.wayout.proxy.CountryCoordinates
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * GPS spoofing policy: the reconcile table across every
+ * lifecycle road (off, no session, blocking hold, not yet
+ * connected, unknown exit, no point, no mock role, exit
+ * switch, picked change), the coordinate parser refusing
+ * by field, and the restore journal transitions including
+ * kill between commit and apply.
+ */
+class GpsSpoofTest {
+
+    private val follow = GpsSpoofPolicy.Desired(
+        enabled = true,
+        source = GpsSpoofPolicy.Source.FOLLOW_EXIT,
+        picked = null,
+    )
+    private val pickedPoint = GpsSpoofPolicy.Point(52.52, 13.405)
+    private val picked = GpsSpoofPolicy.Desired(
+        enabled = true,
+        source = GpsSpoofPolicy.Source.PICKED,
+        picked = pickedPoint,
+    )
+
+    private fun facts(
+        session: Boolean = true,
+        connected: Boolean = true,
+        hold: Boolean = false,
+        country: String = "DE",
+        role: Boolean = true,
+        appliedIdentity: String? = null,
+        appliedPoint: GpsSpoofPolicy.Point? = null,
+    ) = GpsSpoofPolicy.Facts(
+        sessionStanding = session,
+        connected = connected,
+        blockingHold = hold,
+        exitCountry = country,
+        mockRoleHeld = role,
+        appliedIdentity = appliedIdentity,
+        appliedPoint = appliedPoint,
+    )
+
+    @Test
+    fun offStandsDownAndRestoresWhenApplied() {
+        val off = follow.copy(enabled = false)
+        assertEquals(
+            GpsSpoofPolicy.Action.NONE,
+            GpsSpoofPolicy.decide(off, facts()).action,
+        )
+        val applied = GpsSpoofPolicy.decide(
+            off,
+            facts(appliedIdentity = "follow:DE", appliedPoint = CountryCoordinates.pointOf("DE")),
+        )
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, applied.action)
+        assertEquals(GpsSpoofPolicy.Standing.OFF, applied.standing)
+    }
+
+    @Test
+    fun noSessionHoldAndUnconnectedWaitAndRestore() {
+        for (f in listOf(
+            facts(session = false),
+            facts(hold = true),
+            facts(connected = false),
+        )) {
+            val d = GpsSpoofPolicy.decide(follow, f)
+            assertEquals(GpsSpoofPolicy.Standing.WAITING_CONNECTION, d.standing)
+            assertEquals(GpsSpoofPolicy.Action.NONE, d.action)
+        }
+        val held = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                hold = true, country = "",
+                appliedIdentity = "follow:DE",
+                appliedPoint = CountryCoordinates.pointOf("DE"),
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, held.action)
+    }
+
+    @Test
+    fun unknownExitWaitsAndRestoresTheGap() {
+        val d = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                country = "",
+                appliedIdentity = "follow:DE",
+                appliedPoint = CountryCoordinates.pointOf("DE"),
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Standing.WAITING_EXIT, d.standing)
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, d.action)
+    }
+
+    @Test
+    fun countryWithoutPointStandsDownByName() {
+        val d = GpsSpoofPolicy.decide(follow, facts(country = "AQ"))
+        assertEquals(GpsSpoofPolicy.Standing.NO_POINT_FOR_COUNTRY, d.standing)
+        assertNull(d.point)
+    }
+
+    @Test
+    fun notMockAppNeverApplies() {
+        val d = GpsSpoofPolicy.decide(follow, facts(role = false))
+        assertEquals(GpsSpoofPolicy.Standing.NOT_MOCK_APP, d.standing)
+        assertEquals(GpsSpoofPolicy.Action.NONE, d.action)
+        val revoked = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                role = false,
+                appliedIdentity = "follow:DE",
+                appliedPoint = CountryCoordinates.pointOf("DE"),
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, revoked.action)
+    }
+
+    @Test
+    fun followExitAppliesCapitalAndKeepsWhenUnchanged() {
+        val d = GpsSpoofPolicy.decide(follow, facts(country = "de"))
+        assertEquals(GpsSpoofPolicy.Action.APPLY, d.action)
+        assertEquals("follow:DE", d.identity)
+        assertEquals(CountryCoordinates.pointOf("DE"), d.point)
+        val keep = GpsSpoofPolicy.decide(
+            follow,
+            facts(appliedIdentity = d.identity, appliedPoint = d.point),
+        )
+        assertEquals(GpsSpoofPolicy.Action.KEEP, keep.action)
+    }
+
+    @Test
+    fun exitSwitchMovesThePoint() {
+        val d = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                country = "FR",
+                appliedIdentity = "follow:DE",
+                appliedPoint = CountryCoordinates.pointOf("DE"),
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.APPLY, d.action)
+        assertEquals("follow:FR", d.identity)
+        assertEquals(CountryCoordinates.pointOf("FR"), d.point)
+    }
+
+    @Test
+    fun pickedAppliesAndPickedChangeReapplies() {
+        val d = GpsSpoofPolicy.decide(picked, facts(country = ""))
+        assertEquals(GpsSpoofPolicy.Action.APPLY, d.action)
+        assertEquals(pickedPoint, d.point)
+        val moved = picked.copy(picked = GpsSpoofPolicy.Point(48.8566, 2.3522))
+        val again = GpsSpoofPolicy.decide(
+            moved,
+            facts(appliedIdentity = "picked", appliedPoint = pickedPoint),
+        )
+        assertEquals(GpsSpoofPolicy.Action.APPLY, again.action)
+        assertEquals(moved.picked, again.point)
+    }
+
+    @Test
+    fun invalidPickedStandsDownByName() {
+        val d = GpsSpoofPolicy.decide(picked.copy(picked = null), facts())
+        assertEquals(GpsSpoofPolicy.Standing.INVALID_PICKED, d.standing)
+    }
+
+    @Test
+    fun parserAcceptsPlainDecimalsOnly() {
+        assertEquals(52.52, GpsSpoofPolicy.parseLatitude(" 52.52 ")!!, 0.0)
+        assertEquals(-0.1278, GpsSpoofPolicy.parseLongitude("-0.1278")!!, 0.0)
+        assertEquals(0.0, GpsSpoofPolicy.parseLatitude("-0")!!, 0.0)
+        assertEquals(90.0, GpsSpoofPolicy.parseLatitude("90")!!, 0.0)
+        assertEquals(-180.0, GpsSpoofPolicy.parseLongitude("-180")!!, 0.0)
+        for (bad in listOf("", "abc", "52,52", "5.2e1", "+52.5", "52.5N", ".5", "52.")) {
+            assertNull("latitude $bad", GpsSpoofPolicy.parseLatitude(bad))
+        }
+        assertNull(GpsSpoofPolicy.parseLatitude("90.0001"))
+        assertNull(GpsSpoofPolicy.parseLongitude("-180.1"))
+        assertNull(GpsSpoofPolicy.parseLatitude("NaN"))
+        assertNull(GpsSpoofPolicy.parseLatitude("Infinity"))
+    }
+
+    @Test
+    fun invalidFieldNamesTheBadField() {
+        assertEquals("latitude", GpsSpoofPolicy.invalidField("x", "13.4"))
+        assertEquals("longitude", GpsSpoofPolicy.invalidField("52.5", "999"))
+        assertNull(GpsSpoofPolicy.invalidField("52.5", "13.4"))
+        assertNull(GpsSpoofPolicy.parsePoint("52.5", "x"))
+    }
+
+    @Test
+    fun storedSourceReadsBackSafe() {
+        assertEquals(
+            GpsSpoofPolicy.Source.PICKED,
+            GpsSpoofPolicy.sourceOf("picked"),
+        )
+        assertEquals(
+            GpsSpoofPolicy.Source.FOLLOW_EXIT,
+            GpsSpoofPolicy.sourceOf("follow"),
+        )
+        assertEquals(
+            GpsSpoofPolicy.Source.FOLLOW_EXIT,
+            GpsSpoofPolicy.sourceOf("garbage"),
+        )
+        assertEquals(
+            GpsSpoofPolicy.Source.FOLLOW_EXIT,
+            GpsSpoofPolicy.sourceOf(null),
+        )
+    }
+
+    @Test
+    fun journalTransitionsAndRecovery() {
+        // Commit before apply, clear only after restore.
+        assertEquals(
+            GpsSpoofPolicy.Journal.APPLIED,
+            GpsSpoofPolicy.journalAfterApplyStart(),
+        )
+        assertEquals(
+            GpsSpoofPolicy.Journal.NONE,
+            GpsSpoofPolicy.journalAfterRestoreComplete(),
+        )
+        assertEquals(
+            GpsSpoofPolicy.Journal.APPLIED,
+            GpsSpoofPolicy.journalAfterRestoreFailed(),
+        )
+        // Kill between commit and apply, or while applied:
+        // journal stands, no live owner, recovery restores.
+        assertTrue(
+            GpsSpoofPolicy.recoveryNeeded(
+                GpsSpoofPolicy.Journal.APPLIED, ownedByLiveSession = false,
+            ),
+        )
+        // The standing session owns its own journal.
+        assertFalse(
+            GpsSpoofPolicy.recoveryNeeded(
+                GpsSpoofPolicy.Journal.APPLIED, ownedByLiveSession = true,
+            ),
+        )
+        assertFalse(
+            GpsSpoofPolicy.recoveryNeeded(
+                GpsSpoofPolicy.Journal.NONE, ownedByLiveSession = false,
+            ),
+        )
+    }
+}
