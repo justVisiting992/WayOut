@@ -70,8 +70,20 @@ class ConnectionsUiTest {
     @Test
     fun tcpUdpChipsBothOnLastOneLocked() {
         val main = source("java/app/wayout/MainActivity.kt")
-        assertTrue(main.contains("var tcpOn = true"))
-        assertTrue(main.contains("var udpOn = true"))
+        // Both on by default; the choice survives recreation
+        // through preserved state seeded true, never false.
+        assertTrue(
+            main.contains(
+                "private var preservedConnectionsTcp: Boolean = true",
+            ),
+        )
+        assertTrue(
+            main.contains(
+                "private var preservedConnectionsUdp: Boolean = true",
+            ),
+        )
+        assertTrue(main.contains("var tcpOn = preservedConnectionsTcp"))
+        assertTrue(main.contains("var udpOn = preservedConnectionsUdp"))
         assertTrue(main.contains("if (!tcpOn || udpOn) tcpOn = !tcpOn"))
         assertTrue(main.contains("if (!udpOn || tcpOn) udpOn = !udpOn"))
         assertFalse(main.contains("udpOnly"))
