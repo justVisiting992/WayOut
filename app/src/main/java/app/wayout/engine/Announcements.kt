@@ -684,7 +684,7 @@ object AnnouncementPrefs {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun dismissed(context: Context): Set<String> =
-        prefs(context).getString(KEY_DISMISSED, "").orEmpty()
+        prefs(context).safeString(KEY_DISMISSED, "").orEmpty()
             // Bounded read: at most the kept count, each id
             // at the parser's id shape length, however the
             // stored value arrived.
@@ -702,7 +702,7 @@ object AnnouncementPrefs {
     }
 
     fun successfulConnections(context: Context): Int =
-        prefs(context).getInt(KEY_SUCCESSFUL_CONNECTIONS, 0)
+        prefs(context).safeInt(KEY_SUCCESSFUL_CONNECTIONS, 0)
             .coerceIn(0, Announcements.MAX_MIN_SUCCESSFUL_CONNECTIONS)
 
     /**
@@ -740,7 +740,7 @@ object AnnouncementPrefs {
             .coerceAtMost(Announcements.MAX_MIN_SUCCESSFUL_CONNECTIONS)
 
     fun nextCheckMs(context: Context): Long =
-        prefs(context).getLong(KEY_NEXT_CHECK, 0L)
+        prefs(context).safeLong(KEY_NEXT_CHECK, 0L)
 
     fun setNextCheckMs(context: Context, atMs: Long) {
         prefs(context).edit().putLong(KEY_NEXT_CHECK, atMs).apply()
@@ -753,7 +753,7 @@ object AnnouncementPrefs {
      * it only costs memory on every read.
      */
     fun cachedBody(context: Context): String =
-        prefs(context).getString(KEY_CACHED_BODY, "").orEmpty()
+        prefs(context).safeString(KEY_CACHED_BODY, "").orEmpty()
             .takeIf { it.length <= Announcements.MAX_BODY_CHARS }
             .orEmpty()
 

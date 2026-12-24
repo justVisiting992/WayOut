@@ -55,6 +55,7 @@ import android.view.ViewConfiguration
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -75,6 +76,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import app.wayout.engine.safeBoolean
 import app.wayout.engine.AetherSupervisor
 import app.wayout.engine.Announcement
 import app.wayout.engine.AnnouncementPrefs
@@ -7144,7 +7146,7 @@ class MainActivity : Activity() {
         if (!alive() || firstRunNoticeOpen) return
         val prefs = getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
         if (!forceRestore &&
-            prefs.getBoolean("first_run_notice_shown", false)
+            prefs.safeBoolean("first_run_notice_shown", false)
         ) return
         firstRunNoticeOpen = true
         registerOverlay(OverlayKind.FIRST_RUN)

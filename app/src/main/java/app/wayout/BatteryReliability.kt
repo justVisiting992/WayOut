@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the WayOut project
 package app.wayout
 
+import app.wayout.engine.safeBoolean
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
@@ -176,7 +177,7 @@ object BatteryReliability {
         val family = vendorFamily()
         val prefs = activity.getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
         val vendorRoadOpenedKey = "battery_vendor_road_opened_$family"
-        val vendorRoadOpened = prefs.getBoolean(vendorRoadOpenedKey, false)
+        val vendorRoadOpened = prefs.safeBoolean(vendorRoadOpenedKey, false)
         val vendorRoads = vendorCandidates(activity, family)
         val standardRoads = listOf(
             "direct-request" to Intent(

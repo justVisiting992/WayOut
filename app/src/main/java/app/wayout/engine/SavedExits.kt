@@ -187,6 +187,24 @@ object SavedExits {
         saved = state.saved
     }
 
+    /**
+     * Pure root-shape verdict, unit-tested: the saved array
+     * must stand, and a stored version, when present, must be
+     * a number this build reads (1). Absent version is every
+     * store written before versioning and still reads.
+     */
+    internal fun rootShapeAccepted(
+        savedArrayPresent: Boolean,
+        versionPresent: Boolean,
+        version: Any?,
+    ): Boolean {
+        if (!savedArrayPresent) return false
+        if (!versionPresent) return true
+        val number = version as? Number ?: return false
+        return number.toDouble() in 0.0..1.0 &&
+            number.toDouble() == number.toInt().toDouble()
+    }
+
     private fun parseStoredFile(file: File): LoadedState? {
         if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
         return runCatching {
@@ -204,6 +222,24 @@ object SavedExits {
             val pinnedStored = root.optString("pinned")
             val parsedPinned = validRaw(pinnedStored)
             if (pinnedStored.isNotEmpty() && parsedPinned != pinnedStored) skipped++
+            // Root shape is the migration contract, the
+            // Subscriptions rule: every build that wrote this
+            // file wrote a saved array. A root without it, or
+            // a version newer than this build reads, is not an
+            // empty store; parsing it as one would mark it
+            // known-good and the next persist would overwrite
+            // every star and rotate the empty file over the
+            // good backup. Refuse whole instead, so the caller
+            // backs it up and recovers the backup, or keeps
+            // both files untouched when neither reads.
+            if (!rootShapeAccepted(
+                    root.optJSONArray("saved") != null,
+                    root.has("version"),
+                    root.opt("version"),
+                )
+            ) {
+                return@runCatching null
+            }
             val array = root.optJSONArray("saved") ?: JSONArray()
             val parsedSaved = ArrayList<Saved>()
             val seen = HashSet<String>()
@@ -283,6 +319,7 @@ object SavedExits {
             return false
         }
         val root = JSONObject()
+        root.put("version", 1)
         root.put("pinned", pinnedRaw ?: "")
         root.put("exactPick", exactPickRaw ?: "")
         val array = JSONArray()

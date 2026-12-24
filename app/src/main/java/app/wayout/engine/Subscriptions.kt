@@ -1161,6 +1161,24 @@ object Subscriptions {
         }
     }
 
+    /**
+     * Pure root-shape verdict, unit-tested: the entries array
+     * must stand, and a stored version, when present, must be
+     * a number this build reads (1). Absent version is the
+     * pre-versioning shape and still reads.
+     */
+    internal fun rootShapeAccepted(
+        entriesArrayPresent: Boolean,
+        versionPresent: Boolean,
+        version: Any?,
+    ): Boolean {
+        if (!entriesArrayPresent) return false
+        if (!versionPresent) return true
+        val number = version as? Number ?: return false
+        return number.toDouble() in 0.0..1.0 &&
+            number.toDouble() == number.toInt().toDouble()
+    }
+
     /** Entries plus loss count, or null when the file cannot be read whole. */
     private fun parseStoredFile(file: File): Pair<MutableList<Stored>, Int>? {
         if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
@@ -1169,6 +1187,24 @@ object Subscriptions {
                 StoredFileGuard.readTextCapped(file, MAX_FILE_BYTES)
                     ?: return@runCatching null,
             )
+            // Root shape is the migration contract: every build
+            // that wrote this file wrote a version and an
+            // entries array. A root without that array, or a
+            // version newer than this build reads, is not an
+            // empty store; parsing it as one would mark it
+            // known-good and the next persist would overwrite
+            // every subscription and rotate the empty file
+            // over the good backup. Refuse whole instead, so
+            // the caller backs it up and recovers the backup,
+            // or keeps both files untouched when neither reads.
+            if (!rootShapeAccepted(
+                    root.optJSONArray("entries") != null,
+                    root.has("version"),
+                    root.opt("version"),
+                )
+            ) {
+                return@runCatching null
+            }
             val array = root.optJSONArray("entries") ?: JSONArray()
             val parsed = ArrayList<Stored>()
             val seenIds = HashSet<String>()

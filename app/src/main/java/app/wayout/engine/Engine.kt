@@ -378,6 +378,26 @@ object Engine {
     private val spares = ArrayList<Spare>()
 
     /**
+     * Recent served exits, NextExitPolicy memory: Next exit
+     * and candidate ordering deprioritize the last few served
+     * raws and data centers, relaxing only for tiny pools.
+     * Process-lifetime on purpose, so reconnects do not
+     * restart the same familiar cycle; pool and country
+     * constraints still gate every candidate before this
+     * preference reads it. Guarded by spareLock.
+     */
+    private val recentExits = NextExitPolicy.RecentExits()
+
+    /** Random source for next-exit picks; seeded in policy tests. */
+    private val nextExitRandom = kotlin.random.Random.Default
+
+    private fun recordRecentExit(candidate: ProxyCandidate) {
+        synchronized(spareLock) {
+            recentExits.record(candidate.raw, dataCenterKey(candidate))
+        }
+    }
+
+    /**
      * Spare epoch: bumped whenever the ground under verified
      * spares moves, pool change, network loss or handover,
      * entry recovery, session start or end. A fill
@@ -646,20 +666,24 @@ object Engine {
                         it.provenCountry?.equals(required, ignoreCase = true) == true)
             }
             // Uniform random take among the usable spares,
-            // different data center first when asked. The old
-            // firstOrNull take always served the first spare
-            // in fill completion order, the fastest of the
-            // fill batch, so Next exit and stall switches
-            // landed on the exact same node every time the
-            // set stood. Selection is random order by the
-            // user's founding rule; the take is too.
-            val preferred = if (differentDataCenter && current != null) {
-                usable.filter { dataCenterKey(it.candidate) != dataCenterKey(current) }
-                    .ifEmpty { usable }
-            } else {
-                usable
-            }
-            val chosen = preferred.randomOrNull() ?: run {
+            // deprioritizing recent exits and their data
+            // centers (NextExitPolicy tiers, relaxing only
+            // when the ready set is too small). Random among
+            // four spares alone still cycled the same set;
+            // recent memory plus recent-aware ordering below
+            // is what breaks the constant-order feel. Exact
+            // picks arrive as a one-candidate usable set and
+            // pass through untouched.
+            val chosen = NextExitPolicy.choose<Spare>(
+                candidates = usable,
+                rawOf = { it.candidate.raw },
+                dataCenterOf = { dataCenterKey(it.candidate) },
+                currentRaw = current?.raw,
+                currentDataCenter = current?.let { dataCenterKey(it) },
+                recent = recentExits,
+                differentDataCenter = differentDataCenter,
+                random = nextExitRandom,
+            ) ?: run {
                 LivingLog.log(
                     "POOL", "spare take found none usable",
                     mapOf(
@@ -2806,7 +2830,7 @@ object Engine {
     fun loadSelection(context: Context) {
         appContext = context.applicationContext
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val stored = prefs.getString(KEY_COUNTRY, null)
+        val stored = prefs.safeString(KEY_COUNTRY, null)
         // Optimistic: the stored code stands at once and no
         // subscription store parse runs on the calling
         // thread, which is the UI thread at app start. A
@@ -3444,7 +3468,7 @@ object Engine {
     // ------------------------------------------------------------- prefs
 
     fun routingEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ROUTING_ENABLED, true)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeBoolean(KEY_ROUTING_ENABLED, true)
 
     fun setRoutingEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3462,7 +3486,7 @@ object Engine {
     // up an edit; nothing polls beside live traffic.
     fun manualBypass(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_MANUAL_BYPASS, "") ?: ""
+            .safeString(KEY_MANUAL_BYPASS, "") ?: ""
 
     fun setManualBypass(context: Context, text: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3479,7 +3503,7 @@ object Engine {
 
     fun manualDnsMode(context: Context): String {
         val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_MANUAL_DNS_MODE, "auto")?.trim()?.lowercase() ?: "auto"
+            .safeString(KEY_MANUAL_DNS_MODE, "auto")?.trim()?.lowercase() ?: "auto"
         return if (mode in setOf("auto", "cloudflare", "google", "quad9", "adguard", "verisign", "dyn", "custom")) mode else "auto"
     }
 
@@ -3497,7 +3521,7 @@ object Engine {
 
     fun manualDnsCustom(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_MANUAL_DNS_CUSTOM, "") ?: ""
+            .safeString(KEY_MANUAL_DNS_CUSTOM, "") ?: ""
 
     fun setManualDnsCustom(context: Context, text: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3514,7 +3538,7 @@ object Engine {
 
     fun domesticDnsMode(context: Context): String {
         val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_DOMESTIC_DNS_MODE, "system")?.trim()?.lowercase() ?: "system"
+            .safeString(KEY_DOMESTIC_DNS_MODE, "system")?.trim()?.lowercase() ?: "system"
         return if (mode in DOMESTIC_DNS_MODES) mode else "system"
     }
 
@@ -3528,7 +3552,7 @@ object Engine {
 
     fun domesticDnsCustom(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_DOMESTIC_DNS_CUSTOM, "") ?: ""
+            .safeString(KEY_DOMESTIC_DNS_CUSTOM, "") ?: ""
 
     fun setDomesticDnsCustom(context: Context, text: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3547,7 +3571,7 @@ object Engine {
     // anything else is proxy only. Named adaptation: SharedPreferences
     // store instead of MMKV, same values.
     fun isVpnMode(context: Context): Boolean {
-        val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MODE, null)
+        val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeString(KEY_MODE, null)
         return mode == null || mode == "VPN"
     }
 
@@ -3569,7 +3593,7 @@ object Engine {
      */
     fun killSwitch(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_KILL_SWITCH, false)
+            .safeBoolean(KEY_KILL_SWITCH, false)
 
     fun setKillSwitch(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3588,21 +3612,21 @@ object Engine {
     // source, the manual bypass counts-only rule.
     fun gpsEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_GPS_ENABLED, false)
+            .safeBoolean(KEY_GPS_ENABLED, false)
 
     fun gpsSource(context: Context): GpsSpoofPolicy.Source =
         GpsSpoofPolicy.sourceOf(
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_GPS_SOURCE, null),
+                .safeString(KEY_GPS_SOURCE, null),
         )
 
     fun gpsPickedLatitude(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_GPS_PICKED_LAT, "") ?: ""
+            .safeString(KEY_GPS_PICKED_LAT, "") ?: ""
 
     fun gpsPickedLongitude(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_GPS_PICKED_LNG, "") ?: ""
+            .safeString(KEY_GPS_PICKED_LNG, "") ?: ""
 
     fun gpsDesired(context: Context): GpsSpoofPolicy.Desired =
         // Simplified GPS (user order): one switch, the
@@ -3660,7 +3684,7 @@ object Engine {
     fun lanSharing(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val stored = if (prefs.contains(KEY_LAN_SHARING)) {
-            prefs.getBoolean(KEY_LAN_SHARING, false)
+            prefs.safeBoolean(KEY_LAN_SHARING, false)
         } else {
             null
         }
@@ -3668,7 +3692,7 @@ object Engine {
     }
 
     fun lanAuthEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_LAN_AUTH, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeBoolean(KEY_LAN_AUTH, false)
 
     /**
      * The auth the LAN inbound really runs: the switch on and
@@ -3713,14 +3737,14 @@ object Engine {
     }
 
     fun lanUsername(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAN_USERNAME, "") ?: ""
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeString(KEY_LAN_USERNAME, "") ?: ""
 
     fun lanPassword(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAN_PASSWORD, "") ?: ""
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeString(KEY_LAN_PASSWORD, "") ?: ""
 
     fun lanPort(context: Context): Int {
         val port = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getInt(KEY_LAN_PORT, DEFAULT_LAN_PORT)
+            .safeInt(KEY_LAN_PORT, DEFAULT_LAN_PORT)
         return if (port in 1..65535) port else DEFAULT_LAN_PORT
     }
 
@@ -3837,15 +3861,15 @@ object Engine {
         lanShareAddress(context)?.let { "${it.ip}:${lanPort(context)}" }
 
     fun bypassLan(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BYPASS_LAN, true)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeBoolean(KEY_BYPASS_LAN, true)
 
     fun appThemeId(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_APP_THEME, "system") ?: "system"
+            .safeString(KEY_APP_THEME, "system") ?: "system"
 
     fun appAccentId(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_APP_ACCENT, "default") ?: "default"
+            .safeString(KEY_APP_ACCENT, "default") ?: "default"
 
     fun setAppAccentId(context: Context, id: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3854,7 +3878,7 @@ object Engine {
     }
 
     fun pureBlack(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PURE_BLACK, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeBoolean(KEY_PURE_BLACK, false)
 
     fun setPureBlack(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3874,18 +3898,30 @@ object Engine {
         LivingLog.log("APP", if (enabled) "bypass lan turned on" else "bypass lan turned off")
     }
 
-    fun geoSource(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_GEO_SOURCE, GeoAssets.DEFAULT_SOURCE) ?: GeoAssets.DEFAULT_SOURCE
+    fun geoSource(context: Context): String {
+        // A source an older build offered and this one no
+        // longer carries must not ride into the download URL:
+        // every geo fetch would fail against a dead repo and
+        // the settings row would name a source no picker
+        // holds. Unknown reads as the default, the manual DNS
+        // mode rule; the stored value itself is left alone
+        // until the user picks again.
+        val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .safeString(KEY_GEO_SOURCE, GeoAssets.DEFAULT_SOURCE)
+        return stored?.takeIf { id -> GeoAssets.SOURCES.any { it.id == id } }
+            ?: GeoAssets.DEFAULT_SOURCE
+    }
 
     fun setGeoSource(context: Context, source: String) {
+        val stored = source.takeIf { id -> GeoAssets.SOURCES.any { it.id == id } }
+            ?: GeoAssets.DEFAULT_SOURCE
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_GEO_SOURCE, source).apply()
-        LivingLog.log("APP", "routing data source changed", mapOf("source" to source))
+            .putString(KEY_GEO_SOURCE, stored).apply()
+        LivingLog.log("APP", "routing data source changed", mapOf("source" to stored))
     }
 
     fun geoUpdatedAt(context: Context): Long =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_GEO_UPDATED_AT, 0L)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeLong(KEY_GEO_UPDATED_AT, 0L)
 
     fun setGeoUpdatedAt(context: Context, atMs: Long) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3893,7 +3929,7 @@ object Engine {
     }
 
     fun perAppEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PER_APP_ENABLED, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeBoolean(KEY_PER_APP_ENABLED, false)
 
     fun setPerAppEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3903,7 +3939,7 @@ object Engine {
 
     fun perAppSet(context: Context): Set<String> =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getStringSet(KEY_PER_APP_SET, emptySet()) ?: emptySet()
+            .safeStringSet(KEY_PER_APP_SET, emptySet()) ?: emptySet()
 
     fun setPerAppSet(context: Context, packages: Set<String>) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -3912,7 +3948,7 @@ object Engine {
     }
 
     fun perAppBypass(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PER_APP_BYPASS, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).safeBoolean(KEY_PER_APP_BYPASS, false)
 
     fun setPerAppBypass(context: Context, bypass: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -4872,6 +4908,7 @@ object Engine {
         // name and ping, waits for the exit proof below, so
         // the screen never shows an exit that has not proven.
         activeCandidate = first
+        recordRecentExit(first)
         // Prefill the four spares now, before the serving
         // controller starts: PattNG leaves profiles
         // untested beside a live Aether session, and
@@ -6216,17 +6253,28 @@ object Engine {
         // re-enter a country batch, remembered-dead configs
         // are the last resort only, and a different data
         // center sample stands beside the base sample.
+        // Recent served exits sit between live and dead:
+        // a batch or spare refill draws fresh candidates
+        // first and only falls back to a recent exit when
+        // the pool holds nothing fresher, so successive
+        // Next exit presses cannot cycle the same set while
+        // a tiny pool still switches.
         val sampleLimit = limit.coerceAtLeast(1)
         val required = requiredCountry()
         val seen = HashSet<String>()
         val liveBase = ArrayList<ProxyCandidate>(sampleLimit)
         val liveOther = ArrayList<ProxyCandidate>(sampleLimit)
+        val recentBase = ArrayList<ProxyCandidate>(sampleLimit)
+        val recentOther = ArrayList<ProxyCandidate>(sampleLimit)
         val deadBase = ArrayList<ProxyCandidate>(sampleLimit)
         val deadOther = ArrayList<ProxyCandidate>(sampleLimit)
         var liveBaseCount = 0
         var liveOtherCount = 0
+        var recentBaseCount = 0
+        var recentOtherCount = 0
         var deadBaseCount = 0
         var deadOtherCount = 0
+        val recentRaws = synchronized(spareLock) { recentExits.raws() }
         val random = java.util.concurrent.ThreadLocalRandom.current()
         fun offer(
             reservoir: ArrayList<ProxyCandidate>,
@@ -6256,6 +6304,13 @@ object Engine {
                     offer(deadOther, deadOtherCount, candidate)
                     deadOtherCount++
                 }
+            } else if (candidate.raw in recentRaws) {
+                offer(recentBase, recentBaseCount, candidate)
+                recentBaseCount++
+                if (otherDc) {
+                    offer(recentOther, recentOtherCount, candidate)
+                    recentOtherCount++
+                }
             } else {
                 offer(liveBase, liveBaseCount, candidate)
                 liveBaseCount++
@@ -6265,16 +6320,29 @@ object Engine {
                 }
             }
         }
-        val base: List<ProxyCandidate>
-        val other: List<ProxyCandidate>
-        val otherCount: Int
-        when {
-            liveBaseCount > 0 -> {
-                base = liveBase
-                other = liveOther
-                otherCount = liveOtherCount
+        // Tier order, freshest first. With a different data
+        // center asked, a recent exit on another host beats
+        // a fresh config on the current host: the press
+        // asked to leave this data center. Without it, any
+        // fresh config beats any recent one.
+        if (differentDataCenterFrom != null) {
+            when {
+                liveOtherCount > 0 -> return liveOther.shuffled()
+                recentOtherCount > 0 -> return recentOther.shuffled()
+                liveBaseCount > 0 -> {
+                    LivingLog.log("LIST", "pool holds no other data center, checking pool minus current")
+                    return liveBase.shuffled()
+                }
+                recentBaseCount > 0 -> return recentBase.shuffled()
+                strictDead -> return emptyList()
+                deadOtherCount > 0 -> return deadOther.shuffled()
+                else -> return deadBase.shuffled()
             }
-            strictDead -> return emptyList()
+        }
+        return when {
+            liveBaseCount > 0 -> liveBase.shuffled()
+            recentBaseCount > 0 -> recentBase.shuffled()
+            strictDead -> emptyList()
             else -> {
                 if (deadBaseCount > 0) {
                     LivingLog.log(
@@ -6282,17 +6350,9 @@ object Engine {
                         mapOf("pool" to deadBaseCount.toString()),
                     )
                 }
-                base = deadBase
-                other = deadOther
-                otherCount = deadOtherCount
+                deadBase.shuffled()
             }
         }
-        if (differentDataCenterFrom == null) return base.shuffled()
-        if (otherCount == 0) {
-            LivingLog.log("LIST", "pool holds no other data center, checking pool minus current")
-            return base.shuffled()
-        }
-        return other.shuffled()
     }
 
     /** Batches of checked selections in flight, for shutdown/handover cancel (audit H1). */
@@ -7039,6 +7099,15 @@ object Engine {
         // whose edge stopped answering about 15 s in.
         widthCap: Int = REAL_PING_CONCURRENCY - 1,
         evidenceGate: Boolean = true,
+        // Next exit only: the winner is uniform random among
+        // the candidates that prove inside a short collect
+        // window after the first proof, instead of the
+        // fastest answerer every time. No extra probes are
+        // launched for it: submissions stop at the first
+        // proof and only already in-flight measures can add
+        // a proven candidate. Connect and stall recovery
+        // keep first-answering speed.
+        randomizeWinner: Boolean = false,
     ): Picked? {
         // Never probe beside a live serving session, for every
         // pool: PattNG AetherDelayTester leaves profiles
@@ -7343,7 +7412,12 @@ object Engine {
             // and the scan budget is spent at submit, never at
             // completion: the budget bounds what was launched,
             // not only what happened to finish.
+            // Proven candidates collected for the randomized
+            // Next exit winner; empty on every other road.
+            val provenWinners = ArrayList<Picked>()
+            var winnerCollectUntilMs = 0L
             fun submitNext(): Boolean {
+                if (provenWinners.isNotEmpty()) return false
                 if (submitted >= ordered.size) return false
                 if (evidenceGate && !entryProvenInBatch && submitted >= initialWindow) {
                     return false
@@ -7406,12 +7480,49 @@ object Engine {
                 }
                 return true
             }
+            fun pickProvenWinner(): Picked? {
+                if (pollCondemnedPeer(gen, "checked selection")) {
+                    condemnedStanding = true
+                    return null
+                }
+                flushDead(entryProven = true, provedInRound = 0)
+                val winner = NextExitPolicy.chooseProven(
+                    provenWinners, nextExitRandom,
+                ) ?: return null
+                LivingLog.log(
+                    "CHAIN",
+                    "random proven config checked and selected",
+                    mapOf(
+                        "name" to winner.candidate.name,
+                        "endpoint" to redactedEndpoint(winner.candidate),
+                        "delayMs" to winner.delayMs.toString(),
+                        "provenCandidates" to provenWinners.size.toString(),
+                        "tested" to tested.toString(),
+                        "submitted" to submitted.toString(),
+                        "candidates" to ordered.size.toString(),
+                        "elapsedMs" to (nowMs() - startedAt).toString(),
+                        "requiredCountry" to (required ?: "none"),
+                        "provenCountry" to (winner.provenCountry ?: "none"),
+                    ),
+                )
+                return winner
+            }
             try {
                 var inFlight = 0
                 while (inFlight < permits && submitNext()) inFlight++
                 while (inFlight > 0) {
                     if (!sessionAlive(gen)) return null
                     if (Thread.currentThread().isInterrupted) return null
+                    // A proven winner in hand is never thrown
+                    // away for a collect-window network or
+                    // entry event; the serving proof judges it.
+                    if (provenWinners.isNotEmpty() &&
+                        (nowMs() >= winnerCollectUntilMs ||
+                            networkDown || handoverDuringConnect.get() ||
+                            entryDiedSinceBatch())
+                    ) {
+                        return pickProvenWinner()
+                    }
                     if (networkDown || handoverDuringConnect.get()) { networkLost = true; break }
                     if (entryDiedSinceBatch()) { entryLost = true; break }
                     if (budgetRemainingMs() <= CONNECTIVITY_CHECK_INTERVAL_MS) {
@@ -7426,12 +7537,18 @@ object Engine {
                         flushDeadWithWitness()
                         return null
                     }
+                    val pollMs = minOf(
+                        CONNECTIVITY_CHECK_INTERVAL_MS,
+                        (budgetRemainingMs() - CONNECTIVITY_CHECK_INTERVAL_MS)
+                            .coerceAtLeast(1L),
+                        if (provenWinners.isNotEmpty()) {
+                            (winnerCollectUntilMs - nowMs()).coerceAtLeast(1L)
+                        } else {
+                            Long.MAX_VALUE
+                        },
+                    )
                     val finished = completion.poll(
-                        minOf(
-                            CONNECTIVITY_CHECK_INTERVAL_MS,
-                            (budgetRemainingMs() - CONNECTIVITY_CHECK_INTERVAL_MS)
-                                .coerceAtLeast(1L),
-                        ),
+                        pollMs,
                         java.util.concurrent.TimeUnit.MILLISECONDS,
                     ) ?: continue
                     inFlight--
@@ -7480,6 +7597,23 @@ object Engine {
                     ) {
                         evidenceGateStopped = true
                     }
+                    if (delay >= 0 && randomizeWinner && exactRaw == null) {
+                        // Collect, do not crown the fastest:
+                        // submissions already stopped through
+                        // submitNext, in-flight measures get
+                        // the bounded window to prove too.
+                        if (provenWinners.isEmpty()) {
+                            winnerCollectUntilMs =
+                                nowMs() + NEXT_EXIT_COLLECT_MS
+                        }
+                        provenWinners.add(Picked(candidate, delay, provenCountry))
+                        if (inFlight == 0 ||
+                            nowMs() >= winnerCollectUntilMs
+                        ) {
+                            return pickProvenWinner()
+                        }
+                        continue
+                    }
                     if (delay >= 0) {
                         if (pollCondemnedPeer(gen, "checked selection")) {
                             condemnedStanding = true
@@ -7504,6 +7638,9 @@ object Engine {
                         return Picked(candidate, delay, provenCountry)
                     }
                     if (submitNext()) inFlight++
+                }
+                if (provenWinners.isNotEmpty() && sessionAlive(gen)) {
+                    return pickProvenWinner()
                 }
                 if (!entryLost && !networkLost && entryDiedSinceBatch()) {
                     entryLost = true
@@ -9475,6 +9612,7 @@ object Engine {
         exactRaw: String?,
         guardPin: Boolean,
         findingText: String,
+        randomizeWinner: Boolean = false,
     ): Pair<Picked?, Boolean> {
         if (budget.spent()) {
             // Shared budget already spent by the switch this
@@ -9495,6 +9633,7 @@ object Engine {
                 differentDataCenterFrom = if (differentDataCenter) current else null,
                 excludeRaws = excludeRaws, budget = budget, exactRaw = exactRaw,
                 widthCap = SPARE_TARGET * 2, evidenceGate = true,
+                randomizeWinner = randomizeWinner,
             ) to false
         }
         if (!owns(gen, epoch) || networkDown) return null to false
@@ -9526,6 +9665,7 @@ object Engine {
             differentDataCenterFrom = if (differentDataCenter) current else null,
             excludeRaws = excludeRaws, budget = budget, exactRaw = exactRaw,
             widthCap = SPARE_TARGET * 2, evidenceGate = true,
+            randomizeWinner = randomizeWinner,
         )
         if (picked != null && sessionAlive(gen) && !networkDown &&
             !isPinned() && spareCount() < SPARE_TARGET
@@ -10024,6 +10164,7 @@ object Engine {
         // publish only in the proven branch, so an unproven
         // switch never shows the new exit as the exit.
         activeCandidate = next
+        recordRecentExit(next)
         val spareAgesBeforeServe = spareAgesField()
         synchronized(spareLock) { spares.removeAll { it.candidate.raw == next.raw } }
         LivingLog.log(
@@ -10605,6 +10746,11 @@ object Engine {
                             differentDataCenter = differentDataCenter,
                             excludeRaws = tried, budget = budget,
                             exactRaw = exactRaw, guardPin = false,
+                            // Only the Next exit press randomizes
+                            // the proven winner; pool change and
+                            // exact picks keep their roads.
+                            randomizeWinner = reason == "next exit" &&
+                                exactRaw == null,
                             findingText = when {
                                 exactRaw == null -> "Finding next exit"
                                 oneIdOf(selectedCountryCode) != null ||
@@ -12350,6 +12496,14 @@ object Engine {
     // Spares (user order 2026-12-11): five total ready configs,
     // serving plus four spares, filled before serving only.
     private const val SPARE_TARGET = 4
+
+    /**
+     * Next exit winner collect window after the first proof:
+     * in-flight measures only, no new probes, so the random
+     * winner costs at most this much switch time and usually
+     * far less when the window drains first.
+     */
+    private const val NEXT_EXIT_COLLECT_MS = 1_200L
     // Five-minute memory interval, named adaptation from the
     // original spare re-probe cadence: dead-candidate memory
     // and the proven-country cache expire on it. Spares

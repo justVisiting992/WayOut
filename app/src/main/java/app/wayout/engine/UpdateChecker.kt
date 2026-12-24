@@ -397,7 +397,7 @@ object UpdatePrefs {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun autoCheck(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_AUTO, true)
+        prefs(context).safeBoolean(KEY_AUTO, true)
 
     fun setAutoCheck(context: Context, enabled: Boolean) {
         // commit, not apply: a postponement or switch flip must
@@ -406,14 +406,14 @@ object UpdatePrefs {
     }
 
     fun dismissedVersion(context: Context): String? =
-        prefs(context).getString(KEY_DISMISSED, null)
+        prefs(context).safeString(KEY_DISMISSED, null)
 
     fun setDismissedVersion(context: Context, version: String) {
         prefs(context).edit().putString(KEY_DISMISSED, version.trim().take(64)).commit()
     }
 
     fun networkOff(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_NETWORK_OFF, false)
+        prefs(context).safeBoolean(KEY_NETWORK_OFF, false)
 
     fun setNetworkOff(context: Context, off: Boolean) {
         prefs(context).edit().putBoolean(KEY_NETWORK_OFF, off).commit()

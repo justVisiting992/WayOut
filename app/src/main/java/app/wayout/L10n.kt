@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the WayOut project
 package app.wayout
 
+import app.wayout.engine.safeString
 import android.content.Context
 import android.content.res.Configuration
 import java.util.Locale
@@ -108,7 +109,7 @@ object L10n {
 
     fun load(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_LANGUAGE, null)
+        val saved = prefs.safeString(KEY_LANGUAGE, null)
         if (saved != null) {
             language = resolveLanguage(saved, null)
             return language

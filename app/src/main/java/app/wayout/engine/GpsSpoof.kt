@@ -616,8 +616,13 @@ object GpsSpoof {
     // ---------------------------------------------------------- journal
 
     private fun journalStanding(context: Context): Boolean = runCatching {
+        // Presence is the journal, not the boolean's value: a
+        // wrong-typed or false-valued leftover key still names
+        // providers a dead process may have left standing, and
+        // reading it as no journal would orphan them unnamed.
+        // Only clearJournal removing the key ends the journal.
         context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_JOURNAL_APPLIED, false)
+            .contains(KEY_JOURNAL_APPLIED)
     }.getOrDefault(false)
 
     private fun writeJournal(context: Context, identity: String, country: String): Boolean {

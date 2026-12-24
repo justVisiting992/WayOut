@@ -796,9 +796,53 @@ object GeoAssets {
      * by a build before the journal existed, is restored when
      * the live file is missing or invalid and deleted otherwise.
      */
+    /**
+     * Pure orphan verdict, unit-tested: a tagged staged
+     * download (or stamp/journal temp) older than any live
+     * operation can be. Downloads are bounded at
+     * [ENTRY_DOWNLOAD_TIMEOUT_MS] and extraction copies in
+     * seconds, so ten minutes untouched means the process
+     * that staged it died, was killed, or was replaced by an
+     * update mid-download. Without this sweep those files,
+     * up to a whole geo set each, accumulate in filesDir for
+     * the life of the install: the operation tag restarts
+     * with the process, so only the first tag's names are
+     * ever reused and deleted.
+     */
+    internal fun isOrphanStagedFile(name: String, ageMs: Long): Boolean {
+        if (ageMs < ORPHAN_STAGED_MIN_AGE_MS) return false
+        if (name == "$STAMP_FILE.tmp" || name == "$JOURNAL.tmp") return true
+        return FILE_NAMES.any { base ->
+            name.startsWith("$base.") && name.endsWith(".download") &&
+                name.length > base.length + ".download".length + 1
+        }
+    }
+
+    private const val ORPHAN_STAGED_MIN_AGE_MS = 10L * 60 * 1000
+
+    /** Deletes orphan staged files; caller holds the geo lock and no journal stands. */
+    private fun sweepOrphanStagedLocked(dir: File) {
+        val nowMs = System.currentTimeMillis()
+        runCatching {
+            dir.listFiles()?.forEach { candidate ->
+                if (candidate.isFile &&
+                    isOrphanStagedFile(candidate.name, nowMs - candidate.lastModified())
+                ) {
+                    if (candidate.delete()) {
+                        LivingLog.log(
+                            "APP", "geo orphan staged file swept",
+                            mapOf("file" to candidate.name),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun recoverLocked(dir: File) {
         val journal = File(dir, JOURNAL)
         if (!journal.isFile) {
+            sweepOrphanStagedLocked(dir)
             for (name in FILE_NAMES) {
                 val backup = File(dir, "$name.bak")
                 if (backup.isFile) {
