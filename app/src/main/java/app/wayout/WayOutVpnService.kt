@@ -1330,7 +1330,11 @@ class WayOutVpnService : VpnService() {
     private fun startZeptunBounded(tun: ParcelFileDescriptor, toml: String): Int? {
         if (zeptunStartWorker?.isAlive == true) return null
         var rc = Int.MIN_VALUE
-        val worker = Thread({ rc = Zeptun.startSafe(this, tun.fd, toml) }, "zeptun-start")
+        val worker = Thread({
+            rc = Zeptun.startSafe(this, tun.fd, toml) { protocol, source, sourcePort, destination, destinationPort ->
+                Connections.onFlow(protocol, source, sourcePort, destination, destinationPort)
+            }
+        }, "zeptun-start")
         worker.isDaemon = true
         zeptunStartWorker = worker
         worker.start()
@@ -1713,6 +1717,29 @@ class WayOutVpnService : VpnService() {
             builder.addRoute("::", 0)
         }
         LivingLog.log("TUN", "bypass lan state", mapOf("enabled" to bypassLan.toString()))
+        // Connections attribution roads (user order
+        // 2026-12-24): this service is the only caller
+        // getConnectionOwnerUid accepts, so it injects the
+        // resolver; Zeptun's flow callback installs before
+        // its start, Hev's flowCheck assigns in HevBridge.
+        // Failure anywhere is Unknown rows, never a tunnel
+        // failure. Nothing here logs a destination or app.
+        Connections.uidResolver = { protocol, src, srcPort, dst, dstPort ->
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)
+                    ?.getConnectionOwnerUid(
+                        protocol,
+                        java.net.InetSocketAddress(src, srcPort),
+                        java.net.InetSocketAddress(dst, dstPort),
+                    ) ?: -1
+            }.getOrDefault(-1)
+        }
+        Connections.packageResolver = { uid ->
+            runCatching {
+                packageManager.getPackagesForUid(uid)?.firstOrNull()
+            }.getOrNull()
+        }
+        Connections.beginSession(bypassLan)
         val splitTunneling = configurePerAppProxy(builder)
         if (splitTunneling == null) {
             // Fail-safe split tunneling: general mode with no
@@ -3293,6 +3320,8 @@ class WayOutVpnService : VpnService() {
         initiator: String = "internal",
         reason: String,
     ) {
+        // Destinations, apps and totals clear on disconnect.
+        runCatching { Connections.endSession() }
         releaseLanWakeLock()
         statsToStop?.interrupt()
         synchronized(statsWakeLock) { statsWakeLock.notifyAll() }

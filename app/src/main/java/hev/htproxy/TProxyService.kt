@@ -30,9 +30,9 @@ object TProxyService {
     // ZedSecure's flow-guard seam, copied with the hev-r6 upgrade:
     // the patched binary looks these two static methods up by name
     // in JNI_OnLoad and only starts its guard thread when
-    // TProxyHasFlowCheck answers true at start time. WayOut keeps
-    // flowCheck null (HevBridge resets it before every start), so
-    // the guard stays fully off and every flow is allowed.
+    // TProxyHasFlowCheck answers true at start time. HevBridge
+    // assigns the observe-only attribution check before every
+    // start, so the guard runs and every flow is still allowed.
     @Volatile
     var flowCheck: FlowCheck? = null
 

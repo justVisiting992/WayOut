@@ -276,11 +276,19 @@ object HevBridge {
      */
     private fun startNativeBounded(path: String, fd: Int, reason: String, callerFn: String): Boolean? {
         // ZedSecure's HevTunCore assigns the flow check before every
-        // native start. WayOut's check is always null, so the hev-r6
-        // flow guard never starts; assigning it here, on the start
-        // road itself, means a stale check can never survive across
-        // starts even if one is ever installed by mistake.
-        TProxyService.flowCheck = null
+        // native start; assigning it here, on the start road itself,
+        // means a stale check can never survive across starts.
+        // WayOut's check (user order 2026-12-24) only observes:
+        // it enqueues the original tuple for app attribution in
+        // Connections and always allows. Enqueue only, never
+        // block, never throw across JNI: the guard is serialized
+        // in the accept path of every new flow.
+        TProxyService.flowCheck = hev.htproxy.FlowCheck { protocol, source, sourcePort, destination, destinationPort ->
+            runCatching {
+                Connections.onFlow(protocol, source, sourcePort, destination, destinationPort)
+            }
+            true
+        }
         val stateLock = Any()
         var finished = false
         var abandoned = false

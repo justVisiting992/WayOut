@@ -96,6 +96,7 @@ import app.wayout.engine.UpdateChecker
 import app.wayout.engine.UpdateInfo
 import app.wayout.engine.ReleaseNotes
 import app.wayout.engine.UpdatePrefs
+import app.wayout.engine.formatBytes
 import app.wayout.engine.formatRate
 import app.wayout.engine.StepKind
 import app.wayout.engine.StepTone
@@ -11921,6 +11922,13 @@ class MainActivity : Activity() {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var filter = 0 // 0 active, 1 closed, 2 all
         var udpOnly = false
+        // App groups expanded by UID; first group opens by
+        // default so destinations are visible without a tap.
+        val expandedApps = HashSet<Int>()
+        var expansionSeeded = false
+        // Icon and label cache by package: the page re-renders
+        // every second and PackageManager is not free.
+        val appIdentityCache = HashMap<String, Pair<android.graphics.drawable.Drawable?, String>>()
         val filterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -11970,7 +11978,7 @@ class MainActivity : Activity() {
         ).apply { setMargins(pctW(0.02f), 0, pctW(0.008f), 0) })
         page.addView(filterRow, topMarginParams())
         val note = TextView(this).apply {
-            text = L10n.t("Connections stay in memory only.")
+            text = L10n.t("Totals count traffic since connect. Connections stay in memory only.")
             textSize = DesignTokens.Type.Detail
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
@@ -11992,16 +12000,19 @@ class MainActivity : Activity() {
             val down = formatRate(entry.downRate)
             return "${up.first} ${up.second} ↑  ${down.first} ${down.second} ↓"
         }
+        fun bytesText(bytes: Long): String = formatBytes(bytes)
         fun render() {
-            val (active, closed) = Connections.snapshot()
+            val snapshot = Connections.snapshotAll()
+            val active = snapshot.active
+            val closed = snapshot.closed
             styleFilters(active.size, closed.size)
             val shown = when (filter) {
                 0 -> active
                 1 -> closed
                 else -> active + closed
-            }.filter { !udpOnly || it.network == "udp" }.take(60)
+            }.filter { !udpOnly || it.network == "udp" }
             listBox.removeAllViews()
-            if (shown.isEmpty()) {
+            if (shown.isEmpty() && snapshot.groups.isEmpty()) {
                 listBox.addView(TextView(this).apply {
                     text = L10n.t("No connections")
                     textSize = DesignTokens.Type.Body
@@ -12017,31 +12028,64 @@ class MainActivity : Activity() {
                     append(Countries.nameOf(Engine.exitCountry))
                 }
                 if (Engine.activeName.isNotEmpty()) {
-                    if (isNotEmpty()) append(" · ")
+                    if (isNotEmpty()) append(" \u00b7 ")
                     append(Engine.activeName)
                 }
             }
-            for (entry in shown) {
+            if (!expansionSeeded && snapshot.groups.isNotEmpty()) {
+                expansionSeeded = true
+                expandedApps.add(snapshot.groups.first().uid)
+            }
+            val shownByUid = shown.groupBy { it.uid }
+            var renderedRows = 0
+            for (group in snapshot.groups) {
+                val rows = shownByUid[group.uid].orEmpty()
+                // Filters narrow destination rows; a group with
+                // no row under the filter hides, totals stay
+                // session totals on the groups that show.
+                if (rows.isEmpty()) continue
+                if (renderedRows >= 60) break
                 val card = cleanCard()
-                if (entry.closed) card.alpha = 0.6f
-                val top = LinearLayout(this).apply {
+                val expanded = group.uid in expandedApps
+                val header = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    isClickable = true
+                    setOnClickListener {
+                        if (expanded) expandedApps.remove(group.uid)
+                        else expandedApps.add(group.uid)
+                        render()
+                    }
+                }
+                val identity = appIdentityCache.getOrPut(group.packageName) {
+                    val drawable = runCatching {
+                        if (group.packageName.isNotEmpty()) {
+                            packageManager.getApplicationIcon(group.packageName)
+                        } else {
+                            packageManager.defaultActivityIcon
+                        }
+                    }.getOrNull()
+                    val label = runCatching {
+                        if (group.packageName.isNotEmpty()) {
+                            packageManager.getApplicationLabel(
+                                packageManager.getApplicationInfo(group.packageName, 0),
+                            ).toString()
+                        } else {
+                            L10n.t("Unknown app")
+                        }
+                    }.getOrDefault(group.packageName.ifEmpty { L10n.t("Unknown app") })
+                    drawable to label
                 }
                 val icon = ImageView(this).apply {
-                    val drawable = runCatching {
-                        if (entry.packageName.isNotEmpty()) {
-                            packageManager.getApplicationIcon(entry.packageName)
-                        } else null
-                    }.getOrNull()
-                    if (drawable != null) setImageDrawable(drawable)
+                    if (identity.first != null) setImageDrawable(identity.first)
                 }
-                top.addView(icon, LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                header.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
                     marginEnd = pctW(0.03f)
                 })
+                val label = identity.second
                 val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                 texts.addView(TextView(this).apply {
-                    text = "${entry.network}://${entry.remoteHost}:${entry.remotePort}"
+                    text = label
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniSemiBold
                     maxLines = 1
@@ -12049,32 +12093,115 @@ class MainActivity : Activity() {
                     setTextColor(palette.onSurface)
                 })
                 texts.addView(TextView(this).apply {
-                    text = listOf(entry.packageName, rateText(entry))
-                        .filter { it.isNotEmpty() }.joinToString(" · ")
+                    text = listOf(
+                        group.packageName,
+                        "${L10n.t("Active")} ${group.activeCount}",
+                    ).filter { it.isNotEmpty() }.joinToString(" \u00b7 ")
                     textSize = DesignTokens.Type.Detail
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setTextColor(palette.onSurfaceVariant)
                 })
-                top.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                top.addView(TextView(this).apply {
-                    text = if (entry.closed) L10n.t("Closed") else relativeTime(entry.firstSeenMs)
+                texts.addView(TextView(this).apply {
+                    // Session totals since connect, inner chain
+                    // traffic, labelled as such in the note.
+                    text = "${L10n.t("Sent")} ${bytesText(group.sentBytes)} \u2191  " +
+                        "${L10n.t("Received")} ${bytesText(group.receivedBytes)} \u2193"
                     textSize = DesignTokens.Type.Detail
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                     setTextColor(palette.onSurfaceVariant)
                 })
-                card.addView(top)
-                if (exitChip.isNotEmpty()) {
-                    card.addView(TextView(this).apply {
-                        text = exitChip
-                        textSize = DesignTokens.Type.Detail
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                        setTextColor(palette.onSurfaceVariant)
-                        background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip + 4)
-                        setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), pctH(0.005f))
-                    }, topMarginParams())
+                header.addView(
+                    texts,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                val rate = formatRate(group.upRate)
+                val downRate = formatRate(group.downRate)
+                header.addView(TextView(this).apply {
+                    text = "${rate.first} ${rate.second} \u2191\n" +
+                        "${downRate.first} ${downRate.second} \u2193"
+                    textSize = DesignTokens.Type.Detail
+                    gravity = Gravity.END
+                    setTextColor(palette.onSurfaceVariant)
+                })
+                header.addView(TextView(this).apply {
+                    text = if (expanded) "\u25b4" else "\u25be"
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(pctW(0.02f), 0, 0, 0)
+                })
+                card.addView(header)
+                if (expanded) {
+                    for (entry in rows.take(30)) {
+                        renderedRows++
+                        val row = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            if (entry.closed) alpha = 0.6f
+                            setPadding(pctW(0.04f), pctH(0.008f), 0, 0)
+                        }
+                        val top = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        top.addView(TextView(this).apply {
+                            text = "${entry.network}://${entry.displayHost}:${entry.remotePort}"
+                            textSize = DesignTokens.Type.Body
+                            typeface = rajdhaniSemiBold
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(palette.onSurface)
+                        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                        top.addView(TextView(this).apply {
+                            text = if (entry.closed) L10n.t("Closed")
+                            else relativeTime(entry.firstSeenMs)
+                            textSize = DesignTokens.Type.Detail
+                            setTextColor(palette.onSurfaceVariant)
+                        })
+                        row.addView(top)
+                        row.addView(TextView(this).apply {
+                            val parts = ArrayList<String>()
+                            if (entry.displayHost != entry.remoteHost) {
+                                parts.add(entry.remoteHost)
+                            }
+                            parts.add(rateText(entry))
+                            parts.add(
+                                "${bytesText(entry.upTotal)} \u2191  " +
+                                    "${bytesText(entry.downTotal)} \u2193",
+                            )
+                            text = parts.joinToString(" \u00b7 ")
+                            textSize = DesignTokens.Type.Detail
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(palette.onSurfaceVariant)
+                        })
+                        if (exitChip.isNotEmpty()) {
+                            row.addView(TextView(this).apply {
+                                text = exitChip
+                                textSize = DesignTokens.Type.Detail
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                setTextColor(palette.onSurfaceVariant)
+                                background = rounded(
+                                    palette.surfaceContainerHigh,
+                                    DesignTokens.Radius.Chip + 4,
+                                )
+                                setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), pctH(0.005f))
+                            }, topMarginParams())
+                        }
+                        card.addView(row)
+                    }
                 }
                 listBox.addView(card, topMarginParams())
+            }
+            if (listBox.childCount == 0) {
+                listBox.addView(TextView(this).apply {
+                    text = L10n.t("No connections")
+                    textSize = DesignTokens.Type.Body
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(0, pctH(0.03f), 0, pctH(0.03f))
+                })
             }
         }
         val handler = Handler(Looper.getMainLooper())

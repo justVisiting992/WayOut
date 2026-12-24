@@ -34,7 +34,32 @@ import java.util.concurrent.locks.ReentrantLock
 // Callers use the safe wrappers only; the raw externals bypass
 // the load guard and the singleton lock.
 object Zeptun {
-    external fun nativeStart(service: Any?, fd: Int, config: String?): Int
+    /**
+     * Flow observer (WayOut adaptation, user order
+     * 2026-12-24): the CI-built JNI bridge registers
+     * zeptun_set_flow_callback before the engine starts and
+     * forwards every new TCP/UDP tuple here, always proxying
+     * as configured. Called inline on the engine worker
+     * thread: enqueue only, never block, never throw.
+     * Address arrays are raw 4 or 16 byte literals, ports
+     * host order, protocol 6 or 17.
+     */
+    fun interface FlowHandler {
+        fun onFlow(
+            protocol: Int,
+            source: ByteArray,
+            sourcePort: Int,
+            destination: ByteArray,
+            destinationPort: Int,
+        )
+    }
+
+    external fun nativeStart(
+        service: Any?,
+        fd: Int,
+        config: String?,
+        flowHandler: FlowHandler?,
+    ): Int
     external fun nativeStop()
     external fun nativeVersion(): String
     external fun nativeCounter(index: Int): Long
@@ -87,7 +112,7 @@ object Zeptun {
      * -2 means the bridge state is unproven and the TUN fd must be
      * kept until a stop proves it down.
      */
-    fun startSafe(service: Any?, fd: Int, config: String?): Int {
+    fun startSafe(service: Any?, fd: Int, config: String?, flowHandler: FlowHandler? = null): Int {
         if (!ensureLoaded()) return -1
         if (isStopInFlight()) return -1
         if (!nativeLock.tryLock()) return -2
@@ -99,7 +124,7 @@ object Zeptun {
             if (isStopInFlight()) {
                 -1
             } else {
-                nativeStart(service, fd, config)
+                nativeStart(service, fd, config, flowHandler)
             }
         } catch (e: Throwable) {
             loadError = e.message ?: e.javaClass.simpleName

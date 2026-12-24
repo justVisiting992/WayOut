@@ -10,7 +10,10 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -42,12 +45,24 @@ import java.util.concurrent.atomic.AtomicReference
  * never logged: a connection list is browsing destinations.
  * If the tap cannot bind, the bridge keeps the old direct
  * road to Xray and the page simply stays empty, never a
- * broken tunnel for a list. Named limits: the owning app
- * cannot be known on this road (the bridge's SOCKS client
- * address replaces the app socket), so no package or icon is
- * dressed up; closing one connection stays impossible, so
- * no fake button. Proofs and cleanness dial Xray directly
- * and never appear as rows.
+ * broken tunnel for a list. Closing one connection stays
+ * impossible, so no fake button. Proofs and cleanness dial
+ * Xray directly and never appear as rows.
+ *
+ * App attribution (user order 2026-12-24), founded road read
+ * in Bettbox and sing-box: the bridge hands the original
+ * tuple to Kotlin at flow birth (Zeptun flow callback via
+ * the JNI shim, Hev flowCheck on the fallback road), the
+ * service resolves the owner UID immediately with
+ * getConnectionOwnerUid, and FlowAttribution joins that
+ * event to this tap's connection by protocol and destination
+ * FIFO in a short window. Per-app totals since connect sum
+ * this tap's counters by UID, separate from the capped row
+ * history. Plain-DNS answers at the tap recover FakeDNS
+ * domains, memory only. Attribution failure is soft: the
+ * row lands in the Unknown bucket and traffic never waits
+ * on a list. Destinations, domains, apps and totals are
+ * never logged and clear on disconnect.
  */
 object Connections {
     data class Entry(
@@ -61,7 +76,44 @@ object Connections {
         val closed: Boolean,
         val upRate: Long,
         val downRate: Long,
+        val uid: Int = FlowAttribution.UNKNOWN_UID,
+        val displayHost: String = remoteHost,
+        val upTotal: Long = 0,
+        val downTotal: Long = 0,
     )
+
+    /** One app group: session totals plus live shape. */
+    data class AppGroup(
+        val uid: Int,
+        val packageName: String,
+        val activeCount: Int,
+        val sentBytes: Long,
+        val receivedBytes: Long,
+        val upRate: Long,
+        val downRate: Long,
+        val lastSeenMs: Long,
+    )
+
+    data class Snapshot(
+        val active: List<Entry>,
+        val closed: List<Entry>,
+        val groups: List<AppGroup>,
+    )
+
+    /**
+     * Owner lookup injected by the VPN service, the only
+     * caller Android allows: protocol is IPPROTO_TCP or
+     * IPPROTO_UDP, addresses are the original TUN tuple.
+     * Returns the UID or a negative unknown. Called on the
+     * attribution thread at flow birth, never on a bridge
+     * callback thread and never on the data path.
+     */
+    @Volatile
+    var uidResolver: ((Int, InetAddress, Int, InetAddress, Int) -> Int)? = null
+
+    /** UID to first package name, injected by the service. */
+    @Volatile
+    var packageResolver: ((Int) -> String?)? = null
 
     private const val TAP_PORT = 11078
     private const val MAX_HISTORY = 200
@@ -78,6 +130,8 @@ object Connections {
         val upBytes = AtomicLong(0)
         val downBytes = AtomicLong(0)
         @Volatile var closed: Boolean = false
+        @Volatile var uid: Int = FlowAttribution.UNKNOWN_UID
+        @Volatile var packageName: String = ""
         var snapUp: Long = 0
         var snapDown: Long = 0
         var snapMs: Long = firstSeenMs
@@ -86,6 +140,137 @@ object Connections {
     private val live = ConcurrentHashMap<String, Live>()
     private val history = ArrayDeque<Entry>()
     private val seq = AtomicLong(0)
+    private val correlator = FlowAttribution.Correlator()
+    private val totals = FlowAttribution.Totals()
+    private val dnsNames = FlowAttribution.DnsNameMap()
+    private val uidPackages = ConcurrentHashMap<Int, String>()
+
+    @Volatile
+    private var bypassLanFilter = false
+
+    @Volatile
+    private var sessionActive = false
+
+    /**
+     * Attribution work queue: flow callbacks only enqueue,
+     * UID resolution runs here immediately after flow birth
+     * while the app socket lives. A full queue drops
+     * attribution into Unknown; the list never slows traffic.
+     */
+    private val attributionExecutor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(512),
+        { runnable ->
+            Thread(runnable, "connections-attribution").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.DiscardPolicy(),
+    )
+
+    /**
+     * Session boundary for totals since connect. Raise may
+     * repeat inside one session; totals reset only on the
+     * first raise after a disconnect cleared them.
+     */
+    @Synchronized
+    fun beginSession(bypassLan: Boolean) {
+        bypassLanFilter = bypassLan
+        sessionActive = true
+    }
+
+    /** Disconnect clears every destination, app and total. */
+    @Synchronized
+    fun endSession() {
+        sessionActive = false
+        live.clear()
+        history.clear()
+        correlator.clear()
+        totals.clear()
+        dnsNames.clear()
+        uidPackages.clear()
+    }
+
+    /**
+     * One bridge flow at birth. Enqueue only: the callback
+     * threads (Zeptun worker, Hev guard) must not block.
+     * Address bytes are raw 4 or 16 byte literals; anything
+     * else is ignored into Unknown, never guessed. Hev's
+     * encoding is undocumented in the shim, so the strict
+     * shape check is the contract until device proof.
+     */
+    fun onFlow(
+        protocol: Int,
+        source: ByteArray,
+        sourcePort: Int,
+        destination: ByteArray,
+        destinationPort: Int,
+    ) {
+        val network = when (protocol) {
+            6 -> "tcp"
+            17 -> "udp"
+            else -> return
+        }
+        if (source.size != 4 && source.size != 16) return
+        if (destination.size != 4 && destination.size != 16) return
+        if (sourcePort !in 0..65535 || destinationPort !in 0..65535) return
+        val srcBytes = source.copyOf()
+        val dstBytes = destination.copyOf()
+        val atMs = System.currentTimeMillis()
+        runCatching {
+            attributionExecutor.execute {
+                resolveFlow(network, protocol, srcBytes, sourcePort, dstBytes, destinationPort, atMs)
+            }
+        }
+    }
+
+    private fun resolveFlow(
+        network: String,
+        protocol: Int,
+        source: ByteArray,
+        sourcePort: Int,
+        destination: ByteArray,
+        destinationPort: Int,
+        atMs: Long,
+    ) {
+        val src = runCatching { InetAddress.getByAddress(source) }.getOrNull() ?: return
+        val dst = runCatching { InetAddress.getByAddress(destination) }.getOrNull() ?: return
+        val destHost = dst.hostAddress ?: return
+        if (bypassLanFilter && FlowAttribution.isLanDestination(destHost)) return
+        val uid = runCatching {
+            uidResolver?.invoke(protocol, src, sourcePort, dst, destinationPort)
+        }.getOrNull()?.takeIf { it >= 0 } ?: FlowAttribution.UNKNOWN_UID
+        if (uid != FlowAttribution.UNKNOWN_UID) {
+            val pkg = runCatching { packageResolver?.invoke(uid) }.getOrNull()
+            if (!pkg.isNullOrEmpty()) uidPackages[uid] = pkg
+        }
+        val claimId = correlator.offerFlow(
+            FlowAttribution.FlowEvent(network, destHost, destinationPort, uid, atMs),
+            System.currentTimeMillis(),
+        )
+        if (claimId != null) attach(claimId, uid)
+    }
+
+    private fun attach(id: String, uid: Int) {
+        val entry = live[id] ?: return
+        entry.uid = uid
+        entry.packageName = uidPackages[uid] ?: ""
+    }
+
+    /** Tap side of the join, at connection birth. */
+    private fun claim(entry: Live) {
+        val uid = correlator.offerClaim(
+            FlowAttribution.TapClaim(
+                entry.id, entry.network, entry.host, entry.port, entry.firstSeenMs,
+            ),
+            System.currentTimeMillis(),
+        )
+        if (uid != null) {
+            entry.uid = uid
+            entry.packageName = uidPackages[uid] ?: ""
+        }
+    }
+
+    private fun filtered(host: String): Boolean =
+        bypassLanFilter && FlowAttribution.isLanDestination(host)
 
     @Volatile
     private var tapStarted = false
@@ -124,6 +309,11 @@ object Connections {
             val idleClosed = entry.network == "udp" && now - entry.lastSeenMs > UDP_IDLE_CLOSE_MS
             if (entry.closed || idleClosed) {
                 if (live.remove(entry.id, entry)) {
+                    // Totals fold once, separate from the capped
+                    // history: eviction below never subtracts.
+                    totals.foldClosed(
+                        entry.uid, entry.upBytes.get(), entry.downBytes.get(),
+                    )
                     history.addFirst(entry.toEntry(now, closed = true))
                     while (history.size > MAX_HISTORY) history.removeLast()
                 }
@@ -138,6 +328,43 @@ object Connections {
     @Synchronized
     fun clearClosed() = history.clear()
 
+    /**
+     * Active, closed and per-app groups in one snapshot, so
+     * rates share one window. Groups sort by session total
+     * descending, Unknown last, then recent activity.
+     */
+    @Synchronized
+    fun snapshotAll(): Snapshot {
+        val (active, closed) = snapshot()
+        val liveTriples = live.values.map {
+            Triple(it.uid, it.upBytes.get(), it.downBytes.get())
+        }
+        val activeByUid = active.groupBy { it.uid }
+        val groups = totals.snapshot(liveTriples).map { total ->
+            val rows = activeByUid[total.uid].orEmpty()
+            AppGroup(
+                uid = total.uid,
+                packageName = uidPackages[total.uid]
+                    ?: rows.firstOrNull { it.packageName.isNotEmpty() }?.packageName
+                    ?: closed.firstOrNull {
+                        it.uid == total.uid && it.packageName.isNotEmpty()
+                    }?.packageName
+                    ?: "",
+                activeCount = rows.size,
+                sentBytes = total.sentBytes,
+                receivedBytes = total.receivedBytes,
+                upRate = rows.sumOf { it.upRate },
+                downRate = rows.sumOf { it.downRate },
+                lastSeenMs = rows.maxOfOrNull { it.lastSeenMs } ?: 0L,
+            )
+        }.sortedWith(
+            compareBy<AppGroup> { it.uid == FlowAttribution.UNKNOWN_UID }
+                .thenByDescending { it.sentBytes + it.receivedBytes }
+                .thenByDescending { it.lastSeenMs },
+        )
+        return Snapshot(active, closed, groups)
+    }
+
     private fun Live.toEntry(now: Long, closed: Boolean): Entry {
         val up = upBytes.get()
         val down = downBytes.get()
@@ -145,7 +372,14 @@ object Connections {
         val upRate = if (!closed && dt > 0) ((up - snapUp).coerceAtLeast(0) / dt).toLong() else 0L
         val downRate = if (!closed && dt > 0) ((down - snapDown).coerceAtLeast(0) / dt).toLong() else 0L
         snapUp = up; snapDown = down; snapMs = now
-        return Entry(id, network, host, port, "", firstSeenMs, lastSeenMs, closed, upRate, downRate)
+        return Entry(
+            id, network, host, port, packageName, firstSeenMs, lastSeenMs,
+            closed, upRate, downRate,
+            uid = uid,
+            displayHost = dnsNames.lookup(host, now) ?: host,
+            upTotal = up,
+            downTotal = down,
+        )
     }
 
     private fun acceptLoop(server: ServerSocket) {
@@ -249,9 +483,18 @@ object Connections {
                 "tcp/${seq.incrementAndGet()}", "tcp", host, port, System.currentTimeMillis(),
             )
             entry = liveEntry
-            live[liveEntry.id] = liveEntry
+            // Bypass-LAN noise rows are relayed, never recorded
+            // or counted. Kill switch turns the filter off at
+            // session begin, so captured LAN stays visible.
+            if (!filtered(host)) {
+                live[liveEntry.id] = liveEntry
+                claim(liveEntry)
+            }
             val downThread = Thread({
-                copyCounted(uin, cout, liveEntry.downBytes, liveEntry)
+                copyCounted(
+                    uin, cout, liveEntry.downBytes, liveEntry,
+                    dnsInspector = if (port == 53) TcpDnsInspector() else null,
+                )
                 runCatching { client.shutdownOutput() }
             }, "connections-tap-down").apply { isDaemon = true; start() }
             copyCounted(cin, uout, liveEntry.upBytes, liveEntry)
@@ -282,15 +525,23 @@ object Connections {
                 val from = packet.socketAddress as? InetSocketAddress ?: continue
                 if (from == relay) {
                     val dest = clientAddr.get() ?: continue
-                    val (host, port) = udpDest(buf, packet.length)
-                    if (host != null) countUdp(host, port, down = packet.length.toLong())
+                    val parsed = udpDest(buf, packet.length)
+                    if (parsed != null) {
+                        // Plain DNS answers recover FakeDNS
+                        // domains. Copy before the buffer is
+                        // reused; parse off the relay thread.
+                        if (parsed.port == 53) observeDns(buf, parsed.payloadOffset, packet.length)
+                        countUdp(dest, parsed.host, parsed.port, down = packet.length.toLong())
+                    }
                     runCatching {
                         udp.send(DatagramPacket(buf, packet.length, dest))
                     }
                 } else {
                     clientAddr.set(from)
-                    val (host, port) = udpDest(buf, packet.length)
-                    if (host != null) countUdp(host, port, up = packet.length.toLong())
+                    val parsed = udpDest(buf, packet.length)
+                    if (parsed != null) {
+                        countUdp(from, parsed.host, parsed.port, up = packet.length.toLong())
+                    }
                     runCatching {
                         udp.send(DatagramPacket(buf, packet.length, relay))
                     }
@@ -299,44 +550,100 @@ object Connections {
         }, "connections-tap-udp").apply { isDaemon = true; start() }
     }
 
-    private fun countUdp(host: String, port: Int, up: Long = 0, down: Long = 0) {
-        val id = "udp/$host:$port"
+    private fun countUdp(
+        client: InetSocketAddress,
+        host: String,
+        port: Int,
+        up: Long = 0,
+        down: Long = 0,
+    ) {
+        if (filtered(host)) return
+        // Keyed by association client plus destination: the
+        // old destination-only key merged every app into one
+        // row and made attribution impossible.
+        val id = "udp/${client.address.hostAddress}:${client.port}/$host:$port"
         val now = System.currentTimeMillis()
-        val entry = live.computeIfAbsent(id) { Live(id, "udp", host, port, now) }
+        var created = false
+        val entry = live.computeIfAbsent(id) {
+            created = true
+            Live(id, "udp", host, port, now)
+        }
+        if (created) claim(entry)
         entry.lastSeenMs = now
         if (up > 0) entry.upBytes.addAndGet(up)
         if (down > 0) entry.downBytes.addAndGet(down)
     }
 
+    private fun observeDns(buf: ByteArray, offset: Int, length: Int) {
+        if (offset < 0 || offset >= length) return
+        val message = buf.copyOfRange(offset, length)
+        runCatching {
+            attributionExecutor.execute {
+                dnsNames.observe(message, message.size, System.currentTimeMillis())
+            }
+        }
+    }
+
+    /**
+     * TCP DNS is length-prefixed messages. Bounded
+     * reassembly on the down leg only; malformation drops
+     * the inspector, never the connection.
+     */
+    private class TcpDnsInspector {
+        private var pending = ByteArray(0)
+
+        fun feed(buf: ByteArray, length: Int) {
+            if (pending.size + length > 65_537) {
+                pending = ByteArray(0)
+                return
+            }
+            pending += buf.copyOf(length)
+            while (pending.size >= 2) {
+                val messageLength =
+                    ((pending[0].toInt() and 0xff) shl 8) or (pending[1].toInt() and 0xff)
+                if (messageLength <= 0 || pending.size < 2 + messageLength) break
+                val message = pending.copyOfRange(2, 2 + messageLength)
+                pending = pending.copyOfRange(2 + messageLength, pending.size)
+                runCatching {
+                    attributionExecutor.execute {
+                        dnsNames.observe(message, message.size, System.currentTimeMillis())
+                    }
+                }
+            }
+        }
+    }
+
+    private data class UdpDest(val host: String, val port: Int, val payloadOffset: Int)
+
     /** SOCKS UDP header: RSV(2) FRAG(1) ATYP DST.ADDR DST.PORT. */
-    private fun udpDest(buf: ByteArray, length: Int): Pair<String?, Int> {
-        if (length < 4) return null to 0
+    private fun udpDest(buf: ByteArray, length: Int): UdpDest? {
+        if (length < 4) return null
         val atyp = buf[3].toInt() and 0xff
         var offset = 4
         val host = when (atyp) {
             1 -> {
-                if (length < offset + 6) return null to 0
+                if (length < offset + 6) return null
                 val ip = InetAddress.getByAddress(buf.copyOfRange(offset, offset + 4)).hostAddress
                 offset += 4
                 ip
             }
             3 -> {
                 val len = buf[offset].toInt() and 0xff
-                if (length < offset + 1 + len + 2) return null to 0
+                if (length < offset + 1 + len + 2) return null
                 val name = String(buf, offset + 1, len, Charsets.UTF_8)
                 offset += 1 + len
                 name
             }
             4 -> {
-                if (length < offset + 18) return null to 0
+                if (length < offset + 18) return null
                 val ip = InetAddress.getByAddress(buf.copyOfRange(offset, offset + 16)).hostAddress
                 offset += 16
                 ip
             }
-            else -> return null to 0
-        }
+            else -> return null
+        } ?: return null
         val port = ((buf[offset].toInt() and 0xff) shl 8) or (buf[offset + 1].toInt() and 0xff)
-        return host to port
+        return UdpDest(host, port, offset + 2)
     }
 
     private fun hostOf(atyp: Int, addrBytes: ByteArray): String = when (atyp) {
@@ -347,7 +654,11 @@ object Connections {
     }
 
     private fun copyCounted(
-        input: InputStream, output: OutputStream, counter: AtomicLong, entry: Live,
+        input: InputStream,
+        output: OutputStream,
+        counter: AtomicLong,
+        entry: Live,
+        dnsInspector: TcpDnsInspector? = null,
     ) {
         val buf = ByteArray(32_768)
         try {
@@ -357,6 +668,7 @@ object Connections {
                 if (read == 0) continue
                 output.write(buf, 0, read)
                 output.flush()
+                dnsInspector?.let { runCatching { it.feed(buf, read) } }
                 counter.addAndGet(read.toLong())
                 entry.lastSeenMs = System.currentTimeMillis()
             }

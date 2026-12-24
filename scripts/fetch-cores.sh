@@ -10,7 +10,11 @@
 #   app/libs/libv2ray.aar                              AndroidLibXrayLite
 #   app/src/main/jniLibs/<abi>/libaether.so            Aether
 #   app/src/main/jniLibs/<abi>/libzeptun.so            Zeptun
-#   app/src/main/jniLibs/<abi>/libzeptun-jni.so        Zeptun JNI
+#   app/src/main/jniLibs/<abi>/libzeptun-jni.so        Zeptun JNI,
+#     built by scripts/build-zeptun-jni.sh after this fetch,
+#     never copied from the zip: the zip bridge statically
+#     links its own engine copy, so the flow callback could
+#     never reach the running engine through it.
 #   app/src/main/jniLibs/<abi>/libhev-socks5-tunnel.so hev fallback
 # <abi> is arm64-v8a and armeabi-v7a, the two shipped splits.
 # AndroidLibXrayLite's one AAR already carries libgojni.so for
@@ -89,11 +93,15 @@ echo "Zeptun $ZEPTUN_VERSION"
 fetch "$ZEPTUN_URL" "$ZEPTUN_SHA256" "$work/zeptun.zip"
 unzip -o -q "$work/zeptun.zip" -d "$work/zeptun"
 cp "$work/zeptun/jniLibs/arm64-v8a/libzeptun.so" \
-  "$work/zeptun/jniLibs/arm64-v8a/libzeptun-jni.so" \
   app/src/main/jniLibs/arm64-v8a/
 cp "$work/zeptun/jniLibs/armeabi-v7a/libzeptun.so" \
-  "$work/zeptun/jniLibs/armeabi-v7a/libzeptun-jni.so" \
   app/src/main/jniLibs/armeabi-v7a/
+# The vendored header must be the pinned zip's header.
+echo "$ZEPTUN_HEADER_SHA256  $work/zeptun/zeptun.h" | sha256sum -c -
+# No stale bridge survives: a skipped shim build must fail
+# verify, never silently ship the old static-copy bridge.
+rm -f app/src/main/jniLibs/arm64-v8a/libzeptun-jni.so \
+  app/src/main/jniLibs/armeabi-v7a/libzeptun-jni.so
 
 echo "hev-socks5-tunnel $HEV_VERSION"
 fetch "$HEV_URL" "$HEV_SHA256" "$work/hev-arm64.zip"

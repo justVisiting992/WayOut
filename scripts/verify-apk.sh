@@ -583,6 +583,21 @@ seed_extract="$(mktemp)"
 trap 'rm -f "$seed_extract"' EXIT
 unzip -p "$apk" "assets/mixed_seed.txt" > "$seed_extract"
 validate_seed "$seed_extract"
+# Zeptun bridge symbol pin on what shipped: the CI-built
+# bridge must need the shared core and reference the flow
+# callback. The release zip's static-copy bridge needs no
+# libzeptun.so, so its return fails here, not on a phone.
+jni_extract="$(mktemp)"
+trap 'rm -f "$seed_extract" "$jni_extract"' EXIT
+unzip -p "$apk" "lib/$abi/libzeptun-jni.so" > "$jni_extract"
+python3 - "$jni_extract" <<'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+for needle in (b"libzeptun.so", b"zeptun_set_flow_callback", b"JNI_OnLoad"):
+    if needle not in data:
+        print(f"::error::libzeptun-jni.so lacks {needle.decode()}", file=sys.stderr)
+        sys.exit(1)
+PYEOF
 echo "APK contents OK: seed list validated and $abi cores present, no foreign ABI"
 
 # Section 7: release signing certificate against the pin.

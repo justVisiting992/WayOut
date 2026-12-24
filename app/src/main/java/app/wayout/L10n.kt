@@ -872,6 +872,11 @@ object L10n {
         "Just now" to "همین حالا",
         "No connections" to "اتصالی نیست",
         "Connections stay in memory only." to "اتصال‌ها فقط در حافظه می‌مانند.",
+        "Totals count traffic since connect. Connections stay in memory only." to
+            "مجموع‌ها ترافیک از زمان اتصال را حساب می‌کنند. اتصال‌ها فقط در حافظه می‌مانند.",
+        "Unknown app" to "برنامهٔ ناشناس",
+        "Sent" to "ارسال‌شده",
+        "Received" to "دریافت‌شده",
         "Light test" to "تست سبک",
         "Light test uses up to 12 MB download and 6 MB upload, 18 MB in total." to
             "تست سبک حداکثر 12 MB دانلود و 6 MB آپلود مصرف می‌کند، در مجموع 18 MB.",
@@ -1355,6 +1360,11 @@ object L10n {
         "Just now" to "刚刚",
         "No connections" to "暂无连接",
         "Connections stay in memory only." to "连接仅保存在内存中。",
+        "Totals count traffic since connect. Connections stay in memory only." to
+            "总计统计连接以来的流量。连接仅保存在内存中。",
+        "Unknown app" to "未知应用",
+        "Sent" to "已发送",
+        "Received" to "已接收",
         "Light test" to "轻量测速",
         "Light test uses up to 12 MB download and 6 MB upload, 18 MB in total." to "轻量测速最多使用 12 MB 下载和 6 MB 上传流量，合计 18 MB。",
         "Start speed test" to "开始测速",
@@ -1817,6 +1827,11 @@ object L10n {
         "Just now" to "Только что",
         "No connections" to "Нет соединений",
         "Connections stay in memory only." to "Соединения хранятся только в памяти.",
+        "Totals count traffic since connect. Connections stay in memory only." to
+            "Итоги считают трафик с момента подключения. Соединения хранятся только в памяти.",
+        "Unknown app" to "Неизвестное приложение",
+        "Sent" to "Отправлено",
+        "Received" to "Получено",
         "Light test" to "Лёгкий тест",
         "Light test uses up to 12 MB download and 6 MB upload, 18 MB in total." to "Лёгкий тест использует до 12 МБ на скачивание и 6 МБ на отдачу, всего 18 МБ.",
         "Start speed test" to "Запустить тест скорости",
