@@ -232,10 +232,31 @@ object RoutingRules {
     /** Contract: distinct direct domain scopes, preset order; DnsConfig is the consumer. */
     fun directDomains(): List<String> = directDomainList
 
-    /** The "direct" outbound the preset's direct rules name: a plain freedom outbound. */
+    /**
+     * The "direct" outbound the preset's direct rules name.
+     * domainStrategy UseIP: a direct name that reaches this
+     * outbound as a name (sniffed, or a fakedns name restored
+     * by destOverride) resolves through the built-in DNS,
+     * whose domestic scope answers direct names on the
+     * domestic road, instead of the freedom outbound handing
+     * the name to the system resolver or failing on it. The
+     * fakedns server in that same built-in DNS is scoped to
+     * the same direct domains and stands ahead of the
+     * domestic servers, so the config shape test pins the
+     * domestic scope, skipFallback and finalQuery beside it;
+     * that internal resolution never answers a fake address
+     * back into this outbound is a device proof, not a
+     * shape claim.
+     */
     fun directOutbound(): JsonObject = buildJsonObject {
         put("protocol", "freedom")
         put("tag", "direct")
+        put(
+            "settings",
+            buildJsonObject {
+                put("domainStrategy", "UseIP")
+            },
+        )
     }
 
     /** Direct domain rules as separate lists, PattNG per-rule domestic DNS servers. */

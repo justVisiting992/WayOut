@@ -3605,13 +3605,14 @@ object Engine {
             .getString(KEY_GPS_PICKED_LNG, "") ?: ""
 
     fun gpsDesired(context: Context): GpsSpoofPolicy.Desired =
+        // Simplified GPS (user order): one switch, the
+        // point always follows the proven exit country.
+        // A picked point saved by an older build is
+        // ignored here and cleared on the next save.
         GpsSpoofPolicy.Desired(
             enabled = gpsEnabled(context),
-            source = gpsSource(context),
-            picked = GpsSpoofPolicy.parsePoint(
-                gpsPickedLatitude(context),
-                gpsPickedLongitude(context),
-            ),
+            source = GpsSpoofPolicy.Source.FOLLOW_EXIT,
+            picked = null,
         )
 
     fun setGpsSpoofing(
@@ -3623,9 +3624,9 @@ object Engine {
     ) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_GPS_ENABLED, enabled)
-            .putString(KEY_GPS_SOURCE, GpsSpoofPolicy.storedSource(source))
-            .putString(KEY_GPS_PICKED_LAT, pickedLatitude.trim())
-            .putString(KEY_GPS_PICKED_LNG, pickedLongitude.trim())
+            .putString(KEY_GPS_SOURCE, "follow")
+            .remove(KEY_GPS_PICKED_LAT)
+            .remove(KEY_GPS_PICKED_LNG)
             .apply()
         LivingLog.log(
             "APP", "gps spoofing settings saved",

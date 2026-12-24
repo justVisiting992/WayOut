@@ -84,11 +84,12 @@ class GpsSpoofTest {
                 appliedPoint = CountryCoordinates.pointOf("DE"),
             ),
         )
-        assertEquals(GpsSpoofPolicy.Action.RESTORE, held.action)
+        // Keep last proven point through the hold gap.
+        assertEquals(GpsSpoofPolicy.Action.KEEP, held.action)
     }
 
     @Test
-    fun unknownExitWaitsAndRestoresTheGap() {
+    fun unknownExitKeepsLastProvenPointThroughGap() {
         val d = GpsSpoofPolicy.decide(
             follow,
             facts(
@@ -97,8 +98,9 @@ class GpsSpoofTest {
                 appliedPoint = CountryCoordinates.pointOf("DE"),
             ),
         )
-        assertEquals(GpsSpoofPolicy.Standing.WAITING_EXIT, d.standing)
-        assertEquals(GpsSpoofPolicy.Action.RESTORE, d.action)
+        assertEquals(GpsSpoofPolicy.Standing.APPLIED, d.standing)
+        assertEquals(GpsSpoofPolicy.Action.KEEP, d.action)
+        assertEquals("DE", d.country)
     }
 
     @Test
@@ -214,6 +216,22 @@ class GpsSpoofTest {
             GpsSpoofPolicy.Source.FOLLOW_EXIT,
             GpsSpoofPolicy.sourceOf(null),
         )
+    }
+
+    @Test
+    fun proxySplitAndLocationOffAreNamed() {
+        val proxy = GpsSpoofPolicy.decide(
+            follow,
+            GpsSpoofPolicy.Facts(true, true, false, "DE", true, null, null,
+                proxyOrSplit = true),
+        )
+        assertEquals(GpsSpoofPolicy.Standing.STAND_DOWN_PROXY_SPLIT, proxy.standing)
+        val off = GpsSpoofPolicy.decide(
+            follow,
+            GpsSpoofPolicy.Facts(true, true, false, "DE", true, null, null,
+                locationEnabled = false),
+        )
+        assertEquals(GpsSpoofPolicy.Standing.LOCATION_OFF, off.standing)
     }
 
     @Test

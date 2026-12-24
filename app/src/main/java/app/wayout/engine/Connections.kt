@@ -135,6 +135,8 @@ object Connections {
         var snapUp: Long = 0
         var snapDown: Long = 0
         var snapMs: Long = firstSeenMs
+        var lastUpRate: Long = 0
+        var lastDownRate: Long = 0
     }
 
     private val live = ConcurrentHashMap<String, Live>()
@@ -369,9 +371,23 @@ object Connections {
         val up = upBytes.get()
         val down = downBytes.get()
         val dt = (now - snapMs) / 1000.0
-        val upRate = if (!closed && dt > 0) ((up - snapUp).coerceAtLeast(0) / dt).toLong() else 0L
-        val downRate = if (!closed && dt > 0) ((down - snapDown).coerceAtLeast(0) / dt).toLong() else 0L
-        snapUp = up; snapDown = down; snapMs = now
+        // Rate window floor: an extra snapshot inside half
+        // a second (tab arrival beside the tick) reuses the
+        // last rates and leaves the window standing, so a
+        // short window cannot spike the displayed rate.
+        val upRate: Long
+        val downRate: Long
+        if (closed) {
+            upRate = 0L; downRate = 0L
+            snapUp = up; snapDown = down; snapMs = now
+        } else if (dt < 0.5) {
+            upRate = lastUpRate; downRate = lastDownRate
+        } else {
+            upRate = ((up - snapUp).coerceAtLeast(0) / dt).toLong()
+            downRate = ((down - snapDown).coerceAtLeast(0) / dt).toLong()
+            lastUpRate = upRate; lastDownRate = downRate
+            snapUp = up; snapDown = down; snapMs = now
+        }
         return Entry(
             id, network, host, port, packageName, firstSeenMs, lastSeenMs,
             closed, upRate, downRate,

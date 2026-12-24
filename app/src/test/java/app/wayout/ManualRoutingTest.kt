@@ -5,6 +5,7 @@ package app.wayout
 import app.wayout.engine.DnsConfig
 import app.wayout.engine.DnsTest
 import app.wayout.engine.ManualRouting
+import app.wayout.engine.RoutingRules
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -388,6 +389,9 @@ class ManualRoutingTest {
         assertEquals(2, DnsTest.parseAnswers(response, 0x1234))
         assertEquals(-1, DnsTest.parseAnswers(response, 0x9999))
         assertEquals(-1, DnsTest.parseAnswers(query, 0x1234))
+        val truncated = response.copyOf()
+        truncated[2] = 0x83.toByte()
+        assertEquals(-1, DnsTest.parseAnswers(truncated, 0x1234))
     }
 
     private fun serversOf(section: JsonObject): JsonArray = section["servers"]!!.jsonArray
@@ -478,20 +482,26 @@ class ManualRoutingTest {
         val fakednsDomains = fakedns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertTrue(fakednsDomains.contains("domain:ir"))
         assertTrue(fakednsDomains.contains("domain:example.com"))
-        // Preset domestic servers plus one manual domestic server,
-        // finalQuery only on the manual one, the last domestic.
+        // Bounded dedupe: one domestic object per server
+        // carrying the merged preset plus manual scope,
+        // finalQuery on the last, skipFallback throughout.
         val domestic = objects.filter {
             it["address"]!!.jsonPrimitive.content == "localhost"
         }
-        assertTrue(domestic.size >= 2)
+        assertEquals(1, domestic.size)
         assertEquals(
-            manual,
+            fakednsDomains,
             domestic.last()["domains"]!!.jsonArray.map { it.jsonPrimitive.content },
         )
-        assertEquals(
-            1,
-            domestic.count { it["finalQuery"]?.jsonPrimitive?.content == "true" },
-        )
         assertEquals("true", domestic.last()["finalQuery"]!!.jsonPrimitive.content)
+        assertEquals("true", domestic.last()["skipFallback"]!!.jsonPrimitive.content)
+        // Direct outbound resolves direct names through the
+        // built-in DNS domestic scope, not the system road.
+        val direct = RoutingRules.directOutbound()
+        assertEquals(
+            "UseIP",
+            direct["settings"]!!.jsonObject["domainStrategy"]!!
+                .jsonPrimitive.content,
+        )
     }
 }

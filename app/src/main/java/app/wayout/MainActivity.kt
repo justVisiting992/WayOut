@@ -229,7 +229,7 @@ class MainActivity : Activity() {
     private lateinit var notifNote: LinearLayout
     // Dismissed for this connection only: reset while Off, so the
     // next connect can remind once without nagging mid-session.
-    private var notifNoteDismissed: Boolean = false
+    private var notifNoteDismissed: Boolean = preservedNotifDismissed
     // The connected state's rings around the key: the calm breathing
     // pulse and the one-shot burst on entering CONNECTED. Both are
     // PulseRingViews animated through view properties only.
@@ -386,6 +386,7 @@ class MainActivity : Activity() {
     // restriction in system settings. Cleared on dismiss.
     private var batteryEntry: View? = null
     private var gpsStandingRefresh: (() -> Unit)? = null
+    private var dnsStatusRefresh: (() -> Unit)? = null
     // Bounded rechecks after returning from battery settings:
     // some OEM ROMs publish the exemption after onResume, and
     // one immediate read left the entry standing on a fixed
@@ -592,15 +593,24 @@ class MainActivity : Activity() {
     // Every layout length is relative: token dp values are fractions
     // of a 411dp reference width, scaled by the actual screen width.
     // Hairlines stay 1dp and touch targets keep the 48dp floor.
+    private var dpCacheKey: String = ""
+    private var dpCacheScale: Float = 1f
+    private var dpCacheDensity: Float = 1f
     private fun dp(value: Int): Int {
         val metrics = resources.displayMetrics
         if (value <= 1) return (value * metrics.density).toInt()
         // Window width, not full display width: in split screen the
         // app gets half the display and every length must scale to
         // the half it actually has.
-        val widthDp = resources.configuration.screenWidthDp.toFloat()
-            .takeIf { it > 0f } ?: (metrics.widthPixels / metrics.density)
-        val scale = (widthDp / 411f).coerceIn(0.85f, 1.15f)
+        val cacheKey = "${resources.configuration.screenWidthDp}/${metrics.density}"
+        if (cacheKey != dpCacheKey) {
+            dpCacheKey = cacheKey
+            dpCacheDensity = metrics.density
+            val widthDp = resources.configuration.screenWidthDp.toFloat()
+                .takeIf { it > 0f } ?: (metrics.widthPixels / metrics.density)
+            dpCacheScale = (widthDp / 411f).coerceIn(0.85f, 1.15f)
+        }
+        val scale = dpCacheScale
         val scaled = (value * metrics.density * scale).toInt()
         return if (value >= DesignTokens.Component.MinTouchDp) {
             maxOf(scaled, (DesignTokens.Component.MinTouchDp * metrics.density).toInt())
@@ -643,7 +653,11 @@ class MainActivity : Activity() {
 
     private fun pctH(fraction: Float): Int = (windowHeightPx() * fraction).toInt()
 
-    private fun pctW(fraction: Float): Int = (windowWidthPx() * fraction).toInt()
+    private fun pctW(fraction: Float): Int =
+        // Cap the basis: pctW padding on a tablet window
+        // overflowed chip rows; lengths stop growing past
+        // a large-phone width, weights take the rest.
+        (minOf(windowWidthPx(), layoutDp(600)) * fraction).toInt()
 
     /** A true density-independent length for the main layout. */
     private fun layoutDp(value: Int): Int =
@@ -1214,6 +1228,7 @@ class MainActivity : Activity() {
                 palette.outlineVariant,
             )
             setPaddingRelative(layoutDp(16), layoutDp(8), layoutDp(8), layoutDp(8))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             contentDescription =
                 L10n.t("Notifications are off. Tap to allow the persistent notification.")
             setOnClickListener { askNotificationsAgain() }
@@ -1237,6 +1252,7 @@ class MainActivity : Activity() {
             contentDescription = L10n.t("Close")
             setOnClickListener {
                 notifNoteDismissed = true
+                preservedNotifDismissed = true
                 refresh()
             }
         }
@@ -2537,9 +2553,9 @@ class MainActivity : Activity() {
         glowColorShown = color
         val incoming = if (glowOnFront) glowBack else glowFront
         val outgoing = if (glowOnFront) glowFront else glowBack
+        glowAnimator?.cancel()
         incoming.background = glowDrawable(color)
         glowOnFront = !glowOnFront
-        glowAnimator?.cancel()
         if (!animate || !ValueAnimator.areAnimatorsEnabled()) {
             incoming.alpha = 1f
             outgoing.alpha = 0f
@@ -2548,10 +2564,12 @@ class MainActivity : Activity() {
         }
         glowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = DesignTokens.Component.GlowFadeMs
+            val incomingFrom = incoming.alpha
+            val outgoingFrom = outgoing.alpha
             addUpdateListener { animator ->
                 val f = animator.animatedValue as Float
-                incoming.alpha = f
-                outgoing.alpha = 1f - f
+                incoming.alpha = incomingFrom + (1f - incomingFrom) * f
+                outgoing.alpha = outgoingFrom * (1f - f)
             }
             start()
         }
@@ -3084,7 +3102,10 @@ class MainActivity : Activity() {
         // connected with the permission denied (issue 2), below
         // the status row. Granted, dismissed or Off all hide it;
         // Off also re-arms it for the next connection.
-        if (displayPhase == Engine.Phase.OFF) notifNoteDismissed = false
+        if (displayPhase == Engine.Phase.OFF) {
+            notifNoteDismissed = false
+            preservedNotifDismissed = false
+        }
         if (::notifNote.isInitialized) {
             setVisibilityIfChanged(
                 notifNote,
@@ -4481,9 +4502,39 @@ class MainActivity : Activity() {
         init {
             pages.forEachIndexed { index, page ->
                 page.visibility = if (index == 0) View.VISIBLE else View.GONE
+                page.importantForAccessibility = if (index == 0) {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                } else {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                }
                 addView(page, LayoutParams(
                     LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
                 ))
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            // Height is the tallest page, measured even while
+            // GONE, so settling never jumps the sheet height
+            // and the drag never grows it mid-gesture.
+            var maxHeight = 0
+            for (page in pages) {
+                measureChild(page, widthMeasureSpec, heightMeasureSpec)
+                maxHeight = maxOf(maxHeight, page.measuredHeight)
+            }
+            setMeasuredDimension(
+                resolveSize(suggestedMinimumWidth, widthMeasureSpec),
+                resolveSize(maxHeight, heightMeasureSpec),
+            )
+        }
+
+        private fun markA11y(active: Int) {
+            pages.forEachIndexed { index, page ->
+                page.importantForAccessibility = if (index == active) {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                } else {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                }
             }
         }
 
@@ -4507,8 +4558,10 @@ class MainActivity : Activity() {
             // Incoming starts on the side it logically lives:
             // end side going forward in LTR, start side in RTL.
             val sign = if (forward != rtl) 1f else -1f
+            pages.forEach { it.animate().cancel() }
             currentPage = index
             onPageChanged(index)
+            markA11y(index)
             to.visibility = View.VISIBLE
             if (!animate || !ValueAnimator.areAnimatorsEnabled() || width == 0) {
                 from.visibility = View.GONE
@@ -4552,6 +4605,9 @@ class MainActivity : Activity() {
                         neighborFor(dx) >= 0
                     ) {
                         dragging = true
+                        // Rebase past the slop: the page must
+                        // not jump by the slop on takeover.
+                        downX += if (dx > 0) slopPx else -slopPx
                         targetPage = neighborFor(dx)
                         parent?.requestDisallowInterceptTouchEvent(true)
                         pages[targetPage].visibility = View.VISIBLE
@@ -4597,6 +4653,7 @@ class MainActivity : Activity() {
                     if (commit) {
                         currentPage = targetPage
                         onPageChanged(currentPage)
+                        markA11y(currentPage)
                         from.animate().translationX(-side)
                             .setDuration(DesignTokens.Motion.StandardMs)
                             .setInterpolator(DesignTokens.Motion.expandCurve())
@@ -7635,6 +7692,7 @@ class MainActivity : Activity() {
             cancelBatteryRechecks()
             batteryEntry = null
             gpsStandingRefresh = null
+            dnsStatusRefresh = null
             unregisterOverlay(OverlayKind.SETTINGS)
         }
         val panel = session.panel
@@ -7820,13 +7878,6 @@ class MainActivity : Activity() {
             ?: Engine.perAppSet(this@MainActivity).toMutableSet()
         var stagedGpsEnabled = restoredSettings?.gpsEnabled
             ?: Engine.gpsEnabled(this@MainActivity)
-        var stagedGpsSource = restoredSettings?.gpsSource
-            ?: Engine.gpsSource(this@MainActivity)
-        var stagedGpsLat = restoredSettings?.gpsLat
-            ?: Engine.gpsPickedLatitude(this@MainActivity)
-        var stagedGpsLng = restoredSettings?.gpsLng
-            ?: Engine.gpsPickedLongitude(this@MainActivity)
-        var gpsSearchQuery = restoredSettings?.gpsSearchQuery ?: ""
         var currentSubpage: String? = restoredSettings?.subpage
         // The installed app list, loaded once per panel on a background
         // thread and cached here for the panel's lifetime.
@@ -8197,27 +8248,6 @@ class MainActivity : Activity() {
                 ).show()
                 return@panelIconButton
             }
-            // GPS validation binds only while the picked point
-            // is the staged source, so a half-typed coordinate
-            // under follow-exit cannot trap unrelated saves.
-            // The bad field is named, nothing silently repaired.
-            if (stagedGpsSource == GpsSpoofPolicy.Source.PICKED) {
-                val badField = GpsSpoofPolicy.invalidField(stagedGpsLat, stagedGpsLng)
-                if (badField != null) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        L10n.t(
-                            if (badField == "latitude") {
-                                "Latitude must be a number from -90 to 90."
-                            } else {
-                                "Longitude must be a number from -180 to 180."
-                            },
-                        ),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    return@panelIconButton
-                }
-            }
             // Blank credentials keep the founded default: sharing
             // stays open with no password, never refused.
             val lanPortValue = if (stagedLanSharing) {
@@ -8300,14 +8330,11 @@ class MainActivity : Activity() {
             // own outcome. With no session it reconciles at
             // once here, so turning it off never waits.
             val gpsSettingsChanged =
-                stagedGpsEnabled != Engine.gpsEnabled(this@MainActivity) ||
-                    stagedGpsSource != Engine.gpsSource(this@MainActivity) ||
-                    stagedGpsLat.trim() != Engine.gpsPickedLatitude(this@MainActivity) ||
-                    stagedGpsLng.trim() != Engine.gpsPickedLongitude(this@MainActivity)
+                stagedGpsEnabled != Engine.gpsEnabled(this@MainActivity)
             if (gpsSettingsChanged) {
                 Engine.setGpsSpoofing(
-                    this@MainActivity, stagedGpsEnabled, stagedGpsSource,
-                    stagedGpsLat, stagedGpsLng,
+                    this@MainActivity, stagedGpsEnabled,
+                    GpsSpoofPolicy.Source.FOLLOW_EXIT, "", "",
                 )
                 val sessionStanding = Engine.phase != Engine.Phase.OFF &&
                     Engine.phase != Engine.Phase.FAILED
@@ -8432,6 +8459,8 @@ class MainActivity : Activity() {
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniBold
                     setTextColor(palette.onSurface)
+                    importantForAccessibility =
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
@@ -9053,7 +9082,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ))
         val routingBody = section(
-            "Routing",
+            "Routing and DNS",
             "Iranian and local sites and addresses open directly, and so does " +
                 "BitTorrent traffic. Ads are blocked, and UDP to port 443 is blocked. " +
                 "Names for the direct sites are resolved by this phone's own DNS, " +
@@ -9066,6 +9095,18 @@ class MainActivity : Activity() {
                 "directly and skip routing, and the entry port also skips your " +
                 "exit config.",
         )
+        // GPS spoofing entry directly after Routing and DNS
+        // (user order): opening it shows the explanation, one
+        // switch, and the Developer options button for the
+        // mock location app selection. Body filled below.
+        val locationBody = section(
+            "GPS spoofing",
+            "A VPN changes where your connection appears to come from. " +
+                "GPS spoofing can also move this phone's GPS location " +
+                "to your exit country while you are connected. " +
+                "Android needs WayOut picked as the mock location " +
+                "app in Developer options.",
+        )
         val splitBody = section(
             "Split tunneling",
             "Choose which apps use WayOut. Changes apply on the next connection. " +
@@ -9075,16 +9116,6 @@ class MainActivity : Activity() {
                 "password. Another app that knows a port can use it directly " +
                 "and skip these choices, and the entry port also skips your " +
                 "exit config.",
-        )
-        // Location: GPS spoofing, staged like every setting,
-        // applied or restored live at the tick. The card is
-        // created here so it stands after Split tunneling and
-        // before Share log; its body is filled below.
-        val locationBody = section(
-            "Location",
-            "A VPN changes where your connection appears to come from. " +
-                "GPS spoofing can also move this phone's GPS location " +
-                "while you are connected.",
         )
         // Share log lives here now, not on the main page: a card
         // with a Rajdhani label, but an action,
@@ -9111,8 +9142,7 @@ class MainActivity : Activity() {
                     stagedDomesticDnsMode, stagedDomesticDnsCustom,
                     stagedPerAppEnabled,
                     stagedPerAppBypass, stagedPerAppSet.toSet(),
-                    stagedGpsEnabled, stagedGpsSource,
-                    stagedGpsLat, stagedGpsLng,
+                    stagedGpsEnabled,
                 ).toString()
                 val savedSnapshot = listOf(
                     Engine.routingEnabled(this@MainActivity),
@@ -9136,9 +9166,6 @@ class MainActivity : Activity() {
                     Engine.perAppBypass(this@MainActivity),
                     Engine.perAppSet(this@MainActivity),
                     Engine.gpsEnabled(this@MainActivity),
-                    Engine.gpsSource(this@MainActivity),
-                    Engine.gpsPickedLatitude(this@MainActivity),
-                    Engine.gpsPickedLongitude(this@MainActivity),
                 ).toString()
                 if (stagedSnapshot != savedSnapshot &&
                     armedShareSnapshot != stagedSnapshot
@@ -9221,6 +9248,7 @@ class MainActivity : Activity() {
             )
             setOnCheckedChangeListener { _, isChecked ->
                 stagedRoutingEnabled = isChecked
+                dnsStatusRefresh?.invoke()
             }
         }
         routingSwitch.contentDescription = L10n.t("Routing")
@@ -9496,6 +9524,7 @@ class MainActivity : Activity() {
             "Manual bypass",
         ) { text ->
             stagedManualBypass = text
+            dnsStatusRefresh?.invoke()
             bypassValidationRun?.let { bypassValidation.removeCallbacks(it) }
             val run = Runnable { refreshBypassValidation() }
             bypassValidationRun = run
@@ -9660,11 +9689,11 @@ class MainActivity : Activity() {
         )
         val domesticDnsChoices = listOf(
             "system" to "System",
-            "alidns" to "AliDNS",
             "electro" to "Electro",
             "radar" to "Radar Game",
             "shecan" to "Shecan",
             "yandex" to "Yandex",
+            "alidns" to "AliDNS",
             "custom" to "Manual",
         )
         fun refreshDnsStatus() {
@@ -9676,6 +9705,7 @@ class MainActivity : Activity() {
                 dnsChoiceLabel(stagedDomesticDnsMode, domesticDnsChoices) + " · " +
                 L10n.t(if (fakeDnsOn) "FakeDNS on" else "FakeDNS off")
         }
+        dnsStatusRefresh = { refreshDnsStatus() }
         fun dnsManualBox(
             initial: String,
             onChange: (String) -> Unit,
@@ -9744,8 +9774,14 @@ class MainActivity : Activity() {
             val remoteManual = stagedManualDnsMode == "custom"
             val domesticManual = stagedDomesticDnsMode == "custom"
             if (animate) {
-                animateSubmenuBody(remoteManualBox, remoteManual)
-                animateSubmenuBody(domesticManualBox, domesticManual)
+                // Only the box that changed animates; the
+                // other must not flash on every pick.
+                if ((remoteManualBox.visibility == View.VISIBLE) != remoteManual) {
+                    animateSubmenuBody(remoteManualBox, remoteManual)
+                }
+                if ((domesticManualBox.visibility == View.VISIBLE) != domesticManual) {
+                    animateSubmenuBody(domesticManualBox, domesticManual)
+                }
             } else {
                 remoteManualBox.visibility = if (remoteManual) View.VISIBLE else View.GONE
                 domesticManualBox.visibility = if (domesticManual) View.VISIBLE else View.GONE
@@ -9792,6 +9828,7 @@ class MainActivity : Activity() {
         }
         addPressScale(dnsTestButton)
         var dnsTestRunning = false
+        var dnsTestGen = 0
         dnsTestButton.setOnClickListener {
             if (dnsTestRunning) return@setOnClickListener
             // The remote leg rides the serving core, so it
@@ -9806,6 +9843,7 @@ class MainActivity : Activity() {
                 stagedDomesticDnsMode, stagedDomesticDnsCustom,
             )
             dnsTestRunning = true
+            val testGen = ++dnsTestGen
             dnsTestButton.isEnabled = false
             dnsTestLine.text = L10n.t("Testing DNS...")
             Thread {
@@ -9826,16 +9864,28 @@ class MainActivity : Activity() {
                         else -> L10n.t("no answer")
                     }
                 }
-                val remoteText = if (connected) {
-                    leg(remoteServers) { DnsTest.testRemote(it) }
-                } else {
-                    L10n.t("connect first")
-                }
-                val domesticText = leg(domesticServers) { server ->
-                    if (server == "localhost") SystemDnsTest.test()
-                    else DnsTest.testDomestic(server)
-                }
+                // Legs in parallel, capped server lists, so
+                // one dead road does not serialize the other
+                // behind its timeouts.
+                var remoteText = L10n.t("connect first")
+                var domesticText = ""
+                val remoteThread = Thread {
+                    if (connected) {
+                        remoteText = leg(remoteServers.take(4)) { DnsTest.testRemote(it) }
+                    }
+                }.apply { isDaemon = true; start() }
+                val domesticThread = Thread {
+                    domesticText = leg(domesticServers.take(4)) { server ->
+                        if (server == "localhost") SystemDnsTest.test()
+                        else DnsTest.testDomestic(server)
+                    }
+                }.apply { isDaemon = true; start() }
+                remoteThread.join()
+                domesticThread.join()
                 runOnUiThread {
+                    if (testGen != dnsTestGen || !alive() ||
+                        !dnsTestButton.isAttachedToWindow
+                    ) return@runOnUiThread
                     dnsTestRunning = false
                     dnsTestButton.isEnabled = true
                     dnsTestLine.text = L10n.t("Remote") + ": " + remoteText +
@@ -9854,22 +9904,19 @@ class MainActivity : Activity() {
         syncDnsManualBoxes(animate = false)
 
 
-        // Location body: GPS spoofing on the founded mock
-        // location contract. Staged like every setting; the
-        // tick applies or restores live, and the standing
-        // line below always says what is true on the phone
-        // right now, staged state beside it, never blurred.
+        // Location body, simplified (user order): one GPS
+        // spoof switch, the point follows the proven exit
+        // country automatically, and only the necessary
+        // Developer options redirection, Windscribe-like.
+        // No coordinate picker, no country presets, no
+        // follow controls. Setup status is one line.
         locationBody.addView(manualNote(
             "While connected, WayOut can report a GPS location in " +
-                "your exit country, or a point you pick. It works " +
-                "only while connected: disconnecting restores your " +
-                "real location. WayOut never reads your real GPS position.",
+                "your exit country. It works only while connected: " +
+                "disconnecting restores your real location. " +
+                "WayOut never reads your real GPS position.",
         ))
         val gpsStandingLine = validationLine()
-        val gpsDifferLine = manualNote(
-            "Unsaved change: the tick applies it at once while " +
-                "connected. Closing without saving keeps the state above.",
-        )
         val gpsSetupLine = validationLine()
         var refreshGpsUi: () -> Unit = {}
         val gpsSwitch = paletteSwitch(stagedGpsEnabled) { isChecked ->
@@ -9877,373 +9924,10 @@ class MainActivity : Activity() {
             refreshGpsUi()
         }
         locationBody.addView(switchRow("GPS spoofing", gpsSwitch))
-        locationBody.addView(manualLabel("Spoofed location"))
-        val gpsSourceChoices = listOf(
-            GpsSpoofPolicy.Source.FOLLOW_EXIT to "Follow exit country",
-            GpsSpoofPolicy.Source.PICKED to "Picked point",
-        )
-        val gpsSourceMarks = ArrayList<TextView>()
-        val gpsSourceRows = ArrayList<LinearLayout>()
-        val gpsPickedBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        fun coordinateField(
-            initial: String,
-            label: String,
-            onChange: (String) -> Unit,
-        ): EditText = EditText(this).apply {
-            hint = L10n.t(label)
-            contentDescription = L10n.t(label)
-            setText(initial)
-            textSize = DesignTokens.Type.Detail
-            typeface = Typeface.MONOSPACE
-            setSingleLine(true)
-            gravity = Gravity.CENTER_VERTICAL or Gravity.LEFT
-            // Numbers, minus sign and decimal point are LTR
-            // technical text in every language, Latin digits.
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-            textDirection = View.TEXT_DIRECTION_LTR
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER or
-                android.text.InputType.TYPE_NUMBER_FLAG_SIGNED or
-                android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setTextColor(palette.onSurface)
-            setHintTextColor(palette.onSurfaceVariant)
-            background = rounded(
-                palette.surfaceContainerHigh, DesignTokens.Radius.Chip,
-                palette.outlineVariant,
-            )
-            setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
-            minHeight = dp(DesignTokens.Component.MinTouchDp)
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                override fun afterTextChanged(s: Editable?) {
-                    onChange(s?.toString().orEmpty())
-                }
-            })
-        }
-        val gpsValidation = validationLine()
-        val gpsLatField = coordinateField(stagedGpsLat, "Latitude") { text ->
-            stagedGpsLat = text
-            refreshGpsUi()
-        }
-        val gpsLngField = coordinateField(stagedGpsLng, "Longitude") { text ->
-            stagedGpsLng = text
-            refreshGpsUi()
-        }
-        fun fillPickedPoint(point: GpsSpoofPolicy.Point) {
-            stagedGpsLat = String.format(Locale.US, "%.4f", point.latitude)
-            stagedGpsLng = String.format(Locale.US, "%.4f", point.longitude)
-            gpsLatField.setText(stagedGpsLat)
-            gpsLngField.setText(stagedGpsLng)
-            stagedGpsSource = GpsSpoofPolicy.Source.PICKED
-            refreshGpsUi()
-        }
-        // Country preset picker on the swapContent road, no
-        // map: tiles would be network fetches revealing the
-        // area being picked. A preset fills the fields; the
-        // fields remain the truth that saves.
-        var gpsPresetViewCache: LinearLayout? = null
-        fun buildGpsPresetView(): LinearLayout {
-            gpsPresetViewCache?.let { return it }
-            val root = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-            val backRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
-                val states = StateListDrawable()
-                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
-                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
-                background = states
-                contentDescription = L10n.t("Back to settings")
-                setOnClickListener {
-                    currentSubpage = null
-                    swapContent(content)
-                }
-            }
-            addPressScale(backRow)
-            val backIcon = ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_back)
-                if (resources.configuration.layoutDirection ==
-                    View.LAYOUT_DIRECTION_RTL
-                ) {
-                    scaleX = -1f
-                }
-                setColorFilter(palette.onSurface)
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
-            backRow.addView(backIcon, LinearLayout.LayoutParams(dp(24), dp(24)))
-            backRow.addView(TextView(this@MainActivity).apply {
-                text = L10n.t("Settings")
-                textSize = DesignTokens.Type.Body
-                setTextColor(palette.onSurface)
-                setPaddingRelative(dp(DesignTokens.Space.S1), 0, 0, 0)
-            })
-            root.addView(backRow)
-            root.addView(manualNote(
-                "A preset fills the capital city point of that " +
-                    "country. You can edit the numbers after picking.",
-            ))
-            val rowsBox = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-            var shownCount = 60
-            fun matchingCodes(): List<String> {
-                val query = gpsSearchQuery.trim()
-                val codes = CountryCoordinates.codes()
-                    .sortedBy { Countries.nameOf(it) }
-                if (query.isEmpty()) return codes
-                return codes.filter {
-                    Countries.nameOf(it).contains(query, ignoreCase = true) ||
-                        it.equals(query, ignoreCase = true)
-                }
-            }
-            fun renderRows() {
-                rowsBox.removeAllViews()
-                val codes = matchingCodes()
-                for (code in codes.take(shownCount)) {
-                    val row = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                        setPadding(dp(DesignTokens.Space.S1), dp(10), dp(DesignTokens.Space.S1), dp(10))
-                        val states = StateListDrawable()
-                        states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
-                        states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
-                        background = states
-                        contentDescription = Countries.nameOf(code)
-                        setOnClickListener {
-                            CountryCoordinates.pointOf(code)?.let { point ->
-                                fillPickedPoint(point)
-                            }
-                            currentSubpage = null
-                            swapContent(content)
-                        }
-                    }
-                    addPressScale(row)
-                    row.addView(TextView(this@MainActivity).apply {
-                        text = Countries.flagOf(code)
-                        textSize = DesignTokens.Type.Body
-                        gravity = Gravity.CENTER
-                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    }, LinearLayout.LayoutParams(dp(36), LinearLayout.LayoutParams.WRAP_CONTENT))
-                    row.addView(TextView(this@MainActivity).apply {
-                        text = Countries.nameOf(code)
-                        textSize = DesignTokens.Type.Body
-                        setTextColor(palette.onSurface)
-                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    row.addView(TextView(this@MainActivity).apply {
-                        text = code
-                        textSize = DesignTokens.Type.Detail
-                        setTextColor(palette.onSurfaceVariant)
-                        layoutDirection = View.LAYOUT_DIRECTION_LTR
-                    })
-                    rowsBox.addView(row)
-                }
-                if (codes.size > shownCount) {
-                    val more = codes.size - shownCount
-                    val moreRow = TextView(this@MainActivity).apply {
-                        text = L10n.t("Show more countries ($more more)")
-                        textSize = DesignTokens.Type.Body
-                        setTextColor(palette.primary)
-                        gravity = Gravity.CENTER
-                        minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                        setPadding(0, dp(12), 0, dp(12))
-                        setOnClickListener {
-                            shownCount += 60
-                            renderRows()
-                        }
-                    }
-                    rowsBox.addView(moreRow)
-                }
-            }
-            val search = EditText(this@MainActivity).apply {
-                hint = L10n.t("Search countries")
-                contentDescription = L10n.t("Search countries")
-                textSize = DesignTokens.Type.Detail
-                typeface = bodyFont
-                gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                textDirection = View.TEXT_DIRECTION_LOCALE
-                setSingleLine(true)
-                setTextColor(palette.onSurface)
-                setHintTextColor(palette.onSurfaceVariant)
-                background = rounded(palette.surfaceContainer, DesignTokens.Radius.Chip, palette.outlineVariant)
-                setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
-                minHeight = dp(DesignTokens.Component.MinTouchDp)
-                if (gpsSearchQuery.isNotEmpty()) {
-                    setText(gpsSearchQuery)
-                    setSelection(gpsSearchQuery.length)
-                }
-                addTextChangedListener(object : TextWatcher {
-                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                    override fun afterTextChanged(s: Editable?) {
-                        gpsSearchQuery = s?.toString().orEmpty()
-                        shownCount = 60
-                        renderRows()
-                    }
-                })
-            }
-            root.addView(
-                search,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    setMargins(0, dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1))
-                },
-            )
-            root.addView(rowsBox)
-            renderRows()
-            gpsPresetViewCache = root
-            return root
-        }
-        fun markGpsSources() {
-            for ((index, choice) in gpsSourceChoices.withIndex()) {
-                val mark = gpsSourceMarks[index]
-                if (choice.first == stagedGpsSource) {
-                    mark.text = "●"
-                    mark.setTextColor(palette.primary)
-                } else {
-                    mark.text = "○"
-                    mark.setTextColor(palette.onSurfaceVariant)
-                }
-                if (index < gpsSourceRows.size) {
-                    gpsSourceRows[index].contentDescription = L10n.t(choice.second) +
-                        if (choice.first == stagedGpsSource) L10n.t(", selected") else ""
-                }
-            }
-            gpsPickedBox.visibility =
-                if (stagedGpsSource == GpsSpoofPolicy.Source.PICKED) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
-                }
-        }
-        for (choice in gpsSourceChoices) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
-                val states = StateListDrawable()
-                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
-                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
-                background = states
-                contentDescription = L10n.t(choice.second)
-                setOnClickListener {
-                    stagedGpsSource = choice.first
-                    refreshGpsUi()
-                }
-            }
-            addPressScale(row)
-            row.addView(
-                TextView(this).apply {
-                    text = L10n.t(choice.second)
-                    textSize = DesignTokens.Type.Body
-                    setTextColor(palette.onSurface)
-                },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-            )
-            val mark = TextView(this).apply {
-                textSize = DesignTokens.Type.Detail
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
-            gpsSourceMarks.add(mark)
-            gpsSourceRows.add(row)
-            row.addView(mark)
-            locationBody.addView(row)
-        }
-        gpsPickedBox.addView(manualNote(
-            "Latitude -90 to 90, longitude -180 to 180. A country " +
-                "preset fills the capital city point.",
-        ))
-        gpsPickedBox.addView(TextView(this).apply {
-            text = L10n.t("Latitude")
-            textSize = DesignTokens.Type.Body
-            setTextColor(palette.onSurface)
-            setPadding(0, dp(DesignTokens.Space.S1), 0, dp(4))
-        })
-        gpsPickedBox.addView(
-            gpsLatField,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-        gpsPickedBox.addView(TextView(this).apply {
-            text = L10n.t("Longitude")
-            textSize = DesignTokens.Type.Body
-            setTextColor(palette.onSurface)
-            setPadding(0, dp(DesignTokens.Space.S1), 0, dp(4))
-        })
-        gpsPickedBox.addView(
-            gpsLngField,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-        gpsPickedBox.addView(gpsValidation)
-        val gpsPresetButton = Button(this).apply {
-            text = L10n.t("Choose a country preset")
-            textSize = DesignTokens.Type.Body
-            isAllCaps = false
-            setTextColor(palette.primary)
-            background = rounded(
-                palette.surfaceContainerHigh, DesignTokens.Radius.Full,
-                palette.outlineVariant,
-            )
-            setOnClickListener {
-                currentSubpage = "gps"
-                swapContent(buildGpsPresetView())
-            }
-        }
-        gpsPickedBox.addView(
-            gpsPresetButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(DesignTokens.Component.MinTouchDp + 4),
-            ).apply { setMargins(0, dp(DesignTokens.Space.S1), 0, 0) },
-        )
-        val gpsUseExitButton = Button(this).apply {
-            text = L10n.t("Use current exit country")
-            textSize = DesignTokens.Type.Body
-            isAllCaps = false
-            setTextColor(palette.primary)
-            background = rounded(
-                palette.surfaceContainerHigh, DesignTokens.Radius.Full,
-                palette.outlineVariant,
-            )
-            setOnClickListener {
-                CountryCoordinates.pointOf(Engine.exitCountry)?.let { point ->
-                    fillPickedPoint(point)
-                }
-            }
-        }
-        gpsPickedBox.addView(
-            gpsUseExitButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(DesignTokens.Component.MinTouchDp + 4),
-            ).apply { setMargins(0, dp(DesignTokens.Space.S1), 0, 0) },
-        )
-        locationBody.addView(gpsPickedBox)
         locationBody.addView(gpsStandingLine)
-        locationBody.addView(gpsDifferLine)
-        locationBody.addView(manualLabel("Setup"))
-        locationBody.addView(manualNote(
-            "Android needs Developer options on and WayOut picked " +
-                "as the mock location app there. On Xiaomi: Settings, " +
-                "Additional settings, Developer options. The picker " +
-                "can sit under Debugging or near the bottom, under Location.",
-        ))
         locationBody.addView(gpsSetupLine)
         val developerOptionsButton = Button(this).apply {
-            text = L10n.t("Open Developer options")
+            text = L10n.t("Open mock location app selection")
             textSize = DesignTokens.Type.Body
             isAllCaps = false
             setTextColor(palette.onPrimary)
@@ -10252,15 +9936,14 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
             background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.primary, DesignTokens.Radius.Full))
             setOnClickListener {
-                // Dev mode off: About phone, where Build number
-                // lives. On: Developer options themselves.
-                val action = if (GpsSpoof.devOptionsEnabled(this@MainActivity)) {
-                    Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
-                } else {
-                    Settings.ACTION_DEVICE_INFO_SETTINGS
-                }
+                // Try Developer options first whatever the
+                // flag says (vendor and API 37 unknown):
+                // neutral fallback to About phone, where
+                // Build number lives, then a plain toast.
                 val opened = runCatching {
-                    startActivity(Intent(action))
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                }.isSuccess || runCatching {
+                    startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))
                 }.isSuccess
                 if (!opened) {
                     Toast.makeText(
@@ -10279,60 +9962,33 @@ class MainActivity : Activity() {
         )
         locationBody.addView(manualNote(
             "Limits: every spoofed fix is marked as mock, and some " +
-                "apps refuse mock locations. That cannot be bypassed. " +
-                "Wi-Fi and mobile scanning can still place this phone: " +
-                "turn scanning off in system Location settings for the " +
-                "closest match. Some apps cache the last position.",
+                "apps refuse mock locations. Wi-Fi and mobile scanning " +
+                "and fused location can still place this phone. " +
+                "Force-stopping WayOut can leave the mock standing " +
+                "until the next open restores it; in an emergency, " +
+                "turn location off in system settings.",
         ).apply { setPadding(0, dp(DesignTokens.Space.S1), 0, 0) })
         refreshGpsUi = {
-            markGpsSources()
-            val badField = if (stagedGpsSource == GpsSpoofPolicy.Source.PICKED) {
-                GpsSpoofPolicy.invalidField(stagedGpsLat, stagedGpsLng)
-            } else {
-                null
-            }
-            gpsValidation.text = when (badField) {
-                "latitude" -> L10n.t("Latitude must be a number from -90 to 90.")
-                "longitude" -> L10n.t("Longitude must be a number from -180 to 180.")
-                else -> ""
-            }
-            gpsValidation.setTextColor(palette.error)
-            gpsValidation.visibility =
-                if (badField == null) View.GONE else View.VISIBLE
-            val exitPoint = CountryCoordinates.pointOf(Engine.exitCountry)
-            gpsUseExitButton.isEnabled = exitPoint != null
-            gpsUseExitButton.alpha = if (exitPoint != null) 1f else 0.45f
-            // The actual state line: saved desired, live
-            // session facts and the controller standing,
-            // judged fresh so returning from Developer
-            // options corrects it without reopening the panel.
             val saved = Engine.gpsDesired(this@MainActivity)
             val mockHeld = GpsSpoof.isMockApp(this@MainActivity)
             gpsStandingLine.text = when {
-                GpsSpoof.standing == GpsSpoofPolicy.Standing.APPLIED &&
-                    GpsSpoof.appliedPicked ->
-                    L10n.t("Now: spoofing to your picked point.")
                 GpsSpoof.standing == GpsSpoofPolicy.Standing.APPLIED ->
                     L10n.t("Now: spoofing follows the exit country:") + " " +
                         Countries.nameOf(GpsSpoof.appliedCountry)
+                GpsSpoof.standing == GpsSpoofPolicy.Standing.LOCATION_OFF ->
+                    L10n.t("Now: location is off in system settings.")
+                GpsSpoof.standing == GpsSpoofPolicy.Standing.STAND_DOWN_PROXY_SPLIT ->
+                    L10n.t("Now: GPS spoofing stands down in proxy or split tunneling mode.")
                 !saved.enabled -> L10n.t("Now: GPS spoofing is off.")
                 !mockHeld -> L10n.t(
                     "Now: on, but WayOut is not the mock location app. " +
                         "Pick WayOut in Developer options.",
                 )
-                Engine.phase == Engine.Phase.OFF ||
-                    Engine.phase == Engine.Phase.FAILED ->
-                    L10n.t("Now: on, waiting for a connection.")
-                saved.source == GpsSpoofPolicy.Source.PICKED &&
-                    saved.picked == null ->
-                    L10n.t("Now: on, but the picked point is not valid.")
-                saved.source == GpsSpoofPolicy.Source.FOLLOW_EXIT &&
-                    Engine.exitCountry.isEmpty() ->
-                    L10n.t("Now: on, waiting for the exit country to be proven.")
                 Engine.phase != Engine.Phase.CONNECTED ->
                     L10n.t("Now: on, waiting for a connection.")
-                saved.source == GpsSpoofPolicy.Source.FOLLOW_EXIT &&
-                    CountryCoordinates.pointOf(Engine.exitCountry) == null ->
+                Engine.exitCountry.isEmpty() ->
+                    L10n.t("Now: on, waiting for the exit country to be proven.")
+                CountryCoordinates.pointOf(Engine.exitCountry) == null ->
                     L10n.t("Now: on, but no point is known for the proven exit country.")
                 GpsSpoof.standing == GpsSpoofPolicy.Standing.ROLE_REVOKED ->
                     L10n.t(
@@ -10344,17 +10000,9 @@ class MainActivity : Activity() {
                 else -> L10n.t("Now: on, applying.")
             }
             gpsStandingLine.setTextColor(palette.onSurfaceVariant)
-            val stagedDiffers =
-                stagedGpsEnabled != Engine.gpsEnabled(this@MainActivity) ||
-                    stagedGpsSource != Engine.gpsSource(this@MainActivity) ||
-                    stagedGpsLat.trim() != Engine.gpsPickedLatitude(this@MainActivity) ||
-                    stagedGpsLng.trim() != Engine.gpsPickedLongitude(this@MainActivity)
-            gpsDifferLine.visibility =
-                if (stagedDiffers) View.VISIBLE else View.GONE
-            val devOn = GpsSpoof.devOptionsEnabled(this@MainActivity)
             gpsSetupLine.text = when {
                 mockHeld -> L10n.t("WayOut is the mock location app. Setup is done.")
-                devOn -> L10n.t(
+                GpsSpoof.devOptionsEnabled(this@MainActivity) -> L10n.t(
                     "Developer options are on. Pick WayOut as the mock location app.",
                 )
                 else -> L10n.t(
@@ -10363,9 +10011,6 @@ class MainActivity : Activity() {
             }
             gpsSetupLine.setTextColor(
                 if (mockHeld) palette.primary else palette.onSurfaceVariant,
-            )
-            developerOptionsButton.text = L10n.t(
-                if (devOn) "Open Developer options" else "Open About phone",
             )
         }
         gpsStandingRefresh = { refreshGpsUi() }
@@ -10457,12 +10102,18 @@ class MainActivity : Activity() {
         }
         when (restoredSettings?.subpage) {
             "apps" -> swapContent(buildAppListView())
-            "gps" -> swapContent(buildGpsPresetView())
         }
         val restoredScrollY = restoredSettings?.scrollY ?: 0
         if (restoredScrollY > 0) {
             // After the subpage swap fade, which scrolls to top.
-            scroll.postDelayed({ scroll.scrollTo(0, restoredScrollY) }, 600)
+            val scrollAtRestore = scroll.scrollY
+            scroll.postDelayed({
+                // Never yank: if the user already scrolled,
+                // their position wins over the restore.
+                if (scroll.scrollY == scrollAtRestore) {
+                    scroll.scrollTo(0, restoredScrollY)
+                }
+            }, 600)
         }
         registerOverlay(OverlayKind.SETTINGS) {
             preservedSettings = PreservedSettings(
@@ -10490,10 +10141,6 @@ class MainActivity : Activity() {
                 perAppSet = stagedPerAppSet.toSet(),
                 appSearchQuery = appSearchQuery,
                 gpsEnabled = stagedGpsEnabled,
-                gpsSource = stagedGpsSource,
-                gpsLat = stagedGpsLat,
-                gpsLng = stagedGpsLng,
-                gpsSearchQuery = gpsSearchQuery,
                 subpage = if (currentContent !== content) currentSubpage else null,
                 scrollY = scroll.scrollY,
                 openSection = sectionTitles.firstOrNull { title ->
@@ -10670,6 +10317,14 @@ class MainActivity : Activity() {
      * the instant flip, as everywhere else.
      */
     private fun animateSubmenuBody(body: LinearLayout, open: Boolean) {
+        // Settled no-op: re-asking for the standing state
+        // must not flash height or alpha (DNS boxes).
+        if (submenuOpen[body] == open && !submenuAnimators.containsKey(body)) {
+            if (open && body.visibility == View.VISIBLE &&
+                body.layoutParams.height == LinearLayout.LayoutParams.WRAP_CONTENT
+            ) return
+            if (!open && body.visibility == View.GONE) return
+        }
         submenuOpen[body] = open
         submenuAnimators.remove(body)?.cancel()
         body.animate().cancel()
@@ -10682,7 +10337,13 @@ class MainActivity : Activity() {
         }
         if (open) {
             body.visibility = View.VISIBLE
-            val parentWidth = (body.parent as? View)?.width ?: 0
+            val parent = body.parent as? View
+            val parentWidth = if (parent == null) 0 else {
+                val lp = body.layoutParams as? ViewGroup.MarginLayoutParams
+                (parent.width - parent.paddingStart - parent.paddingEnd -
+                    (lp?.marginStart ?: 0) - (lp?.marginEnd ?: 0))
+                    .coerceAtLeast(0)
+            }
             body.measure(
                 if (parentWidth > 0) {
                     View.MeasureSpec.makeMeasureSpec(
@@ -10705,9 +10366,11 @@ class MainActivity : Activity() {
             val animator = ValueAnimator.ofInt(from, target).apply {
                 duration = DesignTokens.Motion.ExpandMs
                 interpolator = DesignTokens.Motion.expandCurve()
+                val startAlpha = body.alpha
                 addUpdateListener { anim ->
                     body.layoutParams.height = anim.animatedValue as Int
-                    body.alpha = anim.animatedFraction
+                    body.alpha = startAlpha +
+                        (1f - startAlpha) * anim.animatedFraction
                     body.requestLayout()
                 }
                 addListener(object : AnimatorListenerAdapter() {
@@ -10730,9 +10393,10 @@ class MainActivity : Activity() {
             val animator = ValueAnimator.ofInt(from, 0).apply {
                 duration = DesignTokens.Motion.CollapseMs
                 interpolator = DesignTokens.Motion.expandCurve()
+                val startAlpha = body.alpha
                 addUpdateListener { anim ->
                     body.layoutParams.height = anim.animatedValue as Int
-                    body.alpha = 1f - anim.animatedFraction
+                    body.alpha = startAlpha * (1f - anim.animatedFraction)
                     body.requestLayout()
                 }
                 addListener(object : AnimatorListenerAdapter() {
@@ -13303,6 +12967,9 @@ class MainActivity : Activity() {
         fun styleTabs(selected: Int) {
             tabViews.forEachIndexed { index, tab ->
                 val on = index == selected
+                tab.isSelected = on
+                tab.contentDescription = tab.text?.toString() +
+                    if (on) L10n.t(", selected") else ""
                 tab.setTextColor(if (on) palette.onPrimary else palette.onSurfaceVariant)
                 tab.background = rounded(
                     if (on) palette.primary else palette.surfaceContainerHigh,
@@ -13317,6 +12984,7 @@ class MainActivity : Activity() {
         val pager = SwipePagerLayout(
             listOf(speedPage, connectionsPage),
         ) { selected ->
+            preservedConnectionsTab = selected
             styleTabs(selected)
             if (selected == 1) {
                 (connectionsPage.tag as? () -> Unit)?.invoke()
@@ -13334,12 +13002,15 @@ class MainActivity : Activity() {
                 setOnClickListener { pager.setPage(index, animate = true) }
             }
             tabViews.add(tab)
+            tab.isSelected = index == 0
             tabRow.addView(tab, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
             ).apply { setMargins(pctW(0.01f), 0, pctW(0.01f), 0) })
         }
-        styleTabs(0)
+        styleTabs(preservedConnectionsTab.coerceIn(0, 1))
+        if (preservedConnectionsTab == 1) {
+            pager.setPage(1, animate = false)
+        }
         content.addView(tabRow, topMarginParams())
         content.addView(pager)
         finishSheet(session, content, OverlayKind.SPEED)
@@ -13355,12 +13026,12 @@ class MainActivity : Activity() {
      */
     private fun buildConnectionsPage(session: SheetSession): LinearLayout {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        var filter = 0 // 0 active, 1 closed
+        var filter = preservedConnectionsFilter // 0 active, 1 closed
         // TCP and UDP chips (user order 2026-12-25): both on
         // by default, either can turn off, the last enabled
         // one cannot, so the list never traps empty.
-        var tcpOn = true
-        var udpOn = true
+        var tcpOn = preservedConnectionsTcp
+        var udpOn = preservedConnectionsUdp
         var renderNow: () -> Unit = {}
         // A card expand/collapse animation in flight: the
         // one-second re-render waits it out instead of
@@ -13368,8 +13039,8 @@ class MainActivity : Activity() {
         var animatingUntilMs = 0L
         // App groups expanded by UID; first group opens by
         // default so destinations are visible without a tap.
-        val expandedApps = HashSet<Int>()
-        var expansionSeeded = false
+        val expandedApps = HashSet(preservedConnectionsExpanded)
+        var expansionSeeded = preservedConnectionsExpanded.isNotEmpty()
         // Icon and label cache by package: the page re-renders
         // every second and PackageManager is not free.
         val appIdentityCache = HashMap<String, Pair<android.graphics.drawable.Drawable?, String>>()
@@ -13407,6 +13078,9 @@ class MainActivity : Activity() {
                     else -> udpOn
                 }
                 view.setTextColor(if (on) palette.onPrimary else palette.onSurfaceVariant)
+                view.isSelected = on
+                view.contentDescription = labels[index] +
+                    if (on) L10n.t(", selected") else ""
                 view.background = rounded(
                     if (on) palette.primary else palette.surfaceContainerHigh,
                     DesignTokens.Radius.Full,
@@ -13417,8 +13091,7 @@ class MainActivity : Activity() {
             val view = chip("") { filter = index }
             filterViews.add(view)
             filterRow.addView(view, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
             ).apply { setMargins(pctW(0.008f), 0, pctW(0.008f), 0) })
         }
         val tcpView = chip("TCP") {
@@ -13427,16 +13100,14 @@ class MainActivity : Activity() {
         }
         filterViews.add(tcpView)
         filterRow.addView(tcpView, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
         ).apply { setMargins(pctW(0.02f), 0, pctW(0.008f), 0) })
         val udpView = chip("UDP") {
             if (!udpOn || tcpOn) udpOn = !udpOn
         }
         filterViews.add(udpView)
         filterRow.addView(udpView, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
         ).apply { setMargins(pctW(0.008f), 0, pctW(0.008f), 0) })
         page.addView(filterRow, topMarginParams())
         val note = TextView(this).apply {
@@ -13463,20 +13134,48 @@ class MainActivity : Activity() {
             return "${up.first} ${up.second} ↑  ${down.first} ${down.second} ↓"
         }
         fun bytesText(bytes: Long): String = formatBytes(bytes)
+        var lastSignature: String? = null
         fun render() {
             val snapshot = Connections.snapshotAll()
             val active = snapshot.active
             val closed = snapshot.closed
-            styleFilters(active.size, closed.size)
+            fun protoCount(rows: List<Connections.Entry>): Int = rows.count {
+                (tcpOn && it.network == "tcp") || (udpOn && it.network == "udp")
+            }
+            styleFilters(protoCount(active), protoCount(closed))
             val shown = (if (filter == 0) active else closed)
                 .filter {
                     (tcpOn && it.network == "tcp") ||
                         (udpOn && it.network == "udp")
                 }
+            val signature = buildString {
+                append(filter).append(tcpOn).append(udpOn)
+                append(Engine.exitCountry).append(Engine.activeName)
+                append(System.currentTimeMillis() / 60000)
+                for (e in shown) {
+                    append(e.id).append(e.upTotal).append(e.downTotal)
+                        .append(e.upRate).append(e.downRate).append(e.closed)
+                }
+                for (g in snapshot.groups) {
+                    append(g.uid).append(g.sentBytes).append(g.receivedBytes)
+                        .append(g.activeCount)
+                }
+                append(expandedApps.sorted())
+            }
+            preservedConnectionsFilter = filter
+            preservedConnectionsTcp = tcpOn
+            preservedConnectionsUdp = udpOn
+            preservedConnectionsExpanded.clear()
+            preservedConnectionsExpanded.addAll(expandedApps)
+            if (signature == lastSignature && listBox.childCount > 0) return
+            lastSignature = signature
             listBox.removeAllViews()
-            if (shown.isEmpty() && snapshot.groups.isEmpty()) {
+            if (shown.isEmpty()) {
                 listBox.addView(TextView(this).apply {
-                    text = L10n.t("No connections")
+                    text = L10n.t(
+                        if (snapshot.groups.isEmpty()) "No connections"
+                        else "No connections match this filter",
+                    )
                     textSize = DesignTokens.Type.Body
                     gravity = Gravity.CENTER
                     setTextColor(palette.onSurfaceVariant)
@@ -13500,13 +13199,19 @@ class MainActivity : Activity() {
             }
             val shownByUid = shown.groupBy { it.uid }
             var renderedRows = 0
+            var renderedGroups = 0
+            var skippedGroups = 0
             for (group in snapshot.groups) {
                 val rows = shownByUid[group.uid].orEmpty()
                 // Filters narrow destination rows; a group with
                 // no row under the filter hides, totals stay
                 // session totals on the groups that show.
                 if (rows.isEmpty()) continue
-                if (renderedRows >= 60) break
+                if (renderedRows >= 60 || renderedGroups >= 30) {
+                    skippedGroups++
+                    continue
+                }
+                renderedGroups++
                 val expanded = group.uid in expandedApps
                 // The app-wide cleanCard radial glow wash from
                 // the top corner, theme primary, on the open
@@ -13527,6 +13232,7 @@ class MainActivity : Activity() {
                 val header = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     isClickable = true
+                    minimumHeight = dp(DesignTokens.Component.MinTouchDp)
                 }
                 val identity = appIdentityCache.getOrPut(group.packageName) {
                     val drawable = runCatching {
@@ -13552,7 +13258,11 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val icon = ImageView(this).apply {
-                    if (identity.first != null) setImageDrawable(identity.first)
+                    // Mutate: the cached drawable is shared
+                    // across renders and must not carry state.
+                    identity.first?.let { setImageDrawable(it.mutate()) }
+                    importantForAccessibility =
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
                 titleRow.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
                     marginEnd = pctW(0.03f)
@@ -13576,7 +13286,9 @@ class MainActivity : Activity() {
                     text = "\u25be"
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurfaceVariant)
-                    setPadding(pctW(0.02f), 0, 0, 0)
+                    importantForAccessibility =
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    setPaddingRelative(pctW(0.02f), 0, 0, 0)
                     rotation = if (expanded) 180f else 0f
                 }
                 titleRow.addView(chevron)
@@ -13588,7 +13300,7 @@ class MainActivity : Activity() {
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.MIDDLE
                         setTextColor(palette.onSurfaceVariant)
-                        setPadding(dp(42) + pctW(0.03f), 0, 0, 0)
+                        setPaddingRelative(dp(42) + pctW(0.03f), 0, 0, 0)
                     })
                 }
                 val rate = formatRate(group.upRate)
@@ -13614,7 +13326,7 @@ class MainActivity : Activity() {
                 }
                 val totalsRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(dp(42) + pctW(0.03f), pctH(0.006f), 0, 0)
+                    setPaddingRelative(dp(42) + pctW(0.03f), pctH(0.006f), 0, 0)
                 }
                 totalsRow.addView(
                     totalColumn(
@@ -13652,7 +13364,7 @@ class MainActivity : Activity() {
                         val row = LinearLayout(this).apply {
                             orientation = LinearLayout.VERTICAL
                             if (entry.closed) alpha = 0.6f
-                            setPadding(pctW(0.04f), pctH(0.008f), 0, 0)
+                            setPaddingRelative(pctW(0.04f), pctH(0.008f), 0, 0)
                         }
                         val top = LinearLayout(this).apply {
                             orientation = LinearLayout.HORIZONTAL
@@ -13741,10 +13453,22 @@ class MainActivity : Activity() {
                         }
                         body.addView(row)
                     }
+                    if (rows.size > 30) {
+                        body.addView(TextView(this@MainActivity).apply {
+                            text = "+${rows.size - 30} more"
+                            textSize = DesignTokens.Type.Detail
+                            setTextColor(palette.onSurfaceVariant)
+                            setPaddingRelative(pctW(0.04f), pctH(0.008f), 0, 0)
+                        })
+                    }
                 }
                 if (expanded) buildRows()
+                header.contentDescription = identity.second +
+                    L10n.t(if (expanded) ", expanded" else ", collapsed")
                 header.setOnClickListener {
                     val opening = group.uid !in expandedApps
+                    header.contentDescription = identity.second +
+                        L10n.t(if (opening) ", expanded" else ", collapsed")
                     if (opening) {
                         expandedApps.add(group.uid)
                         buildRows()
@@ -13760,6 +13484,15 @@ class MainActivity : Activity() {
                         .start()
                 }
                 listBox.addView(card, topMarginParams())
+            }
+            if (skippedGroups > 0) {
+                listBox.addView(TextView(this).apply {
+                    text = "+$skippedGroups more"
+                    textSize = DesignTokens.Type.Detail
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.onSurfaceVariant)
+                    setPadding(0, pctH(0.01f), 0, pctH(0.01f))
+                })
             }
             if (listBox.childCount == 0) {
                 listBox.addView(TextView(this).apply {
@@ -13777,7 +13510,7 @@ class MainActivity : Activity() {
         val tick = object : Runnable {
             override fun run() {
                 if (session.isDismissed) return
-                if (page.visibility == View.VISIBLE &&
+                if (activityStarted && page.isShown &&
                     System.currentTimeMillis() >= animatingUntilMs
                 ) {
                     render()
@@ -14703,7 +14436,7 @@ class MainActivity : Activity() {
             val wash = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 gradientType = GradientDrawable.RADIAL_GRADIENT
-                gradientRadius = windowWidthPx() * 0.85f
+                gradientRadius = layoutDp(340).toFloat()
                 setGradientCenter(0.16f, 0f)
                 colors = intArrayOf(
                     Color.argb(glowAlpha, Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor)),
@@ -15500,10 +15233,6 @@ class MainActivity : Activity() {
             val perAppSet: Set<String>,
             val appSearchQuery: String,
             val gpsEnabled: Boolean,
-            val gpsSource: GpsSpoofPolicy.Source,
-            val gpsLat: String,
-            val gpsLng: String,
-            val gpsSearchQuery: String,
             val subpage: String?,
             val scrollY: Int,
             val openSection: String?,
@@ -15541,6 +15270,15 @@ class MainActivity : Activity() {
         private var preservedHistoryScrollY: Int? = null
         private var preservedHistoryPinned: Boolean? = null
         private var preservedCleanness: PreservedCleanness? = null
+        // Connections tab, filters and expanded groups, and
+        // the banner dismissal, survive recreation for the
+        // session instead of resetting under the user.
+        private var preservedConnectionsTab: Int = 0
+        private var preservedConnectionsFilter: Int = 0
+        private var preservedConnectionsTcp: Boolean = true
+        private var preservedConnectionsUdp: Boolean = true
+        private val preservedConnectionsExpanded = HashSet<Int>()
+        private var preservedNotifDismissed: Boolean = false
         private var preservedUpdateInfo: UpdateInfo? = null
         private var preservedAnnouncement: Announcement? = null
         // The preserved announcement's dismiss delay still

@@ -24,6 +24,7 @@ object SystemDnsTest {
         val latch = CountDownLatch(1)
         var answers = 0
         val executor = Executors.newSingleThreadExecutor()
+        val signal = CancellationSignal()
         return try {
             DnsResolver.getInstance().query(
                 null,
@@ -31,7 +32,7 @@ object SystemDnsTest {
                 DnsResolver.TYPE_A,
                 DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
                 executor,
-                CancellationSignal(),
+                signal,
                 object : DnsResolver.Callback<List<InetAddress>> {
                     override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
                         if (rcode == 0) answers = answer.size
@@ -44,6 +45,7 @@ object SystemDnsTest {
                 },
             )
             val finished = latch.await(5, TimeUnit.SECONDS)
+            if (!finished) runCatching { signal.cancel() }
             val latency = ((System.nanoTime() - start) / 1_000_000).coerceAtLeast(1)
             DnsTest.Result(finished && answers > 0, latency, answers)
         } catch (e: Exception) {

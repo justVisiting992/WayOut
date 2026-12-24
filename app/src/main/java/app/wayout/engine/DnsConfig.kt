@@ -194,51 +194,27 @@ object DnsConfig {
                         },
                     )
                 }
-                if (routingActive) {
-                    // PattNG: one domestic server object per direct
-                    // domain rule, finalQuery only on the last
-                    // domestic server overall, so a manual domestic
-                    // server after these takes finalQuery from the
-                    // preset's last.
-                    val ruleDomains = RoutingRules.directRuleDomains()
-                        .map { domains -> domains.filter { it != "geosite:private" } }
-                        .filter { it.isNotEmpty() }
-                    ruleDomains.forEachIndexed { index, domains ->
-                        domestic.forEachIndexed { serverIndex, server ->
-                            add(
-                                buildJsonObject {
-                                    put("address", server)
-                                    put("domains", strings(domains))
-                                    // PattNG exact: every domestic
-                                    // server skips fallback, the
-                                    // last carries finalQuery, so a
-                                    // dead first resolver still
-                                    // leaves the last one queried.
-                                    put("skipFallback", true)
-                                    if (manualDomains.isEmpty() &&
-                                        index == ruleDomains.lastIndex &&
-                                        serverIndex == domestic.lastIndex
-                                    ) {
-                                        put("finalQuery", true)
-                                    }
-                                    put("tag", "domestic-dns")
-                                },
-                            )
-                        }
-                    }
-                }
-                if (manualDomains.isNotEmpty()) {
-                    // The manual domestic server: manual direct
-                    // names resolve through the phone's own
-                    // resolver road, the domestic-dns direct rule
-                    // in buildRules, in either routing state.
-                    domestic.forEachIndexed { serverIndex, server ->
+                if (fakednsDomains.isNotEmpty()) {
+                    // Bounded dedupe (audit fix): PattNG emits
+                    // one domestic server object per direct
+                    // domain rule, and the manual scope added
+                    // another set, so a three-server preset
+                    // duplicated every scope. The scopes union
+                    // is the same set of names, so one object
+                    // per domestic server carrying the merged
+                    // scope resolves identically with at most
+                    // MAX_DNS_SERVERS objects. skipFallback on
+                    // every server, finalQuery on the last, so
+                    // a dead first resolver still leaves the
+                    // last one queried and no name falls
+                    // through to the remote road.
+                    domestic.distinct().forEachIndexed { serverIndex, server ->
                         add(
                             buildJsonObject {
                                 put("address", server)
-                                put("domains", strings(manualDomains.distinct()))
+                                put("domains", strings(fakednsDomains))
                                 put("skipFallback", true)
-                                if (serverIndex == domestic.lastIndex) {
+                                if (serverIndex == domestic.distinct().lastIndex) {
                                     put("finalQuery", true)
                                 }
                                 put("tag", "domestic-dns")

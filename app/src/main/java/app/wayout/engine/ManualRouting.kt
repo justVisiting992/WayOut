@@ -207,7 +207,11 @@ object ManualRouting {
                 if (rest.length > MAX_REGEXP_LENGTH ||
                     rest.contains("(?=") || rest.contains("(?!") ||
                     rest.contains("(?<=") || rest.contains("(?<!") || rest.contains("(?>") ||
-                    Regex("""\\[1-9]""").containsMatchIn(rest)
+                    rest.contains("(?P") || rest.contains("\\C") ||
+                    Regex("""\\[1-9]""").containsMatchIn(rest) ||
+                    // Possessive quantifiers compile in Java,
+                    // not in Go RE2.
+                    Regex("""[*+?}]\+""").containsMatchIn(rest)
                 ) {
                     EntryResult.Refused("regexp")
                 } else if (runCatching { Regex(rest) }.isFailure) {

@@ -9,6 +9,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.Base64
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
@@ -62,7 +63,10 @@ object DnsTest {
     fun testDomestic(server: String): Result = runCatching {
         val start = System.nanoTime()
         val answers = when {
-            server == "localhost" -> InetAddress.getAllByName(TEST_NAME).size
+            // Never InetAddress here: its cache can report
+            // success on a dead road. The UI routes System
+            // through SystemDnsTest no-cache instead.
+            server == "localhost" -> return Result(false, 0, 0, unsupported = true)
             server.startsWith("https://") -> doh(server, viaSocks = false)
             server.startsWith("tcp://") -> tcpDns(server.removePrefix("tcp://"), viaSocks = false)
             server.startsWith("quic://") -> return Result(false, 0, 0, unsupported = true)
@@ -101,18 +105,23 @@ object DnsTest {
         if (u16(0) != (id and 0xFFFF)) return -1
         val flags = u16(2)
         if (flags and 0x8000 == 0) return -1 // not a response
+        if (flags and 0x0200 != 0) return -1 // truncated: not a proven answer
         if (flags and 0x000F != 0) return -1 // rcode
+        if (u16(4) < 1) return -1 // no question echoed: not our query
         return u16(6) // ANCOUNT
     }
 
-    private fun queryId(): Int = (System.nanoTime() and 0xFFFF).toInt()
+    private val secureRandom = SecureRandom()
+    private fun queryId(): Int = secureRandom.nextInt(0x10000)
 
     private fun udpDirect(server: String): Int {
         val id = queryId()
         val query = buildQuery(TEST_NAME, id)
         DatagramSocket().use { socket ->
             socket.soTimeout = TIMEOUT_MS
-            val address = InetAddress.getByName(server)
+            // Literal only: resolving a name here would leak
+            // it to the phone resolver and prove that road.
+            val address = literalAddress(server) ?: error("not a literal")
             socket.send(DatagramPacket(query, query.size, address, 53))
             val buffer = ByteArray(2048)
             val packet = DatagramPacket(buffer, buffer.size)
@@ -140,16 +149,13 @@ object DnsTest {
             val relay = when (head[3].toInt()) {
                 1 -> InetAddress.getByAddress(readFully(input, 4))
                 4 -> InetAddress.getByAddress(readFully(input, 16))
-                3 -> {
-                    val len = input.read(); check(len > 0) { "relay host" }
-                    InetAddress.getByName(String(readFully(input, len), Charsets.US_ASCII))
-                }
+                3 -> error("domain relay refused")
                 else -> error("relay atyp")
             }
             val relayPort = readFully(input, 2).let {
                 ((it[0].toInt() and 0xFF) shl 8) or (it[1].toInt() and 0xFF)
             }
-            val target = InetAddress.getByName(server)
+            val target = literalAddress(server) ?: error("not a literal")
             val packet = ByteArrayOutputStream().apply {
                 write(0); write(0); write(0) // RSV, FRAG
                 val raw = target.address
@@ -180,10 +186,33 @@ object DnsTest {
     }
 
     /** SOCKS5 TCP connect to host:port, or a direct socket when not viaSocks. */
+    /** Pinned DoH hosts, mirroring DnsConfig hosts, so a direct test never asks the phone resolver for the resolver. */
+    private val PINNED_HOSTS = mapOf(
+        "dns.alidns.com" to "223.5.5.5",
+        "common.dot.dns.yandex.net" to "77.88.8.8",
+        "dns.google" to "8.8.8.8",
+        "dns.cloudflare.com" to "162.159.61.8",
+        "one.one.one.one" to "1.1.1.1",
+        "dns.quad9.net" to "9.9.9.9",
+    )
+
+    private fun literalAddress(host: String): InetAddress? {
+        val bare = host.removeSurrounding("[", "]")
+        val v4 = bare.split('.').takeIf { it.size == 4 }?.all {
+            it.isNotEmpty() && it.all(Char::isDigit) && (it.toIntOrNull() ?: 256) in 0..255
+        } == true
+        val v6 = ':' in bare && bare.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        if (!v4 && !v6) return null
+        return runCatching { InetAddress.getByName(bare) }.getOrNull()
+    }
+
     private fun tcpSocket(host: String, port: Int, viaSocks: Boolean): Socket {
         if (!viaSocks) {
+            val address = literalAddress(host)
+                ?: PINNED_HOSTS[host.lowercase()]?.let { literalAddress(it) }
+                ?: error("unpinned host: refusing phone-resolver lookup")
             return Socket().apply {
-                connect(InetSocketAddress(InetAddress.getByName(host), port), TIMEOUT_MS)
+                connect(InetSocketAddress(address, port), TIMEOUT_MS)
                 soTimeout = TIMEOUT_MS
             }
         }
@@ -196,8 +225,10 @@ object DnsTest {
         val greeting = readFully(input, 2)
         check(greeting[0].toInt() == 5 && greeting[1].toInt() == 0) { "socks greeting" }
         val hostBytes = host.toByteArray(Charsets.US_ASCII)
-        val ip = runCatching { InetAddress.getByName(host) }.getOrNull()
-            ?.takeIf { it.hostAddress == host }
+        // Literal check only. getByName on a hostname here
+        // resolved it on the phone resolver before the SOCKS
+        // dial, leaking the resolver name beside the tunnel.
+        val ip = literalAddress(host)
         val request = ByteArrayOutputStream().apply {
             write(5); write(1); write(0)
             if (ip != null) {
@@ -254,7 +285,9 @@ object DnsTest {
         ssl.use { socket ->
             socket.soTimeout = TIMEOUT_MS
             socket.sslParameters = SSLParameters().apply {
-                serverNames = listOf(SNIHostName(host))
+                if (literalAddress(host) == null) {
+                    serverNames = listOf(SNIHostName(host))
+                }
                 endpointIdentificationAlgorithm = "HTTPS"
             }
             socket.startHandshake()

@@ -65,6 +65,8 @@ object GpsSpoofPolicy {
         NOT_MOCK_APP,
         ROLE_REVOKED,
         PROVIDER_FAILED,
+        LOCATION_OFF,
+        STAND_DOWN_PROXY_SPLIT,
     }
 
     /** The session facts one reconcile judges. */
@@ -76,6 +78,8 @@ object GpsSpoofPolicy {
         val mockRoleHeld: Boolean,
         val appliedIdentity: String?,
         val appliedPoint: Point?,
+        val locationEnabled: Boolean = true,
+        val proxyOrSplit: Boolean = false,
     )
 
     enum class Action { APPLY, KEEP, RESTORE, NONE }
@@ -105,10 +109,37 @@ object GpsSpoofPolicy {
             standing = standing,
         )
         if (!desired.enabled) return standDown(Standing.OFF)
-        if (!facts.sessionStanding || facts.blockingHold) {
+        // Proxy-only mode and split tunneling stand GPS
+        // down: traffic does not all carry the exit
+        // identity, so a spoofed point would claim more
+        // than the road proves. The standing line names it.
+        if (facts.proxyOrSplit) return standDown(Standing.STAND_DOWN_PROXY_SPLIT)
+        if (!facts.mockRoleHeld) return standDown(Standing.NOT_MOCK_APP)
+        // Keep the last proven point through switch and
+        // recovery gaps: a session still standing whose
+        // exit is momentarily unproven keeps the point it
+        // proved, instead of flashing the real location
+        // mid-switch. Only disable, role loss, proxy or
+        // split, and session end restore.
+        fun keepLast(standing: Standing): Decision? =
+            if (facts.sessionStanding && facts.appliedIdentity != null &&
+                facts.appliedPoint != null
+            ) {
+                Decision(
+                    Action.KEEP, standing, facts.appliedPoint,
+                    facts.appliedIdentity,
+                    facts.appliedIdentity.removePrefix("follow:"),
+                )
+            } else {
+                null
+            }
+        if (!facts.sessionStanding) {
             return standDown(Standing.WAITING_CONNECTION)
         }
-        if (!facts.connected) return standDown(Standing.WAITING_CONNECTION)
+        if (facts.blockingHold || !facts.connected) {
+            return keepLast(Standing.APPLIED)
+                ?: standDown(Standing.WAITING_CONNECTION)
+        }
         val point: Point
         val identity: String
         var country = ""
@@ -119,13 +150,27 @@ object GpsSpoofPolicy {
             }
             Source.FOLLOW_EXIT -> {
                 country = facts.exitCountry.trim().uppercase()
-                if (country.isEmpty()) return standDown(Standing.WAITING_EXIT)
+                if (country.isEmpty()) {
+                    return keepLast(Standing.APPLIED)
+                        ?: standDown(Standing.WAITING_EXIT)
+                }
                 point = CountryCoordinates.pointOf(country)
-                    ?: return standDown(Standing.NO_POINT_FOR_COUNTRY)
+                    ?: return keepLast(Standing.APPLIED)
+                        ?: standDown(Standing.NO_POINT_FOR_COUNTRY)
                 identity = "follow:$country"
             }
         }
-        if (!facts.mockRoleHeld) return standDown(Standing.NOT_MOCK_APP)
+        if (!facts.locationEnabled) {
+            // Providers may stand, fixes do not flow: name
+            // it instead of claiming applied.
+            return if (facts.appliedIdentity == identity &&
+                facts.appliedPoint == point
+            ) {
+                Decision(Action.KEEP, Standing.LOCATION_OFF, point, identity, country)
+            } else {
+                Decision(Action.APPLY, Standing.LOCATION_OFF, point, identity, country)
+            }
+        }
         return if (facts.appliedIdentity == identity && facts.appliedPoint == point) {
             Decision(Action.KEEP, Standing.APPLIED, point, identity, country)
         } else {

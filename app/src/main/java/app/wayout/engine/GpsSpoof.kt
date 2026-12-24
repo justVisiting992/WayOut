@@ -92,6 +92,10 @@ object GpsSpoof {
     private var ownerGen: Int = 0
     private var pushFuture: ScheduledFuture<*>? = null
     private var pushGeneration: Int = 0
+    private var failedIdentity: String? = null
+    private var failedStanding: GpsSpoofPolicy.Standing? = null
+    private var restoreOwed: Boolean = false
+    private var restoreRetryFuture: ScheduledFuture<*>? = null
 
     private val pusher: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -149,6 +153,10 @@ object GpsSpoof {
         gen: Int,
     ) {
         synchronized(lock) {
+            // Owner generation guard inside the lock: a
+            // queued reconcile from a dead session never
+            // touches a newer session's providers.
+            if (gen != 0 && ownerGen > gen) return
             val desired = Engine.gpsDesired(context)
             val decision = GpsSpoofPolicy.decide(
                 desired,
@@ -160,14 +168,39 @@ object GpsSpoof {
                     mockRoleHeld = isMockApp(context),
                     appliedIdentity = appliedIdentity,
                     appliedPoint = appliedPoint,
+                    locationEnabled = locationEnabled(context),
+                    proxyOrSplit = !Engine.isVpnMode(context) ||
+                        Engine.perAppEnabled(context),
                 ),
             )
             when (decision.action) {
                 GpsSpoofPolicy.Action.KEEP -> {
-                    standing = GpsSpoofPolicy.Standing.APPLIED
+                    standing = decision.standing
                     ownerGen = gen
+                    failedIdentity = null
+                    failedStanding = null
+                    // KEEP liveness: a dead push loop restarts
+                    // instead of a standing claim with no fixes.
+                    val point = decision.point
+                    if (point != null &&
+                        (pushFuture == null || pushFuture!!.isDone)
+                    ) {
+                        startPushLoop(context, point)
+                    }
                 }
-                GpsSpoofPolicy.Action.APPLY -> applyLocked(context, decision, gen)
+                GpsSpoofPolicy.Action.APPLY -> {
+                    // Failure latch: the same identity failing
+                    // the same way does not churn providers on
+                    // every identity noise tick. A changed
+                    // identity, role or toggle clears it.
+                    if (failedIdentity == decision.identity &&
+                        failedStanding != null
+                    ) {
+                        standing = failedStanding!!
+                    } else {
+                        applyLocked(context, decision, gen)
+                    }
+                }
                 GpsSpoofPolicy.Action.RESTORE -> {
                     val restored = restoreLocked(context)
                     standing = if (restored) {
@@ -195,6 +228,9 @@ object GpsSpoof {
                     mockRoleHeld = isMockApp(context),
                     appliedIdentity = appliedIdentity,
                     appliedPoint = appliedPoint,
+                    locationEnabled = locationEnabled(context),
+                    proxyOrSplit = !Engine.isVpnMode(context) ||
+                        Engine.perAppEnabled(context),
                 ),
             )
             if (decision.action == GpsSpoofPolicy.Action.RESTORE) {
@@ -205,6 +241,13 @@ object GpsSpoof {
                     GpsSpoofPolicy.Standing.PROVIDER_FAILED
                 }
             } else {
+                // No session, role held: remove our own
+                // provider names unconditionally, journal or
+                // not, so a leftover the journal missed
+                // cannot stand unnamed.
+                if (isMockApp(context) && appliedIdentity == null) {
+                    locationManager(context)?.let { removeProviders(it) }
+                }
                 // A leftover journal with nothing applied in
                 // this process is the crash road.
                 recoverLeftoverLocked(context, liveGen = 0)
@@ -226,7 +269,7 @@ object GpsSpoof {
      */
     fun restore(context: Context, reason: String) {
         synchronized(lock) {
-            if (appliedIdentity == null && !journalStanding(context)) {
+            if (appliedIdentity == null && !journalStanding(context) && !restoreOwed) {
                 standing = if (Engine.gpsDesired(context).enabled) {
                     GpsSpoofPolicy.Standing.WAITING_CONNECTION
                 } else {
@@ -266,6 +309,24 @@ object GpsSpoof {
         }
         val owned = appliedIdentity != null && ownerGen == liveGen && liveGen != 0
         if (!GpsSpoofPolicy.recoveryNeeded(journal, owned)) return
+        val journalBoot = runCatching {
+            context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_JOURNAL_BOOT, -1)
+        }.getOrDefault(-1)
+        val boot = bootCount(context)
+        if (journalBoot >= 0 && boot >= 0 && journalBoot != boot) {
+            // Test providers do not survive a reboot: the
+            // journal alone is stale, clear it as restored.
+            if (clearJournal(context)) {
+                restoreOwed = false
+                standing = if (Engine.gpsDesired(context).enabled) {
+                    GpsSpoofPolicy.Standing.WAITING_CONNECTION
+                } else {
+                    GpsSpoofPolicy.Standing.OFF
+                }
+                return
+            }
+        }
         LivingLog.log("APP", "gps spoofing journal leftover, restoring real location")
         val restored = restoreLocked(context)
         standing = when {
@@ -288,7 +349,13 @@ object GpsSpoof {
         // Journal first, committed: a kill between here and
         // the first provider add still leaves a named
         // leftover the next open restores.
-        writeJournal(context, identity, decision.country)
+        if (!writeJournal(context, identity, decision.country)) {
+            standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
+            failedIdentity = identity
+            failedStanding = standing
+            LivingLog.log("APP", "gps spoofing failed, journal not committed")
+            return
+        }
         val manager = locationManager(context)
         if (manager == null) {
             standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
@@ -296,13 +363,17 @@ object GpsSpoof {
             return
         }
         try {
-            // Remove only our own names, once, then add both:
-            // the order that lets gps and network both stand.
+            // Replace in place, never remove-first: removing
+            // both before adding either flashes the real
+            // location on every point change. A name that
+            // refuses re-add is removed and re-added alone.
             for (name in PROVIDERS) {
-                runCatching { manager.removeTestProvider(name) }
-            }
-            for (name in PROVIDERS) {
-                addProvider(manager, name)
+                try {
+                    addProvider(manager, name)
+                } catch (e: IllegalArgumentException) {
+                    runCatching { manager.removeTestProvider(name) }
+                    addProvider(manager, name)
+                }
                 manager.setTestProviderEnabled(name, true)
             }
             push(manager, point)
@@ -314,6 +385,8 @@ object GpsSpoof {
             if (cleaned) clearJournal(context)
             clearApplied()
             standing = GpsSpoofPolicy.Standing.ROLE_REVOKED
+            failedIdentity = identity
+            failedStanding = standing
             LivingLog.log(
                 "APP", "gps spoofing refused, mock role not held",
                 mapOf("cleaned" to cleaned.toString()),
@@ -324,6 +397,8 @@ object GpsSpoof {
             if (cleaned) clearJournal(context)
             clearApplied()
             standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
+            failedIdentity = identity
+            failedStanding = standing
             LivingLog.log(
                 "APP", "gps spoofing provider failed",
                 mapOf(
@@ -338,7 +413,10 @@ object GpsSpoof {
         appliedCountry = decision.country
         appliedPicked = identity == "picked"
         ownerGen = gen
-        standing = GpsSpoofPolicy.Standing.APPLIED
+        standing = decision.standing
+        failedIdentity = null
+        failedStanding = null
+        restoreOwed = false
         startPushLoop(context, point)
         LivingLog.log(
             "APP", "gps spoofing applied",
@@ -353,15 +431,48 @@ object GpsSpoof {
     private fun restoreLocked(context: Context): Boolean {
         stopPushLoop()
         val manager = locationManager(context)
-        val removed = manager == null || removeProviders(manager)
+        // A null manager proves nothing: not success.
+        val removed = manager != null && removeProviders(manager)
         clearApplied()
-        if (removed) {
-            clearJournal(context)
+        val done = removed && clearJournal(context)
+        restoreOwed = !done
+        if (done) {
+            restoreRetryFuture?.cancel(false)
+            restoreRetryFuture = null
         } else {
-            LivingLog.log("APP", "gps spoofing restore incomplete, journal kept")
+            LivingLog.log("APP", "gps spoofing restore incomplete, journal kept, retry owed")
+            scheduleRestoreRetry(context)
         }
-        return removed
+        return done
     }
+
+    /** Restore owed is first-class: retry until the journal clears, coalesced to one timer. */
+    private fun scheduleRestoreRetry(context: Context) {
+        if (restoreRetryFuture != null && !restoreRetryFuture!!.isDone) return
+        val appContext = context.applicationContext
+        restoreRetryFuture = pusher.schedule(
+            {
+                synchronized(lock) {
+                    restoreRetryFuture = null
+                    if (restoreOwed && appliedIdentity == null) {
+                        val restored = restoreLocked(appContext)
+                        if (restored) {
+                            standing = if (Engine.gpsDesired(appContext).enabled) {
+                                GpsSpoofPolicy.Standing.WAITING_CONNECTION
+                            } else {
+                                GpsSpoofPolicy.Standing.OFF
+                            }
+                        }
+                    }
+                }
+            },
+            RESTORE_RETRY_MS, TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun locationEnabled(context: Context): Boolean = runCatching {
+        locationManager(context)?.isLocationEnabled ?: true
+    }.getOrDefault(true)
 
     private fun clearApplied() {
         appliedIdentity = null
@@ -422,7 +533,7 @@ object GpsSpoof {
         stopPushLoop()
         val generation = ++pushGeneration
         val appContext = context.applicationContext
-        pushFuture = pusher.scheduleAtFixedRate(
+        pushFuture = pusher.scheduleWithFixedDelay(
             {
                 synchronized(lock) {
                     if (generation != pushGeneration) return@synchronized
@@ -475,6 +586,10 @@ object GpsSpoof {
      * fixed point.
      */
     private fun push(manager: LocationManager, point: GpsSpoofPolicy.Point) {
+        // One shared timestamp pair for both providers, so
+        // gps and network never disagree about when.
+        val wallMs = System.currentTimeMillis()
+        val elapsedNs = SystemClock.elapsedRealtimeNanos()
         for (name in PROVIDERS) {
             val location = Location(name).apply {
                 latitude = point.latitude
@@ -483,8 +598,8 @@ object GpsSpoof {
                 speed = 0f
                 bearing = 0f
                 accuracy = ACCURACY_METERS
-                time = System.currentTimeMillis()
-                elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+                time = wallMs
+                elapsedRealtimeNanos = elapsedNs
                 verticalAccuracyMeters = ACCURACY_METERS
                 speedAccuracyMetersPerSecond = 0.1f
                 bearingAccuracyDegrees = 1f
@@ -505,31 +620,35 @@ object GpsSpoof {
             .getBoolean(KEY_JOURNAL_APPLIED, false)
     }.getOrDefault(false)
 
-    private fun writeJournal(context: Context, identity: String, country: String) {
+    private fun writeJournal(context: Context, identity: String, country: String): Boolean {
         // Committed, not applied, the persistDesiredVpnMode
         // precedent: the kill this survives can land at any
         // moment after the first provider add. Identity and
         // country only, never coordinates.
-        runCatching {
+        return runCatching {
             context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_JOURNAL_APPLIED, true)
                 .putString(KEY_JOURNAL_IDENTITY, identity)
                 .putString(KEY_JOURNAL_COUNTRY, country)
                 .putString(KEY_JOURNAL_PROVIDERS, PROVIDERS.joinToString(","))
+                .putInt(KEY_JOURNAL_BOOT, bootCount(context))
                 .commit()
-        }
+        }.getOrDefault(false)
     }
 
-    private fun clearJournal(context: Context) {
-        runCatching {
-            context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).edit()
-                .remove(KEY_JOURNAL_APPLIED)
-                .remove(KEY_JOURNAL_IDENTITY)
-                .remove(KEY_JOURNAL_COUNTRY)
-                .remove(KEY_JOURNAL_PROVIDERS)
-                .commit()
-        }
-    }
+    private fun bootCount(context: Context): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
+
+    private fun clearJournal(context: Context): Boolean = runCatching {
+        context.getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).edit()
+            .remove(KEY_JOURNAL_APPLIED)
+            .remove(KEY_JOURNAL_IDENTITY)
+            .remove(KEY_JOURNAL_COUNTRY)
+            .remove(KEY_JOURNAL_PROVIDERS)
+            .remove(KEY_JOURNAL_BOOT)
+            .commit()
+    }.getOrDefault(false)
 
     private val PROVIDERS = listOf(
         LocationManager.GPS_PROVIDER,
@@ -543,4 +662,6 @@ object GpsSpoof {
     private const val KEY_JOURNAL_IDENTITY = "gps_journal_identity"
     private const val KEY_JOURNAL_COUNTRY = "gps_journal_country"
     private const val KEY_JOURNAL_PROVIDERS = "gps_journal_providers"
+    private const val KEY_JOURNAL_BOOT = "gps_journal_boot"
+    private const val RESTORE_RETRY_MS = 30_000L
 }
