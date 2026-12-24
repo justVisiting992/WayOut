@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 the WayOut project
+package app.wayout
+
+import app.wayout.engine.DnsConfig
+import app.wayout.engine.ManualRouting
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Manual bypass and manual DNS core half: the parser refuses by
+ * name instead of dropping, manual rules are internal-inbound
+ * direct only, geo entries drop in the routing-off shape while
+ * plain entries and their fakedns scope stand, and a custom
+ * resolver still rides the chain (no +local leak road).
+ */
+class ManualRoutingTest {
+
+    private fun reasons(text: String): List<String> =
+        ManualRouting.parse(text).invalid.map { it.reason }
+
+    @Test
+    fun bareHostsUrlsPortsAndWildcardsNormalize() {
+        val parsed = ManualRouting.parse(
+            """
+            # a comment
+
+              Example.COM.
+            https://sub.example.org:8443/path?q=1#frag
+            *.wild.example.net
+            host.example.io:443
+            .leading.example.dev
+            localhost
+            xn--nxasmq6b.example.com
+            """.trimIndent(),
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(
+            listOf(
+                "domain:example.com",
+                "domain:sub.example.org",
+                "domain:wild.example.net",
+                "domain:host.example.io",
+                "domain:leading.example.dev",
+                "domain:localhost",
+                "domain:xn--nxasmq6b.example.com",
+            ),
+            parsed.domainRules,
+        )
+        assertEquals(7, parsed.entries)
+    }
+
+    @Test
+    fun prefixedShapesNormalize() {
+        val parsed = ManualRouting.parse(
+            """
+            domain:ir
+            full:Exact.Example.com
+            sni:cdn.example.com
+            keyword:Tracker
+            regexp:^ads[0-9]+\.example\.com${'$'}
+            geosite:Category-Ads-All
+            geosite:google@ads
+            geoip:IR
+            ip:203.0.113.7
+            cidr:198.51.100.0/24
+            """.trimIndent(),
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(
+            listOf(
+                "domain:ir",
+                "full:exact.example.com",
+                "domain:cdn.example.com",
+                "keyword:tracker",
+                "regexp:^ads[0-9]+\\.example\\.com$",
+                "geosite:category-ads-all",
+                "geosite:google@ads",
+            ),
+            parsed.domainRules,
+        )
+        assertEquals(
+            listOf("geoip:ir", "203.0.113.7/32", "198.51.100.0/24"),
+            parsed.ipRules,
+        )
+    }
+
+    @Test
+    fun ipsAndCidrsNormalizeHostBitsAndMappedForms() {
+        val parsed = ManualRouting.parse(
+            """
+            192.168.1.50
+            10.20.30.40/8
+            2001:0DB8:0000:0000:0000:ff00:0042:8329
+            2001:db8:abcd:1234::1/32
+            ::ffff:203.0.113.9
+            [2001:db8::5]:443
+            172.16.0.9/12
+            """.trimIndent(),
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(
+            listOf(
+                "192.168.1.50/32",
+                "10.0.0.0/8",
+                "2001:db8::ff00:42:8329/128",
+                "2001:db8::/32",
+                "203.0.113.9/32",
+                "2001:db8::5/128",
+                "172.16.0.0/12",
+            ),
+            parsed.ipRules,
+        )
+    }
+
+    @Test
+    fun privateAndReservedEntriesAreKeptForTheInternalInbound() {
+        val parsed = ManualRouting.parse("192.168.0.0/16\n127.0.0.1\n::1\n100.64.0.0/10")
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(4, parsed.entries)
+        val rules = ManualRouting.buildRules(parsed, includeGeo = false)
+        assertEquals(1, rules.size)
+        assertEquals(
+            listOf("socks"),
+            rules[0].jsonObject["inboundTag"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun invalidLinesAreNamedNeverDropped() {
+        assertEquals(listOf("idn"), reasons("مثال.com"))
+        assertEquals(listOf("single-label"), reasons("intranet"))
+        assertEquals(listOf("domain"), reasons("bad_host.example.com"))
+        assertEquals(listOf("domain"), reasons("-bad.example.com"))
+        assertEquals(listOf("wildcard"), reasons("exa*mple.com"))
+        assertEquals(listOf("wildcard"), reasons("full:*.example.com"))
+        assertEquals(listOf("port"), reasons("example.com:99999"))
+        assertEquals(listOf("port"), reasons("example.com:https"))
+        assertEquals(listOf("scheme"), reasons("ftp://example.com"))
+        assertEquals(listOf("prefix"), reasons("ext:geoip.dat:ir"))
+        assertEquals(listOf("prefix"), reasons("block:example.com"))
+        assertEquals(listOf("zone"), reasons("fe80::1%eth0"))
+        assertEquals(listOf("cidr"), reasons("10.0.0.0/33"))
+        assertEquals(listOf("cidr"), reasons("2001:db8::/129"))
+        assertEquals(listOf("ip"), reasons("ip:999.1.1.1"))
+        assertEquals(listOf("ip"), reasons("ip:010.1.1.1"))
+        assertEquals(listOf("format"), reasons("exa mple.com"))
+        assertEquals(listOf("keyword"), reasons("keyword:bad!"))
+        assertEquals(listOf("format"), reasons("keyword:has space"))
+        assertEquals(listOf("regexp"), reasons("regexp:[unclosed"))
+        assertEquals(listOf("regexp"), reasons("regexp:(?=lookahead)example"))
+        assertEquals(listOf("regexp"), reasons("regexp:" + "a".repeat(257)))
+        assertEquals(listOf("geosite"), reasons("geosite:bad!"))
+        assertEquals(listOf("geoip"), reasons("geoip:"))
+        // Line numbers and entered text ride along for the UI.
+        val parsed = ManualRouting.parse("example.com\n\n# note\nbad_host.example.com")
+        assertEquals(1, parsed.invalid.size)
+        assertEquals(4, parsed.invalid[0].line)
+        assertEquals("bad_host.example.com", parsed.invalid[0].text)
+    }
+
+    @Test
+    fun duplicatesDedupePreservingOrder() {
+        val parsed = ManualRouting.parse(
+            "example.com\nEXAMPLE.com\nhttps://example.com/path\n10.0.0.1\n10.0.0.1/32\nother.example.com",
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(listOf("domain:example.com", "domain:other.example.com"), parsed.domainRules)
+        assertEquals(listOf("10.0.0.1/32"), parsed.ipRules)
+        assertEquals(3, parsed.entries)
+    }
+
+    @Test
+    fun capKeepsFirstFiveHundredAndNamesTheRest() {
+        val text = buildString {
+            for (i in 0 until 600) append("host").append(i).append(".example.com\n")
+            append("host0.example.com\n")
+        }
+        val parsed = ManualRouting.parse(text)
+        assertEquals(ManualRouting.MAX_ENTRIES, parsed.entries)
+        assertEquals(100, parsed.invalid.size)
+        assertTrue(parsed.invalid.all { it.reason == "limit" })
+        assertEquals("domain:host0.example.com", parsed.domainRules.first())
+        assertEquals("domain:host499.example.com", parsed.domainRules.last())
+    }
+
+    @Test
+    fun emptyAndCommentOnlyListsParseEmpty() {
+        for (text in listOf("", "  \n\n", "# only a comment\n   # another")) {
+            val parsed = ManualRouting.parse(text)
+            assertEquals(0, parsed.entries)
+            assertTrue(parsed.invalid.isEmpty())
+            assertTrue(ManualRouting.buildRules(parsed, includeGeo = true).isEmpty())
+            assertTrue(ManualRouting.directDomainScopes(parsed, includeGeo = true).isEmpty())
+        }
+    }
+
+    @Test
+    fun rulesAreDirectInternalOnlyWithGeoFilterAndExtRewrite() {
+        val parsed = ManualRouting.parse(
+            "example.com\ngeosite:google\n10.0.0.0/8\ngeoip:ir\ngeoip:private",
+        )
+        val withGeo = ManualRouting.buildRules(parsed, includeGeo = true)
+        assertEquals(2, withGeo.size)
+        val domainRule = withGeo[0].jsonObject
+        assertEquals("field", domainRule["type"]!!.jsonPrimitive.content)
+        assertEquals("direct", domainRule["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("socks"),
+            domainRule["inboundTag"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            listOf("domain:example.com", "geosite:google"),
+            domainRule["domain"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            listOf("10.0.0.0/8", "geoip:ir", "ext:geoip-only-cn-private.dat:private"),
+            withGeo[1].jsonObject["ip"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        // Routing-off fallback: plain entries stand, geo drops.
+        val withoutGeo = ManualRouting.buildRules(parsed, includeGeo = false)
+        assertEquals(2, withoutGeo.size)
+        assertEquals(
+            listOf("domain:example.com"),
+            withoutGeo[0].jsonObject["domain"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            listOf("10.0.0.0/8"),
+            withoutGeo[1].jsonObject["ip"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        // A geo-only list builds no rule at all routing-off.
+        val geoOnly = ManualRouting.parse("geosite:google\ngeoip:ir")
+        assertTrue(ManualRouting.buildRules(geoOnly, includeGeo = false).isEmpty())
+        assertEquals(2, ManualRouting.buildRules(geoOnly, includeGeo = true).size)
+    }
+
+    @Test
+    fun dnsScopesExcludePrivateAndLocalhost() {
+        val parsed = ManualRouting.parse(
+            "example.com\ngeosite:private\ngeosite:google\nlocalhost\nfull:localhost\n10.0.0.1",
+        )
+        assertEquals(
+            listOf("domain:example.com", "geosite:google"),
+            ManualRouting.directDomainScopes(parsed, includeGeo = true),
+        )
+        assertEquals(
+            listOf("domain:example.com"),
+            ManualRouting.directDomainScopes(parsed, includeGeo = false),
+        )
+    }
+
+    @Test
+    fun dnsParsesLinesCommasAndFoundedShapes() {
+        val parsed = ManualRouting.parseDns(
+            """
+            # comment
+            1.1.1.1, 8.8.4.4
+            https://9.9.9.9/dns-query
+            https://dns.example.com
+            """.trimIndent(),
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(
+            listOf(
+                "1.1.1.1",
+                "8.8.4.4",
+                "https://9.9.9.9/dns-query",
+                "https://dns.example.com/dns-query",
+            ),
+            parsed.servers,
+        )
+        assertEquals(
+            listOf("tcp://8.8.8.8", "quic://dns.adguard-dns.com", "2001:4860:4860::8888"),
+            ManualRouting.parseDns("tcp://8.8.8.8\nquic://dns.adguard-dns.com\n2001:4860:4860::8888").servers,
+        )
+    }
+
+    @Test
+    fun dnsRefusesLeakAndUnsupportedShapesByName() {
+        fun dnsReasons(text: String) = ManualRouting.parseDns(text).invalid.map { it.reason }
+        assertEquals(listOf("unsupported"), dnsReasons("tls://dns.example.com"))
+        assertEquals(listOf("local"), dnsReasons("https+local://8.8.8.8/dns-query"))
+        assertEquals(listOf("local"), dnsReasons("tcp+local://8.8.8.8"))
+        assertEquals(listOf("unsupported"), dnsReasons("udp://8.8.8.8"))
+        assertEquals(listOf("dns"), dnsReasons("dns.example.com"))
+        assertEquals(listOf("dns"), dnsReasons("localhost"))
+        assertEquals(listOf("dns"), dnsReasons("8.8.8.0/24"))
+        assertEquals(listOf("dns"), dnsReasons("https://user@8.8.8.8/dns-query"))
+        assertEquals(listOf("dns"), dnsReasons("https://8.8.8.8/dns-query?x=1"))
+        assertEquals(listOf("idn"), dnsReasons("https://مثال.com/dns-query"))
+        assertEquals(listOf("zone"), dnsReasons("fe80::1%eth0"))
+    }
+
+    @Test
+    fun dnsCapAndDedupe() {
+        val parsed = ManualRouting.parseDns("1.1.1.1,1.1.1.1,8.8.8.8,9.9.9.9,4.4.4.4,5.5.5.5")
+        assertEquals(listOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "4.4.4.4"), parsed.servers)
+        assertEquals(1, parsed.invalid.size)
+        assertEquals("limit", parsed.invalid[0].reason)
+    }
+
+    @Test
+    fun dnsPresetsAndCustomFallback() {
+        assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("auto", ""))
+        assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("google", ""))
+        assertEquals(
+            listOf("https://1.1.1.1/dns-query"),
+            ManualRouting.dnsPresetServers("cloudflare", ""),
+        )
+        assertEquals(
+            listOf("https://9.9.9.9/dns-query"),
+            ManualRouting.dnsPresetServers("quad9", ""),
+        )
+        // Unknown or stale mode, empty custom and all-invalid
+        // custom all fall back to auto, never to no resolver.
+        assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("stale-mode", ""))
+        assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("custom", ""))
+        assertEquals(
+            listOf(ManualRouting.AUTO_DNS),
+            ManualRouting.dnsPresetServers("custom", "tls://dns.example.com"),
+        )
+        // Some valid custom servers stand; refused ones are the
+        // UI's to show from parseDns.
+        assertEquals(
+            listOf("1.1.1.1"),
+            ManualRouting.dnsPresetServers("custom", "1.1.1.1\ntls://dns.example.com"),
+        )
+    }
+
+    private fun serversOf(section: JsonObject): JsonArray = section["servers"]!!.jsonArray
+
+    private fun serverObjects(section: JsonObject): List<JsonObject> =
+        serversOf(section).filterIsInstance<JsonObject>()
+
+    @Test
+    fun dnsSectionDefaultsStayBackwardCompatible() {
+        val off = DnsConfig.buildDnsSection(routingActive = false)
+        assertEquals(1, serversOf(off).size)
+        assertEquals(
+            ManualRouting.AUTO_DNS,
+            (serversOf(off)[0] as JsonPrimitive).content,
+        )
+        val on = DnsConfig.buildDnsSection(routingActive = true)
+        val fakedns = serverObjects(on).first { it["address"]!!.jsonPrimitive.content == "fakedns" }
+        assertTrue(
+            fakedns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
+                .contains("domain:ir"),
+        )
+        assertFalse(
+            fakedns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
+                .contains("geosite:private"),
+        )
+        // No manual direct: domestic rule only while routing active.
+        assertFalse(
+            DnsConfig.buildRules(routingActive = false).any {
+                it.jsonObject["inboundTag"]?.jsonArray
+                    ?.map { tag -> tag.jsonPrimitive.content } == listOf("domestic-dns")
+            },
+        )
+        assertTrue(
+            DnsConfig.buildRules(routingActive = true).any {
+                it.jsonObject["inboundTag"]?.jsonArray
+                    ?.map { tag -> tag.jsonPrimitive.content } == listOf("domestic-dns")
+            },
+        )
+    }
+
+    @Test
+    fun manualDomainsJoinFakednsAndDomesticRoutingOff() {
+        val manual = listOf("domain:example.com", "full:exact.example.org")
+        val section = DnsConfig.buildDnsSection(
+            routingActive = false,
+            manualDomains = manual,
+            remoteServers = listOf("https://1.1.1.1/dns-query", "9.9.9.9"),
+        )
+        val objects = serverObjects(section)
+        val fakedns = objects.first { it["address"]!!.jsonPrimitive.content == "fakedns" }
+        assertEquals(
+            manual,
+            fakedns["domains"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        val domestic = objects.filter {
+            it["address"]!!.jsonPrimitive.content == "localhost"
+        }
+        assertEquals(1, domestic.size)
+        assertEquals(
+            manual,
+            domestic[0]["domains"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals("domestic-dns", domestic[0]["tag"]!!.jsonPrimitive.content)
+        assertEquals(true, domestic[0]["finalQuery"]!!.jsonPrimitive.content.toBoolean())
+        // Remote servers replace the single default, in order.
+        val remotes = serversOf(section).filterIsInstance<JsonPrimitive>().map { it.content }
+        assertEquals(listOf("https://1.1.1.1/dns-query", "9.9.9.9"), remotes)
+        // The domestic direct rule stands routing-off with manual
+        // domains, and the resolver module still rides the proxy.
+        val rules = DnsConfig.buildRules(routingActive = false, hasManualDirect = true)
+        val byInbound = rules.map { rule ->
+            val obj = rule.jsonObject
+            val inbound = obj["inboundTag"]?.jsonArray?.map { it.jsonPrimitive.content }
+            inbound to obj["outboundTag"]!!.jsonPrimitive.content
+        }
+        assertTrue(byInbound.contains(listOf("domestic-dns") to "direct"))
+        assertTrue(byInbound.contains(listOf("dns-module") to "proxy"))
+        assertTrue(byInbound.contains(listOf("socks") to "dns-out"))
+        assertTrue(byInbound.contains(listOf("socks-lan") to "proxy"))
+    }
+
+    @Test
+    fun manualDomainsJoinPresetScopesRoutingOn() {
+        val manual = listOf("domain:example.com")
+        val section = DnsConfig.buildDnsSection(routingActive = true, manualDomains = manual)
+        val objects = serverObjects(section)
+        val fakedns = objects.first { it["address"]!!.jsonPrimitive.content == "fakedns" }
+        val fakednsDomains = fakedns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(fakednsDomains.contains("domain:ir"))
+        assertTrue(fakednsDomains.contains("domain:example.com"))
+        // Preset domestic servers plus one manual domestic server,
+        // finalQuery only on the manual one, the last domestic.
+        val domestic = objects.filter {
+            it["address"]!!.jsonPrimitive.content == "localhost"
+        }
+        assertTrue(domestic.size >= 2)
+        assertEquals(
+            manual,
+            domestic.last()["domains"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+            1,
+            domestic.count { it["finalQuery"]?.jsonPrimitive?.content == "true" },
+        )
+        assertEquals("true", domestic.last()["finalQuery"]!!.jsonPrimitive.content)
+    }
+}

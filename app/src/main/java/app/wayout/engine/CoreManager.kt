@@ -47,7 +47,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * a dns section with fakedns first while routing is active, a dns-out
  * outbound behind a port-53 hijack rule, and the resolver's upstream
  * queries through the active exit. Routing off omits the fakedns
- * server and its sniffing destOverride, PattNG's fakeDNS-off shape.
+ * server and its sniffing destOverride, PattNG's fakeDNS-off shape,
+ * unless manual bypass domains stand (ManualRouting), which join
+ * the fakedns scope and bring their own domestic server and direct
+ * rules in either routing state, internal inbound only.
  * Its one direct outbound is
  * the routing preset's, present only when routing is on (see
  * servingConfig).
@@ -2078,8 +2081,10 @@ object CoreManager {
      * UDP 443 are blocked, domestic names resolve direct, and
      * the rest still takes the chain. Routing is active only
      * when the preference is on and the geo files are present (see
-     * startServing); otherwise no direct or block outbound exists, so
-     * traffic that cannot use the chain does not leave the phone.
+     * startServing); otherwise the preset is absent and the only
+     * direct roads are the manual bypass entries and their
+     * domestic resolver (ManualRouting), internal inbound only,
+     * so nothing else leaves the phone direct.
      */
     private fun servingConfig(
         awake: List<ProxyCandidate>, routingActive: Boolean, includeLan: Boolean,
@@ -2106,6 +2111,54 @@ object CoreManager {
                 mapOf("name" to active.name, "reason" to (builtActive.rejectReason ?: "unknown")),
             )
             return null
+        }
+        // Manual bypass and manual DNS (ManualRouting), re-read
+        // from Engine at every serving build: an exit switch, a
+        // reconnect and each fallback shape below all see the
+        // current list, an edit beside a live session applies at
+        // the next rebuild, and nothing polls beside traffic.
+        // Geo entries ride only while routing is active, the
+        // state where the geo files are proven present; the
+        // routing-off fallback shape keeps the plain entries and
+        // drops the geo ones, never the whole list. Counts only
+        // in the log, never an entry or a custom server: the
+        // list is the user's own destinations. Manual direct
+        // rides only while this serving core runs, the preset's
+        // own road: a kill-switch TUN hold with the core stopped
+        // holds manual destinations with everything else instead
+        // of leaking them direct.
+        val manualCtx = appContext
+        val manualParsed = if (manualCtx != null) {
+            ManualRouting.parse(Engine.manualBypass(manualCtx))
+        } else {
+            ManualRouting.parse("")
+        }
+        val manualDnsMode = if (manualCtx != null) Engine.manualDnsMode(manualCtx) else "auto"
+        val manualDnsCustom = if (manualCtx != null) Engine.manualDnsCustom(manualCtx) else ""
+        val manualDnsInvalid = if (manualDnsMode == "custom") {
+            ManualRouting.parseDns(manualDnsCustom).invalid.size
+        } else {
+            0
+        }
+        val manualDomains = ManualRouting.directDomainScopes(manualParsed, includeGeo = routingActive)
+        val manualRules = ManualRouting.buildRules(manualParsed, includeGeo = routingActive)
+        val remoteDnsServers = ManualRouting.dnsPresetServers(manualDnsMode, manualDnsCustom)
+        if (manualParsed.entries > 0 || manualParsed.invalid.isNotEmpty() ||
+            manualDnsMode != "auto" || manualDnsInvalid > 0
+        ) {
+            LivingLog.log(
+                "CHAIN", "manual bypass and dns applied to serving config",
+                mapOf(
+                    "entries" to manualParsed.entries.toString(),
+                    "domainRules" to manualParsed.domainRules.size.toString(),
+                    "ipRules" to manualParsed.ipRules.size.toString(),
+                    "invalid" to manualParsed.invalid.size.toString(),
+                    "geoIncluded" to routingActive.toString(),
+                    "dnsMode" to manualDnsMode,
+                    "dnsServers" to remoteDnsServers.size.toString(),
+                    "dnsInvalid" to manualDnsInvalid.toString(),
+                ),
+            )
         }
         // PattNG outbound order: chain hops prepended, template
         // direct and block always present, dns-out appended.
@@ -2192,7 +2245,14 @@ object CoreManager {
                                             // Only with the fakedns server
                                             // present, PattNG's pairing
                                             // of the two under one flag.
-                                            if (routingActive) add(JsonPrimitive("fakedns"))
+                                            // Manual domains bring the
+                                            // fakedns server routing-off
+                                            // too (DnsConfig), so the
+                                            // internal inbound sniffs it
+                                            // whenever either stands.
+                                            if (routingActive || manualDomains.isNotEmpty()) {
+                                                add(JsonPrimitive("fakedns"))
+                                            }
                                         },
                                     )
                                     put("routeOnly", false)
@@ -2337,6 +2397,11 @@ object CoreManager {
                                                             add(JsonPrimitive("http"))
                                                             add(JsonPrimitive("tls"))
                                                             add(JsonPrimitive("quic"))
+                                                            // Routing only, never
+                                                            // manual: a guest is
+                                                            // never manual-direct
+                                                            // and never in the
+                                                            // manual fakedns scope.
                                                             if (routingActive) add(JsonPrimitive("fakedns"))
                                                         },
                                                     )
@@ -2352,7 +2417,7 @@ object CoreManager {
                 },
             )
             put("outbounds", outbounds)
-            put("dns", DnsConfig.buildDnsSection(routingActive))
+            put("dns", DnsConfig.buildDnsSection(routingActive, manualDomains, remoteDnsServers))
             put(
                 "routing",
                 buildJsonObject {
@@ -2369,7 +2434,23 @@ object CoreManager {
                             // it, while private LAN destinations
                             // chain to the exit (RoutingRules).
                             for (rule in RoutingRules.lanGuardRules()) add(rule)
-                            for (rule in DnsConfig.buildRules(routingActive)) add(rule)
+                            // DNS rules ahead of manual: the
+                            // port-53 hijack still answers
+                            // internal DNS in the core even for
+                            // a manual resolver address, remote
+                            // resolution rides the chain, and
+                            // only manual names resolve domestic.
+                            for (rule in DnsConfig.buildRules(
+                                routingActive,
+                                hasManualDirect = manualDomains.isNotEmpty(),
+                            )) add(rule)
+                            // Manual rules ahead of the preset:
+                            // the user's explicit bypass wins
+                            // over the preset's ads and UDP 443
+                            // blocks for the named destination.
+                            // Internal inbound only (ManualRouting),
+                            // so a guest never leaves direct here.
+                            for (rule in manualRules) add(rule)
                             if (routingActive) {
                                 for (rule in RoutingRules.buildRules()) add(rule)
                             }

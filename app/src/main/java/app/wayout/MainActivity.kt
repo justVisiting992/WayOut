@@ -86,6 +86,7 @@ import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
 import app.wayout.engine.LanSharingPolicy
 import app.wayout.engine.LivingLog
+import app.wayout.engine.ManualRouting
 import app.wayout.engine.NarrationStep
 import app.wayout.engine.SavedExits
 import app.wayout.engine.SpeedTest
@@ -220,7 +221,10 @@ class MainActivity : Activity() {
     private lateinit var heroKey: HeroKeyView
     private lateinit var statusRow: LinearLayout
     private lateinit var statusView: TextView
-    private lateinit var notifNote: TextView
+    private lateinit var notifNote: LinearLayout
+    // Dismissed for this connection only: reset while Off, so the
+    // next connect can remind once without nagging mid-session.
+    private var notifNoteDismissed: Boolean = false
     // The connected state's rings around the key: the calm breathing
     // pulse and the one-shot burst on entering CONNECTED. Both are
     // PulseRingViews animated through view properties only.
@@ -1173,33 +1177,57 @@ class MainActivity : Activity() {
         )
         // statusRow joins the root stack below, sequential after
         // the hero, not inside the key column.
-        // The notification permission note (issue 2): shown only while
-        // connecting or connected with the permission denied, because
-        // that is exactly when the missing persistent notification
-        // matters. Tapping it asks again, or opens the notification
-        // settings when the system will not ask anymore.
-        notifNote = TextView(this).apply {
-            text = L10n.t("Notifications are off, so the persistent notification cannot show. Tap to allow.")
-            textSize = ts(DesignTokens.Type.Small)
-            gravity = Gravity.CENTER
-            setTextColor(palette.onSurfaceVariant)
-            setLineSpacing(0f, 1.25f)
-            setPadding(layoutDp(12), layoutDp(6), layoutDp(12), layoutDp(6))
+        // The notification permission banner (issue 2): shown only
+        // while connecting or connected with the permission denied,
+        // because that is exactly when the missing persistent
+        // notification matters. It lives in the sequential stack
+        // directly below the status row (assembled further down),
+        // never as an overlay on the hero section: on a fresh
+        // install it used to sit behind the power key until the
+        // permission was granted (user report, 2026-12-25).
+        // Tapping the banner asks again, or opens the app's
+        // notification settings when the system will not ask
+        // anymore; the close sign dismisses it for this connection.
+        notifNote = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full, palette.outlineVariant)
-            gravity = Gravity.CENTER
+            background = rounded(
+                palette.surfaceContainerHigh,
+                DesignTokens.Radius.Chip + 4,
+                palette.outlineVariant,
+            )
+            setPaddingRelative(layoutDp(16), layoutDp(8), layoutDp(8), layoutDp(8))
             contentDescription =
                 L10n.t("Notifications are off. Tap to allow the persistent notification.")
             setOnClickListener { askNotificationsAgain() }
         }
-        // Overlay at the hero section's bottom edge: a transient
-        // alert must never push the sequential stack off the page.
-        keySection.addView(
-            notifNote,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL },
+        notifNote.addView(
+            TextView(this).apply {
+                text = L10n.t("Notifications are off, so the persistent notification cannot show. Tap to allow.")
+                textSize = ts(DesignTokens.Type.Small)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setTextColor(palette.onSurfaceVariant)
+                setLineSpacing(0f, 1.25f)
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val notifClose = ImageView(this).apply {
+            setImageResource(R.drawable.ic_close)
+            setColorFilter(palette.onSurfaceVariant)
+            setPadding(layoutDp(8), layoutDp(8), layoutDp(8), layoutDp(8))
+            minimumWidth = mainBox()
+            minimumHeight = mainBox()
+            contentDescription = L10n.t("Close")
+            setOnClickListener {
+                notifNoteDismissed = true
+                refresh()
+            }
+        }
+        addPressScale(notifClose)
+        notifNote.addView(
+            notifClose,
+            LinearLayout.LayoutParams(mainBox(), mainBox()),
         )
         keySection.addView(
             keyColumn,
@@ -1638,6 +1666,15 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ),
             )
+            // Notification banner below the status row, in the
+            // scrollable column: never over the power key.
+            rightColumn.addView(
+                notifNote,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
             rightColumn.addView(
                 statusCard,
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.15f)
@@ -1723,6 +1760,17 @@ class MainActivity : Activity() {
             )
             body.addView(
                 statusRow,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, mainGap, 0, 0) },
+            )
+            // Notification banner below the status row, in the
+            // sequential stack: never over the power key. Gone
+            // collapses its margin with it, so the stack does not
+            // jump when the permission is granted or dismissed.
+            body.addView(
+                notifNote,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -3009,12 +3057,19 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // The notification note lives only while connecting or
-        // connected with the permission denied (issue 2).
+        // The notification banner lives only while connecting or
+        // connected with the permission denied (issue 2), below
+        // the status row. Granted, dismissed or Off all hide it;
+        // Off also re-arms it for the next connection.
+        if (displayPhase == Engine.Phase.OFF) notifNoteDismissed = false
         if (::notifNote.isInitialized) {
             setVisibilityIfChanged(
                 notifNote,
-                if ((connecting || connected) && !notificationsGranted()) View.VISIBLE else View.GONE,
+                if ((connecting || connected) && !notificationsGranted() && !notifNoteDismissed) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                },
             )
         }
         updateOpenHistorySheet()
@@ -7723,6 +7778,12 @@ class MainActivity : Activity() {
         var refreshAccentSwatchesHook: () -> Unit = {}
         var stagedGeoSource = restoredSettings?.geoSource
             ?: Engine.geoSource(this@MainActivity)
+        var stagedManualBypass = restoredSettings?.manualBypass
+            ?: Engine.manualBypass(this@MainActivity)
+        var stagedManualDnsMode = restoredSettings?.manualDnsMode
+            ?: Engine.manualDnsMode(this@MainActivity)
+        var stagedManualDnsCustom = restoredSettings?.manualDnsCustom
+            ?: Engine.manualDnsCustom(this@MainActivity)
         var stagedPerAppEnabled = restoredSettings?.perAppEnabled
             ?: Engine.perAppEnabled(this@MainActivity)
         var stagedPerAppBypass = restoredSettings?.perAppBypass
@@ -8045,6 +8106,39 @@ class MainActivity : Activity() {
             ),
         )
         val saveButton = panelIconButton(R.drawable.ic_check, "Save settings") {
+            // Manual lists never save with a line silently
+            // dropped: an invalid line blocks the tick and the
+            // validation line under the field names it. The
+            // custom DNS list binds only while Custom is the
+            // staged mode, so a half-typed list left behind
+            // under Auto cannot trap unrelated saves.
+            if (ManualRouting.parse(stagedManualBypass).invalid.isNotEmpty()) {
+                Toast.makeText(
+                    this@MainActivity,
+                    L10n.t("Fix the invalid manual bypass lines first."),
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@panelIconButton
+            }
+            if (stagedManualDnsMode == "custom") {
+                val dnsParsed = ManualRouting.parseDns(stagedManualDnsCustom)
+                if (dnsParsed.invalid.isNotEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        L10n.t("Fix the invalid DNS lines first."),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@panelIconButton
+                }
+                if (dnsParsed.servers.isEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        L10n.t("Enter at least one DNS server"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@panelIconButton
+                }
+            }
             // LAN validation binds only while sharing is on: a stale
             // or half-typed port must not block saving unrelated
             // settings with sharing off. Off keeps the saved port.
@@ -8092,6 +8186,9 @@ class MainActivity : Activity() {
                 stagedRoutingEnabled != Engine.routingEnabled(this@MainActivity) ||
                     stagedBypassLan != Engine.bypassLan(this@MainActivity) ||
                     stagedGeoSource != Engine.geoSource(this@MainActivity) ||
+                    stagedManualBypass != Engine.manualBypass(this@MainActivity) ||
+                    stagedManualDnsMode != Engine.manualDnsMode(this@MainActivity) ||
+                    stagedManualDnsCustom != Engine.manualDnsCustom(this@MainActivity) ||
                     stagedPerAppEnabled != Engine.perAppEnabled(this@MainActivity) ||
                     stagedPerAppBypass != Engine.perAppBypass(this@MainActivity) ||
                     stagedPerAppSet.toSet() != Engine.perAppSet(this@MainActivity) ||
@@ -8109,6 +8206,9 @@ class MainActivity : Activity() {
                 )
             }
             Engine.setGeoSource(this@MainActivity, stagedGeoSource)
+            Engine.setManualBypass(this@MainActivity, stagedManualBypass)
+            Engine.setManualDnsMode(this@MainActivity, stagedManualDnsMode)
+            Engine.setManualDnsCustom(this@MainActivity, stagedManualDnsCustom)
             Engine.setPerAppEnabled(this@MainActivity, stagedPerAppEnabled)
             Engine.setPerAppBypass(this@MainActivity, stagedPerAppBypass)
             Engine.setPerAppSet(this@MainActivity, stagedPerAppSet.toSet())
@@ -8868,6 +8968,14 @@ class MainActivity : Activity() {
                 "and skip these choices, and the entry port also skips your " +
                 "exit config.",
         )
+        // Location, honestly: no fake GPS toggle. The card is
+        // created here so it stands after Split tunneling and
+        // before Share log; its body is filled below.
+        val locationBody = section(
+            "Location",
+            "A VPN changes where your connection appears to come from. " +
+                "It cannot change this phone's GPS location.",
+        )
         // Share log lives here now, not on the main page: a card
         // with a Rajdhani label, but an action,
         // not a staged option. Tapping dismisses the panel and
@@ -8888,7 +8996,9 @@ class MainActivity : Activity() {
                     stagedKillSwitch,
                     stagedLanSharing, stagedLanAuth, stagedLanUsername,
                     stagedLanPassword, stagedLanPort, stagedTheme.id,
-                    stagedPureBlack, stagedGeoSource, stagedPerAppEnabled,
+                    stagedPureBlack, stagedGeoSource, stagedManualBypass,
+                    stagedManualDnsMode, stagedManualDnsCustom,
+                    stagedPerAppEnabled,
                     stagedPerAppBypass, stagedPerAppSet.toSet(),
                 ).toString()
                 val savedSnapshot = listOf(
@@ -8904,6 +9014,9 @@ class MainActivity : Activity() {
                     Engine.appThemeId(this@MainActivity),
                     Engine.pureBlack(this@MainActivity),
                     Engine.geoSource(this@MainActivity),
+                    Engine.manualBypass(this@MainActivity),
+                    Engine.manualDnsMode(this@MainActivity),
+                    Engine.manualDnsCustom(this@MainActivity),
                     Engine.perAppEnabled(this@MainActivity),
                     Engine.perAppBypass(this@MainActivity),
                     Engine.perAppSet(this@MainActivity),
@@ -9138,6 +9251,311 @@ class MainActivity : Activity() {
         )
         routingBody.addView(status)
 
+        // Manual bypass and manual DNS at the bottom of the
+        // Routing entry (user order), after the routing data
+        // source rows, the update button and its status.
+        // Staged like every setting: the fields mutate only
+        // the staged values and the header tick saves, blocked
+        // while any line is invalid so nothing is silently
+        // dropped. Labels mirror with the language; the
+        // fields themselves are always LTR, domains, IPs and
+        // SNI names are Latin text in every language.
+        fun manualLabel(title: String): TextView = TextView(this).apply {
+            text = L10n.t(title)
+            textSize = DesignTokens.Type.Body
+            typeface = rajdhaniBold
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
+        }
+        fun manualNote(note: String): TextView = TextView(this).apply {
+            text = L10n.t(note)
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
+        }
+        // The validation line under a manual field: the valid
+        // count, or the invalid line numbers, first twelve
+        // named and the rest counted, so a huge broken paste
+        // stays one short line instead of a wall.
+        fun validationText(validCount: Int, invalidLines: List<Int>, emptyText: String): String =
+            when {
+                invalidLines.isNotEmpty() -> {
+                    val shown = invalidLines.take(12).joinToString(", ")
+                    val rest = invalidLines.size - 12
+                    L10n.t(
+                        if (rest > 0) "Invalid lines: $shown and $rest more"
+                        else "Invalid lines: $shown",
+                    )
+                }
+                validCount == 0 -> L10n.t(emptyText)
+                validCount == 1 -> L10n.t("1 valid entry")
+                else -> L10n.t("$validCount valid entries")
+            }
+        fun manualField(
+            initial: String,
+            hintText: String,
+            description: String,
+            onChange: (String) -> Unit,
+        ): EditText = EditText(this).apply {
+            hint = hintText
+            contentDescription = L10n.t(description)
+            setText(initial)
+            textSize = DesignTokens.Type.Detail
+            // Monospace-ish: domains and IPs line up and a
+            // stray character stands out.
+            typeface = Typeface.MONOSPACE
+            setSingleLine(false)
+            minLines = 5
+            // A huge paste scrolls inside the field instead
+            // of stretching the whole settings panel.
+            maxLines = 10
+            gravity = Gravity.TOP or Gravity.LEFT
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            textDirection = View.TEXT_DIRECTION_LTR
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setTextColor(palette.onSurface)
+            setHintTextColor(palette.onSurfaceVariant)
+            background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip, palette.outlineVariant)
+            setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    onChange(s?.toString().orEmpty())
+                }
+            })
+        }
+        fun validationLine(): TextView = TextView(this).apply {
+            textSize = DesignTokens.Type.Detail
+            setTextColor(palette.onSurfaceVariant)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(DesignTokens.Space.S1), 0, 0)
+        }
+        routingBody.addView(manualLabel("Manual bypass"))
+        routingBody.addView(manualNote(
+            "One per line: an IP, a CIDR range, a domain or an SNI name. " +
+                "Prefixes: domain: full: keyword: regexp: geosite: geoip: " +
+                "ip: cidr: sni:. A pasted URL or host:port is read as its " +
+                "host, and *.example.com covers subdomains. For an " +
+                "international domain, use its punycode form (xn--...). " +
+                "Blank lines, # comments and duplicates are fine.",
+        ))
+        routingBody.addView(manualNote(
+            "These go direct, outside the tunnel, including any private " +
+                "or reserved address you add. Applies on the next " +
+                "connection or exit switch. Guests on your local network " +
+                "never use this list, and apps split tunneling leaves " +
+                "out already go direct. The kill switch still blocks " +
+                "traffic while WayOut searches or has failed.",
+        ))
+        val bypassValidation = validationLine()
+        fun refreshBypassValidation() {
+            val parsed = ManualRouting.parse(stagedManualBypass)
+            bypassValidation.text = validationText(
+                parsed.domainRules.size + parsed.ipRules.size,
+                parsed.invalid.map { it.line },
+                "No manual bypass entries",
+            )
+            bypassValidation.setTextColor(
+                if (parsed.invalid.isEmpty()) palette.onSurfaceVariant else palette.error,
+            )
+        }
+        // Validation is debounced: re-parsing a huge list on
+        // every keystroke would hitch typing. The staged
+        // value itself updates at once, and the tick parses
+        // it directly, so no invalid line can slip through
+        // inside the debounce window.
+        var bypassValidationRun: Runnable? = null
+        val bypassField = manualField(
+            stagedManualBypass,
+            "example.com\n*.example.com\n" +
+                "https://example.com/path\n" +
+                "192.168.1.10\ngeoip:ir",
+            "Manual bypass",
+        ) { text ->
+            stagedManualBypass = text
+            bypassValidationRun?.let { bypassValidation.removeCallbacks(it) }
+            val run = Runnable { refreshBypassValidation() }
+            bypassValidationRun = run
+            bypassValidation.postDelayed(run, 250)
+        }
+        routingBody.addView(
+            bypassField,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        routingBody.addView(bypassValidation)
+        refreshBypassValidation()
+        routingBody.addView(manualNote(
+            "Your entries stay on this phone and are not written to the shared log.",
+        ).apply { setPadding(0, dp(DesignTokens.Space.S1), 0, 0) })
+
+        routingBody.addView(manualLabel("Manual DNS"))
+        routingBody.addView(manualNote(
+            "DNS for names resolved through your connection. Those " +
+                "queries ride the tunnel. Names for direct sites still " +
+                "use this phone's own DNS, directly. Applies on the " +
+                "next connection or exit switch. Blank lines, # " +
+                "comments and duplicates are fine in the custom list.",
+        ))
+        // Preset rows in the routing data sources' radio shape.
+        val dnsChoices = listOf(
+            "auto" to "Auto",
+            "cloudflare" to "Cloudflare",
+            "google" to "Google",
+            "quad9" to "Quad9",
+            "custom" to "Custom",
+        )
+        val dnsMarks = ArrayList<TextView>()
+        val dnsRows = ArrayList<LinearLayout>()
+        val dnsCustomLabel = TextView(this).apply {
+            text = L10n.t("Custom DNS servers")
+            textSize = DesignTokens.Type.Body
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(DesignTokens.Space.S1), 0, dp(4))
+        }
+        val dnsValidation = validationLine()
+        fun refreshDnsValidation() {
+            val parsed = ManualRouting.parseDns(stagedManualDnsCustom)
+            dnsValidation.text = validationText(
+                parsed.servers.size,
+                parsed.invalid.map { it.line },
+                "Enter at least one DNS server",
+            )
+            dnsValidation.setTextColor(
+                if (parsed.invalid.isEmpty() && parsed.servers.isNotEmpty()) {
+                    palette.onSurfaceVariant
+                } else {
+                    palette.error
+                },
+            )
+        }
+        var dnsValidationRun: Runnable? = null
+        val dnsCustomField = manualField(
+            stagedManualDnsCustom,
+            "1.1.1.1\n9.9.9.9",
+            "Custom DNS servers",
+        ) { text ->
+            stagedManualDnsCustom = text
+            dnsValidationRun?.let { dnsValidation.removeCallbacks(it) }
+            val run = Runnable { refreshDnsValidation() }
+            dnsValidationRun = run
+            dnsValidation.postDelayed(run, 250)
+        }
+        val dnsPrivacyNote = manualNote(
+            "Your entries stay on this phone and are not written to the shared log.",
+        ).apply { setPadding(0, dp(DesignTokens.Space.S1), 0, 0) }
+        fun markDnsChoices() {
+            for ((index, choice) in dnsChoices.withIndex()) {
+                val mark = dnsMarks[index]
+                if (choice.first == stagedManualDnsMode) {
+                    mark.text = "●"
+                    mark.setTextColor(palette.primary)
+                } else {
+                    mark.text = "○"
+                    mark.setTextColor(palette.onSurfaceVariant)
+                }
+                if (index < dnsRows.size) {
+                    dnsRows[index].contentDescription = L10n.t(choice.second) +
+                        if (choice.first == stagedManualDnsMode) L10n.t(", selected") else ""
+                }
+            }
+            // The custom field stands only under Custom.
+            val custom = stagedManualDnsMode == "custom"
+            dnsCustomLabel.visibility = if (custom) View.VISIBLE else View.GONE
+            dnsCustomField.visibility = if (custom) View.VISIBLE else View.GONE
+            dnsCustomField.isEnabled = custom
+            dnsValidation.visibility = if (custom) View.VISIBLE else View.GONE
+            dnsPrivacyNote.visibility = if (custom) View.VISIBLE else View.GONE
+            if (custom) refreshDnsValidation()
+        }
+        for (choice in dnsChoices) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
+                val states = StateListDrawable()
+                states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
+                states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
+                background = states
+                contentDescription = L10n.t(choice.second)
+                setOnClickListener {
+                    stagedManualDnsMode = choice.first
+                    markDnsChoices()
+                }
+            }
+            addPressScale(row)
+            row.addView(
+                TextView(this).apply {
+                    text = L10n.t(choice.second)
+                    textSize = DesignTokens.Type.Body
+                    setTextColor(palette.onSurface)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            val mark = TextView(this).apply { textSize = DesignTokens.Type.Detail; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            dnsMarks.add(mark)
+            dnsRows.add(row)
+            row.addView(mark)
+            routingBody.addView(row)
+        }
+        routingBody.addView(dnsCustomLabel)
+        routingBody.addView(
+            dnsCustomField,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        routingBody.addView(dnsValidation)
+        routingBody.addView(dnsPrivacyNote)
+        markDnsChoices()
+
+        // Location body: the honest GPS entry, no fake toggle.
+        // IP location follows the exit; system GPS is
+        // Android's, changed only through Developer options
+        // and a mock location app the user picks there.
+        locationBody.addView(manualNote(
+            "IP location follows your exit country. Apps that read GPS " +
+                "still see where this phone really is. Android mock " +
+                "location needs Developer options: turn them on, then " +
+                "pick a mock location app there. WayOut does not spoof GPS.",
+        ))
+        val developerOptionsButton = Button(this).apply {
+            text = L10n.t("Open Developer options")
+            textSize = DesignTokens.Type.Body
+            isAllCaps = false
+            setTextColor(palette.onPrimary)
+            val states = StateListDrawable()
+            states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
+            states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
+            background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.primary, DesignTokens.Radius.Full))
+            setOnClickListener {
+                val opened = runCatching {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                }.isSuccess
+                if (!opened) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        L10n.t("Developer options are not available on this phone."),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+        locationBody.addView(
+            developerOptionsButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(DesignTokens.Component.MinTouchDp + 4)).apply {
+                setMargins(0, dp(DesignTokens.Space.S1), 0, 0)
+            },
+        )
+
         // The split tunneling section: PattNG's per-app system. Its
         // preferences are read when the VPN Builder is configured, so
         // changes land on the next connection, as the note says.
@@ -9241,6 +9659,9 @@ class MainActivity : Activity() {
                 pureBlack = stagedPureBlack,
                 accent = stagedAccent,
                 geoSource = stagedGeoSource,
+                manualBypass = stagedManualBypass,
+                manualDnsMode = stagedManualDnsMode,
+                manualDnsCustom = stagedManualDnsCustom,
                 perAppEnabled = stagedPerAppEnabled,
                 perAppBypass = stagedPerAppBypass,
                 perAppSet = stagedPerAppSet.toSet(),
@@ -14241,6 +14662,9 @@ class MainActivity : Activity() {
             val pureBlack: Boolean,
             val accent: DesignTokens.Accent,
             val geoSource: String,
+            val manualBypass: String,
+            val manualDnsMode: String,
+            val manualDnsCustom: String,
             val perAppEnabled: Boolean,
             val perAppBypass: Boolean,
             val perAppSet: Set<String>,

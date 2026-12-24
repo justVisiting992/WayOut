@@ -250,6 +250,12 @@ object L10n {
     // ports, versions) ride through; technical digits and
     // Latin jargon keep their script inside the RTL line.
     private val PATTERNS: MutableList<Pair<Regex, (MatchResult) -> String>> = mutableListOf(
+        Regex("""Invalid lines: (.+) and (\d+) more""") to { m ->
+            "خط‌های نامعتبر: ${m.groupValues[1]} و ${faNum(m.groupValues[2])} تای دیگر"
+        },
+        Regex("""Invalid lines: (.+)""") to { m -> "خط‌های نامعتبر: ${m.groupValues[1]}" },
+        Regex("""1 valid entry""") to { "۱ مورد معتبر" },
+        Regex("""(\d+) valid entries""") to { m -> "${faNum(m.groupValues[1])} مورد معتبر" },
         Regex("""(\d+) selected""") to { m -> "${faNum(m.groupValues[1])} برنامه انتخاب شده" },
         Regex("""(\d+) configs in list""") to { m -> "${faNum(m.groupValues[1])} کانفیگ در فهرست" },
         Regex("""(\d+) configs""") to { m -> "${faNum(m.groupValues[1])} کانفیگ" },
@@ -342,6 +348,12 @@ object L10n {
     // Chinese dynamic sentences: counts take 个, no plural
     // machinery, values ride through in Latin digits.
     private val PATTERNS_ZH: MutableList<Pair<Regex, (MatchResult) -> String>> = mutableListOf(
+        Regex("""Invalid lines: (.+) and (\d+) more""") to { m ->
+            "无效行：${m.groupValues[1]}，还有 ${m.groupValues[2]} 行"
+        },
+        Regex("""Invalid lines: (.+)""") to { m -> "无效行：${m.groupValues[1]}" },
+        Regex("""1 valid entry""") to { "1 条有效" },
+        Regex("""(\d+) valid entries""") to { m -> "${m.groupValues[1]} 条有效" },
         Regex("""(\d+) selected""") to { m -> "已选 ${m.groupValues[1]} 个应用" },
         Regex("""(\d+) configs in list""") to { m -> "列表中有 ${m.groupValues[1]} 个配置" },
         Regex("""(\d+) configs""") to { m -> "${m.groupValues[1]} 个配置" },
@@ -446,6 +458,15 @@ object L10n {
     // Russian dynamic sentences, rebuilt in Russian word
     // order with real plural agreement on every count.
     private val PATTERNS_RU: MutableList<Pair<Regex, (MatchResult) -> String>> = mutableListOf(
+        Regex("""Invalid lines: (.+) and (\d+) more""") to { m ->
+            "Неверные строки: ${m.groupValues[1]} и ещё ${m.groupValues[2]}"
+        },
+        Regex("""Invalid lines: (.+)""") to { m -> "Неверные строки: ${m.groupValues[1]}" },
+        Regex("""1 valid entry""") to { "1 верная запись" },
+        Regex("""(\d+) valid entries""") to { m ->
+            val n = m.groupValues[1]
+            "$n ${ruCount(n.toInt(), "верная запись", "верные записи", "верных записей")}"
+        },
         Regex("""(\d+) selected""") to { m ->
             val n = m.groupValues[1]
             "Выбрано: $n ${ruCount(n.toInt(), "приложение", "приложения", "приложений")}"
@@ -765,6 +786,34 @@ object L10n {
         "Iran (FDeghy)" to "ایران (FDeghy)",
         "Global (Loyalsoldier)" to "جهانی (Loyalsoldier)",
         "Russia (runetfreedom)" to "روسیه (runetfreedom)",
+        "Manual bypass" to "دور زدن دستی",
+        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
+            "هر خط یکی: IP، بازهٔ CIDR، دامنه یا نام SNI. پیشوندها: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. اگر URL یا host:port بچسبانید، فقط هاستش خوانده می‌شود و *.example.com زیردامنه‌ها را هم می‌گیرد. برای دامنهٔ بین‌المللی، شکل punycode آن را بنویسید (xn--...). خط خالی، کامنت با # و تکراری‌ها اشکالی ندارند.",
+        "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and apps split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed." to
+            "این‌ها مستقیم و بیرون از تونل می‌روند، حتی نشانی خصوصی یا رزروشده‌ای که خودتان اضافه کنید. از اتصال بعدی یا تعویض بعدی خروجی اعمال می‌شود. مهمان‌های شبکهٔ محلی هیچ‌وقت از این فهرست استفاده نمی‌کنند و برنامه‌هایی که «پروکسی به تفکیک برنامه» بیرون می‌گذارد از قبل مستقیم‌اند. وقتی WayOut در حال جستجوست یا وصل نشده، قطع‌کنندهٔ اضطراری باز هم ترافیک را نگه می‌دارد.",
+        "No manual bypass entries" to "موردی برای دور زدن دستی نیست",
+        "Fix the invalid manual bypass lines first." to "اول خط‌های نامعتبر دور زدن دستی را درست کنید.",
+        "Your entries stay on this phone and are not written to the shared log." to
+            "موردهایی که نوشته‌اید روی همین گوشی می‌مانند و در گزارش اشتراکی نوشته نمی‌شوند.",
+        "Manual DNS" to "DNS دستی",
+        "DNS for names resolved through your connection. Those queries ride the tunnel. Names for direct sites still use this phone's own DNS, directly. Applies on the next connection or exit switch. Blank lines, # comments and duplicates are fine in the custom list." to
+            "DNS برای نام‌هایی که از داخل اتصال شما حل می‌شوند. آن پرسش‌ها داخل تونل می‌روند. نام‌های سایت‌های مستقیم باز هم با DNS خود گوشی و مستقیم حل می‌شوند. از اتصال بعدی یا تعویض بعدی خروجی اعمال می‌شود. در فهرست سفارشی، خط خالی، کامنت با # و تکراری‌ها اشکالی ندارند.",
+        "Auto" to "خودکار",
+        "Cloudflare" to "Cloudflare",
+        "Google" to "Google",
+        "Quad9" to "Quad9",
+        "Custom" to "سفارشی",
+        "Custom DNS servers" to "سرورهای DNS سفارشی",
+        "Enter at least one DNS server" to "دست‌کم یک سرور DNS بنویسید",
+        "Fix the invalid DNS lines first." to "اول خط‌های نامعتبر DNS را درست کنید.",
+        "Location" to "موقعیت",
+        "A VPN changes where your connection appears to come from. It cannot change this phone's GPS location." to
+            "VPN جایی را که اتصال شما از آن دیده می‌شود عوض می‌کند. موقعیت GPS گوشی را نمی‌تواند عوض کند.",
+        "IP location follows your exit country. Apps that read GPS still see where this phone really is. Android mock location needs Developer options: turn them on, then pick a mock location app there. WayOut does not spoof GPS." to
+            "موقعیت IP از کشور خروجی شما پیروی می‌کند. برنامه‌هایی که GPS می‌خوانند باز هم جای واقعی گوشی را می‌بینند. موقعیت ساختگی اندروید به گزینه‌های توسعه‌دهنده نیاز دارد: آن‌ها را روشن کنید و بعد همان‌جا یک برنامهٔ موقعیت ساختگی انتخاب کنید. WayOut موقعیت GPS را جعل نمی‌کند.",
+        "Open Developer options" to "باز کردن گزینه‌های توسعه‌دهنده",
+        "Developer options are not available on this phone." to
+            "گزینه‌های توسعه‌دهنده روی این گوشی در دسترس نیست.",
         "Split tunneling" to "پروکسی به تفکیک برنامه",
         "Bypass mode" to "حالت دور زدن",
         "Only selected apps use WayOut. Others use your network directly." to
@@ -1276,6 +1325,27 @@ object L10n {
         "Iran (FDeghy)" to "伊朗（FDeghy）",
         "Global (Loyalsoldier)" to "全球（Loyalsoldier）",
         "Russia (runetfreedom)" to "俄罗斯（runetfreedom）",
+        "Manual bypass" to "手动直连",
+        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to "每行一条：IP、CIDR 网段、域名或 SNI 名称。可用前缀：domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:。粘贴 URL 或 host:port 时只读取主机部分，*.example.com 覆盖子域名。国际域名请写 punycode 形式（xn--...）。空行、# 注释和重复项都没有问题。",
+        "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and apps split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed." to "这些流量直接连接，不走隧道，包括你添加的私有或保留地址。下次连接或切换出口时生效。局域网访客永远不会使用这份列表，分应用代理中被排除的应用本来就直连。WayOut 正在寻找出口或连接失败时，防泄漏开关仍会阻止流量。",
+        "No manual bypass entries" to "没有手动直连条目",
+        "Fix the invalid manual bypass lines first." to "请先修正手动直连中的无效行。",
+        "Your entries stay on this phone and are not written to the shared log." to "你填写的条目只留在这部手机上，不会写入分享的日志。",
+        "Manual DNS" to "手动 DNS",
+        "DNS for names resolved through your connection. Those queries ride the tunnel. Names for direct sites still use this phone's own DNS, directly. Applies on the next connection or exit switch. Blank lines, # comments and duplicates are fine in the custom list." to "用于通过你的连接解析的名称。这些查询走隧道。直连站点的名称仍使用手机自己的 DNS 直接解析。下次连接或切换出口时生效。自定义列表中空行、# 注释和重复项都没有问题。",
+        "Auto" to "自动",
+        "Cloudflare" to "Cloudflare",
+        "Google" to "Google",
+        "Quad9" to "Quad9",
+        "Custom" to "自定义",
+        "Custom DNS servers" to "自定义 DNS 服务器",
+        "Enter at least one DNS server" to "请至少填写一个 DNS 服务器",
+        "Fix the invalid DNS lines first." to "请先修正 DNS 中的无效行。",
+        "Location" to "位置",
+        "A VPN changes where your connection appears to come from. It cannot change this phone's GPS location." to "VPN 改变的是你的连接看起来来自哪里，无法改变这部手机的 GPS 位置。",
+        "IP location follows your exit country. Apps that read GPS still see where this phone really is. Android mock location needs Developer options: turn them on, then pick a mock location app there. WayOut does not spoof GPS." to "IP 位置跟随你的出口国家。读取 GPS 的应用仍会看到手机的真实位置。Android 模拟位置需要开发者选项：先开启它，再在那里选择一个模拟位置应用。WayOut 不会伪造 GPS。",
+        "Open Developer options" to "打开开发者选项",
+        "Developer options are not available on this phone." to "这部手机上没有可用的开发者选项。",
         "Split tunneling" to "分应用代理",
         "Bypass mode" to "绕过模式",
         "Only selected apps use WayOut. Others use your network directly." to "只有选中的应用使用 WayOut，其他应用直接使用你的网络。",
@@ -1743,6 +1813,27 @@ object L10n {
         "Iran (FDeghy)" to "Иран (FDeghy)",
         "Global (Loyalsoldier)" to "Глобальная (Loyalsoldier)",
         "Russia (runetfreedom)" to "Россия (runetfreedom)",
+        "Manual bypass" to "Ручной обход",
+        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to "По одному в строке: IP, диапазон CIDR, домен или имя SNI. Префиксы: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. Вставленный URL или host:port читается только как хост, а *.example.com охватывает поддомены. Для международного домена пишите его punycode-форму (xn--...). Пустые строки, комментарии с # и дубли допустимы.",
+        "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and apps split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed." to "Это идёт напрямую, вне туннеля, включая частные и зарезервированные адреса, которые вы добавите. Применяется при следующем подключении или смене выхода. Гости вашей локальной сети никогда не используют этот список, а приложения, исключённые раздельным туннелированием, и так идут напрямую. Kill Switch по-прежнему блокирует трафик, пока WayOut ищет выход или после ошибки.",
+        "No manual bypass entries" to "Ручных исключений нет",
+        "Fix the invalid manual bypass lines first." to "Сначала исправьте неверные строки ручного обхода.",
+        "Your entries stay on this phone and are not written to the shared log." to "Ваши записи остаются на этом телефоне и не попадают в общий журнал.",
+        "Manual DNS" to "Ручной DNS",
+        "DNS for names resolved through your connection. Those queries ride the tunnel. Names for direct sites still use this phone's own DNS, directly. Applies on the next connection or exit switch. Blank lines, # comments and duplicates are fine in the custom list." to "DNS для имён, которые разрешаются через ваше подключение. Эти запросы идут через туннель. Имена прямых сайтов по-прежнему разрешает собственный DNS телефона, напрямую. Применяется при следующем подключении или смене выхода. В пользовательском списке пустые строки, комментарии с # и дубли допустимы.",
+        "Auto" to "Авто",
+        "Cloudflare" to "Cloudflare",
+        "Google" to "Google",
+        "Quad9" to "Quad9",
+        "Custom" to "Свой",
+        "Custom DNS servers" to "Свои DNS-серверы",
+        "Enter at least one DNS server" to "Введите хотя бы один DNS-сервер",
+        "Fix the invalid DNS lines first." to "Сначала исправьте неверные строки DNS.",
+        "Location" to "Местоположение",
+        "A VPN changes where your connection appears to come from. It cannot change this phone's GPS location." to "VPN меняет то, откуда видно ваше подключение. GPS-местоположение телефона он изменить не может.",
+        "IP location follows your exit country. Apps that read GPS still see where this phone really is. Android mock location needs Developer options: turn them on, then pick a mock location app there. WayOut does not spoof GPS." to "IP-местоположение следует за страной выхода. Приложения, читающие GPS, по-прежнему видят, где телефон находится на самом деле. Для фиктивного местоположения Android нужны параметры разработчика: включите их и выберите там приложение фиктивного местоположения. WayOut не подделывает GPS.",
+        "Open Developer options" to "Открыть параметры разработчика",
+        "Developer options are not available on this phone." to "Параметры разработчика недоступны на этом телефоне.",
         "Split tunneling" to "Раздельное туннелирование",
         "Bypass mode" to "Режим обхода",
         "Only selected apps use WayOut. Others use your network directly." to "WayOut используют только выбранные приложения. Остальные идут напрямую через вашу сеть.",

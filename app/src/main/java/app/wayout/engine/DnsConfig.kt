@@ -26,7 +26,19 @@ import kotlinx.serialization.json.put
  *   "fakedns" block: the core's default fake IP pools apply, which
  *   is PattNG's explicit choice (CoreConfigManager.configureLocalDns).
  * - Routing off: the fakedns server is omitted entirely, and the
- *   inbound sniffing drops "fakedns" with it (CoreManager). This
+ *   inbound sniffing drops "fakedns" with it (CoreManager),
+ *   unless manual bypass domains stand (ManualRouting): those
+ *   join the fakedns scope and get their own domestic localhost
+ *   server in either routing state, because a manual direct
+ *   name must resolve domestic and answer fake exactly like a
+ *   preset direct name, and the preset domestic servers ride
+ *   only while routing is active. The remote servers are the
+ *   user's manual DNS choice (ManualRouting.dnsPresetServers),
+ *   auto being PattNG's default; their upstream road is still
+ *   the dns-module rule to the proxy outbound, so a custom
+ *   resolver is reached through the chain, never direct, and
+ *   the +local shapes that would dial it direct are refused at
+ *   parse time. This
  *   mirrors PattNG's own fakeDNS-off branch, verified in its source:
  *   configureLocalDns adds the fakedns server only when
  *   PREF_FAKE_DNS_ENABLED is on, and configureInbounds adds
@@ -108,43 +120,67 @@ object DnsConfig {
      * fakedns server first, the domestic server next, the remote
      * default last. The fakedns and domestic domain scopes are the
      * preset's non-blocked domain rules, taken from RoutingRules as
-     * the single source. With routing off there is no fakedns server
-     * and no domestic server, only the remote default: PattNG's
-     * fakeDNS-off shape (see the class doc).
+     * the single source, joined by [manualDomains] (ManualRouting
+     * directDomainScopes, already geo-filtered and private-free).
+     * With routing off and no manual domains there is no fakedns
+     * server and no domestic server, only the remote servers:
+     * PattNG's fakeDNS-off shape (see the class doc). Manual
+     * domains alone bring the fakedns server and one domestic
+     * localhost server scoped to them, in either routing state.
+     * [remoteServers] replaces the single remote default; an empty
+     * list falls back to it, never to no resolver.
      */
-    // Both shapes are constants; built once and reused, the
-    // JSON elements are immutable.
-    private val dnsSectionActive: JsonObject by lazy { buildDnsSectionUncached(true) }
-    private val dnsSectionOff: JsonObject by lazy { buildDnsSectionUncached(false) }
-    private val rulesActive: JsonArray by lazy { buildRulesUncached(true) }
-    private val rulesOff: JsonArray by lazy { buildRulesUncached(false) }
+    // The plain shapes are constants; built once and reused, the
+    // JSON elements are immutable. A manual scope or a chosen
+    // remote server builds fresh, once per serving build.
+    private val dnsSectionActive: JsonObject by lazy { buildDnsSectionUncached(true, emptyList(), listOf(REMOTE_DNS)) }
+    private val dnsSectionOff: JsonObject by lazy { buildDnsSectionUncached(false, emptyList(), listOf(REMOTE_DNS)) }
+    private val rulesActive: JsonArray by lazy { buildRulesUncached(true, false) }
+    private val rulesOff: JsonArray by lazy { buildRulesUncached(false, false) }
 
-    /** Contract: immutable cached section for the routing state; callers must not mutate it. */
-    fun buildDnsSection(routingActive: Boolean): JsonObject =
-        if (routingActive) dnsSectionActive else dnsSectionOff
+    /** Contract: immutable section for the routing state and manual scope; callers must not mutate it. */
+    fun buildDnsSection(
+        routingActive: Boolean,
+        manualDomains: List<String> = emptyList(),
+        remoteServers: List<String> = listOf(REMOTE_DNS),
+    ): JsonObject =
+        if (manualDomains.isEmpty() && remoteServers == listOf(REMOTE_DNS)) {
+            if (routingActive) dnsSectionActive else dnsSectionOff
+        } else {
+            buildDnsSectionUncached(routingActive, manualDomains, remoteServers)
+        }
 
-    private fun buildDnsSectionUncached(routingActive: Boolean): JsonObject = buildJsonObject {
+    private fun buildDnsSectionUncached(
+        routingActive: Boolean,
+        manualDomains: List<String>,
+        remoteServers: List<String>,
+    ): JsonObject = buildJsonObject {
         // geosite:private stays out of both scopes: see the
-        // class doc's LAN adaptation.
-        val directDomains = if (routingActive) {
+        // class doc's LAN adaptation. ManualRouting already
+        // keeps it and the localhost names out of manualDomains.
+        val presetDomains = if (routingActive) {
             RoutingRules.directDomains().filter { it != "geosite:private" }
         } else {
             emptyList()
         }
+        val fakednsDomains = (presetDomains + manualDomains).distinct()
         put(
             "servers",
             buildJsonArray {
-                if (routingActive) {
+                if (fakednsDomains.isNotEmpty()) {
                     add(
                         buildJsonObject {
                             put("address", "fakedns")
-                            put("domains", strings(directDomains))
+                            put("domains", strings(fakednsDomains))
                         },
                     )
                 }
                 if (routingActive) {
                     // PattNG: one domestic server object per direct
-                    // domain rule, finalQuery only on the last.
+                    // domain rule, finalQuery only on the last
+                    // domestic server overall, so a manual domestic
+                    // server after these takes finalQuery from the
+                    // preset's last.
                     val ruleDomains = RoutingRules.directRuleDomains()
                         .map { domains -> domains.filter { it != "geosite:private" } }
                         .filter { it.isNotEmpty() }
@@ -154,13 +190,32 @@ object DnsConfig {
                                 put("address", DOMESTIC_DNS)
                                 put("domains", strings(domains))
                                 put("skipFallback", true)
-                                if (index == ruleDomains.lastIndex) put("finalQuery", true)
+                                if (manualDomains.isEmpty() && index == ruleDomains.lastIndex) {
+                                    put("finalQuery", true)
+                                }
                                 put("tag", "domestic-dns")
                             },
                         )
                     }
                 }
-                add(JsonPrimitive(REMOTE_DNS))
+                if (manualDomains.isNotEmpty()) {
+                    // The manual domestic server: manual direct
+                    // names resolve through the phone's own
+                    // resolver road, the domestic-dns direct rule
+                    // in buildRules, in either routing state.
+                    add(
+                        buildJsonObject {
+                            put("address", DOMESTIC_DNS)
+                            put("domains", strings(manualDomains.distinct()))
+                            put("skipFallback", true)
+                            put("finalQuery", true)
+                            put("tag", "domestic-dns")
+                        },
+                    )
+                }
+                for (server in remoteServers.ifEmpty { listOf(REMOTE_DNS) }) {
+                    add(JsonPrimitive(server))
+                }
             },
         )
         put("hosts", hosts())
@@ -190,11 +245,20 @@ object DnsConfig {
      * resolver's queries out direct (routing active only), and the
      * resolver module's upstream queries through the serving outbound.
      */
-    /** Contract: immutable cached rules in serving order, LAN guard ahead of them in CoreManager. */
-    fun buildRules(routingActive: Boolean): JsonArray =
-        if (routingActive) rulesActive else rulesOff
+    /**
+     * Contract: immutable rules in serving order, LAN guard ahead
+     * of them in CoreManager. [hasManualDirect] is manual domains
+     * standing (a manual domestic server exists), which needs the
+     * domestic direct rule in either routing state.
+     */
+    fun buildRules(routingActive: Boolean, hasManualDirect: Boolean = false): JsonArray =
+        if (!hasManualDirect) {
+            if (routingActive) rulesActive else rulesOff
+        } else {
+            buildRulesUncached(routingActive, true)
+        }
 
-    private fun buildRulesUncached(routingActive: Boolean): JsonArray = buildJsonArray {
+    private fun buildRulesUncached(routingActive: Boolean, hasManualDirect: Boolean): JsonArray = buildJsonArray {
         // LAN guest DNS first: chained to the exit, never into
         // dns-out, so the domestic localhost scope for Iranian
         // domains can never answer a guest from the phone. The
@@ -217,7 +281,13 @@ object DnsConfig {
                 put("inboundTag", strings(listOf("socks")))
             },
         )
-        if (routingActive) {
+        if (routingActive || hasManualDirect) {
+            // The domestic resolver's own queries go direct: the
+            // preset domestic servers while routing is active,
+            // the manual domestic server whenever manual domains
+            // stand. This is the one deliberate direct DNS road,
+            // scoped to direct names only; the remote resolver
+            // below still rides the chain.
             add(
                 buildJsonObject {
                     put("type", "field")
