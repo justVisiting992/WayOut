@@ -666,6 +666,15 @@ object DesignTokens {
             PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
         private val emphasizedAccelerateInterpolator: Interpolator =
             PathInterpolator(0.3f, 0.0f, 0.8f, 0.15f)
+        // M3 standard curve. The emphasized curve front-loads
+        // most travel into the first frames, so a 450 ms expand
+        // read as a flash on open while the same curve closing
+        // read gentle (user report 2026-12-25). Expand and
+        // collapse both ride this gentler curve at StandardMs,
+        // one speed and feel across settings sections, country
+        // submenus and Connections app cards.
+        private val expandInterpolator: Interpolator =
+            PathInterpolator(0.4f, 0.0f, 0.2f, 1.0f)
 
         /** Emphasized: the standard M3 curve for large transitions. */
         fun emphasized(): Interpolator = emphasizedInterpolator
@@ -675,6 +684,9 @@ object DesignTokens {
 
         /** Emphasized accelerate: exits leave quickly. */
         fun emphasizedAccelerate(): Interpolator = emphasizedAccelerateInterpolator
+
+        /** Gentle standard curve for every expand and collapse. */
+        fun expandCurve(): Interpolator = expandInterpolator
     }
 
     /** Readable text color on an arbitrary fill (the risk chip sits on Bettbox's data colors). */

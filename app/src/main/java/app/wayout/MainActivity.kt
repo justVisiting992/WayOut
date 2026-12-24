@@ -4373,6 +4373,184 @@ class MainActivity : Activity() {
      * Taps and content scrolling the sheet does not consume
      * pass through untouched, so rows stay clickable.
      */
+    /**
+     * Two-page swipe pager for the Speed Test / Connections
+     * tabs (user order 2026-12-25). Standard tab behavior
+     * without a ViewPager2 dependency: horizontal drag follows
+     * the finger, release past a quarter width or a fling
+     * settles to the neighbor on the standard motion token,
+     * vertical drags stay with the sheet ScrollView. RTL
+     * mirrors the swipe direction, as Material tabs do.
+     */
+    private inner class SwipePagerLayout(
+        private val pages: List<View>,
+        private val onPageChanged: (Int) -> Unit,
+    ) : FrameLayout(this@MainActivity) {
+        var currentPage: Int = 0
+            private set
+        private val slopPx: Int =
+            ViewConfiguration.get(this@MainActivity).scaledTouchSlop
+        private val minFling: Float =
+            ViewConfiguration.get(this@MainActivity)
+                .scaledMinimumFlingVelocity.toFloat()
+        private var downX = 0f
+        private var downY = 0f
+        private var dragDx = 0f
+        private var dragging = false
+        private var targetPage = -1
+        private var tracker: VelocityTracker? = null
+
+        init {
+            pages.forEachIndexed { index, page ->
+                page.visibility = if (index == 0) View.VISIBLE else View.GONE
+                addView(page, LayoutParams(
+                    LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT,
+                ))
+            }
+        }
+
+        private val rtl: Boolean
+            get() = resources.configuration.layoutDirection ==
+                View.LAYOUT_DIRECTION_RTL
+
+        /** Neighbor in the drag direction, or -1 at the edge. */
+        private fun neighborFor(dx: Float): Int {
+            // LTR: swipe left advances. RTL: swipe right advances.
+            val advance = if (rtl) dx > 0 else dx < 0
+            val next = if (advance) currentPage + 1 else currentPage - 1
+            return if (next in pages.indices) next else -1
+        }
+
+        fun setPage(index: Int, animate: Boolean) {
+            if (index !in pages.indices || index == currentPage) return
+            val from = pages[currentPage]
+            val to = pages[index]
+            val forward = index > currentPage
+            // Incoming starts on the side it logically lives:
+            // end side going forward in LTR, start side in RTL.
+            val sign = if (forward != rtl) 1f else -1f
+            currentPage = index
+            onPageChanged(index)
+            to.visibility = View.VISIBLE
+            if (!animate || !ValueAnimator.areAnimatorsEnabled() || width == 0) {
+                from.visibility = View.GONE
+                from.translationX = 0f
+                to.translationX = 0f
+                return
+            }
+            to.translationX = sign * width
+            from.animate().translationX(-sign * width)
+                .setDuration(DesignTokens.Motion.StandardMs)
+                .setInterpolator(DesignTokens.Motion.expandCurve())
+                .withEndAction {
+                    from.visibility = View.GONE
+                    from.translationX = 0f
+                }.start()
+            to.animate().translationX(0f)
+                .setDuration(DesignTokens.Motion.StandardMs)
+                .setInterpolator(DesignTokens.Motion.expandCurve())
+                .start()
+        }
+
+        override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    dragDx = 0f
+                    dragging = false
+                    targetPage = -1
+                    tracker?.recycle()
+                    tracker = VelocityTracker.obtain()
+                    tracker?.addMovement(event)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(event)
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (!dragging &&
+                        kotlin.math.abs(dx) > slopPx &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f &&
+                        neighborFor(dx) >= 0
+                    ) {
+                        dragging = true
+                        targetPage = neighborFor(dx)
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        pages[targetPage].visibility = View.VISIBLE
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.recycle()
+                    tracker = null
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!dragging) return super.onTouchEvent(event)
+            tracker?.addMovement(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    dragDx = event.x - downX
+                    val w = width.toFloat().coerceAtLeast(1f)
+                    val clamped = dragDx.coerceIn(-w, w)
+                    pages[currentPage].translationX = clamped
+                    val side = if (dragDx < 0) w else -w
+                    pages[targetPage].translationX = clamped + side
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val cancelled =
+                        event.actionMasked == MotionEvent.ACTION_CANCEL
+                    tracker?.computeCurrentVelocity(1000)
+                    val velocityX = tracker?.xVelocity ?: 0f
+                    tracker?.recycle()
+                    tracker = null
+                    val w = width.toFloat().coerceAtLeast(1f)
+                    val flingToward = kotlin.math.abs(velocityX) > minFling &&
+                        (velocityX < 0) == (dragDx < 0)
+                    val commit = !cancelled &&
+                        (kotlin.math.abs(dragDx) > w / 4f || flingToward)
+                    val from = pages[currentPage]
+                    val to = pages[targetPage]
+                    val side = if (dragDx < 0) w else -w
+                    dragging = false
+                    if (commit) {
+                        currentPage = targetPage
+                        onPageChanged(currentPage)
+                        from.animate().translationX(-side)
+                            .setDuration(DesignTokens.Motion.StandardMs)
+                            .setInterpolator(DesignTokens.Motion.expandCurve())
+                            .withEndAction {
+                                from.visibility = View.GONE
+                                from.translationX = 0f
+                            }.start()
+                        to.animate().translationX(0f)
+                            .setDuration(DesignTokens.Motion.StandardMs)
+                            .setInterpolator(DesignTokens.Motion.expandCurve())
+                            .start()
+                    } else {
+                        from.animate().translationX(0f)
+                            .setDuration(DesignTokens.Motion.StandardMs)
+                            .setInterpolator(DesignTokens.Motion.expandCurve())
+                            .start()
+                        to.animate().translationX(side)
+                            .setDuration(DesignTokens.Motion.StandardMs)
+                            .setInterpolator(DesignTokens.Motion.expandCurve())
+                            .withEndAction {
+                                to.visibility = View.GONE
+                                to.translationX = 0f
+                            }.start()
+                    }
+                    targetPage = -1
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            return true
+        }
+    }
+
     private inner class SheetScrollView(
         private val session: SheetSession,
     ) : ScrollView(this@MainActivity) {
@@ -8027,7 +8205,7 @@ class MainActivity : Activity() {
                             animateSectionHeight(other, open = false)
                             sectionChevrons[index].animate().rotation(0f)
                                 .setDuration(DesignTokens.Motion.CollapseMs)
-                                .setInterpolator(DesignTokens.Motion.emphasized()).start()
+                                .setInterpolator(DesignTokens.Motion.expandCurve()).start()
                         }
                     }
                     animateSectionHeight(body, open = opening)
@@ -8036,7 +8214,7 @@ class MainActivity : Activity() {
                             if (opening) DesignTokens.Motion.ExpandMs
                             else DesignTokens.Motion.CollapseMs,
                         )
-                        .setInterpolator(DesignTokens.Motion.emphasized()).start()
+                        .setInterpolator(DesignTokens.Motion.expandCurve()).start()
                 }
             }
             addPressScale(header)
@@ -9277,7 +9455,7 @@ class MainActivity : Activity() {
             body.layoutParams.height = from
             val animator = ValueAnimator.ofInt(from, target).apply {
                 duration = DesignTokens.Motion.ExpandMs
-                interpolator = DesignTokens.Motion.emphasized()
+                interpolator = DesignTokens.Motion.expandCurve()
                 addUpdateListener { anim ->
                     body.layoutParams.height = anim.animatedValue as Int
                     body.alpha = anim.animatedFraction
@@ -9302,7 +9480,7 @@ class MainActivity : Activity() {
             val from = body.height
             val animator = ValueAnimator.ofInt(from, 0).apply {
                 duration = DesignTokens.Motion.CollapseMs
-                interpolator = DesignTokens.Motion.emphasized()
+                interpolator = DesignTokens.Motion.expandCurve()
                 addUpdateListener { anim ->
                     body.layoutParams.height = anim.animatedValue as Int
                     body.alpha = 1f - anim.animatedFraction
@@ -9498,7 +9676,7 @@ class MainActivity : Activity() {
                     if (opening) DesignTokens.Motion.ExpandMs
                     else DesignTokens.Motion.CollapseMs,
                 )
-                .setInterpolator(DesignTokens.Motion.emphasized()).start()
+                .setInterpolator(DesignTokens.Motion.expandCurve()).start()
         }
         header.addView(chevron, LinearLayout.LayoutParams(dp(DesignTokens.Component.MinTouchDp), dp(DesignTokens.Component.MinTouchDp)))
         container.addView(header)
@@ -10289,7 +10467,7 @@ class MainActivity : Activity() {
                     if (opening) DesignTokens.Motion.ExpandMs
                     else DesignTokens.Motion.CollapseMs,
                 )
-                .setInterpolator(DesignTokens.Motion.emphasized()).start()
+                .setInterpolator(DesignTokens.Motion.expandCurve()).start()
         }
         val plus = FrameLayout(this).apply {
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
@@ -11868,7 +12046,6 @@ class MainActivity : Activity() {
             speedPage.addView(child)
         }
         val connectionsPage = buildConnectionsPage(session)
-        connectionsPage.visibility = View.GONE
         val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -11883,8 +12060,18 @@ class MainActivity : Activity() {
                     DesignTokens.Radius.Full,
                 )
             }
-            speedPage.visibility = if (selected == 0) View.VISIBLE else View.GONE
-            connectionsPage.visibility = if (selected == 1) View.VISIBLE else View.GONE
+        }
+        // Swipeable tabs (user order 2026-12-25): drag or tap
+        // moves between pages with the standard transition;
+        // arriving on Connections renders it at once instead
+        // of waiting for its one-second tick.
+        val pager = SwipePagerLayout(
+            listOf(speedPage, connectionsPage),
+        ) { selected ->
+            styleTabs(selected)
+            if (selected == 1) {
+                (connectionsPage.tag as? () -> Unit)?.invoke()
+            }
         }
         for ((index, label) in listOf("Speed Test", "Connections").withIndex()) {
             val tab = TextView(this).apply {
@@ -11895,7 +12082,7 @@ class MainActivity : Activity() {
                 setPadding(pctW(0.05f), pctH(0.008f), pctW(0.05f), pctH(0.008f))
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 isClickable = true
-                setOnClickListener { styleTabs(index) }
+                setOnClickListener { pager.setPage(index, animate = true) }
             }
             tabViews.add(tab)
             tabRow.addView(tab, LinearLayout.LayoutParams(
@@ -11905,8 +12092,7 @@ class MainActivity : Activity() {
         }
         styleTabs(0)
         content.addView(tabRow, topMarginParams())
-        content.addView(speedPage)
-        content.addView(connectionsPage)
+        content.addView(pager)
         finishSheet(session, content, OverlayKind.SPEED)
         staggerIn(content)
     }
@@ -11920,8 +12106,17 @@ class MainActivity : Activity() {
      */
     private fun buildConnectionsPage(session: SheetSession): LinearLayout {
         val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        var filter = 0 // 0 active, 1 closed, 2 all
-        var udpOnly = false
+        var filter = 0 // 0 active, 1 closed
+        // TCP and UDP chips (user order 2026-12-25): both on
+        // by default, either can turn off, the last enabled
+        // one cannot, so the list never traps empty.
+        var tcpOn = true
+        var udpOn = true
+        var renderNow: () -> Unit = {}
+        // A card expand/collapse animation in flight: the
+        // one-second re-render waits it out instead of
+        // rebuilding the list mid-animation.
+        var animatingUntilMs = 0L
         // App groups expanded by UID; first group opens by
         // default so destinations are visible without a tap.
         val expandedApps = HashSet<Int>()
@@ -11943,18 +12138,25 @@ class MainActivity : Activity() {
             setPadding(pctW(0.035f), pctH(0.007f), pctW(0.035f), pctH(0.007f))
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             isClickable = true
-            setOnClickListener { onTap() }
+            setOnClickListener {
+                onTap()
+                renderNow()
+            }
         }
         fun styleFilters(activeCount: Int, closedCount: Int) {
             val labels = listOf(
                 "${L10n.t("Active")} $activeCount",
                 "${L10n.t("Closed")} $closedCount",
-                L10n.t("All"),
+                "TCP",
                 "UDP",
             )
             filterViews.forEachIndexed { index, view ->
                 view.text = labels[index]
-                val on = if (index < 3) filter == index else udpOnly
+                val on = when (index) {
+                    0, 1 -> filter == index
+                    2 -> tcpOn
+                    else -> udpOn
+                }
                 view.setTextColor(if (on) palette.onPrimary else palette.onSurfaceVariant)
                 view.background = rounded(
                     if (on) palette.primary else palette.surfaceContainerHigh,
@@ -11962,7 +12164,7 @@ class MainActivity : Activity() {
                 )
             }
         }
-        for (index in 0..2) {
+        for (index in 0..1) {
             val view = chip("") { filter = index }
             filterViews.add(view)
             filterRow.addView(view, LinearLayout.LayoutParams(
@@ -11970,12 +12172,23 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(pctW(0.008f), 0, pctW(0.008f), 0) })
         }
-        val udpView = chip("UDP") { udpOnly = !udpOnly }
+        val tcpView = chip("TCP") {
+            // Last enabled protocol stays on.
+            if (!tcpOn || udpOn) tcpOn = !tcpOn
+        }
+        filterViews.add(tcpView)
+        filterRow.addView(tcpView, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { setMargins(pctW(0.02f), 0, pctW(0.008f), 0) })
+        val udpView = chip("UDP") {
+            if (!udpOn || tcpOn) udpOn = !udpOn
+        }
         filterViews.add(udpView)
         filterRow.addView(udpView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { setMargins(pctW(0.02f), 0, pctW(0.008f), 0) })
+        ).apply { setMargins(pctW(0.008f), 0, pctW(0.008f), 0) })
         page.addView(filterRow, topMarginParams())
         val note = TextView(this).apply {
             text = L10n.t("Totals count traffic since connect. Connections stay in memory only.")
@@ -12006,11 +12219,11 @@ class MainActivity : Activity() {
             val active = snapshot.active
             val closed = snapshot.closed
             styleFilters(active.size, closed.size)
-            val shown = when (filter) {
-                0 -> active
-                1 -> closed
-                else -> active + closed
-            }.filter { !udpOnly || it.network == "udp" }
+            val shown = (if (filter == 0) active else closed)
+                .filter {
+                    (tcpOn && it.network == "tcp") ||
+                        (udpOn && it.network == "udp")
+                }
             listBox.removeAllViews()
             if (shown.isEmpty() && snapshot.groups.isEmpty()) {
                 listBox.addView(TextView(this).apply {
@@ -12045,17 +12258,26 @@ class MainActivity : Activity() {
                 // session totals on the groups that show.
                 if (rows.isEmpty()) continue
                 if (renderedRows >= 60) break
-                val card = cleanCard()
                 val expanded = group.uid in expandedApps
+                // The app-wide cleanCard radial glow wash from
+                // the top corner, theme primary, on the open
+                // card only: eye-candy in the app design
+                // language, no animation, no per-frame cost,
+                // and closed cards stay calm in a long list.
+                val card = cleanCard(
+                    glowColor = if (expanded) palette.primary else null,
+                )
+                // Header layout (user order 2026-12-25): totals
+                // never hide behind ellipsis. Row one icon, app
+                // name, active count, chevron. Row two package
+                // small, middle truncation only. Row three two
+                // equal columns, Sent total with rate and
+                // Received total with rate, each column its own
+                // lines so narrow width and large font wrap by
+                // column, never clip. RTL mirrors by layout.
                 val header = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
+                    orientation = LinearLayout.VERTICAL
                     isClickable = true
-                    setOnClickListener {
-                        if (expanded) expandedApps.remove(group.uid)
-                        else expandedApps.add(group.uid)
-                        render()
-                    }
                 }
                 val identity = appIdentityCache.getOrPut(group.packageName) {
                     val drawable = runCatching {
@@ -12076,63 +12298,106 @@ class MainActivity : Activity() {
                     }.getOrDefault(group.packageName.ifEmpty { L10n.t("Unknown app") })
                     drawable to label
                 }
+                val titleRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
                 val icon = ImageView(this).apply {
                     if (identity.first != null) setImageDrawable(identity.first)
                 }
-                header.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                titleRow.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
                     marginEnd = pctW(0.03f)
                 })
-                val label = identity.second
-                val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                texts.addView(TextView(this).apply {
-                    text = label
+                titleRow.addView(TextView(this).apply {
+                    text = identity.second
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniSemiBold
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setTextColor(palette.onSurface)
-                })
-                texts.addView(TextView(this).apply {
-                    text = listOf(
-                        group.packageName,
-                        "${L10n.t("Active")} ${group.activeCount}",
-                    ).filter { it.isNotEmpty() }.joinToString(" \u00b7 ")
+                }, LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                ))
+                titleRow.addView(TextView(this).apply {
+                    text = "${L10n.t("Active")} ${group.activeCount}"
                     textSize = DesignTokens.Type.Detail
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
                     setTextColor(palette.onSurfaceVariant)
                 })
-                texts.addView(TextView(this).apply {
-                    // Session totals since connect, inner chain
-                    // traffic, labelled as such in the note.
-                    text = "${L10n.t("Sent")} ${bytesText(group.sentBytes)} \u2191  " +
-                        "${L10n.t("Received")} ${bytesText(group.receivedBytes)} \u2193"
-                    textSize = DesignTokens.Type.Detail
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setTextColor(palette.onSurfaceVariant)
-                })
-                header.addView(
-                    texts,
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-                )
-                val rate = formatRate(group.upRate)
-                val downRate = formatRate(group.downRate)
-                header.addView(TextView(this).apply {
-                    text = "${rate.first} ${rate.second} \u2191\n" +
-                        "${downRate.first} ${downRate.second} \u2193"
-                    textSize = DesignTokens.Type.Detail
-                    gravity = Gravity.END
-                    setTextColor(palette.onSurfaceVariant)
-                })
-                header.addView(TextView(this).apply {
-                    text = if (expanded) "\u25b4" else "\u25be"
+                val chevron = TextView(this).apply {
+                    text = "\u25be"
                     textSize = DesignTokens.Type.Body
                     setTextColor(palette.onSurfaceVariant)
                     setPadding(pctW(0.02f), 0, 0, 0)
-                })
+                    rotation = if (expanded) 180f else 0f
+                }
+                titleRow.addView(chevron)
+                header.addView(titleRow)
+                if (group.packageName.isNotEmpty()) {
+                    header.addView(TextView(this).apply {
+                        text = group.packageName
+                        textSize = DesignTokens.Type.Detail
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.MIDDLE
+                        setTextColor(palette.onSurfaceVariant)
+                        setPadding(dp(42) + pctW(0.03f), 0, 0, 0)
+                    })
+                }
+                val rate = formatRate(group.upRate)
+                val downRate = formatRate(group.downRate)
+                fun totalColumn(
+                    labelText: String,
+                    total: Long,
+                    ratePair: Pair<String, String>,
+                    arrow: String,
+                ): LinearLayout = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(this@MainActivity).apply {
+                        text = "$labelText ${bytesText(total)} $arrow"
+                        textSize = DesignTokens.Type.Detail
+                        typeface = rajdhaniSemiBold
+                        setTextColor(palette.onSurface)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "${ratePair.first} ${ratePair.second} $arrow"
+                        textSize = DesignTokens.Type.Detail
+                        setTextColor(palette.onSurfaceVariant)
+                    })
+                }
+                val totalsRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(42) + pctW(0.03f), pctH(0.006f), 0, 0)
+                }
+                totalsRow.addView(
+                    totalColumn(
+                        L10n.t("Sent"), group.sentBytes, rate, "\u2191",
+                    ),
+                    LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                    ),
+                )
+                totalsRow.addView(
+                    totalColumn(
+                        L10n.t("Received"), group.receivedBytes,
+                        downRate, "\u2193",
+                    ),
+                    LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                    ),
+                )
+                header.addView(totalsRow)
                 card.addView(header)
-                if (expanded) {
+                // Destination rows live in a body the shared
+                // submenu road animates, same gentle standard
+                // speed as settings sections (user order
+                // 2026-12-25). Rows build lazily on first open;
+                // an already-expanded group builds at render.
+                val body = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    visibility = if (expanded) View.VISIBLE else View.GONE
+                }
+                card.addView(body)
+                fun buildRows() {
+                    if (body.childCount > 0) return
                     for (entry in rows.take(30)) {
                         renderedRows++
                         val row = LinearLayout(this).apply {
@@ -12149,7 +12414,7 @@ class MainActivity : Activity() {
                             textSize = DesignTokens.Type.Body
                             typeface = rajdhaniSemiBold
                             maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
+                            ellipsize = TextUtils.TruncateAt.MIDDLE
                             setTextColor(palette.onSurface)
                         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                         top.addView(TextView(this).apply {
@@ -12159,22 +12424,57 @@ class MainActivity : Activity() {
                             setTextColor(palette.onSurfaceVariant)
                         })
                         row.addView(top)
-                        row.addView(TextView(this).apply {
-                            val parts = ArrayList<String>()
-                            if (entry.displayHost != entry.remoteHost) {
-                                parts.add(entry.remoteHost)
-                            }
-                            parts.add(rateText(entry))
-                            parts.add(
-                                "${bytesText(entry.upTotal)} \u2191  " +
-                                    "${bytesText(entry.downTotal)} \u2193",
-                            )
-                            text = parts.joinToString(" \u00b7 ")
-                            textSize = DesignTokens.Type.Detail
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
-                            setTextColor(palette.onSurfaceVariant)
-                        })
+                        if (entry.displayHost != entry.remoteHost) {
+                            row.addView(TextView(this).apply {
+                                text = entry.remoteHost
+                                textSize = DesignTokens.Type.Detail
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.MIDDLE
+                                setTextColor(palette.onSurfaceVariant)
+                            })
+                        }
+                        // Rates and totals in two equal columns,
+                        // same shape as the app header, nothing
+                        // clipped behind ellipsis.
+                        val upRate = formatRate(entry.upRate)
+                        val downRateEntry = formatRate(entry.downRate)
+                        fun entryColumn(
+                            total: Long,
+                            ratePair: Pair<String, String>,
+                            arrow: String,
+                        ): LinearLayout = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${bytesText(total)} $arrow"
+                                textSize = DesignTokens.Type.Detail
+                                typeface = rajdhaniSemiBold
+                                setTextColor(palette.onSurface)
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${ratePair.first} " +
+                                    "${ratePair.second} $arrow"
+                                textSize = DesignTokens.Type.Detail
+                                setTextColor(palette.onSurfaceVariant)
+                            })
+                        }
+                        val entryTotals = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                        }
+                        entryTotals.addView(
+                            entryColumn(entry.upTotal, upRate, "\u2191"),
+                            LinearLayout.LayoutParams(
+                                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                            ),
+                        )
+                        entryTotals.addView(
+                            entryColumn(
+                                entry.downTotal, downRateEntry, "\u2193",
+                            ),
+                            LinearLayout.LayoutParams(
+                                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                            ),
+                        )
+                        row.addView(entryTotals)
                         if (exitChip.isNotEmpty()) {
                             row.addView(TextView(this).apply {
                                 text = exitChip
@@ -12183,14 +12483,32 @@ class MainActivity : Activity() {
                                 ellipsize = TextUtils.TruncateAt.END
                                 setTextColor(palette.onSurfaceVariant)
                                 background = rounded(
-                                    palette.surfaceContainerHigh,
+                                    alphaOf(palette.primary, 0.14f),
                                     DesignTokens.Radius.Chip + 4,
                                 )
+                                gravity = Gravity.START
                                 setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), pctH(0.005f))
                             }, topMarginParams())
                         }
-                        card.addView(row)
+                        body.addView(row)
                     }
+                }
+                if (expanded) buildRows()
+                header.setOnClickListener {
+                    val opening = group.uid !in expandedApps
+                    if (opening) {
+                        expandedApps.add(group.uid)
+                        buildRows()
+                    } else {
+                        expandedApps.remove(group.uid)
+                    }
+                    animatingUntilMs = System.currentTimeMillis() +
+                        DesignTokens.Motion.ExpandMs + 60L
+                    animateSubmenuBody(body, opening)
+                    chevron.animate().rotation(if (opening) 180f else 0f)
+                        .setDuration(DesignTokens.Motion.ExpandMs)
+                        .setInterpolator(DesignTokens.Motion.expandCurve())
+                        .start()
                 }
                 listBox.addView(card, topMarginParams())
             }
@@ -12204,11 +12522,17 @@ class MainActivity : Activity() {
                 })
             }
         }
+        renderNow = { render() }
+        page.tag = renderNow
         val handler = Handler(Looper.getMainLooper())
         val tick = object : Runnable {
             override fun run() {
                 if (session.isDismissed) return
-                if (page.visibility == View.VISIBLE) render()
+                if (page.visibility == View.VISIBLE &&
+                    System.currentTimeMillis() >= animatingUntilMs
+                ) {
+                    render()
+                }
                 handler.postDelayed(this, 1000)
             }
         }
