@@ -724,9 +724,67 @@ object ManualRouting {
             "cloudflare" -> listOf("https://1.1.1.1/dns-query")
             "google" -> listOf(AUTO_DNS)
             "quad9" -> listOf("https://9.9.9.9/dns-query")
-            "custom" -> parseDns(custom).servers.ifEmpty { listOf(AUTO_DNS) }
+            // Plain pairs, reached through the tunnel: AdGuard
+            // unfiltered DoH exists, but its hostname has no
+            // hosts pin in DnsConfig, and an unpinned DoH host
+            // would need resolution before the resolver road
+            // stands. Dyn (Oracle recursive) and Verisign
+            // publish no DoH or DoT endpoint.
+            "adguard" -> listOf("94.140.14.140", "94.140.14.141")
+            "verisign" -> listOf("64.6.64.6", "64.6.65.6")
+            "dyn" -> listOf("216.146.35.35", "216.146.36.36")
+            "custom", "manual" -> parseDns(custom).servers.ifEmpty { listOf(AUTO_DNS) }
             else -> listOf(AUTO_DNS)
         }
+
+    /** AliDNS domestic preset: DoH first, plain pair as fallback. */
+    val ALIDNS_SERVERS = listOf(
+        "https://dns.alidns.com/dns-query",
+        "223.5.5.5",
+        "223.6.6.6",
+    )
+
+    /**
+     * Domestic DNS servers for a mode. System is PattNG's
+     * "localhost" (the phone resolver, direct road). AliDNS
+     * rides DoH first: DnsConfig's hosts map already pins
+     * dns.alidns.com to 223.5.5.5 and 223.6.6.6, so the DoH
+     * road needs no prior resolution, and the plain pair
+     * stands behind it as fallback. Manual is the parsed
+     * custom list; empty or unknown falls back to system,
+     * never to the remote road, so direct names can never
+     * silently resolve through the tunnel.
+     */
+    fun domesticDnsServers(mode: String, custom: String): List<String> =
+        when (mode.trim().lowercase()) {
+            "alidns" -> ALIDNS_SERVERS
+            "electro" -> ELECTRO_SERVERS
+            "radar" -> RADAR_SERVERS
+            "shecan" -> SHECAN_SERVERS
+            "yandex" -> YANDEX_SERVERS
+            "custom", "manual" -> parseDns(custom).servers.ifEmpty { listOf("localhost") }
+            else -> listOf("localhost")
+        }
+
+    // Iranian domestic presets, plain DNS only: no official
+    // DoH endpoint was found for any of the three, so none is
+    // invented here. Electro pair from Electro Team's own
+    // published post; Shecan pair is dns.shecan.ir's own
+    // addresses; Radar pair is private 10.202 space that
+    // only Iranian networks route, dead outside them, which
+    // the UI note and the test button say plainly.
+    val ELECTRO_SERVERS = listOf("78.157.42.100", "78.157.42.101")
+    val RADAR_SERVERS = listOf("10.202.10.10", "10.202.10.11")
+    val SHECAN_SERVERS = listOf("178.22.122.100", "185.51.200.2")
+
+    // Yandex Basic (unfiltered), for Russian users: DoH
+    // first, hosts-pinned in DnsConfig to the plain pair
+    // behind it as fallback, same shape as AliDNS.
+    val YANDEX_SERVERS = listOf(
+        "https://common.dot.dns.yandex.net/dns-query",
+        "77.88.8.8",
+        "77.88.8.1",
+    )
 
     private fun strings(values: List<String>): JsonArray = buildJsonArray {
         for (value in values) add(JsonPrimitive(value))

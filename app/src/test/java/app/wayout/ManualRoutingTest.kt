@@ -3,6 +3,7 @@
 package app.wayout
 
 import app.wayout.engine.DnsConfig
+import app.wayout.engine.DnsTest
 import app.wayout.engine.ManualRouting
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -319,6 +320,18 @@ class ManualRoutingTest {
             listOf("https://9.9.9.9/dns-query"),
             ManualRouting.dnsPresetServers("quad9", ""),
         )
+        assertEquals(
+            listOf("94.140.14.140", "94.140.14.141"),
+            ManualRouting.dnsPresetServers("adguard", ""),
+        )
+        assertEquals(
+            listOf("64.6.64.6", "64.6.65.6"),
+            ManualRouting.dnsPresetServers("verisign", ""),
+        )
+        assertEquals(
+            listOf("216.146.35.35", "216.146.36.36"),
+            ManualRouting.dnsPresetServers("dyn", ""),
+        )
         // Unknown or stale mode, empty custom and all-invalid
         // custom all fall back to auto, never to no resolver.
         assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("stale-mode", ""))
@@ -333,6 +346,48 @@ class ManualRoutingTest {
             listOf("1.1.1.1"),
             ManualRouting.dnsPresetServers("custom", "1.1.1.1\ntls://dns.example.com"),
         )
+    }
+
+    @Test
+    fun domesticPresets() {
+        assertEquals(listOf("localhost"), ManualRouting.domesticDnsServers("system", ""))
+        assertEquals(
+            listOf("https://dns.alidns.com/dns-query", "223.5.5.5", "223.6.6.6"),
+            ManualRouting.domesticDnsServers("alidns", ""),
+        )
+        assertEquals(
+            listOf("78.157.42.100", "78.157.42.101"),
+            ManualRouting.domesticDnsServers("electro", ""),
+        )
+        assertEquals(
+            listOf("10.202.10.10", "10.202.10.11"),
+            ManualRouting.domesticDnsServers("radar", ""),
+        )
+        assertEquals(
+            listOf("178.22.122.100", "185.51.200.2"),
+            ManualRouting.domesticDnsServers("shecan", ""),
+        )
+        assertEquals(
+            listOf("https://common.dot.dns.yandex.net/dns-query", "77.88.8.8", "77.88.8.1"),
+            ManualRouting.domesticDnsServers("yandex", ""),
+        )
+        // Manual and stale modes never fall to the remote road.
+        assertEquals(listOf("1.1.1.1"), ManualRouting.domesticDnsServers("custom", "1.1.1.1"))
+        assertEquals(listOf("localhost"), ManualRouting.domesticDnsServers("custom", ""))
+        assertEquals(listOf("localhost"), ManualRouting.domesticDnsServers("stale", ""))
+    }
+
+    @Test
+    fun dnsTestPacketRoundTrip() {
+        val query = DnsTest.buildQuery("example.com", 0x1234)
+        assertEquals(0x12, query[0].toInt() and 0xFF)
+        assertEquals(0x34, query[1].toInt() and 0xFF)
+        val response = query.copyOf()
+        response[2] = 0x81.toByte(); response[3] = 0x80.toByte()
+        response[6] = 0; response[7] = 2
+        assertEquals(2, DnsTest.parseAnswers(response, 0x1234))
+        assertEquals(-1, DnsTest.parseAnswers(response, 0x9999))
+        assertEquals(-1, DnsTest.parseAnswers(query, 0x1234))
     }
 
     private fun serversOf(section: JsonObject): JsonArray = section["servers"]!!.jsonArray

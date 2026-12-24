@@ -2143,8 +2143,17 @@ object CoreManager {
         val manualDomains = ManualRouting.directDomainScopes(manualParsed, includeGeo = routingActive)
         val manualRules = ManualRouting.buildRules(manualParsed, includeGeo = routingActive)
         val remoteDnsServers = ManualRouting.dnsPresetServers(manualDnsMode, manualDnsCustom)
+        val domesticDnsMode = if (manualCtx != null) Engine.domesticDnsMode(manualCtx) else "system"
+        val domesticDnsCustom = if (manualCtx != null) Engine.domesticDnsCustom(manualCtx) else ""
+        val domesticDnsInvalid = if (domesticDnsMode == "custom") {
+            ManualRouting.parseDns(domesticDnsCustom).invalid.size
+        } else {
+            0
+        }
+        val domesticDnsServers = ManualRouting.domesticDnsServers(domesticDnsMode, domesticDnsCustom)
         if (manualParsed.entries > 0 || manualParsed.invalid.isNotEmpty() ||
-            manualDnsMode != "auto" || manualDnsInvalid > 0
+            manualDnsMode != "auto" || manualDnsInvalid > 0 ||
+            domesticDnsMode != "system" || domesticDnsInvalid > 0
         ) {
             LivingLog.log(
                 "CHAIN", "manual bypass and dns applied to serving config",
@@ -2157,6 +2166,9 @@ object CoreManager {
                     "dnsMode" to manualDnsMode,
                     "dnsServers" to remoteDnsServers.size.toString(),
                     "dnsInvalid" to manualDnsInvalid.toString(),
+                    "domesticDnsMode" to domesticDnsMode,
+                    "domesticDnsServers" to domesticDnsServers.size.toString(),
+                    "domesticDnsInvalid" to domesticDnsInvalid.toString(),
                 ),
             )
         }
@@ -2417,7 +2429,7 @@ object CoreManager {
                 },
             )
             put("outbounds", outbounds)
-            put("dns", DnsConfig.buildDnsSection(routingActive, manualDomains, remoteDnsServers))
+            put("dns", DnsConfig.buildDnsSection(routingActive, manualDomains, remoteDnsServers, domesticDnsServers))
             put(
                 "routing",
                 buildJsonObject {

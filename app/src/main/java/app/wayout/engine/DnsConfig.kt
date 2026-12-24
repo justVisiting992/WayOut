@@ -64,6 +64,20 @@ import kotlinx.serialization.json.put
  * well-known DNS provider hostnames to their addresses so resolving
  * them never depends on a resolver that is not up yet.
  *
+ * DNS settings adaptations, named: PattNG exposes two
+ * free-text preferences, pref_remote_dns and
+ * pref_domestic_dns, comma-separated, parsed by
+ * SettingsManager.getRemoteDnsServers and
+ * getDomesticDnsServers with empty falling back to
+ * DNS_PROXY and DNS_DIRECT. WayOut keeps that mechanism
+ * and those fallbacks, and puts preset dropdowns in
+ * front: a preset is a named server list, Manual is
+ * PattNG's free text with line or comma separation and
+ * stricter validation (invalid lines named, +local
+ * refused). The status line and test button are WayOut
+ * additions with no PattNG counterpart. Serve-stale and
+ * parallel query stay PattNG's defaults, off.
+ *
  * Named limits and adaptations:
  * - The port-53 hijack covers the internal SOCKS inbound
  *   only. A LAN client's plain DNS chains to the exit like
@@ -143,18 +157,23 @@ object DnsConfig {
         routingActive: Boolean,
         manualDomains: List<String> = emptyList(),
         remoteServers: List<String> = listOf(REMOTE_DNS),
+        domesticServers: List<String> = listOf(DOMESTIC_DNS),
     ): JsonObject =
-        if (manualDomains.isEmpty() && remoteServers == listOf(REMOTE_DNS)) {
+        if (manualDomains.isEmpty() && remoteServers == listOf(REMOTE_DNS) &&
+            domesticServers == listOf(DOMESTIC_DNS)
+        ) {
             if (routingActive) dnsSectionActive else dnsSectionOff
         } else {
-            buildDnsSectionUncached(routingActive, manualDomains, remoteServers)
+            buildDnsSectionUncached(routingActive, manualDomains, remoteServers, domesticServers)
         }
 
     private fun buildDnsSectionUncached(
         routingActive: Boolean,
         manualDomains: List<String>,
         remoteServers: List<String>,
+        domesticServers: List<String> = listOf(DOMESTIC_DNS),
     ): JsonObject = buildJsonObject {
+        val domestic = domesticServers.ifEmpty { listOf(DOMESTIC_DNS) }
         // geosite:private stays out of both scopes: see the
         // class doc's LAN adaptation. ManualRouting already
         // keeps it and the localhost names out of manualDomains.
@@ -185,17 +204,27 @@ object DnsConfig {
                         .map { domains -> domains.filter { it != "geosite:private" } }
                         .filter { it.isNotEmpty() }
                     ruleDomains.forEachIndexed { index, domains ->
-                        add(
-                            buildJsonObject {
-                                put("address", DOMESTIC_DNS)
-                                put("domains", strings(domains))
-                                put("skipFallback", true)
-                                if (manualDomains.isEmpty() && index == ruleDomains.lastIndex) {
-                                    put("finalQuery", true)
-                                }
-                                put("tag", "domestic-dns")
-                            },
-                        )
+                        domestic.forEachIndexed { serverIndex, server ->
+                            add(
+                                buildJsonObject {
+                                    put("address", server)
+                                    put("domains", strings(domains))
+                                    // PattNG exact: every domestic
+                                    // server skips fallback, the
+                                    // last carries finalQuery, so a
+                                    // dead first resolver still
+                                    // leaves the last one queried.
+                                    put("skipFallback", true)
+                                    if (manualDomains.isEmpty() &&
+                                        index == ruleDomains.lastIndex &&
+                                        serverIndex == domestic.lastIndex
+                                    ) {
+                                        put("finalQuery", true)
+                                    }
+                                    put("tag", "domestic-dns")
+                                },
+                            )
+                        }
                     }
                 }
                 if (manualDomains.isNotEmpty()) {
@@ -203,15 +232,19 @@ object DnsConfig {
                     // names resolve through the phone's own
                     // resolver road, the domestic-dns direct rule
                     // in buildRules, in either routing state.
-                    add(
-                        buildJsonObject {
-                            put("address", DOMESTIC_DNS)
-                            put("domains", strings(manualDomains.distinct()))
-                            put("skipFallback", true)
-                            put("finalQuery", true)
-                            put("tag", "domestic-dns")
-                        },
-                    )
+                    domestic.forEachIndexed { serverIndex, server ->
+                        add(
+                            buildJsonObject {
+                                put("address", server)
+                                put("domains", strings(manualDomains.distinct()))
+                                put("skipFallback", true)
+                                if (serverIndex == domestic.lastIndex) {
+                                    put("finalQuery", true)
+                                }
+                                put("tag", "domestic-dns")
+                            },
+                        )
+                    }
                 }
                 for (server in remoteServers.ifEmpty { listOf(REMOTE_DNS) }) {
                     add(JsonPrimitive(server))
