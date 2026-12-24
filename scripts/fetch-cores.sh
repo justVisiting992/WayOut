@@ -11,8 +11,8 @@
 #   app/src/main/jniLibs/<abi>/libaether.so            Aether
 #   app/src/main/jniLibs/<abi>/libzeptun.so            Zeptun
 #   app/src/main/jniLibs/<abi>/libzeptun-jni.so        Zeptun JNI,
-#     built by scripts/build-zeptun-jni.sh after this fetch,
-#     never copied from the zip: the zip bridge statically
+#     built by scripts/build-zeptun-jni.sh at the end of
+#     this fetch, never copied from the zip: the zip bridge statically
 #     links its own engine copy, so the flow callback could
 #     never reach the running engine through it.
 #   app/src/main/jniLibs/<abi>/libhev-socks5-tunnel.so hev fallback
@@ -34,7 +34,12 @@
 #   4. Seed list: fetch the Collector list, validate it
 #      through scripts/verify-apk.sh --validate-seed (the
 #      one validator, owned there), install atomically.
-#   5. Listing of what landed, for the build log.
+#   5. Zeptun JNI bridge: install the pinned NDK through
+#      sdkmanager when absent, then build the bridge with
+#      scripts/build-zeptun-jni.sh. This lives here, not
+#      only in a CI step, so every road that fetches cores
+#      lands a complete jniLibs set or fails closed.
+#   6. Listing of what landed, for the build log.
 # This script carries no parser of its own: python3 is
 # required only because the seed validator it calls is the
 # embedded Python in verify-apk.sh.
@@ -140,6 +145,61 @@ cp "$work/mixed_seed.txt" "$seed_tmp"
 mv -f "$seed_tmp" app/src/main/assets/mixed_seed.txt
 seed_tmp=""
 
-# Section 5: report what landed.
+# Section 5: Zeptun JNI bridge. The bridge is built from
+# the vendored source against the shared libzeptun.so
+# landed above; the release zip's bridge is never used.
+# The pinned NDK comes from scripts/pins.env and is
+# installed through sdkmanager only when absent, the same
+# road the CI step took. Any miss fails closed here: a
+# fetch that cannot build the bridge must never leave a
+# jniLibs set verify-apk.sh would reject later, or worse,
+# one a packaging step could ship without the bridge.
+echo "Zeptun JNI bridge (NDK $NDK_VERSION)"
+sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [ -z "$sdk_root" ]; then
+  echo "fetch-cores: ANDROID_HOME or ANDROID_SDK_ROOT must name the Android SDK" >&2
+  echo "fetch-cores: the pinned NDK $NDK_VERSION is required to build libzeptun-jni.so" >&2
+  exit 1
+fi
+if [ ! -d "$sdk_root/ndk/$NDK_VERSION" ]; then
+  sdkmanager=""
+  for candidate in \
+    "$sdk_root/cmdline-tools/latest/bin/sdkmanager" \
+    "$sdk_root/tools/bin/sdkmanager"; do
+    if [ -x "$candidate" ]; then
+      sdkmanager="$candidate"
+      break
+    fi
+  done
+  if [ -z "$sdkmanager" ] && command -v sdkmanager >/dev/null 2>&1; then
+    sdkmanager="$(command -v sdkmanager)"
+  fi
+  if [ -z "$sdkmanager" ]; then
+    echo "fetch-cores: pinned NDK $NDK_VERSION absent and no sdkmanager found" >&2
+    echo "fetch-cores: looked under $sdk_root/cmdline-tools, $sdk_root/tools and PATH" >&2
+    exit 1
+  fi
+  echo "Installing pinned NDK $NDK_VERSION with $sdkmanager"
+  # yes answers the license prompts. Its SIGPIPE exit once
+  # sdkmanager stops reading must not mask the real
+  # verdict, so success is judged by the NDK landing.
+  yes | "$sdkmanager" "ndk;$NDK_VERSION" >/dev/null || true
+  if [ ! -d "$sdk_root/ndk/$NDK_VERSION" ]; then
+    echo "fetch-cores: sdkmanager did not install pinned NDK $NDK_VERSION" >&2
+    exit 1
+  fi
+fi
+# build-zeptun-jni.sh reads the same SDK root variables
+# and the same pin, and fails closed on any symbol,
+# alignment or header miss.
+ANDROID_HOME="$sdk_root" bash scripts/build-zeptun-jni.sh
+for abi in arm64-v8a armeabi-v7a; do
+  if [ ! -f "app/src/main/jniLibs/$abi/libzeptun-jni.so" ]; then
+    echo "fetch-cores: libzeptun-jni.so missing for $abi after bridge build" >&2
+    exit 1
+  fi
+done
+
+# Section 6: report what landed.
 echo "Cores in place:"
 ls -l app/libs/libv2ray.aar app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/ app/src/main/assets/
