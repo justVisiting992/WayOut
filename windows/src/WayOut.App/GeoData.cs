@@ -14,6 +14,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using WayOut.Engine;
 
 namespace WayOut.App;
 
@@ -440,7 +441,9 @@ public static class GeoData
                 var entryGeneration = stamp.Entries.TryGetValue(
                     name, out var known)
                     ? known.Generation : stampGeneration;
-                if (entryGeneration >= manifest.Generation)
+                if (UpgradeGuards.JudgeGeneration(
+                        entryGeneration, manifest.Generation) !=
+                    UpgradeGuards.GenerationVerdict.Extract)
                     continue; // same or newer seed already stands
                 // A newer bundle replaces seed files only. A
                 // standing hash that left its stamp entry behind

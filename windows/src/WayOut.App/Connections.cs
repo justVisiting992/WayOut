@@ -46,11 +46,26 @@ using System.Text;
 
 namespace WayOut.App;
 
+// The last four fields are the grouping seam
+// (CONNECTIONS-INTEGRATION.md Seam 1), additive and
+// defaulted so every older construction stands. Tap rows
+// fill all four: DisplayHost is the handshake host (a
+// domain on the HTTP and SOCKS domain roads), UpTotal and
+// DownTotal are the real per-connection byte counts, and
+// Source marks them TapPerConnection. Table rows leave
+// DisplayHost null and totals zero with Source
+// ProcessIoAggregate: their ProcessUpRate and
+// ProcessDownRate hold the owning process IO aggregate
+// repeated per row, and no per-connection total exists.
+// Source is what tells the two rate meanings apart; totals
+// are only ever summed from TapPerConnection rows.
 public sealed record ConnectionEntry(
     string Id, string Network, string RemoteHost, int RemotePort,
     int ProcessId, string ProcessName, string? ExePath,
     DateTime FirstSeen, DateTime LastSeen, bool Closed,
-    long ProcessUpRate, long ProcessDownRate);
+    long ProcessUpRate, long ProcessDownRate,
+    string? DisplayHost = null, long UpTotal = 0, long DownTotal = 0,
+    ConnectionTotalsSource Source = ConnectionTotalsSource.None);
 
 public static class Connections
 {
@@ -62,9 +77,188 @@ public static class Connections
         new();
     private static readonly Dictionary<int, (long Read, long Write,
         DateTime At)> IoBytes = new();
+    // Fold-once session Sent/Received, tap bytes only
+    // (ConnectionsGrouping.cs). Closed rows fold in at
+    // their close transition, exactly once per connection
+    // instance, separate from the capped history, so
+    // eviction past MaxHistory never subtracts from the
+    // since-connect total. The accumulator locks itself;
+    // fold points below ride Gate like the lists beside it.
+    private static readonly ConnectionsSessionTotals
+        SessionTotals = new();
 
-    // Pure filter road, Bettbox tabs exact: 0 Active, 1 Closed,
-    // 2 All, UDP toggle on top, newest first, capped render.
+    // Session boundary, Android beginSession/endSession
+    // road. NotStarted auto-begins on first use, so the
+    // roads that predate the boundary (recorder, tap,
+    // render snapshot) keep working until AppController
+    // calls BeginSession and EndSession at the connect
+    // and disconnect landings. Ended is sticky: snapshots
+    // return empty and tap rows stop registering, so a
+    // render tick or a dying relay after disconnect can
+    // never resurrect the cleared session. Only
+    // BeginSession (or StartRecorder, the reconnect road)
+    // opens the next session. The generation separates a
+    // scan that started in one session from a fold that
+    // would land in the next.
+    private enum SessionState { NotStarted, Active, Ended }
+    private static SessionState _sessionState =
+        SessionState.NotStarted;
+    private static int _sessionGeneration;
+
+    // Caller holds Gate. Idempotent while a session stands:
+    // a repeated begin (proxy re-apply, recorder restart
+    // mid-session) never zeroes live totals.
+    private static void BeginSessionLocked()
+    {
+        if (_sessionState == SessionState.Active) return;
+        ClearSessionLocked();
+        _sessionState = SessionState.Active;
+        _sessionGeneration++;
+    }
+
+    // Caller holds Gate. TapLive goes too: a relay still
+    // draining after disconnect holds its LiveTap object
+    // and keeps counting into the orphan, but the row
+    // never re-enters a later snapshot or fold.
+    private static void ClearSessionLocked()
+    {
+        Active.Clear();
+        ClosedList.Clear();
+        TapClosed.Clear();
+        TapLive.Clear();
+        IoBytes.Clear();
+        SessionTotals.Clear();
+    }
+
+    // Caller holds Gate. True when rows may register and
+    // fold; false only in the Ended state.
+    private static bool EnsureSessionLocked()
+    {
+        if (_sessionState == SessionState.Ended) return false;
+        BeginSessionLocked();
+        return true;
+    }
+
+    /// <summary>
+    /// Open the since-connect session. Call beside
+    /// StartRecorder at the Connected landing; safe to
+    /// repeat while the session stands.
+    /// </summary>
+    public static void BeginSession()
+    {
+        lock (Gate) BeginSessionLocked();
+    }
+
+    /// <summary>
+    /// Close the session and clear every row, total and
+    /// rate baseline. Call only where the state lands
+    /// Disconnected for the user, never inside teardown:
+    /// teardown also runs on next-exit, reselect and
+    /// TUN-bind failure roads that reconnect, and clearing
+    /// there would zero the totals mid-session while the
+    /// page still labels them since-connect.
+    /// </summary>
+    public static void EndSession()
+    {
+        lock (Gate)
+        {
+            ClearSessionLocked();
+            _sessionState = SessionState.Ended;
+            _sessionGeneration++;
+        }
+    }
+
+    /// <summary>
+    /// Session Sent/Received per app group: folded closed
+    /// tap bytes plus the live tap bytes in
+    /// <paramref name="active"/> (the active list from
+    /// <see cref="Snapshot"/>). TUN table rows contribute
+    /// no bytes, only the uncounted mark, so a partial
+    /// total is never dressed as the whole sum. Empty
+    /// after <see cref="EndSession"/>.
+    /// </summary>
+    public static IReadOnlyDictionary<string, ConnectionSessionTotal>
+        SessionTotalsSnapshot(IReadOnlyList<ConnectionEntry> active)
+    {
+        ArgumentNullException.ThrowIfNull(active);
+        lock (Gate)
+        {
+            if (!EnsureSessionLocked())
+                return new Dictionary<string,
+                    ConnectionSessionTotal>();
+        }
+        return SessionTotals.Snapshot(
+            active.Select(ConnectionRowInput.FromEntry));
+    }
+
+    /// <summary>
+    /// The one call the Connections page renders from:
+    /// snapshot, session totals and per-process grouping
+    /// (caps, chips state, signature-skip RenderKey,
+    /// honest totals) in a single road. The caller owns
+    /// the filter state, expanded keys and seeded flag
+    /// across renders and stores the returned
+    /// ExpandedKeys and ExpansionSeeded back; a render
+    /// whose RenderKey matches the previous one can skip
+    /// rebuilding the cards. ExitLabel is the page-built
+    /// exit chip text, RenderContext any string that must
+    /// force a rebuild when it changes (language, palette,
+    /// font road).
+    /// </summary>
+    public static ConnectionsGroupingResult GroupedSnapshot(
+        int socksPort,
+        ConnectionsFilterState filter,
+        IReadOnlySet<string> expandedKeys,
+        bool expansionSeeded,
+        string exitLabel = "",
+        string renderContext = "",
+        DateTime? now = null)
+    {
+        var (active, closed) = Snapshot(socksPort);
+        return GroupedSnapshot(active, closed, filter,
+            expandedKeys, expansionSeeded, exitLabel,
+            renderContext, now);
+    }
+
+    /// <summary>
+    /// Grouping over rows the caller already snapshotted,
+    /// with the live session totals folded in. Closed
+    /// rows handed here must be rows Snapshot returned
+    /// (already folded at their close transition); an
+    /// unfolded closed tap row still renders, but its
+    /// group total reads as an incomplete floor, never a
+    /// claimed-complete sum.
+    /// </summary>
+    public static ConnectionsGroupingResult GroupedSnapshot(
+        IReadOnlyList<ConnectionEntry> active,
+        IReadOnlyList<ConnectionEntry> closed,
+        ConnectionsFilterState filter,
+        IReadOnlySet<string> expandedKeys,
+        bool expansionSeeded,
+        string exitLabel = "",
+        string renderContext = "",
+        DateTime? now = null)
+    {
+        ArgumentNullException.ThrowIfNull(active);
+        ArgumentNullException.ThrowIfNull(closed);
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentNullException.ThrowIfNull(expandedKeys);
+        var rows = active.Concat(closed)
+            .Select(ConnectionRowInput.FromEntry).ToList();
+        return ConnectionsGrouping.Group(rows,
+            new ConnectionsGroupingOptions(
+                filter, expandedKeys, expansionSeeded,
+                now ?? DateTime.UtcNow, exitLabel,
+                renderContext, SessionTotalsSnapshot(active)));
+    }
+
+    // Legacy flat filter road, Bettbox tabs exact: 0 Active,
+    // 1 Closed, 2 All, UDP toggle on top, newest first,
+    // capped render. Superseded by GroupedSnapshot above
+    // (Active/Closed plus TCP/UDP both-on chips, no All);
+    // kept only until RenderConnections rewires, then this
+    // and its test retire together. Never both roads live
+    // on the page.
     public static List<ConnectionEntry> Filter(
         IReadOnlyList<ConnectionEntry> active,
         IReadOnlyList<ConnectionEntry> closed,
@@ -89,7 +283,8 @@ public static class Connections
         List<ConnectionEntry> Closed) Fold(
         Dictionary<string, ConnectionEntry> active,
         LinkedList<ConnectionEntry> closed,
-        List<ConnectionEntry> seen, DateTime now)
+        List<ConnectionEntry> seen, DateTime now,
+        ConnectionsSessionTotals? sessionTotals = null)
     {
         var next = new Dictionary<string, ConnectionEntry>();
         foreach (var entry in seen)
@@ -106,12 +301,18 @@ public static class Connections
         foreach (var (id, entry) in active)
         {
             if (next.ContainsKey(id)) continue;
-            closed.AddFirst(entry with
+            var vanished = entry with
             {
                 Closed = true,
                 ProcessUpRate = 0,
                 ProcessDownRate = 0,
-            });
+            };
+            // Close transition: fold exactly once. Table
+            // rows are aggregate rows, so this only marks
+            // the group uncounted and adds no bytes.
+            sessionTotals?.FoldClosed(
+                ConnectionRowInput.FromEntry(vanished));
+            closed.AddFirst(vanished);
             while (closed.Count > MaxHistory) closed.RemoveLast();
         }
         active.Clear();
@@ -124,6 +325,14 @@ public static class Connections
     public static (List<ConnectionEntry> Active,
         List<ConnectionEntry> Closed) Snapshot(int socksPort)
     {
+        int generation;
+        lock (Gate)
+        {
+            if (!EnsureSessionLocked())
+                return (new List<ConnectionEntry>(),
+                    new List<ConnectionEntry>());
+            generation = _sessionGeneration;
+        }
         var now = DateTime.UtcNow;
         var seen = new List<ConnectionEntry>();
         var seenClosed = new List<ConnectionEntry>();
@@ -155,27 +364,42 @@ public static class Connections
         }
         lock (Gate)
         {
-            var (active, closed) = Fold(Active, ClosedList,
-                seen, now);
+            // The session ended (and maybe a new one began)
+            // while the table scan ran: these rows belong
+            // to the dead session and fold nowhere.
+            if (_sessionState != SessionState.Active ||
+                generation != _sessionGeneration)
+                return (new List<ConnectionEntry>(),
+                    new List<ConnectionEntry>());
+            var (active, _) = Fold(Active, ClosedList,
+                seen, now, SessionTotals);
             var known = new HashSet<string>(
                 active.Select(e => e.Id)
-                    .Concat(closed.Select(e => e.Id)));
+                    .Concat(ClosedList.Select(e => e.Id)));
             foreach (var entry in seenClosed)
             {
                 if (!known.Add(entry.Id)) continue;
-                ClosedList.AddFirst(entry with
+                var seeded = entry with
                 {
                     Closed = true,
                     ProcessUpRate = 0,
                     ProcessDownRate = 0,
-                });
+                };
+                // Seeded TIME_WAIT rows fold too: aggregate
+                // rows, uncounted marking only, no bytes.
+                SessionTotals.FoldClosed(
+                    ConnectionRowInput.FromEntry(seeded));
+                ClosedList.AddFirst(seeded);
                 while (ClosedList.Count > MaxHistory)
                     ClosedList.RemoveLast();
             }
             var (tapActive, tapClosed) = TapSnapshotLocked(now);
+            // ClosedList read fresh, not Fold's earlier
+            // copy, so seeded rows show on this snapshot
+            // instead of one poll later.
             return (active.Concat(tapActive)
                     .OrderByDescending(e => e.FirstSeen).ToList(),
-                closed.Concat(tapClosed)
+                ClosedList.Concat(tapClosed)
                     .OrderByDescending(e => e.FirstSeen)
                     .Take(MaxHistory).ToList());
         }
@@ -194,6 +418,11 @@ public static class Connections
     {
         lock (Gate)
         {
+            // The reconnect road: a recorder start after
+            // EndSession opens the fresh session; a start
+            // inside a standing session (proxy re-apply)
+            // keeps its totals, BeginSessionLocked exact.
+            BeginSessionLocked();
             _recorder?.Dispose();
             _recorder = new Timer(_ =>
             {
@@ -206,6 +435,9 @@ public static class Connections
         }
     }
 
+    // Stopping the recorder never ends the session:
+    // teardown stops it on roads that reconnect. Only
+    // EndSession at the Disconnected landing clears.
     public static void StopRecorder()
     {
         lock (Gate)
@@ -231,7 +463,9 @@ public static class Connections
         var port = network == "udp" ? row.LocalPort : row.RemotePort;
         return new ConnectionEntry(id, network,
             host.ToString(), port, row.ProcessId,
-            name, exe, now, now, false, up, down);
+            name, exe, now, now, false, up, down,
+            DisplayHost: null, UpTotal: 0, DownTotal: 0,
+            Source: ConnectionTotalsSource.ProcessIoAggregate);
     }
 
     private static (string Name, string? Exe) ProcessOf(int pid)
@@ -481,7 +715,13 @@ public static class Connections
             if (entry.Closed || idleClosed)
             {
                 TapLive.Remove(entry.Id);
-                TapClosed.AddFirst(TapEntry(entry, now, true));
+                var closedEntry = TapEntry(entry, now, true);
+                // Close transition: the tap bytes fold into
+                // the session total exactly once, before
+                // the capped history can evict the row.
+                SessionTotals.FoldClosed(
+                    ConnectionRowInput.FromEntry(closedEntry));
+                TapClosed.AddFirst(closedEntry);
                 while (TapClosed.Count > MaxHistory)
                     TapClosed.RemoveLast();
             }
@@ -506,17 +746,24 @@ public static class Connections
         return new ConnectionEntry(entry.Id, entry.Network,
             entry.Host, entry.Port, entry.ProcessId,
             entry.ProcessName, entry.ExePath, entry.FirstSeen,
-            entry.LastSeen, closed, upRate, downRate);
+            entry.LastSeen, closed, upRate, downRate,
+            DisplayHost: entry.Host, UpTotal: up, DownTotal: down,
+            Source: ConnectionTotalsSource.TapPerConnection);
     }
 
-    private static LiveTap NewTapEntry(string network,
+    private static LiveTap MakeTapEntry(string network,
         string host, int port, int pid, string name, string? exe)
     {
         var now = DateTime.UtcNow;
-        var entry = new LiveTap
+        return new LiveTap
         {
+            // UDP keyed by owning process plus destination,
+            // Android association road: keyed by destination
+            // alone, two apps talking to one DNS server
+            // merged into one row owned by whoever arrived
+            // first, bytes and all.
             Id = network == "udp"
-                ? $"udp/{host}:{port}"
+                ? $"udp/{pid}/{host}:{port}"
                 : $"tcp/{Interlocked.Increment(ref _tapSeq)}",
             Network = network,
             Host = host,
@@ -528,7 +775,21 @@ public static class Connections
             LastSeen = now,
             SnapAt = now,
         };
-        lock (Gate) TapLive[entry.Id] = entry;
+    }
+
+    private static LiveTap NewTapEntry(string network,
+        string host, int port, int pid, string name, string? exe)
+    {
+        var entry = MakeTapEntry(network, host, port, pid,
+            name, exe);
+        lock (Gate)
+        {
+            // After EndSession the relay still counts into
+            // its orphan entry; it just never registers,
+            // so the cleared session stays cleared.
+            if (EnsureSessionLocked())
+                TapLive[entry.Id] = entry;
+        }
         return entry;
     }
 
@@ -814,13 +1075,32 @@ public static class Connections
         int pid, string name, string? exe,
         long up = 0, long down = 0)
     {
-        var id = $"udp/{host}:{port}";
+        var id = $"udp/{pid}/{host}:{port}";
         LiveTap entry;
         lock (Gate)
         {
-            if (!TapLive.TryGetValue(id, out var found) ||
+            if (!EnsureSessionLocked())
+                entry = MakeTapEntry("udp", host, port, pid,
+                    name, exe);
+            else if (!TapLive.TryGetValue(id, out var found) ||
                 found.Closed)
             {
+                if (found is { Closed: true })
+                {
+                    // A closed instance still sitting in
+                    // TapLive (snapshot has not swept it yet)
+                    // folds before the new instance takes its
+                    // key, or its bytes vanish unfolded. The
+                    // accumulator dedupes by instance, so a
+                    // sweep that already folded it is safe.
+                    var closedEntry = TapEntry(found,
+                        DateTime.UtcNow, true);
+                    SessionTotals.FoldClosed(
+                        ConnectionRowInput.FromEntry(closedEntry));
+                    TapClosed.AddFirst(closedEntry);
+                    while (TapClosed.Count > MaxHistory)
+                        TapClosed.RemoveLast();
+                }
                 entry = NewTapEntryLocked("udp", host, port,
                     pid, name, exe);
             }
@@ -834,22 +1114,11 @@ public static class Connections
     private static LiveTap NewTapEntryLocked(string network,
         string host, int port, int pid, string name, string? exe)
     {
-        // Caller holds Gate; NewTapEntry would re-lock (Monitor
-        // is reentrant, but keep the shape explicit).
-        var now = DateTime.UtcNow;
-        var entry = new LiveTap
-        {
-            Id = $"udp/{host}:{port}",
-            Network = network,
-            Host = host,
-            Port = port,
-            ProcessId = pid,
-            ProcessName = name,
-            ExePath = exe,
-            FirstSeen = now,
-            LastSeen = now,
-            SnapAt = now,
-        };
+        // Caller holds Gate and ensured the session;
+        // NewTapEntry would re-lock (Monitor is reentrant,
+        // but keep the shape explicit).
+        var entry = MakeTapEntry(network, host, port, pid,
+            name, exe);
         TapLive[entry.Id] = entry;
         return entry;
     }

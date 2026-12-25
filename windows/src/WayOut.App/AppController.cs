@@ -248,6 +248,11 @@ public sealed partial class AppController : IDisposable
     private XrayStatsClient? _statsClient;
     private XrayStatsClient? _tunStatsClient;
     private ParsedCandidate? _serving;
+    // Next-exit policy memory: last served exits, deprioritized
+    // on a next press only. Star, pin and exact picks and the
+    // watcher road never read it.
+    private readonly NextExitPolicy.RecentExits _recentExits =
+        new();
     private SecondaryCredentials? _credentials;
     private readonly Queue<ParsedCandidate> _spares = new();
     // Verification stamp per spare candidate id, the take-time
@@ -1404,6 +1409,7 @@ public sealed partial class AppController : IDisposable
                 return;
             }
             _state.State = ConnectionState.Connected;
+            Connections.BeginSession();
             Connections.StartRecorder(() => _state.SocksPort);
             ApplyTerminalEnvironmentLocked();
             _announcements.RecordSuccessfulConnection(
@@ -1458,6 +1464,7 @@ public sealed partial class AppController : IDisposable
         {
             await TeardownLockedAsync("cancelled").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
+            Connections.EndSession();
         _state.TunDegraded = false;
             AddStep("Disconnected");
             Notify(causedByUser);
@@ -1964,7 +1971,9 @@ public sealed partial class AppController : IDisposable
     private SelectionOptions Options(
         TimeSpan? probeTimeout = null,
         DateTimeOffset? batchDeadline = null,
-        Func<ExitCandidate, SecondaryCredentials, string>? servingBuilder = null) => new(
+        Func<ExitCandidate, SecondaryCredentials, string>? servingBuilder = null,
+        bool nextPress = false,
+        IReadOnlyDictionary<string, ParsedCandidate>? byId = null) => new(
         probeTimeout ?? ProbeTimeout,
         CountryProof: _settings.PoolSelection.Length == 2
             ? (candidate, port, token) => ProveCountryAsync(
@@ -1974,7 +1983,23 @@ public sealed partial class AppController : IDisposable
         BatchDeadline: batchDeadline,
         ServingConfigBuilder: servingBuilder,
         ExcludedPorts: [_apiPort, _tunLocalPort, _tunApiPort,
-            _state.SocksPort]);
+            _state.SocksPort],
+        // Next press only: every other road passes none of
+        // these and keeps completion order, star, pin and
+        // exact picks included. No per-candidate data center
+        // source stands in the app, so DataCenterOf reads
+        // unknown and DifferentDataCenter stays off rather
+        // than inventing a mapping.
+        RecentExits: nextPress ? _recentExits : null,
+        RawOf: nextPress && byId is not null
+            ? candidate => byId.TryGetValue(candidate.Id,
+                out var parsed) ? parsed.Raw : ""
+            : null,
+        DataCenterOf: nextPress ? _ => "" : null,
+        CurrentRaw: nextPress ? _serving?.Raw : null,
+        CurrentDataCenter: nextPress ? "" : null,
+        DifferentDataCenter: false,
+        NextExitRandom: null);
 
     // Batch verdicts, classified by layer. PoisonIsolated: selection
     // already isolated the poison candidate; retry the same entry
@@ -2466,7 +2491,7 @@ public sealed partial class AppController : IDisposable
         RunSelectionBatchAsync(
             List<ParsedCandidate> candidates, TimeSpan probeTimeout,
             DateTimeOffset batchDeadline, CancellationToken ct,
-            int poolSize = 0)
+            int poolSize = 0, bool nextPress = false)
     {
         var byId = candidates.ToDictionary(c => c.Candidate.Id);
         SelectionResult result;
@@ -2482,7 +2507,8 @@ public sealed partial class AppController : IDisposable
                     "selection without an entry attempt"),
                 Options(probeTimeout, batchDeadline,
                     servingBuilder: (serving, credentials) =>
-                        ServingJsonFor(byId[serving.Id], credentials)),
+                        ServingJsonFor(byId[serving.Id], credentials),
+                    nextPress: nextPress, byId: byId),
                 ct).ConfigureAwait(false);
             // The serving config selection installed carries the
             // egress bind the options named.
@@ -3060,6 +3086,7 @@ public sealed partial class AppController : IDisposable
     private bool ApplySystemProxyLocked()
     {
         var clientPort = ProxyClientPort();
+        Connections.BeginSession();
         Connections.StartRecorder(() => _state.SocksPort);
         if (_systemProxy.IsApplied
             && _systemProxy.AppliedPort == clientPort)
@@ -3750,7 +3777,21 @@ public sealed partial class AppController : IDisposable
             if (_spares.Count > 0)
             {
                 var previous = _serving;
-                _serving = _spares.Dequeue();
+                // Policy pick among the proven spares, never
+                // queue order: recent exits deprioritized,
+                // uniform among equals.
+                var spareList = _spares.ToList();
+                var picked = NextExitPolicy.Choose(spareList,
+                    spare => spare.Raw, _ => "",
+                    previous?.Raw, "", _recentExits,
+                    differentDataCenter: false, Random.Shared)
+                    ?? spareList[0];
+                _spares.Clear();
+                foreach (var spare in spareList)
+                    if (!ReferenceEquals(spare, picked))
+                        _spares.Enqueue(spare);
+                _serving = picked;
+                _recentExits.Record(_serving.Raw, "");
                 _spareVerifiedAtMs.Remove(_serving.Candidate.Id);
                 if (previous is not null)
                 {
@@ -3772,7 +3813,8 @@ public sealed partial class AppController : IDisposable
                 SetExitCountry(_serving.CountryCode);
                 AddStep("Exit switched");
             }
-            else if (!await ReselectLockedAsync(operation.Token)
+            else if (!await ReselectLockedAsync(operation.Token,
+                             nextPress: true)
                          .ConfigureAwait(false))
             {
                 if (_state.IsConnected) AddStep("Switch failed, staying");
@@ -3859,7 +3901,7 @@ public sealed partial class AppController : IDisposable
     // serving config goes back, because selection left the test
     // config installed; staying means staying on the old exit.
     private async Task<bool> ReselectLockedAsync(
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool nextPress = false)
     {
         // The watcher partial calls without a token; its road
         // is the session, so disconnect cancelling the session
@@ -3907,7 +3949,7 @@ public sealed partial class AppController : IDisposable
             var (outcome, testedIds, proved) =
                 await RunSelectionBatchAsync(
                 candidates, probeTimeout, deadline,
-                ct, pool.Count)
+                ct, pool.Count, nextPress)
                 .ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             foreach (var id in testedIds) tested.Add(id);
@@ -4745,6 +4787,7 @@ public sealed partial class AppController : IDisposable
                     await TeardownLockedAsync("user")
                         .ConfigureAwait(false);
                     _state.State = ConnectionState.Disconnected;
+            Connections.EndSession();
         _state.TunDegraded = false;
                     _state.DownloadBps = 0;
                     _state.UploadBps = 0;
@@ -4783,6 +4826,7 @@ public sealed partial class AppController : IDisposable
             _operating = true;
             await TeardownLockedAsync("user").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
+            Connections.EndSession();
         _state.TunDegraded = false;
             _state.DownloadBps = 0;
             _state.UploadBps = 0;
@@ -5470,7 +5514,20 @@ public sealed partial class AppController : IDisposable
         // GeoData so an unchanged disk answers without touching
         // seed bytes: a file lost or corrupted mid-session
         // heals from the bundle before routing judges it gone.
-        if (preset != RoutingPresetMode.Off) ExtractGeoSeed();
+        // Manual bypass parses once at this seam; builders
+        // never re-parse text beside live traffic. Invalid
+        // lines cannot stand here through the settings tick,
+        // and a hand-edited file's invalid lines simply do
+        // not become rules: the valid entries stand, the UI
+        // validation line names the rest on next open.
+        var manual = ManualRouting.Parse(
+            _settings.ManualBypassText);
+        var manualGeoFiles = RoutingRules.ManualRequiredGeoFiles(
+            new RoutingOptions(
+                new[] { EngineConstants.LocalInboundTag },
+                Manual: manual.Entries > 0 ? manual : null));
+        if (preset != RoutingPresetMode.Off ||
+            manualGeoFiles.Count > 0) ExtractGeoSeed();
         // AllValid runs journal recovery first, so a crashed apply
         // with a valid backup reads ready here, not routing-off.
         // Only the files this preset names decide: PrivateOnly
@@ -5533,7 +5590,20 @@ public sealed partial class AppController : IDisposable
             // states it by construction; the supervisor config
             // states it only while TUN actually stands.
             TunDefaultRoutePresent: tunConfig || _tunUp,
-            DirectBindInterface: _egressInterface);
+            DirectBindInterface: _egressInterface,
+            // Manual and DNS choices, ENGINE-INTEGRATION
+            // section 1 field names. Manual geo entries ride
+            // only while every geo file they name stands
+            // valid; missing or refused geo drops the geo
+            // entries and the plain entries stand, never a
+            // failed connect for a geo entry.
+            Manual: manual.Entries > 0 ? manual : null,
+            ManualIncludeGeo: GeoData.AllValid(
+                _stateDir, manualGeoFiles),
+            RemoteDnsMode: _settings.RemoteDnsMode,
+            RemoteDnsCustom: _settings.RemoteDnsCustom,
+            DomesticDnsMode: _settings.DomesticDnsMode,
+            DomesticDnsCustom: _settings.DomesticDnsCustom);
     }
 
     public async Task<bool> UpdateGeoDataAsync()
@@ -5718,6 +5788,7 @@ public sealed partial class AppController : IDisposable
             _helper = null;
             _supervisor.Dispose();
             _state.State = ConnectionState.Disconnected;
+            Connections.EndSession();
         _state.TunDegraded = false;
             return;
         }
@@ -5726,6 +5797,7 @@ public sealed partial class AppController : IDisposable
             _operating = true;
             await TeardownLockedAsync("quit").ConfigureAwait(false);
             _state.State = ConnectionState.Disconnected;
+            Connections.EndSession();
         _state.TunDegraded = false;
         }
         finally

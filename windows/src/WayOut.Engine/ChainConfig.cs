@@ -729,7 +729,80 @@ public static class ChainConfig
                 }
             }
         }
+        ValidateBuiltCrossShape(config, rules, outboundTags);
         return credentials;
+    }
+
+    // Cross-shape audit beside the per-rule one: outbounds
+    // and DNS roads exist exactly when rules name them. An
+    // unused direct or block outbound, a domestic server
+    // with no domestic direct rule, a dns-module rule with
+    // no dns section, or a section with no hijack and no
+    // resolver upstream road are planted shapes, refused
+    // before a core starts. The domestic rule, when it
+    // stands, is the one plain domestic-dns to direct rule;
+    // the resolver upstream is the one plain dns-module to
+    // exit-out rule, so a custom remote resolver is reached
+    // through the chain, never direct.
+    private static void ValidateBuiltCrossShape(
+        JsonObject config, List<JsonObject> rules,
+        HashSet<string> outboundTags)
+    {
+        bool HasRule(string outbound) => rules.Any(rule =>
+            TextOf(rule["outboundTag"]) == outbound);
+        if (outboundTags.Contains(RoutingRules.DirectTag)
+            != HasRule(RoutingRules.DirectTag)
+            || outboundTags.Contains(RoutingRules.BlockTag)
+                != HasRule(RoutingRules.BlockTag)
+            || outboundTags.Contains(DnsConfig.DnsOutTag)
+                != (config["dns"] is not null))
+        {
+            throw new ChainConfigException(
+                "chain direct, block and dns-out outbounds must " +
+                "stand exactly when built rules name them");
+        }
+        var domesticServers = (config["dns"] as JsonObject)?["servers"]
+            is JsonArray servers
+            && servers.OfType<JsonObject>().Any(server =>
+                TextOf(server["tag"]) == DnsConfig.DomesticTag);
+        var domesticRules = rules.Where(rule =>
+            rule["inboundTag"] is JsonArray tags
+            && tags.Any(tag =>
+                TextOf(tag) == DnsConfig.DomesticTag)).ToList();
+        var moduleRules = rules.Where(rule =>
+            rule["inboundTag"] is JsonArray tags
+            && tags.Any(tag =>
+                TextOf(tag) == DnsConfig.ModuleTag)).ToList();
+        bool PlainRule(JsonObject rule, string inbound,
+            string outbound) =>
+            rule.Count == 3
+            && TextOf(rule["type"]) == "field"
+            && TextOf(rule["outboundTag"]) == outbound
+            && rule["inboundTag"] is JsonArray tags
+            && tags.Count == 1
+            && TextOf(tags[0]) == inbound;
+        if (config["dns"] is null)
+        {
+            if (domesticRules.Count > 0 || moduleRules.Count > 0
+                || HasRule(DnsConfig.DnsOutTag))
+            {
+                throw new ChainConfigException(
+                    "dns routing rules without a dns section are unbuilt");
+            }
+            return;
+        }
+        if (domesticServers != (domesticRules.Count == 1)
+            || domesticRules.Any(rule => !PlainRule(
+                rule, DnsConfig.DomesticTag, RoutingRules.DirectTag))
+            || moduleRules.Count != 1
+            || !PlainRule(moduleRules[0], DnsConfig.ModuleTag,
+                EngineConstants.ExitOutTag)
+            || !HasRule(DnsConfig.DnsOutTag))
+        {
+            throw new ChainConfigException(
+                "dns section roads are not the built hijack, " +
+                "domestic direct and resolver upstream shape");
+        }
     }
 
     // RFC1918 dotted quad only, strict form: no shorthand,
@@ -858,10 +931,19 @@ public static class ChainConfig
         return array.Select(item => TextOf(item)!).ToList();
     }
 
-    // The only DNS shape the app builds, DnsConfig whole: module
-    // tag, remote default last, fakedns/domestic only ahead of it,
-    // hosts map, PattNG flags. A dns section without dns-out, or
-    // dns-out without the section, is unbuilt and refused.
+    // The only DNS shape the app builds, DnsConfig whole:
+    // module tag, PattNG flags, the exact hosts map, then
+    // servers in built order. Fakedns first when scopes stand,
+    // one domestic object per domestic server carrying the
+    // whole merged scope (skipFallback on every object,
+    // finalQuery on the last only), then the remote servers
+    // as plain strings last. Every server string must
+    // round-trip DnsPresets.ParseDns as exactly itself,
+    // localhost domestic and fakedns excepted, so a planted
+    // +local or tls:// server, which would dial a resolver
+    // direct or refuse the whole core config, stays refused.
+    // A dns section without dns-out, or dns-out without the
+    // section, is unbuilt and refused.
     private static void ValidateDnsShape(JsonObject config)
     {
         var hasDnsOut = (config["outbounds"] as JsonArray)?
@@ -883,26 +965,101 @@ public static class ChainConfig
             dns[name] is JsonValue v && v.TryGetValue<bool>(out var f)
             && f == want;
         var servers = dns["servers"] as JsonArray;
-        if (TextOf(dns["tag"]) != DnsConfig.ModuleTag
+        if (dns.Count != 6
+            || TextOf(dns["tag"]) != DnsConfig.ModuleTag
             || !Flag("disableFallbackIfMatch", true)
             || !Flag("serveStale", false)
             || !Flag("enableParallelQuery", false)
-            || dns["hosts"] is not JsonObject
-            || servers is null || servers.Count == 0
-            || TextOf(servers[^1]) != "https://8.8.8.8/dns-query")
+            || dns["hosts"] is not JsonObject hosts
+            || !JsonNode.DeepEquals(hosts, DnsConfig.Hosts())
+            || servers is null || servers.Count == 0)
             throw new ChainConfigException(
                 "dns section is not the built DnsConfig shape");
-        foreach (var server in servers.Take(servers.Count - 1))
+
+        var index = 0;
+        List<string>? scopes = null;
+        if (servers[0] is JsonObject first
+            && TextOf(first["address"]) == "fakedns")
         {
-            var obj = server as JsonObject;
-            var address = TextOf(obj?["address"]);
-            var tag = TextOf(obj?["tag"]);
-            if (address == "fakedns" && tag is null) continue;
-            if (address == "localhost" && tag == DnsConfig.DomesticTag)
-                continue;
-            throw new ChainConfigException(
-                "dns server is not a built fakedns/domestic shape");
+            scopes = StringsOf(first["domains"]);
+            if (first.Count != 2 || scopes is not { Count: > 0 }
+                || scopes.Distinct(StringComparer.Ordinal).Count()
+                    != scopes.Count
+                || scopes.Any(scope =>
+                    scope is "geosite:private"
+                        or "domain:localhost" or "full:localhost"
+                    || scope.StartsWith("geosite:private@",
+                        StringComparison.Ordinal)
+                    || !RoutingRules.IsBuiltDirectDomainValue(scope)))
+                throw new ChainConfigException(
+                    "dns fakedns server is not the built scope shape");
+            index = 1;
         }
+        var domesticAddresses = new List<string>();
+        while (index < servers.Count
+               && servers[index] is JsonObject domestic)
+        {
+            var address = TextOf(domestic["address"]);
+            var domains = StringsOf(domestic["domains"]);
+            var skip = domestic["skipFallback"] is JsonValue skipValue
+                && skipValue.TryGetValue<bool>(out var skipOn) && skipOn;
+            var final = domestic["finalQuery"];
+            var isLastDomestic = index + 1 >= servers.Count
+                || servers[index + 1] is not JsonObject;
+            var finalOk = isLastDomestic
+                ? final is JsonValue finalValue
+                    && finalValue.TryGetValue<bool>(out var finalOn)
+                    && finalOn
+                : final is null;
+            if (scopes is null
+                || domestic.Count != (isLastDomestic ? 5 : 4)
+                || TextOf(domestic["tag"]) != DnsConfig.DomesticTag
+                || address is null
+                || address != "localhost"
+                    && !IsBuiltDnsServer(address)
+                || domains is null
+                || !domains.SequenceEqual(scopes, StringComparer.Ordinal)
+                || !skip || !finalOk)
+                throw new ChainConfigException(
+                    "dns domestic server is not the built shape");
+            domesticAddresses.Add(address);
+            index++;
+        }
+        if (scopes is not null && domesticAddresses.Count == 0)
+            throw new ChainConfigException(
+                "dns fakedns scope without a domestic server is unbuilt");
+        if (domesticAddresses.Count > ManualRouting.MaxDnsServers
+            || domesticAddresses.Distinct(StringComparer.Ordinal).Count()
+                != domesticAddresses.Count)
+            throw new ChainConfigException(
+                "dns domestic servers repeat or pass the built cap");
+        var remote = new List<string>();
+        for (; index < servers.Count; index++)
+        {
+            var server = TextOf(servers[index]);
+            if (server is null || !IsBuiltDnsServer(server))
+                throw new ChainConfigException(
+                    "dns remote server is not a built preset or manual server");
+            remote.Add(server);
+        }
+        if (remote.Count == 0
+            || remote.Count > ManualRouting.MaxDnsServers
+            || remote.Distinct(StringComparer.Ordinal).Count()
+                != remote.Count)
+            throw new ChainConfigException(
+                "dns section needs distinct remote servers last, inside the built cap");
+    }
+
+    // A server string the presets or the manual parser emit:
+    // ParseDns round-trips it as exactly itself, one server,
+    // nothing refused. localhost and fakedns never pass here;
+    // their roads are named at their own seams.
+    private static bool IsBuiltDnsServer(string server)
+    {
+        var parsed = DnsPresets.ParseDns(server);
+        return parsed.Invalid.Count == 0
+            && parsed.Servers.Count == 1
+            && parsed.Servers[0] == server;
     }
 
     // The only stats shape the app builds: empty stats, StatsService

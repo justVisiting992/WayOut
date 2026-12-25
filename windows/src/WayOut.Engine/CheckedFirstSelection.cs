@@ -3,8 +3,11 @@
 // plan sections 3, 4 and 12 (M1): checked-first selection serving
 // through local SOCKS. Entry up first (supervisor), candidates tested
 // in a real-delay batch behind Aether, batch width 15. The first
-// answering candidate is the serving decision the moment it proves;
-// spares fill only inside a short bounded grace after that proof,
+// proof starts a short bounded grace for spares; the serving
+// decision among the proven is completion order on the plain
+// road and NextExitPolicy uniform with recent avoidance on a
+// next-exit press (SelectionOptions policy inputs), never
+// fastest-first there. Spares fill only inside that grace,
 // never holding serving hostage, and the serving config installs in
 // exactly one swap, the caller's final config (LAN, stats, routing)
 // when a builder is supplied, so Xray never swaps twice for one
@@ -68,7 +71,25 @@ public sealed record SelectionOptions(
     // and api, stats, guest. A bound listener already refuses
     // the OS pick, but a named-but-unbound standing port (core
     // down between roads) would collide and poison candidates.
-    IReadOnlyList<int>? ExcludedPorts = null)
+    IReadOnlyList<int>? ExcludedPorts = null,
+    // Next-exit policy inputs, all optional. Star, pin and
+    // exact picks bypass the policy by passing none of these,
+    // and the batch keeps completion order. A next-exit press
+    // passes RecentExits with RawOf (and DataCenterOf,
+    // CurrentRaw, CurrentDataCenter, DifferentDataCenter as
+    // they stand): the serving pick among the proven is then
+    // NextExitPolicy.Choose, uniform among equals with recent
+    // exits and data centers deprioritized, never the first
+    // or fastest answerer. Raws never enter logs. The random
+    // source is unseeded in production (null reads
+    // Random.Shared) and seeded in tests.
+    NextExitPolicy.RecentExits? RecentExits = null,
+    Func<ExitCandidate, string>? RawOf = null,
+    Func<ExitCandidate, string>? DataCenterOf = null,
+    string? CurrentRaw = null,
+    string? CurrentDataCenter = null,
+    bool DifferentDataCenter = false,
+    Random? NextExitRandom = null)
 {
     public static readonly TimeSpan DefaultSpareGrace =
         TimeSpan.FromSeconds(2);
@@ -173,9 +194,76 @@ public sealed class CheckedFirstSelection
             };
 
     /// <summary>
+    /// The install order for proven candidates. Without policy
+    /// inputs this is completion order, the star, pin and
+    /// exact road. With them, the serving pick is
+    /// NextExitPolicy.Choose over the proven set (current and
+    /// recent exits and data centers deprioritized, uniform
+    /// among equals), and the rest follow by repeated
+    /// NextExitPolicy.ChooseProven draws without replacement,
+    /// removing each winner's raw between draws, so spares
+    /// are never fastest-first and a duplicated subscription
+    /// entry keeps one vote and can never become its own
+    /// spare. The poison fall-through walks this order.
+    /// Recording into RecentExits is not done here: only a
+    /// serving install that actually succeeds records.
+    /// </summary>
+    public static IReadOnlyList<ExitCandidate>
+        OrderAnsweredForServing(
+            IReadOnlyList<ExitCandidate> answered,
+            SelectionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(answered);
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.RecentExits is null && options.RawOf is null)
+        {
+            return Array.AsReadOnly(answered.ToArray());
+        }
+        if (options.RawOf is null)
+        {
+            throw new ArgumentException(
+                "next-exit policy needs RawOf beside RecentExits; " +
+                "recent memory cannot name a candidate without it",
+                nameof(options));
+        }
+        var rawOf = options.RawOf;
+        var dataCenterOf = options.DataCenterOf
+            ?? (_ => string.Empty);
+        var recent = options.RecentExits
+            ?? new NextExitPolicy.RecentExits();
+        var random = options.NextExitRandom ?? Random.Shared;
+        var pool = answered.ToList();
+        var ordered = new List<ExitCandidate>();
+        var serving = NextExitPolicy.Choose(
+            pool, rawOf, dataCenterOf, options.CurrentRaw,
+            options.CurrentDataCenter, recent,
+            options.DifferentDataCenter, random);
+        if (serving is null)
+        {
+            return Array.AsReadOnly(ordered.ToArray());
+        }
+        ordered.Add(serving);
+        pool.RemoveAll(candidate =>
+            (rawOf(candidate) ?? string.Empty)
+                == (rawOf(serving) ?? string.Empty));
+        while (pool.Count > 0)
+        {
+            var next = NextExitPolicy.ChooseProven(
+                pool, rawOf, random);
+            if (next is null) break;
+            ordered.Add(next);
+            pool.RemoveAll(candidate =>
+                (rawOf(candidate) ?? string.Empty)
+                    == (rawOf(next) ?? string.Empty));
+        }
+        return Array.AsReadOnly(ordered.ToArray());
+    }
+
+    /// <summary>
     /// Tests one batch of at most 15 candidates behind Aether. The
-    /// first answering candidate serves; spares fill inside the
-    /// bounded grace after that proof; the serving config installs
+    /// proven candidates install in OrderAnsweredForServing
+    /// order; spares fill inside the bounded grace after the
+    /// first proof; the serving config installs
     /// in one swap. A new entry attempt while Running restarts the
     /// pair with that attempt; it is never silently ignored in
     /// favour of the entry already running. The same attempt swaps
@@ -190,6 +278,11 @@ public sealed class CheckedFirstSelection
         SelectionOptions options,
         CancellationToken ct = default)
     {
+        // Policy inputs are judged before any core starts: a
+        // recent memory with no raw selector is a caller fault,
+        // never a batch verdict.
+        _ = OrderAnsweredForServing(
+            Array.Empty<ExitCandidate>(), options);
         var batch = candidates.Take(EngineConstants.BatchWidth).ToList();
         if (batch.Count == 0)
         {
@@ -577,6 +670,13 @@ public sealed class CheckedFirstSelection
             failed.Clear();
         }
         var tested = answered.Count + failed.Count + countryRejected.Count;
+        // Policy order over whoever proved inside the spare
+        // grace. The grace itself is unchanged and no probing
+        // is added: first proof starts it, serving proceeds
+        // when it expires, and the policy only chooses among
+        // the proven. AnsweredIds stay completion order.
+        var orderedAnswered =
+            OrderAnsweredForServing(answered, options);
         _log.Incident("selection",
             ("tested", tested.ToString()),
             ("answered", answered.Count.ToString()),
@@ -584,7 +684,7 @@ public sealed class CheckedFirstSelection
             ("countryRejected", countryRejected.Count.ToString()),
             ("cancelled", cancelled.ToString()),
             ("coreDied", coreDiedLayer ?? "none"),
-            ("serving", answered.FirstOrDefault()?.Id ?? "none"));
+            ("serving", orderedAnswered.FirstOrDefault()?.Id ?? "none"));
 
         if (answered.Count == 0)
         {
@@ -613,7 +713,7 @@ public sealed class CheckedFirstSelection
         ct.ThrowIfCancellationRequested();
         var poison = new List<string>();
         ChainStartException? lastPoisonFailure = null;
-        foreach (var serving in answered)
+        foreach (var serving in orderedAnswered)
         {
             string servingConfig;
             try
@@ -686,8 +786,22 @@ public sealed class CheckedFirstSelection
                     Array.AsReadOnly(poison.ToArray()),
                     CoreDiedLayer: ex.Layer);
             }
-            var spares = answered
-                .Where(c => c.Id != serving.Id && !poison.Contains(c.Id))
+            // Recorded only now, after the install actually
+            // succeeded: a poison or core-dead round never
+            // burns the recent memory. Spares are the policy
+            // order after the serving pick, poison removed,
+            // never fastest-first.
+            if (options.RecentExits is not null
+                && options.RawOf is not null)
+            {
+                options.RecentExits.Record(
+                    options.RawOf(serving) ?? string.Empty,
+                    options.DataCenterOf?.Invoke(serving)
+                        ?? string.Empty);
+            }
+            var spares = orderedAnswered
+                .SkipWhile(c => c.Id != serving.Id).Skip(1)
+                .Where(c => !poison.Contains(c.Id))
                 .Take(EngineConstants.Spares).ToList();
             _log.Info("selection",
                 $"serving id={serving.Id} spares={spares.Count} localSocks={EngineConstants.Loopback}:{localSocksPort}");

@@ -27,6 +27,9 @@
 // live traffic, gauges and graphs only repaint on new samples.
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
@@ -97,6 +100,36 @@ public partial class MainWindow : Window
     private Accent _stagedAccent = Accent.Default;
     private ConnectionMode _stagedMode = ConnectionMode.Tun;
     private string _stagedGeoSource = "FDeghy/Iran-v2ray-rules";
+    // Manual bypass and DNS staging, same discard road as
+    // every staged value: X, scrim and Esc drop them, the
+    // tick alone writes them. Modes store the DnsPresets id,
+    // manual is "custom" on both roads.
+    private string _stagedManualBypass = "";
+    private string _stagedRemoteDnsMode = "auto";
+    private string _stagedRemoteDnsCustom = "";
+    private string _stagedDomesticDnsMode = "system";
+    private string _stagedDomesticDnsCustom = "";
+    private string _dnsRowsLanguage = "";
+    private bool _remoteDnsOpen;
+    private bool _domesticDnsOpen;
+    private int _dnsTestGeneration;
+    private bool _dnsTestRunning;
+    private Button? _remoteDnsHeader;
+    private Button? _domesticDnsHeader;
+    private StackPanel? _remoteDnsList;
+    private StackPanel? _domesticDnsList;
+    private TextBox? _remoteDnsBox;
+    private TextBox? _domesticDnsBox;
+    private TextBlock? _remoteDnsHint;
+    private TextBlock? _domesticDnsHint;
+    private TextBlock? _remoteDnsValidation;
+    private TextBlock? _domesticDnsValidation;
+    private readonly DispatcherTimer _manualBypassDebounce = new()
+        { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly DispatcherTimer _remoteDnsDebounce = new()
+        { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly DispatcherTimer _domesticDnsDebounce = new()
+        { Interval = TimeSpan.FromMilliseconds(250) };
     // Split picker staged set, Android stagedPerAppSet road:
     // rows toggle this only, the settings tick saves it.
     private readonly HashSet<string> _splitSelected =
@@ -422,6 +455,7 @@ public partial class MainWindow : Window
         WireSheetDrag(CountryPanel, CountrySheet);
         WireSheetDrag(LogPanel, LogSheet);
         WireSheetDrag(SpeedPanel, SpeedSheet);
+        WireSpeedPager();
         WireSheetDrag(CleannessPanel, CleannessSheet);
         WireSheetDrag(AddSubscriptionPanel, AddSubscriptionSheet);
         WireSheetDrag(UpdatePanel, UpdateSheet);
@@ -506,6 +540,11 @@ public partial class MainWindow : Window
         {
             BuildSettingsRows();
             BuildGeoSourceRows();
+            // Theme flip repaints the DNS surfaces whole;
+            // staged modes, open state and manual texts ride
+            // through the rebuild from the staged fields.
+            _dnsRowsLanguage = "";
+            BuildDnsDropdowns();
         }
         Render();
     }
@@ -830,6 +869,37 @@ public partial class MainWindow : Window
     {
         public static readonly EmphasizedEasing Instance = new();
         public double Ease(double t) => Emphasized(t);
+    }
+
+    // Gentle standard curve, cubic Bezier (0.4, 0, 0.2, 1):
+    // connections expand, chevron and pager settle, and the
+    // DNS dropdown and manual box unfolds. Android
+    // DesignTokens.Motion.expandCurve, not the emphasized
+    // sheet curve. Control points ride ConnectionsPagerMath
+    // so the facts and the window share one arithmetic.
+    private sealed class StandardEasing : IEasingFunction
+    {
+        public static readonly StandardEasing Instance = new();
+        public double Ease(double t)
+        {
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            double lo = 0, hi = 1, u = t;
+            for (var i = 0; i < 24; i++)
+            {
+                u = (lo + hi) / 2;
+                var x = Cubic(u, ConnectionsPagerMath.StandardCurveX1,
+                    ConnectionsPagerMath.StandardCurveX2);
+                if (x < t) lo = u; else hi = u;
+            }
+            return Cubic(u, ConnectionsPagerMath.StandardCurveY1,
+                ConnectionsPagerMath.StandardCurveY2);
+        }
+        private static double Cubic(double u, double a, double b)
+        {
+            var v = 1 - u;
+            return 3 * v * v * u * a + 3 * v * u * u * b + u * u * u;
+        }
     }
 
     private static double Emphasized(double t)
@@ -2637,6 +2707,795 @@ public partial class MainWindow : Window
         }
     }
 
+    // ---- manual bypass and DNS, Android Routing and DNS ----
+    // Dropdown order is a contract and rides DnsPresets, the
+    // one table the engine resolves servers from, so the UI
+    // order and the resolver order cannot drift: remote Auto,
+    // Cloudflare, Google, Quad9, AdGuard, Verisign, Dyn,
+    // Manual; domestic System, Electro, Radar Game, Shecan,
+    // Yandex, AliDNS, Manual. Labels are L10n keys; DNS stays
+    // DNS in every language.
+    private const string ManualBypassHint =
+        "example.com\n*.example.com\n" +
+        "https://example.com/path\n192.168.1.10\ngeoip:ir";
+    private const string ManualDnsHint =
+        "https://dns.example.com/dns-query\n1.1.1.1\n" +
+        "tcp://9.9.9.9";
+
+    private static string DnsChoiceLabel(
+        IReadOnlyList<DnsPresets.Preset> choices, string mode) =>
+        choices.FirstOrDefault(choice => choice.Id == mode)?.Label
+            ?? choices[0].Label;
+
+    private void BuildDnsDropdowns()
+    {
+        if (_dnsRowsLanguage == L10n.Language &&
+            _remoteDnsHeader is not null &&
+            _domesticDnsHeader is not null)
+        {
+            // Same language: refresh marks and header values
+            // only, never rebuild under the user's fingers. A
+            // theme flip repaints validation colors here too.
+            RefreshDnsDropdownHeads();
+            return;
+        }
+        _dnsRowsLanguage = L10n.Language;
+        BuildDnsDropdown(RemoteDnsDropdown, "dns-remote",
+            DnsPresets.RemotePresets,
+            () => _stagedRemoteDnsMode,
+            mode => _stagedRemoteDnsMode = mode,
+            () => _remoteDnsOpen,
+            open => _remoteDnsOpen = open,
+            "Remote DNS",
+            out _remoteDnsHeader, out _remoteDnsList);
+        BuildDnsDropdown(DomesticDnsDropdown, "dns-domestic",
+            DnsPresets.DomesticPresets,
+            () => _stagedDomesticDnsMode,
+            mode => _stagedDomesticDnsMode = mode,
+            () => _domesticDnsOpen,
+            open => _domesticDnsOpen = open,
+            "Domestic DNS",
+            out _domesticDnsHeader, out _domesticDnsList);
+        BuildDnsManualBox(RemoteDnsManualBox, remote: true);
+        BuildDnsManualBox(DomesticDnsManualBox, remote: false);
+        RefreshDnsDropdownHeads();
+        SyncDnsManualBoxes(animate: false);
+        RefreshDnsValidationLines();
+        RefreshDnsStatusLine();
+    }
+
+    private void BuildDnsDropdown(StackPanel host, string group,
+        IReadOnlyList<DnsPresets.Preset> choices,
+        Func<string> current, Action<string> pick,
+        Func<bool> isOpen, Action<bool> setOpen,
+        string titleKey, out Button header, out StackPanel list)
+    {
+        host.Children.Clear();
+        var value = new TextBlock
+        {
+            Text = L10n.T(DnsChoiceLabel(choices, current())),
+            FontSize = 16, Tag = "value",
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var chevron = new Border
+        {
+            Tag = "chevron", Width = 36.8, Height = 36.8,
+            CornerRadius = new CornerRadius(18.4),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Role("SurfaceContainerHigh"),
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new RotateTransform(isOpen() ? 180 : 0),
+            Child = new Viewbox
+            {
+                Width = 18.4, Height = 18.4,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Canvas
+                {
+                    Width = 24, Height = 24,
+                    Children =
+                    {
+                        new System.Windows.Shapes.Path
+                        {
+                            Fill = Role("OnSurfaceVariant"),
+                            Data = Geometry.Parse(
+                                "M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z"),
+                        },
+                    },
+                },
+            },
+        };
+        MarkDecor(chevron);
+        var grid = new Grid { MinHeight = 27.6 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = GridLength.Auto });
+        grid.Children.Add(value);
+        Grid.SetColumn(chevron, 1);
+        grid.Children.Add(chevron);
+        var head = new Button
+        {
+            Content = grid,
+            Style = (Style)FindResource("RowButton"),
+            Padding = new Thickness(9.2, 13.8, 9.2, 13.8),
+            MinHeight = 55.2,
+            Background = Role("SurfaceContainerHigh"),
+        };
+        var rows = new StackPanel
+        {
+            Visibility = isOpen()
+                ? Visibility.Visible : Visibility.Collapsed,
+        };
+        foreach (var choice in choices)
+        {
+            var picked = choice.Id;
+            rows.Children.Add(RadioRow(L10n.T(choice.Label),
+                current() == picked,
+                () =>
+                {
+                    pick(picked);
+                    setOpen(false);
+                    RefreshDnsDropdownHeads();
+                    AnimateDnsList(rows, head, open: false);
+                    SyncDnsManualBoxes(animate: true);
+                    RefreshDnsStatusLine();
+                },
+                tag: group + ":" + picked));
+        }
+        head.Click += (_, _) =>
+        {
+            var open = !isOpen();
+            setOpen(open);
+            AnimateDnsList(rows, head, open);
+            RefreshDnsDropdownHeads();
+        };
+        host.Children.Add(head);
+        host.Children.Add(rows);
+        header = head;
+        list = rows;
+        SetName(head, L10n.T(titleKey) + ", " +
+            L10n.T(DnsChoiceLabel(choices, current())) +
+            ExpandedSuffix(isOpen()));
+    }
+
+    private void AnimateDnsList(StackPanel list, Button header,
+        bool open)
+    {
+        AnimateSubmenuBody(list, open,
+            Math.Max(200, SettingsSheet.ActualWidth - 92),
+            easing: StandardEasing.Instance);
+        foreach (var chevron in FindTaggedBorders(header, "chevron"))
+            if (chevron.RenderTransform is RotateTransform rotate)
+            {
+                var target = open ? 180 : 0;
+                if (ReducedMotion) rotate.Angle = target;
+                else rotate.BeginAnimation(
+                    RotateTransform.AngleProperty,
+                    new DoubleAnimation(rotate.Angle, target, Motion)
+                    { EasingFunction = StandardEasing.Instance });
+            }
+    }
+
+    private void RefreshDnsDropdownHeads()
+    {
+        if (_remoteDnsList is not null)
+            RefreshRadioMarks(_remoteDnsList, "dns-remote",
+                _stagedRemoteDnsMode);
+        if (_domesticDnsList is not null)
+            RefreshRadioMarks(_domesticDnsList, "dns-domestic",
+                _stagedDomesticDnsMode);
+        RefreshDnsHeader(_remoteDnsHeader, "Remote DNS",
+            DnsPresets.RemotePresets, _stagedRemoteDnsMode,
+            _remoteDnsOpen);
+        RefreshDnsHeader(_domesticDnsHeader, "Domestic DNS",
+            DnsPresets.DomesticPresets, _stagedDomesticDnsMode,
+            _domesticDnsOpen);
+    }
+
+    private void RefreshDnsHeader(Button? header, string titleKey,
+        IReadOnlyList<DnsPresets.Preset> choices, string mode,
+        bool open)
+    {
+        if (header is null) return;
+        var label = L10n.T(DnsChoiceLabel(choices, mode));
+        foreach (var block in FindTaggedText(header, "value"))
+            block.Text = label;
+        SetName(header, L10n.T(titleKey) + ", " + label +
+            ExpandedSuffix(open));
+    }
+
+    private void BuildDnsManualBox(StackPanel host, bool remote)
+    {
+        host.Children.Clear();
+        host.Children.Add(new TextBlock
+        {
+            Text = L10n.T("Manual DNS servers"), FontSize = 16,
+            Margin = new Thickness(0, 9.2, 0, 9.2),
+        });
+        var box = new TextBox
+        {
+            AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            MinHeight = 92, MaxHeight = 184,
+            FontFamily = new FontFamily("Consolas"), FontSize = 14,
+            Padding = new Thickness(18.4, 11.5, 18.4, 11.5),
+            Background = Role("SurfaceContainerHigh"),
+            FlowDirection = FlowDirection.LeftToRight,
+        };
+        SpellCheck.SetIsEnabled(box, false);
+        SetName(box, L10n.T("Manual DNS servers"));
+        var hint = new TextBlock
+        {
+            Text = ManualDnsHint,
+            FontFamily = new FontFamily("Consolas"), FontSize = 14,
+            Margin = new Thickness(18.4, 11.5, 18.4, 0),
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false,
+            Foreground = Role("OnSurfaceVariant"),
+            FlowDirection = FlowDirection.LeftToRight,
+        };
+        var grid = new Grid();
+        grid.Children.Add(box);
+        grid.Children.Add(hint);
+        host.Children.Add(grid);
+        var validation = new TextBlock
+        {
+            FontSize = 14, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 9.2, 0, 0),
+            LineHeight = 17.5,
+            Foreground = Role("OnSurfaceVariant"),
+        };
+        host.Children.Add(validation);
+        host.Children.Add(new TextBlock
+        {
+            Text = L10n.T(
+                "Your entries stay on this computer and are not written to the shared log."),
+            FontSize = 14, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 9.2, 0, 0),
+            LineHeight = 17.5,
+            Foreground = Role("OnSurfaceVariant"),
+        });
+        box.Text = remote
+            ? _stagedRemoteDnsCustom : _stagedDomesticDnsCustom;
+        hint.Visibility = box.Text.Length == 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        box.TextChanged += (_, _) =>
+        {
+            if (remote) _stagedRemoteDnsCustom = box.Text;
+            else _stagedDomesticDnsCustom = box.Text;
+            hint.Visibility = box.Text.Length == 0
+                ? Visibility.Visible : Visibility.Collapsed;
+            DebounceDnsValidation(remote);
+        };
+        if (remote)
+        {
+            _remoteDnsBox = box;
+            _remoteDnsHint = hint;
+            _remoteDnsValidation = validation;
+        }
+        else
+        {
+            _domesticDnsBox = box;
+            _domesticDnsHint = hint;
+            _domesticDnsValidation = validation;
+        }
+    }
+
+    // A manual box stands exactly while its staged mode is
+    // custom. Only the box whose visibility changed animates;
+    // the other must not flash on every pick.
+    private void SyncDnsManualBoxes(bool animate)
+    {
+        SyncDnsManualBox(RemoteDnsManualBox, _remoteDnsHeader,
+            _stagedRemoteDnsMode == "custom", animate);
+        SyncDnsManualBox(DomesticDnsManualBox, _domesticDnsHeader,
+            _stagedDomesticDnsMode == "custom", animate);
+    }
+
+    private void SyncDnsManualBox(StackPanel box, Button? header,
+        bool show, bool animate)
+    {
+        var shown = box.Visibility == Visibility.Visible &&
+            !_collapsingBodies.Contains(box);
+        if (shown == show && animate) return;
+        if (!animate)
+        {
+            box.BeginAnimation(FrameworkElement.HeightProperty, null);
+            box.BeginAnimation(OpacityProperty, null);
+            box.Height = double.NaN;
+            box.Opacity = 1;
+            box.Visibility = show
+                ? Visibility.Visible : Visibility.Collapsed;
+            _collapsingBodies.Remove(box);
+            return;
+        }
+        if (!show && Keyboard.FocusedElement is
+                DependencyObject focused &&
+            IsDescendantOf(focused, box))
+            header?.Focus();
+        AnimateSubmenuBody(box, show,
+            Math.Max(200, SettingsSheet.ActualWidth - 92),
+            easing: StandardEasing.Instance);
+    }
+
+    private void DebounceDnsValidation(bool remote)
+    {
+        var timer = remote
+            ? _remoteDnsDebounce : _domesticDnsDebounce;
+        timer.Stop();
+        timer.Tick -= OnDnsDebounceTick;
+        timer.Tick += OnDnsDebounceTick;
+        timer.Tag = remote;
+        timer.Start();
+    }
+
+    private void OnDnsDebounceTick(object? sender, EventArgs e)
+    {
+        if (sender is DispatcherTimer timer) timer.Stop();
+        RefreshDnsValidationLines();
+    }
+
+    private void OnManualBypassChanged(object sender,
+        TextChangedEventArgs e)
+    {
+        _stagedManualBypass = ManualBypassBox.Text;
+        ManualBypassHintText.Visibility =
+            ManualBypassBox.Text.Length == 0
+                ? Visibility.Visible : Visibility.Collapsed;
+        _manualBypassDebounce.Stop();
+        _manualBypassDebounce.Tick -= OnManualBypassDebounceTick;
+        _manualBypassDebounce.Tick += OnManualBypassDebounceTick;
+        _manualBypassDebounce.Start();
+        // FakeDNS state rides the domain rules typed here.
+        RefreshDnsStatusLine();
+    }
+
+    private void OnManualBypassDebounceTick(object? sender,
+        EventArgs e)
+    {
+        _manualBypassDebounce.Stop();
+        RefreshDnsValidationLines();
+    }
+
+    private void OnRoutingToggleChanged(object sender,
+        RoutedEventArgs e)
+    {
+        if (!_settingsOpen) return;
+        RefreshDnsStatusLine();
+    }
+
+    // Validation composition, Android exact through L10n.T:
+    // invalid lines named (first twelve, then and N more),
+    // the empty text, or the valid count.
+    private static (string Text, bool Error) ValidationLine(
+        IReadOnlyList<ManualRouting.InvalidEntry> invalid,
+        int validCount, string emptyKey, bool emptyIsError)
+    {
+        if (invalid.Count > 0)
+        {
+            var shown = string.Join(", ", invalid.Take(12)
+                .Select(entry => L10n.IsFa
+                    ? L10n.FaNum(entry.Line.ToString())
+                    : entry.Line.ToString()));
+            var rest = invalid.Count - 12;
+            var text = rest > 0
+                ? $"Invalid lines: {shown} and {rest} more"
+                : $"Invalid lines: {shown}";
+            return (L10n.T(text), true);
+        }
+        if (validCount == 0)
+            return (L10n.T(emptyKey), emptyIsError);
+        return (L10n.T(validCount == 1
+            ? "1 valid entry" : $"{validCount} valid entries"),
+            false);
+    }
+
+    private void RefreshDnsValidationLines()
+    {
+        var bypass = ManualRouting.Parse(_stagedManualBypass);
+        var (bypassText, bypassError) = ValidationLine(
+            bypass.Invalid, bypass.Entries,
+            "No manual bypass entries", emptyIsError: false);
+        ManualBypassValidation.Text = bypassText;
+        ManualBypassValidation.Foreground = Role(
+            bypassError ? "Error" : "OnSurfaceVariant");
+        RefreshDnsManualValidation(_remoteDnsValidation,
+            _stagedRemoteDnsCustom);
+        RefreshDnsManualValidation(_domesticDnsValidation,
+            _stagedDomesticDnsCustom);
+    }
+
+    private void RefreshDnsManualValidation(TextBlock? line,
+        string custom)
+    {
+        if (line is null) return;
+        var parsed = DnsPresets.ParseDns(custom);
+        var (text, error) = ValidationLine(parsed.Invalid,
+            parsed.Servers.Count,
+            "Enter at least one DNS server", emptyIsError: true);
+        line.Text = text;
+        line.Foreground = Role(
+            error ? "Error" : "OnSurfaceVariant");
+    }
+
+    private void RefreshDnsStatusLine()
+    {
+        var fakeDns = RoutingToggle.IsChecked == true ||
+            ManualRouting.Parse(_stagedManualBypass)
+                .DomainRules.Count > 0;
+        DnsStatusLine.Text =
+            L10n.T("Remote") + ": " +
+            L10n.T(DnsChoiceLabel(DnsPresets.RemotePresets,
+                _stagedRemoteDnsMode)) + " · " +
+            L10n.T("Domestic") + ": " +
+            L10n.T(DnsChoiceLabel(DnsPresets.DomesticPresets,
+                _stagedDomesticDnsMode)) + " · " +
+            L10n.T(fakeDns ? "FakeDNS on" : "FakeDNS off");
+    }
+
+    // ---- Test DNS, Android DnsTest roads ----
+    // Staged values test, not saved ones. The remote leg
+    // rides the serving core loopback SOCKS only while
+    // connected; beside a dead tunnel it reads connect first
+    // and dials nothing. The domestic leg dials direct, a
+    // hostname only at its pinned literal. Transport plans
+    // and dial forms are DnsTestParity; the socket half here
+    // follows the plan and never resolves a name first.
+    private async void OnDnsTest(object sender, RoutedEventArgs e)
+    {
+        if (_dnsTestRunning) return;
+        _dnsTestRunning = true;
+        var generation = ++_dnsTestGeneration;
+        DnsTestButton.IsEnabled = false;
+        DnsTestLine.Text = L10n.T("Testing DNS...");
+        try
+        {
+            var connected = _app.State.IsConnected;
+            var socksPort = _app.State.SocksPort;
+            var remoteServers = DnsPresets.RemoteServers(
+                _stagedRemoteDnsMode, _stagedRemoteDnsCustom)
+                .Take(4).ToArray();
+            var domesticServers = DnsPresets.DomesticServers(
+                _stagedDomesticDnsMode, _stagedDomesticDnsCustom)
+                .Take(4).ToArray();
+            async Task<string?> RemoteLeg() => connected
+                ? await TestDnsLegAsync(remoteServers,
+                    DnsTestParity.Leg.Remote, socksPort)
+                : null;
+            var remoteLeg = RemoteLeg();
+            var domesticLeg = TestDnsLegAsync(domesticServers,
+                DnsTestParity.Leg.Domestic, socksPort);
+            var remoteText = await remoteLeg;
+            var domesticText = await domesticLeg;
+            if (generation != _dnsTestGeneration ||
+                !_settingsOpen ||
+                !DnsTestButton.IsLoaded)
+                return;
+            DnsTestLine.Text =
+                L10n.T("Remote") + ": " +
+                (remoteText ?? L10n.T("connect first")) + " · " +
+                L10n.T("Domestic") + ": " + domesticText;
+        }
+        catch
+        {
+            if (generation == _dnsTestGeneration && _settingsOpen)
+                DnsTestLine.Text =
+                    L10n.T("Remote") + ": " +
+                    L10n.T("no answer") + " · " +
+                    L10n.T("Domestic") + ": " +
+                    L10n.T("no answer");
+        }
+        finally
+        {
+            _dnsTestRunning = false;
+            DnsTestButton.IsEnabled = true;
+        }
+    }
+
+    private async Task<string> TestDnsLegAsync(
+        IReadOnlyList<string> servers, DnsTestParity.Leg leg,
+        int socksPort)
+    {
+        var results = await Task.WhenAll(servers.Select(server =>
+            TestDnsServerAsync(server, leg, socksPort)));
+        var best = results.Where(result => result.Ok)
+            .Select(result => result.LatencyMs)
+            .DefaultIfEmpty(0).Min();
+        if (best > 0)
+            return L10n.T("works") + ", " +
+                L10n.Counter(best.ToString()) + " ms";
+        return results.Length > 0 &&
+                results.All(result => result.Unsupported)
+            ? L10n.T("cannot test this kind here")
+            : L10n.T("no answer");
+    }
+
+    private async Task<DnsTestParity.Result> TestDnsServerAsync(
+        string server, DnsTestParity.Leg leg, int socksPort)
+    {
+        var plan = DnsTestParity.PlanFor(server, leg);
+        if (plan.Road == DnsTestParity.Road.Unsupported)
+            return DnsTestParity.UnsupportedResult();
+        if (plan.Road != DnsTestParity.Road.SystemResolver &&
+            DnsTestParity.DecideDial(plan, leg).Form is
+                DnsTestParity.DialForm.Unsupported or
+                DnsTestParity.DialForm.RefuseUnpinnedHostname)
+            return DnsTestParity.UnsupportedResult();
+        var watch = Stopwatch.StartNew();
+        using var timeout = new CancellationTokenSource(
+            DnsTestParity.Timeout);
+        try
+        {
+            var answers = plan.Road ==
+                    DnsTestParity.Road.SystemResolver
+                ? await TestSystemResolverAsync(timeout.Token)
+                : await TestDnsRoadAsync(plan, leg, socksPort,
+                    timeout.Token);
+            return DnsTestParity.ResultFromAnswers(
+                answers, watch.ElapsedMilliseconds);
+        }
+        catch
+        {
+            return new DnsTestParity.Result(false, 0, 0);
+        }
+    }
+
+    // System mode tests the computer resolver itself. .NET
+    // may answer from its cache where Android forbids a
+    // cached lookup; named adaptation, the road still proves
+    // the machine resolver answers.
+    private static async Task<int> TestSystemResolverAsync(
+        CancellationToken token)
+    {
+        var entry = await Dns.GetHostEntryAsync(
+            DnsTestParity.TestName, token);
+        return entry.AddressList.Length;
+    }
+
+    private async Task<int> TestDnsRoadAsync(
+        DnsTestParity.Plan plan, DnsTestParity.Leg leg,
+        int socksPort, CancellationToken token)
+    {
+        var dial = DnsTestParity.DecideDial(plan, leg);
+        if (dial.Form is DnsTestParity.DialForm.Unsupported or
+                DnsTestParity.DialForm.RefuseUnpinnedHostname)
+            return 0;
+        var id = DnsTestParity.NewQueryId();
+        var query = DnsTestParity.BuildQuery(
+            DnsTestParity.TestName, id);
+        if (plan.Road == DnsTestParity.Road.Udp)
+        {
+            var reply = leg == DnsTestParity.Leg.Remote
+                ? await SocksUdpQueryAsync(socksPort,
+                    dial.DialHost, plan.Port, query, token)
+                : await DirectUdpQueryAsync(
+                    dial.DialHost, plan.Port, query, token);
+            return DnsTestParity.ParseAnswers(reply, id);
+        }
+        // Tcp and Doh share the stream road; Doh wraps it in
+        // TLS with SNI and endpoint identification on the
+        // original name, then one HTTP/1.1 GET.
+        using var tcp = new TcpClient();
+        Stream stream;
+        if (leg == DnsTestParity.Leg.Remote)
+        {
+            await tcp.ConnectAsync(IPAddress.Loopback,
+                socksPort, token);
+            stream = tcp.GetStream();
+            await SocksConnectAsync(stream, plan.Host,
+                plan.Port, token);
+        }
+        else
+        {
+            await tcp.ConnectAsync(
+                IPAddress.Parse(dial.DialHost), plan.Port, token);
+            stream = tcp.GetStream();
+        }
+        if (plan.Road == DnsTestParity.Road.Tcp)
+        {
+            await stream.WriteAsync(
+                DnsTestParity.TcpFrame(query), token);
+            var head = await ReadExactAsync(stream, 2, token);
+            if (!DnsTestParity.TryTcpFrameLength(
+                    head[0], head[1], out var length))
+                return 0;
+            var body = await ReadExactAsync(stream, length, token);
+            return DnsTestParity.ParseAnswers(body, id);
+        }
+        using var tls = new SslStream(stream, leaveInnerStreamOpen: false);
+        await tls.AuthenticateAsClientAsync(
+            new SslClientAuthenticationOptions
+            {
+                TargetHost = dial.ServerName,
+            }, token);
+        var request =
+            "GET " + DnsTestParity.DohRequestPath(plan.Path, query) +
+            " HTTP/1.1\r\nHost: " + dial.ServerName +
+            "\r\nAccept: application/dns-message\r\n" +
+            "Connection: close\r\n\r\n";
+        await tls.WriteAsync(
+            System.Text.Encoding.ASCII.GetBytes(request), token);
+        var response = await ReadHttpBodyAsync(tls, token);
+        return DnsTestParity.ParseAnswers(response, id);
+    }
+
+    private static async Task<byte[]> ReadExactAsync(
+        Stream stream, int count, CancellationToken token)
+    {
+        var buffer = new byte[count];
+        var read = 0;
+        while (read < count)
+        {
+            var got = await stream.ReadAsync(
+                buffer.AsMemory(read), token);
+            if (got == 0) throw new IOException("dns stream closed");
+            read += got;
+        }
+        return buffer;
+    }
+
+    private static async Task<byte[]> ReadHttpBodyAsync(
+        Stream stream, CancellationToken token)
+    {
+        using var all = new MemoryStream();
+        var buffer = new byte[8192];
+        int got;
+        while ((got = await stream.ReadAsync(buffer, token)) > 0)
+        {
+            all.Write(buffer, 0, got);
+            if (all.Length > 262144) break;
+        }
+        var raw = all.ToArray();
+        var split = -1;
+        for (var i = 0; i + 3 < raw.Length; i++)
+            if (raw[i] == '\r' && raw[i + 1] == '\n' &&
+                raw[i + 2] == '\r' && raw[i + 3] == '\n')
+            {
+                split = i;
+                break;
+            }
+        if (split < 0) return Array.Empty<byte>();
+        var head = System.Text.Encoding.ASCII.GetString(
+            raw, 0, split);
+        var body = raw[(split + 4)..];
+        if (head.Contains("transfer-encoding: chunked",
+                StringComparison.OrdinalIgnoreCase))
+            return Dechunk(body);
+        var lengthAt = head.IndexOf("content-length:",
+            StringComparison.OrdinalIgnoreCase);
+        if (lengthAt >= 0)
+        {
+            var line = head[(lengthAt + 15)..]
+                .Split('\r', '\n')[0].Trim();
+            if (int.TryParse(line, out var length) &&
+                length >= 0 && length < body.Length)
+                return body[..length];
+        }
+        return body;
+    }
+
+    private static byte[] Dechunk(byte[] body)
+    {
+        using var output = new MemoryStream();
+        var at = 0;
+        while (at < body.Length)
+        {
+            var eol = -1;
+            for (var i = at; i + 1 < body.Length; i++)
+                if (body[i] == '\r' && body[i + 1] == '\n')
+                {
+                    eol = i;
+                    break;
+                }
+            if (eol < 0) break;
+            var sizeText = System.Text.Encoding.ASCII
+                .GetString(body, at, eol - at).Split(';')[0].Trim();
+            if (!int.TryParse(sizeText,
+                    System.Globalization.NumberStyles.HexNumber,
+                    null, out var size) || size <= 0)
+                break;
+            at = eol + 2;
+            var take = Math.Min(size, body.Length - at);
+            output.Write(body, at, take);
+            at += size + 2;
+        }
+        return output.ToArray();
+    }
+
+    private static async Task SocksGreetAsync(
+        Stream stream, CancellationToken token)
+    {
+        await stream.WriteAsync(new byte[] { 5, 1, 0 }, token);
+        var reply = await ReadExactAsync(stream, 2, token);
+        if (reply[0] != 5 || reply[1] != 0)
+            throw new IOException("socks greeting refused");
+    }
+
+    private static async Task<(string Host, int Port)>
+        ReadSocksReplyAsync(Stream stream, CancellationToken token)
+    {
+        var head = await ReadExactAsync(stream, 4, token);
+        if (head[0] != 5 || head[1] != 0)
+            throw new IOException("socks request refused");
+        string host;
+        switch (head[3])
+        {
+            case 1:
+                host = new IPAddress(
+                    await ReadExactAsync(stream, 4, token))
+                    .ToString();
+                break;
+            case 4:
+                host = new IPAddress(
+                    await ReadExactAsync(stream, 16, token))
+                    .ToString();
+                break;
+            case 3:
+                var nameLength = (await ReadExactAsync(
+                    stream, 1, token))[0];
+                host = System.Text.Encoding.ASCII.GetString(
+                    await ReadExactAsync(stream, nameLength, token));
+                break;
+            default:
+                throw new IOException("socks reply address form");
+        }
+        var portBytes = await ReadExactAsync(stream, 2, token);
+        return (host, (portBytes[0] << 8) | portBytes[1]);
+    }
+
+    private static async Task SocksConnectAsync(Stream stream,
+        string host, int port, CancellationToken token)
+    {
+        await SocksGreetAsync(stream, token);
+        await stream.WriteAsync(
+            DnsTestParity.BuildSocksConnectRequest(host, port),
+            token);
+        await ReadSocksReplyAsync(stream, token);
+    }
+
+    private static async Task<byte[]> SocksUdpQueryAsync(
+        int socksPort, string literalHost, int port,
+        byte[] query, CancellationToken token)
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, socksPort, token);
+        var stream = tcp.GetStream();
+        await SocksGreetAsync(stream, token);
+        // UDP ASSOCIATE, client endpoint unspecified.
+        await stream.WriteAsync(
+            new byte[] { 5, 3, 0, 1, 0, 0, 0, 0, 0, 0 }, token);
+        var (relayHost, relayPort) =
+            await ReadSocksReplyAsync(stream, token);
+        var relay = IPAddress.TryParse(relayHost, out var parsed) &&
+                !parsed.Equals(IPAddress.Any) &&
+                !parsed.Equals(IPAddress.IPv6Any)
+            ? parsed : IPAddress.Loopback;
+        using var udp = new UdpClient();
+        udp.Connect(relay, relayPort);
+        var packet = DnsTestParity.BuildSocksUdpPacket(
+            literalHost, port, query);
+        await udp.SendAsync(packet, token);
+        var reply = await udp.ReceiveAsync(token);
+        var offset = DnsTestParity.SocksUdpPayloadOffset(
+            reply.Buffer, reply.Buffer.Length);
+        return offset < 0
+            ? Array.Empty<byte>() : reply.Buffer[offset..];
+    }
+
+    private static async Task<byte[]> DirectUdpQueryAsync(
+        string literalHost, int port, byte[] query,
+        CancellationToken token)
+    {
+        using var udp = new UdpClient();
+        udp.Connect(IPAddress.Parse(literalHost), port);
+        await udp.SendAsync(query, token);
+        var reply = await udp.ReceiveAsync(token);
+        return reply.Buffer;
+    }
+
     private void RenderSettingsTexts(FontFamily display)
     {
         SetName(SettingsScroll, L10n.T("Settings"));
@@ -2656,7 +3515,7 @@ public partial class MainWindow : Window
         AppearanceSectionTitle.Text = L10n.T("Appearance");
         ModeTitle.Text = L10n.T("Connection mode");
         LanSectionTitle.Text = L10n.T("Local network proxy");
-        RoutingSectionTitle.Text = L10n.T("Routing");
+        RoutingSectionTitle.Text = L10n.T("Routing and DNS");
         SplitSectionTitle.Text = L10n.T("Split tunneling");
         WindowsSectionTitle.Text = L10n.T("Windows");
         foreach (var title in new[] { LanguageSectionTitle,
@@ -2706,6 +3565,37 @@ public partial class MainWindow : Window
         GeoStatusText.Text = _geoTransient is not null &&
                 DateTime.UtcNow < _geoTransientUntil
             ? _geoTransient : GeoStatusLine();
+        ManualBypassTitle.Text = L10n.T("Manual bypass");
+        ManualBypassTitle.FontFamily = display;
+        ManualBypassFormatNote.Text = L10n.T(
+            "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine.");
+        ManualBypassDirectNote.Text = L10n.T(
+            "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and programs split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed.");
+        ManualBypassHintText.Text = ManualBypassHint;
+        ManualBypassHintText.Visibility =
+            ManualBypassBox.Text.Length == 0
+                ? Visibility.Visible : Visibility.Collapsed;
+        SetName(ManualBypassBox, L10n.T("Manual bypass"));
+        ManualBypassPrivacyNote.Text = L10n.T(
+            "Your entries stay on this computer and are not written to the shared log.");
+        ManualDnsTitle.Text = L10n.T("Manual DNS");
+        ManualDnsTitle.FontFamily = display;
+        ManualDnsExplain.Text = L10n.T(
+            "Remote DNS resolves names through your connection, inside the tunnel. Domestic DNS resolves direct sites on this computer's own road. Changes apply when the connection next rebuilds, and the DNS cache clears with it. In a manual list, blank lines, # comments and duplicates are fine.");
+        RemoteDnsTitle.Text = L10n.T("Remote DNS");
+        RemoteDnsTitle.FontFamily = display;
+        DomesticDnsTitle.Text = L10n.T("Domestic DNS");
+        DomesticDnsTitle.FontFamily = display;
+        RadarNote.Text = L10n.T(
+            "Radar Game addresses only answer on Iranian networks that route them. Electro and Shecan answer direct names inside Iran.");
+        DnsTestButton.Content = L10n.T("Test DNS");
+        DnsTestButton.FontFamily = display;
+        SetName(DnsTestButton, L10n.T("Test DNS"));
+        // Alt+D verified free against the settings access
+        // map: L, A, M, N, R, T, W sections and U, S, X, C,
+        // P, G, B actions stand taken, D does not.
+        SetAccess(DnsTestButton, "Alt+D", L10n.T("Test DNS"));
+        if (_settingsOpen) BuildDnsDropdowns();
         SplitExplain.Text = L10n.T(
             "Choose which apps use WayOut. Changes apply on the next connection.");
         SplitToggle.Content = L10n.T("Split tunneling");
@@ -2862,6 +3752,14 @@ public partial class MainWindow : Window
         // present proxy as the user's setting.
         _stagedMode = s.ConnectionMode;
         _stagedGeoSource = s.GeoSource;
+        _stagedManualBypass = s.ManualBypassText;
+        _stagedRemoteDnsMode = s.RemoteDnsMode;
+        _stagedRemoteDnsCustom = s.RemoteDnsCustom;
+        _stagedDomesticDnsMode = s.DomesticDnsMode;
+        _stagedDomesticDnsCustom = s.DomesticDnsCustom;
+        _remoteDnsOpen = false;
+        _domesticDnsOpen = false;
+        _dnsTestGeneration++;
         _settingsOpen = true;
         _rendering = true;
         try
@@ -2906,8 +3804,13 @@ public partial class MainWindow : Window
                     rotate.BeginAnimation(RotateTransform.AngleProperty, null);
                     rotate.Angle = 0;
                 }
+            ManualBypassBox.Text = _stagedManualBypass;
+            DnsTestLine.Text = "";
+            DnsTestButton.IsEnabled = !_dnsTestRunning;
             BuildSettingsRows();
             BuildGeoSourceRows();
+            _dnsRowsLanguage = "";
+            BuildDnsDropdowns();
             RenderSettingsTexts(DisplayFont());
             // A fresh visit opens on the settings view, never
             // stranded in last visit's picker subpage.
@@ -2921,6 +3824,9 @@ public partial class MainWindow : Window
     private void CloseSettings()
     {
         _settingsOpen = false;
+        // A DNS test landing after close never paints the
+        // next visit.
+        _dnsTestGeneration++;
         SwapSettingsContent(picker: false, immediate: true);
         HidePanel(SettingsPanel, SettingsSheet, sheet: false);
         Render();
@@ -2935,8 +3841,64 @@ public partial class MainWindow : Window
         BuildSettingsRows();
     }
 
+    // Save-block landing, the LanPortError pattern: the
+    // transient note Render cannot overwrite, back to the
+    // settings view, Routing and DNS open, field focused.
+    private void BlockSettingsSave(string noteKey, TextBox? field)
+    {
+        _settingsNoteTransient = L10n.T(noteKey);
+        _settingsNoteUntil = DateTime.UtcNow.AddSeconds(3.5);
+        SwapSettingsContent(picker: false, immediate: true);
+        OpenSection("RoutingBody");
+        RefreshDnsValidationLines();
+        ArmTransientTimer();
+        Render();
+        if (field is not null)
+        {
+            field.Focus();
+            field.SelectAll();
+        }
+    }
+
+    private bool BlockDnsSave(string custom, TextBox? field)
+    {
+        var parsed = DnsPresets.ParseDns(custom);
+        if (parsed.Invalid.Count > 0)
+        {
+            BlockSettingsSave(
+                "Fix the invalid DNS lines first.", field);
+            return true;
+        }
+        if (parsed.Servers.Count == 0)
+        {
+            BlockSettingsSave(
+                "Enter at least one DNS server", field);
+            return true;
+        }
+        return false;
+    }
+
     private void OnSettingsSave(object sender, RoutedEventArgs e)
     {
+        // Manual bypass, then remote DNS, then domestic DNS
+        // block the tick before the port road, Android order.
+        // A manual list under a non-custom mode never blocks.
+        var bypass = ManualRouting.Parse(_stagedManualBypass);
+        if (bypass.Invalid.Count > 0)
+        {
+            BlockSettingsSave(
+                "Fix the invalid manual bypass lines first.",
+                ManualBypassBox);
+            return;
+        }
+        if (_stagedRemoteDnsMode == "custom" &&
+            BlockDnsSave(_stagedRemoteDnsCustom,
+                _remoteDnsBox))
+            return;
+        if (_stagedDomesticDnsMode == "custom" &&
+            BlockDnsSave(_stagedDomesticDnsCustom,
+                _domesticDnsBox))
+            return;
         var port = _app.Settings.SocksPort;
         // The port serves the local SOCKS road even with LAN
         // sharing off, so a bad value is never silently kept.
@@ -3019,6 +3981,11 @@ public partial class MainWindow : Window
         s.RoutingEnabled = RoutingToggle.IsChecked == true;
         s.BypassLan = BypassLanToggle.IsChecked == true;
         s.GeoSource = _stagedGeoSource;
+        s.ManualBypassText = _stagedManualBypass;
+        s.RemoteDnsMode = _stagedRemoteDnsMode;
+        s.RemoteDnsCustom = _stagedRemoteDnsCustom;
+        s.DomesticDnsMode = _stagedDomesticDnsMode;
+        s.DomesticDnsCustom = _stagedDomesticDnsCustom;
         s.SplitEnabled = SplitToggle.IsChecked == true;
         s.SplitBypass = SplitBypassToggle.IsChecked == true;
         s.SplitProcesses = _splitSelected
@@ -3173,7 +4140,8 @@ public partial class MainWindow : Window
     // A collapsing body leaves the tab order at once, while it
     // is still visibly shrinking.
     private void AnimateSubmenuBody(StackPanel body, bool open,
-        double measureWidth, Action? completed = null)
+        double measureWidth, Action? completed = null,
+        IEasingFunction? easing = null)
     {
         var generation = _sectionGeneration.GetValueOrDefault(body) + 1;
         _sectionGeneration[body] = generation;
@@ -3204,7 +4172,7 @@ public partial class MainWindow : Window
         // stands instead of snapping to an end first.
         if (current <= 0) body.Opacity = open ? 0 : 1;
         var height = new DoubleAnimation(current, target, Motion)
-            { EasingFunction = EmphasizedEasing.Instance };
+            { EasingFunction = easing ?? EmphasizedEasing.Instance };
         height.Completed += (_, _) =>
         {
             if (_sectionGeneration.GetValueOrDefault(body) != generation)
@@ -3219,7 +4187,7 @@ public partial class MainWindow : Window
         body.BeginAnimation(FrameworkElement.HeightProperty, height);
         body.BeginAnimation(OpacityProperty,
             new DoubleAnimation(body.Opacity, open ? 1 : 0, Motion)
-            { EasingFunction = EmphasizedEasing.Instance });
+            { EasingFunction = easing ?? EmphasizedEasing.Instance });
     }
 
     private static IEnumerable<Button> FindSectionButtons(
@@ -7227,6 +8195,11 @@ public partial class MainWindow : Window
             _stagedAccent.ToString() != s.Accent ||
             _stagedMode != _app.Settings.ConnectionMode ||
             _stagedGeoSource != s.GeoSource ||
+            _stagedManualBypass != s.ManualBypassText ||
+            _stagedRemoteDnsMode != s.RemoteDnsMode ||
+            _stagedRemoteDnsCustom != s.RemoteDnsCustom ||
+            _stagedDomesticDnsMode != s.DomesticDnsMode ||
+            _stagedDomesticDnsCustom != s.DomesticDnsCustom ||
             PureBlackToggle.IsChecked != s.PureBlack ||
             LanToggle.IsChecked != _app.State.LanOn ||
             LanAuthToggle.IsChecked != _app.State.LanAuthenticated ||
@@ -7783,15 +8756,209 @@ public partial class MainWindow : Window
     private void OnSpeedClose(object sender, RoutedEventArgs e) =>
         HidePanel(SpeedPanel, SpeedSheet, sheet: true);
 
-    // ---- connections tab, Android/Bettbox parity ----
-    // Speed plot sheet two tabs: Speed Test first untouched,
-    // Connections second. Poll 1s only while sheet and tab are
-    // foreground, Bettbox road; destinations memory-only.
+    // ---- connections tab, Android grouping parity ----
+    // Speed plot sheet two swipeable tabs: Speed Test first,
+    // Connections second. App cards group by process, chips
+    // are Active, Closed, TCP, UDP with both protocols on and
+    // the last enabled locked on. Totals are tap bytes only;
+    // TUN groups show process rates and say so. Poll 1s only
+    // while sheet and tab are foreground; destinations and
+    // totals memory-only, cleared at the disconnect landing.
     private bool _connectionsTab;
-    private int _connectionsFilter;
-    private bool _connectionsUdpOnly;
+    private ConnectionsFilterState _connectionsFilterState =
+        ConnectionsFilterState.Default;
+    private HashSet<string> _connectionsExpanded = new();
+    private bool _connectionsExpansionSeeded;
+    private string? _connectionsRenderKey;
+    private DateTime _connectionsAnimatingUntil;
     private DispatcherTimer? _connectionsTimer;
-    private readonly List<Button> _connectionsFilterChips = new();
+    private WrapPanel? _connectionsChipsPanel;
+    private TextBlock? _connectionsNote;
+    // Swipe pager state, Android SwipePagerLayout adapted to
+    // pointer: touch and mouse drag the pages together, the
+    // chips stay the click road. Decision math is
+    // ConnectionsPagerMath, never re-derived here.
+    private readonly TranslateTransform _speedPageTransform = new();
+    private readonly TranslateTransform _connectionsPageTransform =
+        new();
+    private const double PagerSlop = 10;
+    private const double PagerMinFlingVelocity = 400;
+    private bool _pagerTracking;
+    private bool _pagerDragging;
+    private int _pagerNeighbor = -1;
+    private double _pagerStartX;
+    private double _pagerStartY;
+    private double _pagerRebase;
+    private double _pagerDx;
+    private readonly List<(DateTime At, double X)> _pagerSamples =
+        new();
+    private DateTime _pagerSuppressClickUntil;
+    private int _pagerSettleGeneration;
+
+    private void WireSpeedPager()
+    {
+        SpeedScroll.RenderTransform = _speedPageTransform;
+        ConnectionsScroll.RenderTransform =
+            _connectionsPageTransform;
+        SpeedPager.PreviewTouchDown += (_, e) =>
+        {
+            var point = e.GetTouchPoint(SpeedPager).Position;
+            PagerDown(point.X, point.Y);
+        };
+        SpeedPager.PreviewTouchMove += (_, e) =>
+        {
+            var point = e.GetTouchPoint(SpeedPager).Position;
+            if (PagerMove(point.X, point.Y)) e.Handled = true;
+        };
+        SpeedPager.PreviewTouchUp += (_, e) =>
+        {
+            if (PagerUp(cancelled: false)) e.Handled = true;
+        };
+        SpeedPager.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            var point = e.GetPosition(SpeedPager);
+            PagerDown(point.X, point.Y);
+        };
+        SpeedPager.PreviewMouseMove += (_, e) =>
+        {
+            if (e.LeftButton != MouseButtonState.Pressed) return;
+            var point = e.GetPosition(SpeedPager);
+            if (PagerMove(point.X, point.Y)) e.Handled = true;
+        };
+        SpeedPager.PreviewMouseLeftButtonUp += (_, e) =>
+        {
+            if (PagerUp(cancelled: false)) e.Handled = true;
+        };
+    }
+
+    private int PagerCurrentPage => _connectionsTab ? 1 : 0;
+
+    private ScrollViewer PagerPage(int page) =>
+        page == 1 ? ConnectionsScroll : SpeedScroll;
+
+    private TranslateTransform PagerTransform(int page) =>
+        page == 1 ? _connectionsPageTransform : _speedPageTransform;
+
+    private void PagerDown(double x, double y)
+    {
+        _pagerTracking = true;
+        _pagerDragging = false;
+        _pagerNeighbor = -1;
+        _pagerStartX = x;
+        _pagerStartY = y;
+        _pagerRebase = 0;
+        _pagerDx = 0;
+        _pagerSamples.Clear();
+        _pagerSamples.Add((DateTime.UtcNow, x));
+    }
+
+    private bool PagerMove(double x, double y)
+    {
+        if (!_pagerTracking) return false;
+        var now = DateTime.UtcNow;
+        _pagerSamples.Add((now, x));
+        _pagerSamples.RemoveAll(
+            sample => now - sample.At > TimeSpan.FromMilliseconds(100));
+        var dx = x - _pagerStartX;
+        var dy = y - _pagerStartY;
+        var width = Math.Max(1, SpeedPager.ActualWidth);
+        if (!_pagerDragging)
+        {
+            var neighbor = ConnectionsPagerMath.NeighborFor(
+                PagerCurrentPage, 2, dx, L10n.IsRtl);
+            if (!ConnectionsPagerMath.ShouldStartDrag(
+                    dx, dy, PagerSlop, neighbor))
+                return false;
+            _pagerDragging = true;
+            _pagerNeighbor = neighbor;
+            // Rebase past the slop so the page does not jump
+            // on takeover.
+            _pagerRebase = Math.Sign(dx) * PagerSlop;
+            _pagerSettleGeneration++;
+            PagerPage(PagerCurrentPage).Visibility =
+                Visibility.Visible;
+            PagerPage(neighbor).Visibility = Visibility.Visible;
+            SpeedPager.CaptureMouse();
+        }
+        _pagerDx = ConnectionsPagerMath.ClampDrag(
+            dx - _pagerRebase, width);
+        var forward = _pagerNeighbor > PagerCurrentPage;
+        var sign = ConnectionsPagerMath.IncomingSideSign(
+            forward, L10n.IsRtl);
+        PagerTransform(PagerCurrentPage).X = _pagerDx;
+        PagerTransform(_pagerNeighbor).X = _pagerDx + sign * width;
+        return true;
+    }
+
+    private bool PagerUp(bool cancelled)
+    {
+        var wasDragging = _pagerDragging;
+        _pagerTracking = false;
+        _pagerDragging = false;
+        if (!wasDragging) return false;
+        SpeedPager.ReleaseMouseCapture();
+        // A swipe ending on a card header must not toggle it.
+        _pagerSuppressClickUntil =
+            DateTime.UtcNow.AddMilliseconds(350);
+        var width = Math.Max(1, SpeedPager.ActualWidth);
+        var velocity = 0.0;
+        if (_pagerSamples.Count > 1)
+        {
+            var first = _pagerSamples[0];
+            var last = _pagerSamples[^1];
+            var seconds = (last.At - first.At).TotalSeconds;
+            if (seconds > 0.001)
+                velocity = (last.X - first.X) / seconds;
+        }
+        var commit = ConnectionsPagerMath.ShouldCommit(
+            _pagerDx, width, velocity, PagerMinFlingVelocity,
+            cancelled);
+        SettlePager(commit ? _pagerNeighbor : PagerCurrentPage);
+        return true;
+    }
+
+    // Settle both pages to rest on the gentle standard
+    // curve; reduced motion lands instantly, drag still
+    // followed the finger. ShowSpeedTab is the one landing.
+    private void SettlePager(int targetPage)
+    {
+        var current = PagerCurrentPage;
+        var width = Math.Max(1, SpeedPager.ActualWidth);
+        if (ReducedMotion || targetPage == current &&
+                Math.Abs(PagerTransform(current).X) < 0.5)
+        {
+            LandSpeedTab(targetPage == 1);
+            return;
+        }
+        var generation = ++_pagerSettleGeneration;
+        var forward = targetPage > current;
+        var sign = ConnectionsPagerMath.IncomingSideSign(
+            forward, L10n.IsRtl);
+        PagerPage(current).Visibility = Visibility.Visible;
+        PagerPage(targetPage).Visibility = Visibility.Visible;
+        if (targetPage != current &&
+            Math.Abs(PagerTransform(targetPage).X) < 0.5 &&
+            Math.Abs(PagerTransform(current).X) < 0.5)
+            PagerTransform(targetPage).X = sign * width;
+        var duration = new Duration(TimeSpan.FromMilliseconds(
+            ConnectionsPagerMath.SettleMs));
+        var leaving = new DoubleAnimation(
+            PagerTransform(current).X,
+            targetPage == current ? 0 : -sign * width, duration)
+            { EasingFunction = StandardEasing.Instance };
+        var arriving = new DoubleAnimation(
+            PagerTransform(targetPage).X, 0, duration)
+            { EasingFunction = StandardEasing.Instance };
+        arriving.Completed += (_, _) =>
+        {
+            if (generation != _pagerSettleGeneration) return;
+            LandSpeedTab(targetPage == 1);
+        };
+        PagerTransform(current).BeginAnimation(
+            TranslateTransform.XProperty, leaving);
+        PagerTransform(targetPage).BeginAnimation(
+            TranslateTransform.XProperty, arriving);
+    }
 
     private void OnSpeedTab(object sender, RoutedEventArgs e) =>
         ShowSpeedTab(connections: false);
@@ -7801,7 +8968,27 @@ public partial class MainWindow : Window
 
     private void ShowSpeedTab(bool connections)
     {
+        var target = connections ? 1 : 0;
+        if (target != PagerCurrentPage && !ReducedMotion &&
+            SpeedPanel.Visibility == Visibility.Visible &&
+            SpeedPager.ActualWidth > 0)
+        {
+            SettlePager(target);
+            return;
+        }
+        LandSpeedTab(connections);
+    }
+
+    private void LandSpeedTab(bool connections)
+    {
+        _pagerSettleGeneration++;
         _connectionsTab = connections;
+        _speedPageTransform.BeginAnimation(
+            TranslateTransform.XProperty, null);
+        _connectionsPageTransform.BeginAnimation(
+            TranslateTransform.XProperty, null);
+        _speedPageTransform.X = 0;
+        _connectionsPageTransform.X = 0;
         SpeedScroll.Visibility = connections
             ? Visibility.Collapsed : Visibility.Visible;
         ConnectionsScroll.Visibility = connections
@@ -7829,6 +9016,8 @@ public partial class MainWindow : Window
             _connectionsTimer?.Stop();
             return;
         }
+        // Never rebuild mid-expand.
+        if (DateTime.UtcNow < _connectionsAnimatingUntil) return;
         RenderConnections();
     }
 
@@ -7858,28 +9047,122 @@ public partial class MainWindow : Window
     private void RenderConnections()
     {
         StyleSpeedTabs();
-        var (active, closed) =
-            Connections.Snapshot(_app.State.SocksPort);
-        var shown = Connections.Filter(active, closed,
-            _connectionsFilter, _connectionsUdpOnly);
+        var state = _app.State;
+        var exitLabel = string.Join(" · ", new[]
+            {
+                state.ExitCountryCode.Length > 0
+                    ? L10n.CountryName(state.ExitCountryCode,
+                        Countries.Of(state.ExitCountryCode)
+                            ?.EnglishName ?? state.ExitCountryCode)
+                    : "",
+                state.ServingConfigName,
+            }.Where(s => s.Length > 0));
+        var result = Connections.GroupedSnapshot(
+            state.SocksPort, _connectionsFilterState,
+            _connectionsExpanded, _connectionsExpansionSeeded,
+            exitLabel,
+            $"{L10n.Language}|{_app.Palette.GetHashCode()}");
+        _connectionsExpanded = new HashSet<string>(
+            result.ExpandedKeys, StringComparer.Ordinal);
+        _connectionsExpansionSeeded = result.ExpansionSeeded;
+        EnsureConnectionsChrome();
+        BuildConnectionsChips(result);
+        _connectionsNote!.Text = L10n.T(
+            result.Groups.Any(g => !g.TotalsComplete)
+                ? "Totals count proxy traffic since connect. VPN traffic shows rates only. Connections stay in memory only."
+                : "Totals count traffic since connect. Connections stay in memory only.");
+        // Signature skip: chips and note restyled above, the
+        // cards stand still on an idle page.
+        if (result.RenderKey == _connectionsRenderKey &&
+            ConnectionsContent.Children.Count > 2)
+            return;
+        _connectionsRenderKey = result.RenderKey;
+        while (ConnectionsContent.Children.Count > 2)
+            ConnectionsContent.Children.RemoveAt(2);
+        if (!result.HasShownConnections)
+        {
+            ConnectionsContent.Children.Add(new TextBlock
+            {
+                Text = L10n.T(result.HasAnyConnections
+                    ? "No connections match this filter"
+                    : "No connections"),
+                FontSize = 16,
+                TextAlignment = TextAlignment.Center,
+                Foreground = Role("OnSurfaceVariant"),
+                Margin = new Thickness(0, 27.6, 0, 27.6),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            return;
+        }
+        for (var i = 0; i < result.Groups.Count; i++)
+            ConnectionsContent.Children.Add(
+                ConnectionGroupCard(result.Groups[i], i > 0));
+        if (result.SkippedGroupCount > 0)
+            ConnectionsContent.Children.Add(new TextBlock
+            {
+                Text = L10n.T($"+{result.SkippedGroupCount} more"),
+                FontSize = 14,
+                TextAlignment = TextAlignment.Center,
+                Foreground = Role("OnSurfaceVariant"),
+                Margin = new Thickness(0, 9.2, 0, 9.2),
+            });
+    }
+
+    private void EnsureConnectionsChrome()
+    {
+        if (_connectionsChipsPanel is not null &&
+            ConnectionsContent.Children.Count >= 2 &&
+            ReferenceEquals(ConnectionsContent.Children[0],
+                _connectionsChipsPanel))
+            return;
         ConnectionsContent.Children.Clear();
-        var filters = new StackPanel
+        _connectionsRenderKey = null;
+        _connectionsChipsPanel = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Center,
         };
-        _connectionsFilterChips.Clear();
-        var labels = new[]
+        _connectionsNote = new TextBlock
         {
-            $"{L10n.T("Active")} {active.Count}",
-            $"{L10n.T("Closed")} {closed.Count}",
-            L10n.T("All"), "UDP",
+            FontSize = 14,
+            TextAlignment = TextAlignment.Center,
+            Foreground = Role("OnSurfaceVariant"),
+            Margin = new Thickness(0, 9.2, 0, 9.2),
+            TextWrapping = TextWrapping.Wrap,
         };
-        for (var i = 0; i < labels.Length; i++)
+        ConnectionsContent.Children.Add(_connectionsChipsPanel);
+        ConnectionsContent.Children.Add(_connectionsNote);
+    }
+
+    private void BuildConnectionsChips(
+        ConnectionsGroupingResult result)
+    {
+        var filter = _connectionsFilterState.Normalized;
+        var chips = new (string Label, bool On, Action Tap)[]
         {
-            var index = i;
-            var on = index < 3
-                ? _connectionsFilter == index : _connectionsUdpOnly;
+            ($"{L10n.T("Active")} " +
+                L10n.Counter(result.ActiveChipCount.ToString()),
+                filter.Tab == ConnectionsTab.Active,
+                () => _connectionsFilterState =
+                    _connectionsFilterState.SelectTab(
+                        ConnectionsTab.Active)),
+            ($"{L10n.T("Closed")} " +
+                L10n.Counter(result.ClosedChipCount.ToString()),
+                filter.Tab == ConnectionsTab.Closed,
+                () => _connectionsFilterState =
+                    _connectionsFilterState.SelectTab(
+                        ConnectionsTab.Closed)),
+            // TCP and UDP stay untranslated in every language.
+            ("TCP", filter.TcpOn,
+                () => _connectionsFilterState =
+                    _connectionsFilterState.ToggleTcp()),
+            ("UDP", filter.UdpOn,
+                () => _connectionsFilterState =
+                    _connectionsFilterState.ToggleUdp()),
+        };
+        _connectionsChipsPanel!.Children.Clear();
+        foreach (var (label, on, tap) in chips)
+        {
             var chip = new Button
             {
                 Style = (Style)FindResource("ChipButton"),
@@ -7890,113 +9173,323 @@ public partial class MainWindow : Window
                 Foreground = on
                     ? Role("OnPrimary") : Role("OnSurfaceVariant"),
             };
-            SetContent(chip, labels[index]);
-            SetName(chip, labels[index] + SelectedSuffix(on));
+            SetContent(chip, label);
+            SetName(chip, label + SelectedSuffix(on));
             chip.Click += (_, _) =>
             {
-                if (index < 3) _connectionsFilter = index;
-                else _connectionsUdpOnly = !_connectionsUdpOnly;
+                tap();
                 RenderConnections();
             };
-            _connectionsFilterChips.Add(chip);
-            filters.Children.Add(chip);
+            _connectionsChipsPanel.Children.Add(chip);
         }
-        ConnectionsContent.Children.Add(filters);
-        ConnectionsContent.Children.Add(new TextBlock
+    }
+
+    private Border ConnectionGroupCard(
+        ConnectionAppGroup group, bool topMargin)
+    {
+        var stack = new StackPanel();
+        var card = CleanCard(stack,
+            group.Expanded ? _app.Palette.Primary : null,
+            topMargin);
+        var name = group.IsUnknown || group.ProcessName.Length == 0
+            ? L10n.T("Unknown app") : group.ProcessName;
+        var headerGrid = new Grid();
+        headerGrid.RowDefinitions.Add(
+            new RowDefinition { Height = GridLength.Auto });
+        headerGrid.RowDefinitions.Add(
+            new RowDefinition { Height = GridLength.Auto });
+        headerGrid.RowDefinitions.Add(
+            new RowDefinition { Height = GridLength.Auto });
+        var top = new Grid();
+        top.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(new ColumnDefinition());
+        top.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = GridLength.Auto });
+        top.ColumnDefinitions.Add(
+            new ColumnDefinition { Width = GridLength.Auto });
+        var icon = new Image
         {
-            Text = L10n.T(
-                "Connections stay in memory only."),
+            Width = 38, Height = 38,
+            Margin = new Thickness(0, 0, 13.8, 0),
+            Source = SplitIconOf(group.ExePath),
+        };
+        MarkDecor(icon);
+        top.Children.Add(icon);
+        var nameBlock = new TextBlock
+        {
+            Text = name, FontSize = 16,
+            FontFamily = SemiDisplayFont(),
+            Foreground = Role("OnSurface"),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        Grid.SetColumn(nameBlock, 1);
+        top.Children.Add(nameBlock);
+        var activeBlock = new TextBlock
+        {
+            Text = L10n.T("Active") + " " +
+                L10n.Counter(group.ActiveCount.ToString()),
             FontSize = 14,
-            TextAlignment = TextAlignment.Center,
             Foreground = Role("OnSurfaceVariant"),
-            Margin = new Thickness(0, 9.2, 0, 9.2),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        if (shown.Count == 0)
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(9.2, 0, 9.2, 0),
+        };
+        Grid.SetColumn(activeBlock, 2);
+        top.Children.Add(activeBlock);
+        var chevron = new Border
         {
-            ConnectionsContent.Children.Add(new TextBlock
+            Tag = "chevron", Width = 36.8, Height = 36.8,
+            CornerRadius = new CornerRadius(18.4),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = Role("SurfaceContainerHigh"),
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new RotateTransform(
+                group.Expanded ? 180 : 0),
+            Child = new Viewbox
             {
-                Text = L10n.T("No connections"),
-                FontSize = 16,
-                TextAlignment = TextAlignment.Center,
+                Width = 18.4, Height = 18.4,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Canvas
+                {
+                    Width = 24, Height = 24,
+                    Children =
+                    {
+                        new System.Windows.Shapes.Path
+                        {
+                            Fill = Role("OnSurfaceVariant"),
+                            Data = Geometry.Parse(
+                                "M7.41,8.59L12,13.17l4.59,-4.58L18,10l-6,6 -6,-6z"),
+                        },
+                    },
+                },
+            },
+        };
+        MarkDecor(chevron);
+        Grid.SetColumn(chevron, 3);
+        top.Children.Add(chevron);
+        headerGrid.Children.Add(top);
+        if (!string.IsNullOrEmpty(group.ExePath))
+        {
+            // WPF TextTrimming has no middle mode: the path
+            // ellipsizes at the end and the full text rides
+            // the tooltip. Named adaptation, not middle
+            // truncation pretended.
+            var path = new TextBlock
+            {
+                Text = group.ExePath, FontSize = 12,
                 Foreground = Role("OnSurfaceVariant"),
-                Margin = new Thickness(0, 27.6, 0, 27.6),
-            });
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                FlowDirection = FlowDirection.LeftToRight,
+                Margin = new Thickness(0, 4.6, 0, 0),
+                ToolTip = group.ExePath,
+            };
+            Grid.SetRow(path, 1);
+            headerGrid.Children.Add(path);
+        }
+        var totals = ConnectionTotalsColumns(
+            group.TotalsSource == ConnectionTotalsSource.None
+                ? null : group.SentBytes,
+            group.TotalsSource == ConnectionTotalsSource.None
+                ? null : group.ReceivedBytes,
+            group.UpRate, group.DownRate,
+            partial: !group.TotalsComplete &&
+                group.TotalsSource != ConnectionTotalsSource.None,
+            processRate: group.RateSource is
+                ConnectionRateSource.ProcessIoAggregate or
+                ConnectionRateSource.Mixed);
+        Grid.SetRow(totals, 2);
+        headerGrid.Children.Add(totals);
+        var header = new Button
+        {
+            Content = headerGrid,
+            Style = (Style)FindResource("RowButton"),
+            Padding = new Thickness(0),
+        };
+        SetName(header, name + ExpandedSuffix(group.Expanded));
+        var body = new StackPanel
+        {
+            Visibility = group.Expanded
+                ? Visibility.Visible : Visibility.Collapsed,
+        };
+        if (group.Expanded) BuildConnectionRows(body, group);
+        header.Click += (_, _) =>
+        {
+            if (DateTime.UtcNow < _pagerSuppressClickUntil)
+                return;
+            var open = !_connectionsExpanded.Contains(group.Key);
+            if (open) _connectionsExpanded.Add(group.Key);
+            else _connectionsExpanded.Remove(group.Key);
+            if (open && body.Children.Count == 0)
+                BuildConnectionRows(body, group);
+            _connectionsAnimatingUntil =
+                DateTime.UtcNow.AddMilliseconds(510);
+            _connectionsRenderKey = null;
+            AnimateSubmenuBody(body, open,
+                Math.Max(200, SpeedSheet.ActualWidth - 92),
+                easing: StandardEasing.Instance);
+            if (chevron.RenderTransform is RotateTransform rotate)
+            {
+                var target = open ? 180 : 0;
+                if (ReducedMotion) rotate.Angle = target;
+                else rotate.BeginAnimation(
+                    RotateTransform.AngleProperty,
+                    new DoubleAnimation(rotate.Angle, target, Motion)
+                    { EasingFunction = StandardEasing.Instance });
+            }
+            SetName(header, name + ExpandedSuffix(open));
+            PaintConnectionGlow(card, open);
+        };
+        stack.Children.Add(header);
+        stack.Children.Add(body);
+        return card;
+    }
+
+    // Expanded card glow, the CleanCard wash repainted in
+    // place on toggle so the glow follows the tap, not the
+    // next one-second tick.
+    private void PaintConnectionGlow(Border card, bool glow)
+    {
+        if (!glow)
+        {
+            card.Background = Role("SurfaceContainerHigh");
             return;
         }
-        var state = _app.State;
-        var exitChip = string.Join(" · ", new[]
+        var palette = _app.Palette;
+        var alpha = palette.Surface == Colors.Black ? (byte)30
+            : palette.Dark ? (byte)44 : (byte)30;
+        var center = Blend(palette.SurfaceContainerHigh,
+            palette.Primary, alpha / 255.0);
+        var brush = new RadialGradientBrush(
+            new GradientStopCollection
             {
-                state.ExitCountryCode.Length > 0
-                    ? L10n.CountryName(state.ExitCountryCode,
-                        Countries.Of(state.ExitCountryCode)
-                            ?.EnglishName ?? state.ExitCountryCode)
-                    : "",
-                state.ServingConfigName,
-            }.Where(s => s.Length > 0));
-        foreach (var entry in shown)
+                new(center, 0),
+                new(palette.SurfaceContainerHigh, 1),
+            })
+        { MappingMode = BrushMappingMode.Absolute };
+        card.Background = brush;
+        void Place()
         {
-            var card = new Border
+            if (card.ActualWidth <= 0) return;
+            var radius = ClientWidth * 0.85;
+            brush.Center = new Point(card.ActualWidth * 0.16, 0);
+            brush.GradientOrigin = brush.Center;
+            brush.RadiusX = radius;
+            brush.RadiusY = radius;
+        }
+        card.SizeChanged += (_, _) => Place();
+        Place();
+    }
+
+    // Two equal columns, Sent and Received. Totals never
+    // ellipsize: star columns wrap by column. A null total
+    // is a number nobody counted, so the column shows the
+    // rate alone and never a fake zero.
+    private Grid ConnectionTotalsColumns(
+        long? sentTotal, long? receivedTotal,
+        long upRate, long downRate,
+        bool partial, bool processRate)
+    {
+        var grid = new Grid
+        {
+            Margin = new Thickness(0, 9.2, 0, 0),
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        var sent = ConnectionTotalColumn("Sent", sentTotal,
+            upRate, partial, processRate);
+        grid.Children.Add(sent);
+        var received = ConnectionTotalColumn("Received",
+            receivedTotal, downRate, partial, processRate);
+        Grid.SetColumn(received, 1);
+        grid.Children.Add(received);
+        return grid;
+    }
+
+    private StackPanel ConnectionTotalColumn(
+        string labelKey, long? total, long rate,
+        bool partial, bool processRate)
+    {
+        var column = new StackPanel
+        {
+            Margin = new Thickness(0, 0, 9.2, 0),
+        };
+        column.Children.Add(new TextBlock
+        {
+            Text = L10n.T(labelKey) + (processRate
+                ? " · " + L10n.T("Process rate") : ""),
+            FontSize = 12,
+            Foreground = Role("OnSurfaceVariant"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var value = total is { } bytes
+            ? (partial ? "≥ " : "") +
+                L10n.Counter(FormatBytes(bytes)) + "\n" +
+                L10n.Counter(FormatRate(rate))
+            : L10n.Counter(FormatRate(rate));
+        column.Children.Add(new TextBlock
+        {
+            Text = value, FontSize = 14,
+            Foreground = Role("OnSurface"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        return column;
+    }
+
+    private void BuildConnectionRows(
+        StackPanel body, ConnectionAppGroup group)
+    {
+        body.Children.Clear();
+        foreach (var row in group.Rows)
+        {
+            var rowStack = new StackPanel
             {
-                CornerRadius = new CornerRadius(23),
-                Background = Role("SurfaceContainerHigh"),
-                BorderBrush = Role("OutlineVariant"),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(18.4, 13.8, 18.4, 13.8),
-                Margin = new Thickness(0, 4.6, 0, 4.6),
-                Opacity = entry.Closed ? 0.6 : 1,
+                Margin = new Thickness(0, 13.8, 0, 0),
+                Opacity = row.Closed ? 0.6 : 1,
             };
-            var stack = new StackPanel();
             var top = new Grid();
-            top.ColumnDefinitions.Add(
-                new ColumnDefinition { Width = GridLength.Auto });
             top.ColumnDefinitions.Add(new ColumnDefinition());
             top.ColumnDefinitions.Add(
                 new ColumnDefinition { Width = GridLength.Auto });
-            var icon = new Image
+            var title = new TextBlock
             {
-                Width = 38, Height = 38,
-                Margin = new Thickness(0, 0, 13.8, 0),
-                Source = SplitIconOf(entry.ExePath),
-            };
-            top.Children.Add(icon);
-            var texts = new StackPanel();
-            Grid.SetColumn(texts, 1);
-            texts.Children.Add(new TextBlock
-            {
-                Text = $"{entry.Network}://{entry.RemoteHost}" +
-                    $":{entry.RemotePort}",
-                FontSize = 16,
+                Text = row.Destination, FontSize = 14,
                 FontFamily = SemiDisplayFont(),
                 Foreground = Role("OnSurface"),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 FlowDirection = FlowDirection.LeftToRight,
-            });
-            var rate = $"{FormatRate(entry.ProcessUpRate)} ↑  " +
-                $"{FormatRate(entry.ProcessDownRate)} ↓";
-            texts.Children.Add(new TextBlock
-            {
-                Text = string.Join(" · ", new[]
-                    { entry.ProcessName, L10n.Counter(rate) }
-                    .Where(s => s.Length > 0)),
-                FontSize = 14,
-                Foreground = Role("OnSurfaceVariant"),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
-            top.Children.Add(texts);
-            var when = new TextBlock
-            {
-                Text = entry.Closed
-                    ? L10n.T("Closed")
-                    : RelativeTime(entry.FirstSeen),
-                FontSize = 14,
-                Foreground = Role("OnSurfaceVariant"),
-                Margin = new Thickness(13.8, 0, 0, 0),
+                ToolTip = row.Destination,
             };
-            Grid.SetColumn(when, 2);
-            top.Children.Add(when);
-            stack.Children.Add(top);
-            if (exitChip.Length > 0)
+            top.Children.Add(title);
+            var age = new TextBlock
+            {
+                Text = row.Closed
+                    ? L10n.T("Closed")
+                    : L10n.T(row.AgeText),
+                FontSize = 14,
+                Foreground = Role("OnSurfaceVariant"),
+                Margin = new Thickness(9.2, 0, 0, 0),
+            };
+            Grid.SetColumn(age, 1);
+            top.Children.Add(age);
+            rowStack.Children.Add(top);
+            if (row.ShowRemoteHost)
+                rowStack.Children.Add(new TextBlock
+                {
+                    Text = row.RemoteHost, FontSize = 12,
+                    Foreground = Role("OnSurfaceVariant"),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    FlowDirection = FlowDirection.LeftToRight,
+                    ToolTip = row.RemoteHost,
+                });
+            rowStack.Children.Add(ConnectionTotalsColumns(
+                row.UpTotal, row.DownTotal,
+                row.UpRate, row.DownRate,
+                partial: false,
+                processRate: row.Source ==
+                    ConnectionTotalsSource.ProcessIoAggregate));
+            if (row.ExitLabel.Length > 0)
             {
                 var chipText = new TextBlock
                 {
@@ -8005,33 +9498,28 @@ public partial class MainWindow : Window
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 };
                 SetFlagText(chipText, "",
-                    state.ExitCountryCode, exitChip);
-                stack.Children.Add(new Border
+                    _app.State.ExitCountryCode, row.ExitLabel);
+                rowStack.Children.Add(new Border
                 {
                     CornerRadius = new CornerRadius(14),
-                    Background = Role("SurfaceContainer"),
+                    Background = AlphaBrush(
+                        _app.Palette.Primary, 36),
                     Padding = new Thickness(13.8, 4.6, 13.8, 4.6),
                     Margin = new Thickness(0, 9.2, 0, 0),
                     HorizontalAlignment = HorizontalAlignment.Left,
                     Child = chipText,
                 });
             }
-            card.Child = stack;
-            ConnectionsContent.Children.Add(card);
+            body.Children.Add(rowStack);
         }
-    }
-
-    private static string RelativeTime(DateTime firstSeen)
-    {
-        var seconds = Math.Max(0,
-            (DateTime.UtcNow - firstSeen).TotalSeconds);
-        return seconds switch
-        {
-            < 5 => L10n.T("Just now"),
-            < 60 => $"{(int)seconds}s",
-            < 3600 => $"{(int)(seconds / 60)}m",
-            _ => $"{(int)(seconds / 3600)}h",
-        };
+        if (group.HiddenRowCount > 0)
+            body.Children.Add(new TextBlock
+            {
+                Text = L10n.T($"+{group.HiddenRowCount} more"),
+                FontSize = 14,
+                Foreground = Role("OnSurfaceVariant"),
+                Margin = new Thickness(0, 9.2, 0, 0),
+            });
     }
 
     private async void OnSpeedTest(object sender, RoutedEventArgs e)

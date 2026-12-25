@@ -108,8 +108,12 @@ public class EngineTests
                 () => ChainConfig.ValidateBuiltShape(tampered));
         }
 
-        // A direct rule naming every address is not a built
-        // preset shape, however internal its inbound tag is.
+        // A direct rule naming every address is a built shape
+        // only as the user's literally entered manual bypass
+        // entry: the option-blind shape audit accepts the
+        // re-parsing value, and RoutingRules.ValidateRules
+        // refuses it when the manual list does not hold it
+        // (pinned in EngineParityWiringTests).
         var config = JsonNode.Parse(ChainConfig.Serving(
             Candidate(), 10808, credentials))!.AsObject();
         config["outbounds"]!.AsArray().Add(
@@ -126,7 +130,7 @@ public class EngineTests
             },
             ["outboundTag"] = RoutingRules.DirectTag,
         });
-        Assert.Throws<ChainConfigException>(() =>
+        Assert.Equal(credentials,
             ChainConfig.ValidateBuiltShape(config.ToJsonString()));
     }
 

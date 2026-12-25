@@ -31,6 +31,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using WayOut.Engine;
 
 namespace WayOut.App;
 
@@ -361,7 +362,12 @@ public sealed class SavedExitsStore
     {
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object)
+        // No version written today, so standing files judge
+        // AcceptLegacy; a future version or wrong shape
+        // refuses whole and overwrites nothing.
+        if (!UpgradeGuards.IsAccepted(UpgradeGuards.JudgeStore(
+                root, currentVersion: 1,
+                entriesProperty: "saved")))
             return null;
         var skipped = 0;
         // Grandfathered caps: entry count and name length bind new

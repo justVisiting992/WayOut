@@ -12,6 +12,7 @@
 // mode and country the app no longer understands.
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using WayOut.Engine;
 
 namespace WayOut.App;
@@ -70,6 +71,18 @@ public sealed class Settings
     // extraction judges by, this mirror names it for the
     // record. Zero until a seed extracts.
     public long GeoSeedGeneration { get; set; }
+    // Manual bypass and DNS choices, Android parity. The
+    // manual choice id is "custom" on both DNS roads, the
+    // DnsPresets id, so validation over the preset ids never
+    // resets a manual pick. The texts are the user's own
+    // entries: stored here, never written to the shared log,
+    // and a stored list with an invalid line stays stored
+    // whole so the settings validation line can name it.
+    public string ManualBypassText { get; set; } = "";
+    public string RemoteDnsMode { get; set; } = "auto";
+    public string RemoteDnsCustom { get; set; } = "";
+    public string DomesticDnsMode { get; set; } = "system";
+    public string DomesticDnsCustom { get; set; } = "";
     public bool SplitEnabled { get; set; }
     public bool SplitBypass { get; set; }
     public List<string> SplitProcesses { get; set; } = new();
@@ -124,6 +137,83 @@ public sealed class Settings
 
     private static string FilePath() => Path.Combine(StateDir(), "settings.json");
 
+    // Exact stored shape of every field, the upgrade guard
+    // table: one wrong-typed field in a hand-edited or
+    // future file drops alone instead of resetting every
+    // standing choice with it. Keep beside the fields above;
+    // a new field without a row here still deserializes, it
+    // just loses the drop-alone road.
+    private static readonly (string Key, UpgradeGuards.FieldKind Kind)[]
+        StoredFieldKinds =
+        {
+            ("Language", UpgradeGuards.FieldKind.String),
+            ("ThemeMode", UpgradeGuards.FieldKind.String),
+            ("Accent", UpgradeGuards.FieldKind.String),
+            ("PureBlack", UpgradeGuards.FieldKind.Bool),
+            ("CloseToTray", UpgradeGuards.FieldKind.Bool),
+            ("Autostart", UpgradeGuards.FieldKind.Bool),
+            ("ConnectOnStart", UpgradeGuards.FieldKind.Bool),
+            ("TerminalEnvironment", UpgradeGuards.FieldKind.Bool),
+            ("TerminalShell", UpgradeGuards.FieldKind.String),
+            ("AutoUpdateCheck", UpgradeGuards.FieldKind.Bool),
+            ("DismissedUpdateVersion", UpgradeGuards.FieldKind.String),
+            ("UpdateNetworkOff", UpgradeGuards.FieldKind.Bool),
+            ("Mode", UpgradeGuards.FieldKind.String),
+            ("ExitCountryCode", UpgradeGuards.FieldKind.String),
+            ("PoolSelection", UpgradeGuards.FieldKind.String),
+            ("KillSwitch", UpgradeGuards.FieldKind.Bool),
+            ("RoutingEnabled", UpgradeGuards.FieldKind.Bool),
+            ("BypassLan", UpgradeGuards.FieldKind.Bool),
+            ("GeoSource", UpgradeGuards.FieldKind.String),
+            ("GeoUpdatedAtMs", UpgradeGuards.FieldKind.Long),
+            ("GeoAppliedSource", UpgradeGuards.FieldKind.String),
+            ("GeoAppliedSources", UpgradeGuards.FieldKind.StringMap),
+            ("GeoSeedGeneration", UpgradeGuards.FieldKind.Long),
+            ("ManualBypassText", UpgradeGuards.FieldKind.String),
+            ("RemoteDnsMode", UpgradeGuards.FieldKind.String),
+            ("RemoteDnsCustom", UpgradeGuards.FieldKind.String),
+            ("DomesticDnsMode", UpgradeGuards.FieldKind.String),
+            ("DomesticDnsCustom", UpgradeGuards.FieldKind.String),
+            ("SplitEnabled", UpgradeGuards.FieldKind.Bool),
+            ("SplitBypass", UpgradeGuards.FieldKind.Bool),
+            ("SplitProcesses", UpgradeGuards.FieldKind.StringList),
+            ("FirstRunNoticeShown", UpgradeGuards.FieldKind.Bool),
+            ("LastCarrier", UpgradeGuards.FieldKind.String),
+            ("EntryPlanOffset", UpgradeGuards.FieldKind.Int),
+            ("KnownMciNetworks", UpgradeGuards.FieldKind.StringList),
+            ("SocksPort", UpgradeGuards.FieldKind.Int),
+            ("LanOn", UpgradeGuards.FieldKind.Bool),
+            ("LanAuthenticated", UpgradeGuards.FieldKind.Bool),
+            ("LanUser", UpgradeGuards.FieldKind.String),
+            ("LanPassword", UpgradeGuards.FieldKind.String),
+            ("WindowWidth", UpgradeGuards.FieldKind.Double),
+            ("WindowHeight", UpgradeGuards.FieldKind.Double),
+            ("WindowLeft", UpgradeGuards.FieldKind.Double),
+            ("WindowTop", UpgradeGuards.FieldKind.Double),
+        };
+
+    // Parse stored settings text with the wrong-type drop:
+    // torn JSON or a non-object root falls back whole, a
+    // wrong-typed field drops alone and every other choice
+    // stands. Pure over the text so tests drive it without
+    // touching the state folder.
+    internal static Settings ParseStoredText(string text)
+    {
+        using var document = JsonDocument.Parse(text);
+        if (document.RootElement.ValueKind !=
+                JsonValueKind.Object)
+            return new Settings();
+        var wrong = UpgradeGuards.WrongTypedKeys(
+            document.RootElement, StoredFieldKinds);
+        if (wrong.Count == 0)
+            return JsonSerializer.Deserialize<Settings>(text)
+                ?? new Settings();
+        var node = JsonNode.Parse(text) as JsonObject
+            ?? new JsonObject();
+        foreach (var key in wrong) node.Remove(key);
+        return node.Deserialize<Settings>() ?? new Settings();
+    }
+
     public static Settings Load()
     {
         Settings settings;
@@ -131,8 +221,7 @@ public sealed class Settings
         {
             var info = new FileInfo(FilePath());
             settings = info.Exists && info.Length <= 1024 * 1024
-                ? JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath()))
-                    ?? new Settings()
+                ? ParseStoredText(File.ReadAllText(FilePath()))
                 : new Settings();
         }
         catch { settings = new Settings(); /* torn settings fall back, never crash */ }
@@ -204,6 +293,18 @@ public sealed class Settings
             "Loyalsoldier/v2ray-rules-dat" or
             "runetfreedom/russia-v2ray-rules-dat"))
             GeoSource = "FDeghy/Iran-v2ray-rules";
+        // DNS modes normalize against the preset ids, the
+        // preset fallback rule: unknown remote reads auto,
+        // unknown domestic reads system. The manual texts
+        // bound in length only; invalid lines stay stored
+        // for the UI to name, never dropped silently here.
+        ManualBypassText = BoundText(ManualBypassText, 65536);
+        RemoteDnsCustom = BoundText(RemoteDnsCustom, 8192);
+        DomesticDnsCustom = BoundText(DomesticDnsCustom, 8192);
+        RemoteDnsMode = NormalizeDnsMode(
+            RemoteDnsMode, DnsPresets.RemotePresets, "auto");
+        DomesticDnsMode = NormalizeDnsMode(
+            DomesticDnsMode, DnsPresets.DomesticPresets, "system");
         if (GeoUpdatedAtMs < 0) GeoUpdatedAtMs = 0;
         if (GeoSeedGeneration < 0) GeoSeedGeneration = 0;
         GeoAppliedSource = (GeoAppliedSource ?? "").Trim();
@@ -273,6 +374,21 @@ public sealed class Settings
             WindowLeft = null;
             WindowTop = null;
         }
+    }
+
+    private static string BoundText(string? text, int max) =>
+        text is null ? "" : text.Length <= max ? text : text[..max];
+
+    private static string NormalizeDnsMode(
+        string? mode, IReadOnlyList<DnsPresets.Preset> presets,
+        string fallback)
+    {
+        var id = (mode ?? "").Trim().ToLowerInvariant();
+        // The older manual spelling reads as custom, the
+        // DnsPresets read road; it is never written back.
+        if (id == "manual") id = "custom";
+        return presets.Any(preset => preset.Id == id)
+            ? id : fallback;
     }
 
     private static double ClampFinite(double value, double min, double max, double fallback) =>

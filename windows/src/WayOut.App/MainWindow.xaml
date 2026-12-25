@@ -543,7 +543,8 @@
                   <StackPanel x:Name="RoutingBody" Visibility="Collapsed" Margin="18.4,0,18.4,18.4">
                     <TextBlock x:Name="RoutingExplain" FontSize="14" TextWrapping="Wrap"
                                Foreground="{DynamicResource OnSurfaceVariant}" Margin="0,0,0,9.2" LineHeight="17.5" />
-                    <CheckBox x:Name="RoutingToggle" Margin="0" />
+                    <CheckBox x:Name="RoutingToggle" Margin="0"
+                              Checked="OnRoutingToggleChanged" Unchecked="OnRoutingToggleChanged" />
                     <CheckBox x:Name="BypassLanToggle" Margin="0" />
                     <TextBlock x:Name="BypassLanText" FontSize="14" TextWrapping="Wrap"
                                Margin="0,0,0,9.2" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
@@ -554,6 +555,49 @@
                     <Button x:Name="GeoUpdateButton" Click="OnGeoUpdate" Style="{StaticResource PrimaryButton}"
                             Margin="0,18.4,0,0" MinHeight="59.8" HorizontalAlignment="Stretch" />
                     <TextBlock x:Name="GeoStatusText" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,9.2,0,0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <!-- Manual bypass, then manual DNS, Android
+                         order at the bottom of Routing and DNS,
+                         after geo and its update road. Fields
+                         pin left-to-right in every language:
+                         domains, IPs, SNI names and DNS URLs
+                         are Latin text. -->
+                    <TextBlock x:Name="ManualBypassTitle" FontSize="16" Margin="0,27.6,0,9.2" />
+                    <TextBlock x:Name="ManualBypassFormatNote" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" LineHeight="17.5" Margin="0,0,0,9.2" />
+                    <TextBlock x:Name="ManualBypassDirectNote" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" LineHeight="17.5" Margin="0,0,0,9.2" />
+                    <Grid>
+                      <TextBox x:Name="ManualBypassBox" AcceptsReturn="True" TextWrapping="NoWrap"
+                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                               MinHeight="115" MaxHeight="230" FontFamily="Consolas" FontSize="14"
+                               Padding="18.4,11.5" Background="{DynamicResource SurfaceContainerHigh}"
+                               FlowDirection="LeftToRight" SpellCheck.IsEnabled="False"
+                               TextChanged="OnManualBypassChanged" />
+                      <TextBlock x:Name="ManualBypassHintText" FontFamily="Consolas" FontSize="14"
+                                 Margin="18.4,11.5,18.4,0" VerticalAlignment="Top" IsHitTestVisible="False"
+                                 Foreground="{DynamicResource OnSurfaceVariant}" FlowDirection="LeftToRight" />
+                    </Grid>
+                    <TextBlock x:Name="ManualBypassValidation" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,9.2,0,0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <TextBlock x:Name="ManualBypassPrivacyNote" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" LineHeight="17.5" Margin="0,9.2,0,0" />
+                    <TextBlock x:Name="ManualDnsTitle" FontSize="16" Margin="0,27.6,0,9.2" />
+                    <TextBlock x:Name="ManualDnsExplain" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" LineHeight="17.5" Margin="0,0,0,9.2" />
+                    <TextBlock x:Name="RemoteDnsTitle" FontSize="16" Margin="0,18.4,0,9.2" />
+                    <StackPanel x:Name="RemoteDnsDropdown" />
+                    <StackPanel x:Name="RemoteDnsManualBox" Visibility="Collapsed" />
+                    <TextBlock x:Name="DomesticDnsTitle" FontSize="16" Margin="0,18.4,0,9.2" />
+                    <StackPanel x:Name="DomesticDnsDropdown" />
+                    <StackPanel x:Name="DomesticDnsManualBox" Visibility="Collapsed" />
+                    <TextBlock x:Name="RadarNote" FontSize="14" TextWrapping="Wrap"
+                               Foreground="{DynamicResource OnSurfaceVariant}" LineHeight="17.5" Margin="0,9.2,0,0" />
+                    <TextBlock x:Name="DnsStatusLine" FontSize="14" TextWrapping="Wrap"
+                               Margin="0,9.2,0,0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
+                    <Button x:Name="DnsTestButton" Click="OnDnsTest" Style="{StaticResource PrimaryButton}"
+                            Margin="0,18.4,0,0" MinHeight="59.8" HorizontalAlignment="Stretch" />
+                    <TextBlock x:Name="DnsTestLine" FontSize="14" TextWrapping="Wrap"
                                Margin="0,9.2,0,0" LineHeight="17.5" Foreground="{DynamicResource OnSurfaceVariant}" />
                   </StackPanel>
                 </StackPanel>
@@ -1022,7 +1066,11 @@
             <Button x:Name="ConnectionsTabButton" Click="OnConnectionsTab"
                     Style="{StaticResource ChipButton}" Margin="4.6,0" />
           </StackPanel>
-          <ScrollViewer x:Name="SpeedScroll" Grid.Row="3" VerticalScrollBarVisibility="Hidden"
+          <!-- Swipe pager, Android SwipePagerLayout adapted:
+               both pages share the star row, transforms move
+               them together during drag and settle. -->
+          <Grid x:Name="SpeedPager" Grid.Row="3" ClipToBounds="True">
+          <ScrollViewer x:Name="SpeedScroll" VerticalScrollBarVisibility="Hidden"
                         HorizontalScrollBarVisibility="Disabled">
             <StackPanel x:Name="SpeedContent">
               <Border x:Name="SpeedExitCard" CornerRadius="23"
@@ -1108,12 +1156,13 @@
                          Foreground="{DynamicResource OnSurfaceVariant}" />
             </StackPanel>
           </ScrollViewer>
-          <ScrollViewer x:Name="ConnectionsScroll" Grid.Row="3"
+          <ScrollViewer x:Name="ConnectionsScroll"
                         VerticalScrollBarVisibility="Hidden"
                         HorizontalScrollBarVisibility="Disabled"
                         Visibility="Collapsed">
             <StackPanel x:Name="ConnectionsContent" />
           </ScrollViewer>
+          </Grid>
         </Grid>
       </Border>
     </Grid>

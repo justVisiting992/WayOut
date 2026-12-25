@@ -84,9 +84,14 @@ public static class RoutingConfig
         // DNS mechanism, Android DnsConfig whole: section, and
         // sniffing so domain rules and fakedns see names. Local
         // and guest routeOnly false (Android socks shape); TUN
-        // routeOnly true with fakedns only routing active.
+        // routeOnly true; fakedns rides destOverride exactly
+        // while a fakedns scope stands.
         config["dns"] = DnsConfig.BuildSection(options);
-        var active = DnsConfig.RoutingActive(options);
+        // Fakedns sniffing follows the fakedns scope, manual
+        // domain scopes included, never routing-active alone:
+        // manual domains with routing off still stand a
+        // fakedns server and destOverride must name it.
+        var active = DnsConfig.HasFakednsScope(options);
         foreach (var inbound in (config["inbounds"] as JsonArray
                      ?? new JsonArray()).OfType<JsonObject>())
         {

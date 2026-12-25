@@ -52,6 +52,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using WayOut.Engine;
 
 namespace WayOut.App;
 
@@ -1098,7 +1099,12 @@ public sealed class SubscriptionsStore
     {
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object)
+        // Version 2 or a cut entries array refuses whole:
+        // the file survives untouched and persist refuses,
+        // never an empty store the next save makes permanent.
+        if (!UpgradeGuards.IsAccepted(UpgradeGuards.JudgeStore(
+                root, currentVersion: 1,
+                entriesProperty: "entries")))
             return null;
         var entries = new List<SubscriptionEntry>();
         var seenIds = new HashSet<string>(StringComparer.Ordinal);

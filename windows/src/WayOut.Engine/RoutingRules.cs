@@ -94,10 +94,13 @@
 //
 // Placement contract for the caller, Android CoreManager order
 // adapted to the chain: secondary rule at position 0 exactly as
-// ChainConfig builds it, then LAN guard, then the split/DNS/preset
-// block in mode order (bypass: process, DNS, preset; only-listed:
-// listed DNS, listed preset, process to exit; off: DNS, preset),
-// then the explicit catch-all rules. ComposeServingRules builds
+// ChainConfig builds it, then LAN guard, then the split/DNS/
+// manual/preset block in mode order (bypass: process, DNS,
+// manual, preset; only-listed: listed DNS, listed manual,
+// listed preset, process to exit; off: DNS, manual, preset),
+// then the explicit catch-all rules. Manual rules are internal
+// only and process-scoped in only-listed, so neither a LAN
+// guest nor an unlisted app ever takes a manual direct road. ComposeServingRules builds
 // that array and validates the whole of it. The direct and
 // block outbounds join after the chained exit, never first: the
 // first outbound is Xray's default, and it must stay the exit.
@@ -139,7 +142,19 @@ public sealed record RoutingOptions(
     SplitTunnelingMode SplitMode = SplitTunnelingMode.Off,
     IReadOnlyList<string>? SplitProcesses = null,
     bool TunDefaultRoutePresent = false,
-    string? DirectBindInterface = null);
+    string? DirectBindInterface = null,
+    // Manual bypass and DNS choices, parsed once at the settings
+    // seam (ManualRouting.Parse, DnsPresets ids). ManualIncludeGeo
+    // is the caller's geo verdict: true only when every file
+    // RequiredGeoFiles names for the manual geo entries stands
+    // valid; false drops the geo entries and keeps the plain
+    // ones, the Android fallback, never the whole connect.
+    ManualRouting.Parsed? Manual = null,
+    bool ManualIncludeGeo = false,
+    string RemoteDnsMode = "auto",
+    string RemoteDnsCustom = "",
+    string DomesticDnsMode = "system",
+    string DomesticDnsCustom = "");
 
 public sealed class RoutingRulesException(string message) : Exception(message);
 
@@ -249,10 +264,40 @@ public static class RoutingRules
         IReadOnlyList<string> Processes,
         string? BindInterface)
     {
+        // Preset, split, or manual entries that actually build
+        // a direct rule. Manual geo entries dropped for missing
+        // geo files build nothing, so they alone demand no
+        // direct outbound and no TUN bind.
         public bool HasDirectFeature(RoutingOptions options) =>
             options.Preset != RoutingPresetMode.Off
-            || options.SplitMode != SplitTunnelingMode.Off;
+            || options.SplitMode != SplitTunnelingMode.Off
+            || HasManualDirect(options);
     }
+
+    // Manual entries standing as built direct rules under the
+    // geo verdict: plain entries always, geo entries only
+    // while ManualIncludeGeo.
+    internal static bool HasManualDirect(RoutingOptions options)
+    {
+        if (options.Manual is not { } manual) return false;
+        return manual.DomainRules.Any(rule =>
+                options.ManualIncludeGeo
+                || !rule.StartsWith("geosite:",
+                    StringComparison.Ordinal))
+            || manual.IpRules.Any(rule =>
+                options.ManualIncludeGeo
+                || !rule.StartsWith("geoip:",
+                    StringComparison.Ordinal));
+    }
+
+    // Manual domain scopes standing for fakedns and the
+    // domestic resolver, geo-filtered, private-free.
+    internal static IReadOnlyList<string> ManualDomainScopes(
+        RoutingOptions options) =>
+        options.Manual is { } manual
+            ? ManualRouting.DirectDomainScopes(
+                manual, options.ManualIncludeGeo)
+            : Array.AsReadOnly(Array.Empty<string>());
 
     /// <summary>
     /// The geo files a shape needs beside the core before it may
@@ -263,14 +308,76 @@ public static class RoutingRules
     public static IReadOnlyList<string> RequiredGeoFiles(RoutingOptions options)
     {
         _ = Normalize(options);
-        return options.Preset switch
+        // Preset files plus the files the manual geo entries
+        // need, named whether or not ManualIncludeGeo already
+        // stands: this list is how the caller reaches that
+        // verdict. Manual geosite needs geosite.dat; manual
+        // geoip needs geoip.dat except the exact private and
+        // cn categories, which ride the small ext file
+        // (ManualRouting.RewriteGeoIp). Canonical order.
+        var needed = new HashSet<string>(StringComparer.Ordinal);
+        if (options.Preset == RoutingPresetMode.Iran)
         {
-            RoutingPresetMode.Iran => Array.AsReadOnly(new[]
-                { GeositeFile, GeoipFile, SmallGeoipFile }),
-            RoutingPresetMode.PrivateOnly => Array.AsReadOnly(new[]
-                { GeositeFile, SmallGeoipFile }),
-            _ => Array.AsReadOnly(Array.Empty<string>()),
-        };
+            needed.Add(GeositeFile);
+            needed.Add(GeoipFile);
+            needed.Add(SmallGeoipFile);
+        }
+        else if (options.Preset == RoutingPresetMode.PrivateOnly)
+        {
+            needed.Add(GeositeFile);
+            needed.Add(SmallGeoipFile);
+        }
+        if (options.Manual is { } manual)
+        {
+            if (manual.DomainRules.Any(rule => rule.StartsWith(
+                    "geosite:", StringComparison.Ordinal)))
+            {
+                needed.Add(GeositeFile);
+            }
+            foreach (var rule in manual.IpRules)
+            {
+                if (rule is "geoip:private" or "geoip:cn")
+                    needed.Add(SmallGeoipFile);
+                else if (rule.StartsWith("geoip:",
+                             StringComparison.Ordinal))
+                    needed.Add(GeoipFile);
+            }
+        }
+        return Array.AsReadOnly(new[]
+            { GeositeFile, GeoipFile, SmallGeoipFile }
+            .Where(needed.Contains).ToArray());
+    }
+
+    /// <summary>
+    /// Only the files the manual geo entries need, canonical
+    /// order: the caller sets ManualIncludeGeo true exactly
+    /// when every one of these stands valid, separate from
+    /// the preset geo verdict that may flip the preset off.
+    /// </summary>
+    public static IReadOnlyList<string> ManualRequiredGeoFiles(
+        RoutingOptions options)
+    {
+        _ = Normalize(options);
+        var needed = new HashSet<string>(StringComparer.Ordinal);
+        if (options.Manual is { } manual)
+        {
+            if (manual.DomainRules.Any(rule => rule.StartsWith(
+                    "geosite:", StringComparison.Ordinal)))
+            {
+                needed.Add(GeositeFile);
+            }
+            foreach (var rule in manual.IpRules)
+            {
+                if (rule is "geoip:private" or "geoip:cn")
+                    needed.Add(SmallGeoipFile);
+                else if (rule.StartsWith("geoip:",
+                             StringComparison.Ordinal))
+                    needed.Add(GeoipFile);
+            }
+        }
+        return Array.AsReadOnly(new[]
+            { GeositeFile, GeoipFile, SmallGeoipFile }
+            .Where(needed.Contains).ToArray());
     }
 
     /// <summary>
@@ -444,14 +551,49 @@ public static class RoutingRules
     }
 
     /// <summary>
-    /// Guard first, then the mode order: bypass puts the process
-    /// rule before DNS so a bypassed process is never
-    /// DNS-hijacked; only-listed puts the listed-scoped DNS
-    /// hijack and preset before the process-to-exit rule, so a
-    /// listed app's DNS is answered by the core resolver and its
-    /// Iran/private traffic still goes direct, while unlisted
-    /// traffic falls through every scoped rule to the direct
-    /// catch-all. Off is DNS then preset, Android order.
+    /// The manual bypass rules for the shape, internal tags
+    /// only, geo-filtered by ManualIncludeGeo. Only-listed
+    /// scopes them to the validated listed processes: an
+    /// unscoped manual rule there would send unlisted apps
+    /// direct by name, the one road only-listed exists to
+    /// close, so the scope is built in, never optional.
+    /// </summary>
+    public static JsonArray BuildManualRules(RoutingOptions options)
+    {
+        var shape = Normalize(options);
+        if (options.Manual is not { } manual)
+        {
+            return new JsonArray();
+        }
+        var rules = ManualRouting.BuildRules(
+            manual, options.ManualIncludeGeo, shape.InternalTags);
+        if (options.SplitMode == SplitTunnelingMode.OnlyListed)
+        {
+            foreach (var node in rules)
+            {
+                node!.AsObject()["process"] =
+                    Strings(shape.Processes);
+            }
+        }
+        return rules;
+    }
+
+    /// <summary>
+    /// Guard first, then the mode order, Android CoreManager
+    /// order at the manual seam: the DNS rules (guest port-53
+    /// chained, internal hijack, domestic direct, resolver
+    /// upstream) ahead of manual, so the hijack still answers
+    /// internal DNS even for a manual resolver address, and
+    /// manual ahead of the preset, so the user's explicit
+    /// bypass wins over the preset's ads and UDP 443 blocks
+    /// for the named destination. Bypass puts the process rule
+    /// before DNS so a bypassed process is never DNS-hijacked;
+    /// only-listed puts the listed-scoped DNS hijack, manual
+    /// and preset before the process-to-exit rule, so a listed
+    /// app's DNS is answered by the core resolver and its
+    /// manual and Iran/private traffic still goes direct,
+    /// while unlisted traffic falls through every scoped rule
+    /// to the direct catch-all. Off is DNS, manual, preset.
     /// </summary>
     public static JsonArray BuildRules(RoutingOptions options)
     {
@@ -468,15 +610,18 @@ public static class RoutingRules
             case SplitTunnelingMode.BypassListed:
                 AddAll(BuildProcessRules(options));
                 AddAll(DnsConfig.BuildRules(options));
+                AddAll(BuildManualRules(options));
                 AddAll(BuildPresetRules(options));
                 break;
             case SplitTunnelingMode.OnlyListed:
                 AddAll(DnsConfig.BuildRules(options));
+                AddAll(BuildManualRules(options));
                 AddAll(BuildPresetRules(options));
                 AddAll(BuildProcessRules(options));
                 break;
             default:
                 AddAll(DnsConfig.BuildRules(options));
+                AddAll(BuildManualRules(options));
                 AddAll(BuildPresetRules(options));
                 break;
         }
@@ -719,6 +864,12 @@ public static class RoutingRules
             var process = rule["process"] == null
                 ? null
                 : StringsOf(rule["process"], $"routing rule {i} process");
+            // Manual scopes standing bring the domestic direct
+            // rule in either routing state, Android
+            // DnsConfig.buildRules(routingActive,
+            // hasManualDirect) shape.
+            var hasManualScopes =
+                ManualDomainScopes(options).Count > 0;
             switch (outbound)
             {
                 case DirectTag:
@@ -726,8 +877,9 @@ public static class RoutingRules
                         || inbound.Any(tag =>
                             !shape.InternalTags.Contains(tag)
                             && !(tag == DnsConfig.DomesticTag
-                                && options.Preset
-                                    == RoutingPresetMode.Iran)))
+                                && (options.Preset
+                                        == RoutingPresetMode.Iran
+                                    || hasManualScopes))))
                     {
                         throw new RoutingRulesException(
                             $"routing rule {i} goes direct from outside " +
@@ -783,13 +935,30 @@ public static class RoutingRules
                                 "only-listed mode");
                         }
                     }
-                    else if (options.Preset == RoutingPresetMode.Off)
+                    else if (options.Preset == RoutingPresetMode.Off
+                        && !HasManualDirect(options)
+                        && !hasManualScopes)
                     {
                         throw new RoutingRulesException(
                             $"routing rule {i} goes direct with no preset " +
-                            "built; that is not a built shape");
+                            "or manual list built; that is not a built shape");
+                    }
+                    // A direct match in only-listed is
+                    // process-scoped or it is a leak: preset
+                    // and manual matches alike. The plain
+                    // count-3 shapes (domestic rule, inverted
+                    // catch-all) are the only unscoped direct.
+                    if (options.SplitMode
+                            == SplitTunnelingMode.OnlyListed
+                        && process == null && rule.Count != 3)
+                    {
+                        throw new RoutingRulesException(
+                            $"routing rule {i} matches direct " +
+                            "unscoped in only-listed mode; " +
+                            "unlisted apps would take it");
                     }
                     RequireBuiltValues(rule, i, outbound, process != null);
+                    RequireOptionBoundDirectValues(rule, i, options);
                     break;
                 case BlockTag:
                     if (process != null
@@ -835,6 +1004,21 @@ public static class RoutingRules
                         throw new RoutingRulesException(
                             $"routing rule {i} blocks with no preset " +
                             "or guard built for that inbound");
+                    }
+                    // Preset blocks in only-listed are
+                    // process-scoped; only the guest guard
+                    // blocks unscoped there.
+                    if (options.SplitMode
+                            == SplitTunnelingMode.OnlyListed
+                        && process == null
+                        && (inbound == null
+                            || inbound.Any(tag =>
+                                tag != shape.GuestTag)))
+                    {
+                        throw new RoutingRulesException(
+                            $"routing rule {i} blocks unscoped " +
+                            "in only-listed mode; the unlisted " +
+                            "rest must never meet the preset");
                     }
                     RequireBuiltValues(rule, i, outbound, process != null);
                     break;
@@ -922,6 +1106,127 @@ public static class RoutingRules
         RequireBuiltValues(rule, index, outbound,
             rule["process"] is not null);
 
+    // A domain value the builders can emit: a preset string,
+    // or a manual entry that re-parses as exactly itself.
+    internal static bool IsBuiltDirectDomainValue(string value)
+    {
+        if (value is "geosite:private" or "domain:ir"
+            or "geosite:category-ir")
+        {
+            return true;
+        }
+        var parsed = ManualRouting.Parse(value);
+        return parsed.Invalid.Count == 0
+            && parsed.IpRules.Count == 0
+            && parsed.DomainRules.Count == 1
+            && parsed.DomainRules[0] == value;
+    }
+
+    // An ip value the builders can emit: a preset string, or
+    // a manual entry that re-parses as exactly itself after
+    // reversing the ext small-file rewrite. Any other ext:
+    // spelling is unbuilt and refused.
+    internal static bool IsBuiltDirectIpValue(string value)
+    {
+        var reversed = value switch
+        {
+            "ext:geoip-only-cn-private.dat:private" =>
+                "geoip:private",
+            "ext:geoip-only-cn-private.dat:cn" => "geoip:cn",
+            _ => value,
+        };
+        if (reversed.StartsWith("ext:",
+                StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var parsed = ManualRouting.Parse(reversed);
+        return parsed.Invalid.Count == 0
+            && parsed.DomainRules.Count == 0
+            && parsed.IpRules.Count == 1
+            && parsed.IpRules[0] == reversed;
+    }
+
+    // Option-bound half of the direct audit ValidateRules
+    // runs and ChainConfig cannot: match values must be ones
+    // this shape actually builds, the preset's for its mode
+    // or the manual list's under the geo verdict. A
+    // manual-looking value with no manual list standing, or
+    // a preset value with the preset off, is refused here
+    // even though it re-parses clean.
+    private static void RequireOptionBoundDirectValues(
+        JsonObject rule, int index, RoutingOptions options)
+    {
+        IReadOnlyList<string> Values(string key) => rule[key] == null
+            ? []
+            : StringsOf(rule[key], $"routing rule {index} {key}");
+        var ip = Values("ip");
+        var domain = Values("domain");
+        var source = Values("source");
+        var protocol = Values("protocol");
+        if (ip.Count == 0 && domain.Count == 0
+            && protocol.Count == 0)
+        {
+            return;
+        }
+        var allowedDomains = new HashSet<string>(
+            StringComparer.Ordinal);
+        var allowedIps = new HashSet<string>(
+            StringComparer.Ordinal);
+        if (options.Preset == RoutingPresetMode.Iran)
+        {
+            allowedDomains.UnionWith(
+                ["geosite:private", "domain:ir",
+                 "geosite:category-ir"]);
+            allowedIps.UnionWith(
+                ["ext:geoip-only-cn-private.dat:private",
+                 "geoip:ir"]);
+        }
+        else if (options.Preset == RoutingPresetMode.PrivateOnly)
+        {
+            allowedDomains.Add("geosite:private");
+            allowedIps.Add(
+                "ext:geoip-only-cn-private.dat:private");
+        }
+        if (options.Manual is { } manual)
+        {
+            foreach (var value in manual.DomainRules)
+            {
+                if (options.ManualIncludeGeo
+                    || !value.StartsWith("geosite:",
+                        StringComparison.Ordinal))
+                {
+                    allowedDomains.Add(value);
+                }
+            }
+            foreach (var value in manual.IpRules)
+            {
+                if (options.ManualIncludeGeo
+                    || !value.StartsWith("geoip:",
+                        StringComparison.Ordinal))
+                {
+                    allowedIps.Add(ManualRouting.RewriteGeoIp(value));
+                }
+            }
+        }
+        var sourceOk = source.Count == 0
+            || options.Preset != RoutingPresetMode.Off
+                && ip.All(value => value ==
+                    "ext:geoip-only-cn-private.dat:private")
+                && domain.All(value => value == "geosite:private")
+                && (ip.Count > 0 || domain.Count > 0);
+        if (domain.Any(value => !allowedDomains.Contains(value))
+            || ip.Any(value => !allowedIps.Contains(value))
+            || (protocol.Count > 0
+                && options.Preset != RoutingPresetMode.Iran)
+            || !sourceOk)
+        {
+            throw new RoutingRulesException(
+                $"routing rule {index} direct match values are " +
+                "not built by this routing shape");
+        }
+    }
+
     // Value audit beside the tag audit: a direct rule naming
     // 0.0.0.0/0 from an internal tag is still not a built shape.
     // Match values must be the preset's or guard's own strings.
@@ -965,13 +1270,30 @@ public static class RoutingRules
                 }
                 break;
             case DirectTag:
-                if (ip.Any(value => value is not
-                        ("ext:geoip-only-cn-private.dat:private" or "geoip:ir"))
-                    || domain.Any(value => value is not
-                        ("geosite:private" or "domain:ir"
-                            or "geosite:category-ir"))
+                // Match values are the preset's own strings or
+                // manual entries proven by re-parse: each value
+                // fed back through ManualRouting.Parse must
+                // come out as exactly itself, the ext rewrite
+                // reversed first for ip values. Anything else
+                // is an unbuilt direct match, 0.0.0.0/0
+                // included unless the user literally entered
+                // it, in which case it parses as itself and
+                // stands as their explicit order. Built rules
+                // never mix domain and ip, and the bittorrent
+                // protocol rule carries no other match.
+                if (ip.Any(value => !IsBuiltDirectIpValue(value))
+                    || domain.Any(value =>
+                        !IsBuiltDirectDomainValue(value))
+                    || ip.Distinct(StringComparer.Ordinal).Count()
+                        != ip.Count
+                    || domain.Distinct(StringComparer.Ordinal).Count()
+                        != domain.Count
+                    || (ip.Count > 0 && domain.Count > 0)
                     || source.Any(value => value != "127.0.0.1/32")
                     || protocol.Any(value => value != "bittorrent")
+                    || (protocol.Count > 0
+                        && (ip.Count > 0 || domain.Count > 0
+                            || source.Count > 0))
                     || port != null || network != null
                     || (ip.Count == 0 && domain.Count == 0
                         && protocol.Count == 0))
@@ -1235,8 +1557,10 @@ public static class RoutingRules
                 "split tunneling is on with no processes listed");
         }
 
+        ValidateManualAndDns(options);
         var hasDirectFeature = options.Preset != RoutingPresetMode.Off
-            || options.SplitMode != SplitTunnelingMode.Off;
+            || options.SplitMode != SplitTunnelingMode.Off
+            || HasManualDirect(options);
         if (hasDirectFeature && internalTags.Count == 0)
         {
             throw new RoutingRulesException(
@@ -1280,6 +1604,65 @@ public static class RoutingRules
         return new Normalized(
             Array.AsReadOnly(internalTags.ToArray()),
             guestTag, processes, bind);
+    }
+
+    // The parsed manual list and DNS choices, refused whole
+    // when hand-built past the parsers: every manual value
+    // must re-parse as exactly itself, distinct, inside the
+    // entry cap, so no builder ever emits a value the core
+    // or the validators would refuse beside live traffic.
+    // DNS custom text is bounded; the parser caps govern
+    // effect and invalid lines are the UI's to show, never a
+    // connect failure. Null modes and customs read as the
+    // defaults, the settings road.
+    private static void ValidateManualAndDns(RoutingOptions options)
+    {
+        const int maxDnsCustomLength = 8192;
+        if ((options.RemoteDnsCustom?.Length ?? 0)
+                > maxDnsCustomLength
+            || (options.DomesticDnsCustom?.Length ?? 0)
+                > maxDnsCustomLength
+            || (options.RemoteDnsMode?.Length ?? 0) > 64
+            || (options.DomesticDnsMode?.Length ?? 0) > 64)
+        {
+            throw new RoutingRulesException(
+                "DNS choice text is longer than a built shape carries");
+        }
+        if (options.Manual is not { } manual)
+        {
+            return;
+        }
+        if (manual.DomainRules is null || manual.IpRules is null
+            || manual.Invalid is null)
+        {
+            throw new RoutingRulesException(
+                "manual bypass list is missing its parsed shape");
+        }
+        if (manual.DomainRules.Count + manual.IpRules.Count
+            > ManualRouting.MaxEntries)
+        {
+            throw new RoutingRulesException(
+                $"manual bypass list holds more than {ManualRouting.MaxEntries} entries");
+        }
+        if (manual.DomainRules.Distinct(StringComparer.Ordinal).Count()
+                != manual.DomainRules.Count
+            || manual.IpRules.Distinct(StringComparer.Ordinal).Count()
+                != manual.IpRules.Count
+            || manual.DomainRules.Any(value =>
+                string.IsNullOrEmpty(value)
+                || !IsBuiltDirectDomainValue(value)
+                || value.StartsWith("ext:",
+                    StringComparison.Ordinal))
+            || manual.IpRules.Any(value =>
+                string.IsNullOrEmpty(value)
+                || value.StartsWith("ext:",
+                    StringComparison.Ordinal)
+                || !IsBuiltDirectIpValue(
+                    ManualRouting.RewriteGeoIp(value))))
+        {
+            throw new RoutingRulesException(
+                "manual bypass entries are not parsed manual values");
+        }
     }
 
     private static void RequireSecondaryRule(JsonObject rule, string what)

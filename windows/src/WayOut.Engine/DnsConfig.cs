@@ -11,13 +11,25 @@
 // no fakedns server and no fakedns destOverride, because an
 // unscoped fakedns would answer every name with a fake IP while
 // no rule exists to carry the domestic names it exists for.
+// Manual bypass domains join the fakedns and domestic scopes
+// in either routing state, and the remote and domestic server
+// lists are the user's preset or manual choices
+// (DnsPresets): remote servers ride the dns-module rule to
+// exit-out, reached through the chain, never direct, and the
+// +local shapes that would dial them direct are refused at
+// parse time. Domestic servers are one object per server
+// carrying the whole merged scope, skipFallback on every
+// object and finalQuery on the last only, the Android audit
+// shape. No scope at all means no fakedns server, no domestic
+// server and no fakedns destOverride.
 // The port-53 hijack feeds dns-out so app DNS entering TUN or
 // the local SOCKS is answered by the core resolver instead of
 // riding the exit as raw UDP an exit server may not relay.
 // Guest port-53 chains to the exit, never dns-out, so the
 // domestic localhost scope can never answer a guest from this
 // machine. Resolver upstream queries ride exit-out; domestic
-// queries go direct, routing active only. Private DNS on 853
+// queries go direct while routing is active or manual scopes
+// stand. Private DNS on 853
 // and DoH are ordinary TLS and chain like other traffic, named
 // here rather than silently assumed hijacked. No queryStrategy:
 // PattNG's shape, AAAA rides as resolvers give it.
@@ -31,47 +43,80 @@ public static class DnsConfig
     public const string ModuleTag = "dns-module";
     public const string DomesticTag = "domestic-dns";
 
-    private const string RemoteDns = "https://8.8.8.8/dns-query";
-    private const string DomesticDns = "localhost";
-
     public static bool RoutingActive(RoutingOptions options) =>
         options.Preset == RoutingPresetMode.Iran;
 
+    /// <summary>
+    /// The merged fakedns and domestic scope: preset direct
+    /// domains minus geosite:private while routing is active,
+    /// joined with the manual direct domain scopes under the
+    /// geo verdict, distinct, preset first, Android order.
+    /// Manual domains alone stand here with routing off.
+    /// </summary>
+    public static IReadOnlyList<string> DirectDomainScopes(
+        RoutingOptions options)
+    {
+        RoutingRules.ValidateOptions(options);
+        var preset = RoutingActive(options)
+            ? RoutingRules.DirectDomains()
+                .Where(domain => domain != "geosite:private")
+            : Enumerable.Empty<string>();
+        return Array.AsReadOnly(preset
+            .Concat(RoutingRules.ManualDomainScopes(options))
+            .Distinct(StringComparer.Ordinal).ToArray());
+    }
+
+    /// <summary>
+    /// True when a fakedns server stands in the section, so
+    /// serving inbound sniffing must carry fakedns in
+    /// destOverride exactly then, manual scopes included.
+    /// The App sniffing seam reads this, never RoutingActive
+    /// alone.
+    /// </summary>
+    public static bool HasFakednsScope(RoutingOptions options) =>
+        DirectDomainScopes(options).Count > 0;
+
+    /// <summary>True when manual domain scopes alone bring
+    /// the domestic resolver road, either routing state.</summary>
+    public static bool HasManualDomainScopes(
+        RoutingOptions options)
+    {
+        RoutingRules.ValidateOptions(options);
+        return RoutingRules.ManualDomainScopes(options).Count > 0;
+    }
+
     public static JsonObject BuildSection(RoutingOptions options)
     {
-        var active = RoutingActive(options);
+        var scopes = DirectDomainScopes(options);
         var servers = new JsonArray();
-        if (active)
+        if (scopes.Count > 0)
         {
-            var directDomains = RoutingRules.DirectDomains()
-                .Where(domain => domain != "geosite:private")
-                .ToArray();
             servers.Add(new JsonObject
             {
                 ["address"] = "fakedns",
-                ["domains"] = Strings(directDomains),
+                ["domains"] = Strings(scopes),
             });
-            var ruleDomains = RoutingRules.DirectRuleDomains()
-                .Select(domains => domains
-                    .Where(domain => domain != "geosite:private")
-                    .ToArray())
-                .Where(domains => domains.Length > 0)
-                .ToArray();
-            for (var i = 0; i < ruleDomains.Length; i++)
+            var domestic = DnsPresets.DomesticServers(
+                options.DomesticDnsMode, options.DomesticDnsCustom);
+            for (var i = 0; i < domestic.Count; i++)
             {
                 var server = new JsonObject
                 {
-                    ["address"] = DomesticDns,
-                    ["domains"] = Strings(ruleDomains[i]),
+                    ["address"] = domestic[i],
+                    ["domains"] = Strings(scopes),
                     ["skipFallback"] = true,
                 };
-                if (i == ruleDomains.Length - 1)
+                if (i == domestic.Count - 1)
                     server["finalQuery"] = true;
                 server["tag"] = DomesticTag;
                 servers.Add(server);
             }
         }
-        servers.Add(JsonValue.Create(RemoteDns));
+        foreach (var remote in DnsPresets.RemoteServers(
+                     options.RemoteDnsMode, options.RemoteDnsCustom))
+        {
+            servers.Add(JsonValue.Create(remote));
+        }
         return new JsonObject
         {
             ["servers"] = servers,
@@ -101,13 +146,7 @@ public static class DnsConfig
     // Android allowed set, never hijacked and never chained.
     public static JsonArray BuildRules(RoutingOptions options)
     {
-        if (!options.InternalInboundTags.Contains(
-                EngineConstants.LocalInboundTag) &&
-            !options.InternalInboundTags.Contains(TunInbound.TunTag))
-        {
-            throw new RoutingRulesException(
-                "DNS hijack needs an internal inbound tag");
-        }
+        RoutingRules.ValidateOptions(options);
         var rules = new JsonArray();
         if (options.LanGuestInboundTag is { } guest)
         {
@@ -140,7 +179,13 @@ public static class DnsConfig
                     ?? Array.Empty<string>()));
         }
         rules.Add(hijack);
-        if (RoutingActive(options))
+        // Domestic direct rides while routing is active or
+        // manual scopes stand, the states where a domestic
+        // server exists. Only-listed scopes the hijack above;
+        // manual scopes never widen it, and this rule names
+        // the resolver inbound only, never an app inbound.
+        if (RoutingActive(options)
+            || RoutingRules.ManualDomainScopes(options).Count > 0)
         {
             rules.Add(new JsonObject
             {
@@ -161,7 +206,7 @@ public static class DnsConfig
     // PattNG's hardcoded hosts map, verbatim and in its order:
     // resolving DNS provider hostnames never depends on a
     // resolver that is not up yet.
-    private static JsonObject Hosts()
+    internal static JsonObject Hosts()
     {
         string[] cisco = ["208.67.220.220", "208.67.222.222",
             "2620:119:35::35", "2620:119:53::53"];
