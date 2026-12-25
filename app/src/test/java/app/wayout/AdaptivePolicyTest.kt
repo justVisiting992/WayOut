@@ -236,7 +236,8 @@ class AdaptivePolicyTest {
         // fill-viewport scroller hops in whenever minimum
         // content height exceeds the window, any
         // orientation, split shape or font scale.
-        assertTrue(main.contains("mainFit.scrollFallback"))
+        assertTrue(main.contains("private fun applyMainMinimums(disconnected: Boolean)"))
+        assertFalse(main.contains("mainFit.scrollFallback"))
         assertTrue(main.contains("reservedDp = mainReservedDp()"))
         assertTrue(main.contains("mainFit.contentBudgetDp("))
         assertTrue(main.contains("landscapeScroll = mainLandscape"))

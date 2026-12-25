@@ -224,16 +224,23 @@ class VisualFixTest {
         assertTrue(right.contains("clipToPadding = false"))
         assertTrue(main.contains("mainRightColumn?.setPadding(0, 0, 0, endPad)"))
         assertTrue(main.contains("root.setPadding(0, 0, 0, endPad)"))
-        // Swipe up on any card always scrolls: weighted
-        // main sections stand wrap height plus weight,
-        // so the stack measures its true minimum and
-        // overflow is real scroll range, never invisible
-        // overflow past a fixed body with zero range.
-        assertFalse(main.contains(
-            "if (mainFit.scrollFallback) {\n" +
-                "                        LinearLayout.LayoutParams.WRAP_CONTENT",
-        ))
-        assertTrue(main.split("Wrap height plus weight").size == 8)
+        // Swipe up on any card always scrolls, and the
+        // hero and status card stand: weighted main
+        // sections stand zero height plus weight, the
+        // platform road inside an exact body. Wrap
+        // height plus weight broke it on device
+        // (2026-12-25): traffic took most of the
+        // screen, hero and status squeezed out. Scroll
+        // range comes from the stack and column
+        // minimum heights at their fit budgets, in
+        // every tier, raised by the navigation inset.
+        assertFalse(main.contains("Wrap height plus weight"))
+        assertTrue(main.split("Zero height plus weight").size == 8)
+        assertTrue(main.contains("root.minimumHeight = layoutDp("))
+        assertTrue(main.contains("private fun applyMainMinimums(disconnected: Boolean)"))
+        assertTrue(main.contains("applyMainMinimums(disconnected)"))
+        assertTrue(main.contains("mainStackRoot?.minimumHeight = if (disconnected)"))
+        assertFalse(main.contains("if (mainFit.scrollFallback) {"))
     }
 
     @Test

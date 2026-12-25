@@ -395,6 +395,8 @@ class MainActivity : Activity() {
     private lateinit var flagWashView: FlagWashView
     private lateinit var mainKeySection: FrameLayout
     private var mainRightColumn: LinearLayout? = null
+    private var mainStackRoot: LinearLayout? = null
+    private var mainEndPadPx: Int = 0
     private var mainTwoColumn: Boolean = false
     private val handler = Handler(Looper.getMainLooper())
     // Live overlays, so onDestroy can take every dialog window down
@@ -1042,6 +1044,8 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        mainStackRoot = root
+        mainEndPadPx = layoutDp(mainFit.rootPadDp + 4)
         // Portrait fits one screen: fit tiers step every
         // section minimum down and weights absorb the rest
         // (user order 2026-12-25). Landscape stands natural
@@ -1084,14 +1088,25 @@ class MainActivity : Activity() {
                         FrameLayout.LayoutParams.WRAP_CONTENT,
                     ),
                 )
-                if (mainFit.scrollFallback) {
-                    root.minimumHeight = layoutDp(
-                        mainFit.contentBudgetDp(
-                            mainTwoColumn,
-                            !notificationsGranted() && !notifNoteDismissed,
-                        ),
-                    )
-                }
+                // The stack minimum is its fit budget
+                // plus the end padding inside it, in
+                // every tier, not only sub-micro: when
+                // the budget exceeds the window the
+                // stack stands taller than the viewport
+                // and the scroller has real range, so
+                // swipe up on any card scrolls and the
+                // footer is reachable; when the budget
+                // fits, fill-viewport stretches the
+                // stack to the window exactly and the
+                // weighted sections share the spare.
+                // The inset listener raises this by the
+                // navigation inset with the end padding.
+                root.minimumHeight = layoutDp(
+                    mainFit.contentBudgetDp(
+                        mainTwoColumn,
+                        !notificationsGranted() && !notifNoteDismissed,
+                    ),
+                ) + layoutDp(mainFit.rootPadDp + 4)
             }
         }
         mainOuter.background = ambientBackground()
@@ -1127,11 +1142,13 @@ class MainActivity : Activity() {
                 sidePad + sideInset, 0,
             )
             val endPad = bars[3] + layoutDp(mainFit.rootPadDp + 4)
+            mainEndPadPx = endPad
             if (mainTwoColumn) {
                 mainRightColumn?.setPadding(0, 0, 0, endPad)
             } else {
                 root.setPadding(0, 0, 0, endPad)
             }
+            applyMainMinimums(apparentPhase() == Engine.Phase.OFF)
             insets
         }
 
@@ -2130,6 +2147,20 @@ class MainActivity : Activity() {
                 // clear of the pill at maximum scroll
                 // while cards draw behind it on the way.
                 setPadding(0, 0, 0, layoutDp(mainFit.rootPadDp + 4))
+                // Column minimum is its budget share
+                // plus the end padding, so a short
+                // landscape window scrolls the column
+                // at natural card heights instead of
+                // squeezing the weighted cards, and
+                // swipe up on any card takes the
+                // gesture. The inset listener raises
+                // this by the navigation inset.
+                minimumHeight = layoutDp(
+                    mainFit.contentBudgetDp(
+                        true,
+                        !notificationsGranted() && !notifNoteDismissed,
+                    ) - maxOf(mainFit.headerDp, 52) - mainFit.gapDp,
+                ) + layoutDp(mainFit.rootPadDp + 4)
             }
             mainRightColumn = rightColumn
             rightColumn.addView(
@@ -2152,21 +2183,21 @@ class MainActivity : Activity() {
                 statusCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     1.15f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2174,21 +2205,21 @@ class MainActivity : Activity() {
                 trafficCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     1.3f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2267,21 +2298,21 @@ class MainActivity : Activity() {
                 body,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     1f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2295,21 +2326,21 @@ class MainActivity : Activity() {
                 keySection,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     2.6f,
                 ),
             )
@@ -2335,21 +2366,21 @@ class MainActivity : Activity() {
                 statusCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     1.4f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2357,21 +2388,21 @@ class MainActivity : Activity() {
                 trafficCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     1.7f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2393,21 +2424,21 @@ class MainActivity : Activity() {
                 body,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    // Wrap height plus weight: natural
-                    // minimum first, extra height shared
-                    // by weight. A 0-height weighted
-                    // section inside a fixed body
-                    // overflowed past the body bottom
-                    // while the scroller measured zero
-                    // range, so swipe up on the cards
-                    // never scrolled and the footer sat
-                    // under the navigation dam
-                    // (device report 2026-12-25). Wrap
-                    // height makes the stack measure its
-                    // true minimum, and any overflow is
-                    // real scroll range the finger can
-                    // always take from any card.
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    // Zero height plus weight, the
+                    // platform road: the body height is
+                    // exact, so weights share it in the
+                    // standing proportions. Wrap height
+                    // plus weight broke that contract on
+                    // device (2026-12-25): the traffic
+                    // card took most of the screen and
+                    // the hero and status card were
+                    // squeezed out. Scroll range never
+                    // comes from wrap weights; it comes
+                    // from the stack minimum height
+                    // below, so overflow past the window
+                    // is real range the finger can take
+                    // from any card.
+                    0,
                     1f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -3583,6 +3614,37 @@ class MainActivity : Activity() {
         return optimistic
     }
 
+    /**
+     * Stack minimum height by phase: the fit budget plus
+     * end padding while the status and traffic cards
+     * stand, so overflow past the window is real scroll
+     * range; zero while disconnected, where only header,
+     * key, country and footer stand and fill-viewport
+     * gives the key the whole freed height with the
+     * country card and footer on screen, never below
+     * the fold behind a budget for collapsed cards.
+     */
+    private fun applyMainMinimums(disconnected: Boolean) {
+        val banner = !notificationsGranted() && !notifNoteDismissed
+        if (mainTwoColumn) {
+            mainRightColumn?.minimumHeight = if (disconnected) {
+                0
+            } else {
+                layoutDp(
+                    mainFit.contentBudgetDp(true, banner) -
+                        maxOf(mainFit.headerDp, 52) - mainFit.gapDp,
+                ) + mainEndPadPx
+            }
+        } else {
+            mainStackRoot?.minimumHeight = if (disconnected) {
+                0
+            } else {
+                layoutDp(mainFit.contentBudgetDp(false, banner)) +
+                    mainEndPadPx
+            }
+        }
+    }
+
     private fun refresh() {
         // One snapshot for the whole paint: engine threads
         // move phase, exit identity, ping and score under
@@ -3644,6 +3706,7 @@ class MainActivity : Activity() {
         // connecting over the old session still tearing
         // down reads plain Connecting, never the old line.
         val disconnected = displayPhase == Engine.Phase.OFF
+        applyMainMinimums(disconnected)
         if (::statusCard.isInitialized) {
             setVisibilityIfChanged(
                 statusCard,
