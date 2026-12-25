@@ -160,6 +160,10 @@ object CoreManager {
     @Synchronized
     fun init(context: Context) {
         appContext = context.applicationContext
+        // Encrypted-DNS list load rides init, before any
+        // serving build reads it. Soft failure inside:
+        // the hand seed stands alone.
+        EncryptedDns.load(context)
         if (inited) return
         initFailure?.let { failure ->
             // Latched, see initFailure: fail fast on the same

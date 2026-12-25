@@ -1831,6 +1831,13 @@ class WayOutVpnService : VpnService() {
             // keeps the direct IPv6 road untouched.
             .addAddress(TUN_IPV6, 126)
             .addDnsServer(TUN_DNS)
+            // Private IPv6 DNS beside the IPv4 one, same
+            // shape: a system query over IPv6 meets the
+            // port-53 hijack in the core instead of
+            // leaving beside the tunnel, and no known
+            // provider address stands for Chrome or
+            // Android to auto-upgrade.
+            .addDnsServer(TUN_DNS6)
         // The advertised DNS address is private, inside the
         // TUN subnet, so bypass-LAN public routes would
         // leave it outside: its /32 always rides the TUN,
@@ -1842,6 +1849,7 @@ class WayOutVpnService : VpnService() {
         // 2026-12-25); WhiteDNS advertises 198.18.0.2 in
         // its fake-ip range for the same reason.
         builder.addRoute(TUN_DNS, 32)
+        builder.addRoute(TUN_DNS6, 128)
         if (bypassLan) {
             // PattNG's bypass-LAN routes verbatim: public IPv4 space
             // only, so private and local addresses never enter the
@@ -3787,6 +3795,9 @@ class WayOutVpnService : VpnService() {
         // whatever destination a query names. Never a
         // known provider address: see raiseTun.
         private const val TUN_DNS = "172.19.0.2"
+        // IPv6 twin inside the TUN /126, answered by the
+        // same hijack whatever destination a query names.
+        private const val TUN_DNS6 = "fc00::172:19:0:2"
         // PattNG's fc00:: pattern for the TUN's IPv6 client address.
         private const val TUN_IPV6 = "fc00::172:19:0:1"
 

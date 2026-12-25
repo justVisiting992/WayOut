@@ -13,6 +13,16 @@ licenses/: Aether, AndroidLibXrayLite and Xray-core, Zeptun,
 hev-socks5-tunnel, CameraX, ZXing, and the Vazirmatn and
 Rajdhani fonts. Nothing in this file relicenses them.
 
+The encrypted-DNS bypass list bundled in
+app/src/main/assets/encrypted-dns-domains.txt and
+encrypted-dns-ips.txt is HaGeZi's Encrypted DNS Bypass
+list from https://github.com/hagezi/dns-blocklists,
+GPL-3.0 licensed, snapshot version and date in the
+domain file header. Its license text is
+licenses/hagezi-dns-blocklists-LICENSE.txt. A refreshed
+copy may replace the snapshot on the phone, from the
+same project, through the tunnel.
+
 Exit-country flag artwork is from yammadev/flag-icons
 (https://github.com/yammadev/flag-icons), MIT licensed,
 rasterized to WebP for the flag wash. Its license text is

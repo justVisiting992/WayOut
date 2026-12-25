@@ -181,12 +181,28 @@ import kotlinx.serialization.json.put
  *   nothing but encrypted DNS legitimately rides that
  *   port, and the known-endpoint-only shape left strict
  *   and unknown DoT hosts answering beside the dropdown.
+ *   The known-endpoint half is no longer a hand list:
+ *   EncryptedDns carries HaGeZi's maintained encrypted
+ *   DNS bypass list (3,582 domains, 1,444 IPv4 addresses
+ *   bundled, GPL-3.0, refreshed through the tunnel) over
+ *   a hand seed that keeps the IPv6 anycast addresses
+ *   and the endpoints the list misses, and counts the
+ *   blocked attempts by shape so the status line and
+ *   the log can name the bypass.
  * - IPv6: the dns section sets no queryStrategy, PattNG's
- *   shape, so AAAA answers ride as the resolvers give them,
- *   fakedns answers from its default pools, and the LAN
- *   inbound listens on IPv4 only (CoreManager), so LAN sharing
- *   has no IPv6 road at all. Whether an AAAA answer is usable
- *   depends on the TUN capture and the exit, outside this file.
+ *   shape, so AAAA answers ride as the resolvers give them
+ *   and fakedns answers from its default pools. The TUN
+ *   advertises a private IPv6 DNS beside the IPv4 one
+ *   (WayOutVpnService TUN_DNS6, routed /128 in every
+ *   state), so a system resolver query over IPv6 meets
+ *   the same port-53 hijack instead of leaving beside
+ *   the tunnel under bypass-LAN, and the 853 and 443
+ *   blocks match both families because a field rule with
+ *   no network condition matches TCP and UDP alike. The
+ *   LAN inbound listens on IPv4 only (CoreManager), so
+ *   LAN sharing has no IPv6 road at all. Whether an AAAA
+ *   answer is usable depends on the exit, outside this
+ *   file.
  */
 // File map: buildDnsSection (servers and hosts), dnsOutbound,
 // buildRules (hijack and resolver roads), hosts map. Pure JSON
@@ -240,8 +256,11 @@ object DnsConfig {
     // remote server builds fresh, once per serving build.
     private val dnsSectionActive: JsonObject by lazy { buildDnsSectionUncached(true, emptyList(), listOf(REMOTE_DNS)) }
     private val dnsSectionOff: JsonObject by lazy { buildDnsSectionUncached(false, emptyList(), listOf(REMOTE_DNS)) }
-    private val rulesActive: JsonArray by lazy { buildRulesUncached(true, false) }
-    private val rulesOff: JsonArray by lazy { buildRulesUncached(false, false) }
+    // Rules cache keyed by the encrypted-DNS list
+    // version: a refreshed list applies at the next
+    // serving rebuild, never mid-config.
+    @Volatile
+    private var rulesCache: Triple<String, Boolean, JsonArray>? = null
 
     /** Contract: immutable section for the routing state and manual scope; callers must not mutate it. */
     fun buildDnsSection(
@@ -449,46 +468,26 @@ object DnsConfig {
      * caller's shape; the domestic direct rule stands in every
      * state now, because the private localhost server does.
      */
-    fun buildRules(routingActive: Boolean, hasManualDirect: Boolean = false): JsonArray =
-        if (!hasManualDirect) {
-            if (routingActive) rulesActive else rulesOff
-        } else {
-            buildRulesUncached(routingActive, true)
+    fun buildRules(routingActive: Boolean, hasManualDirect: Boolean = false): JsonArray {
+        if (hasManualDirect) return buildRulesUncached(routingActive, true)
+        val version = EncryptedDns.version()
+        val cached = rulesCache
+        if (cached != null && cached.first == version &&
+            cached.second == routingActive
+        ) {
+            return cached.third
         }
+        val built = buildRulesUncached(routingActive, false)
+        rulesCache = Triple(version, routingActive, built)
+        return built
+    }
 
     // Known public encrypted-DNS endpoints blocked on the
-    // internal inbound (class doc): browser Secure DNS and
-    // opportunistic Private DNS defaults plus every preset
-    // provider's encrypted face. Domain rules ride the
-    // TLS and QUIC sniffing the internal inbound already
-    // does; address rules catch IP-literal DoH and DoT.
-    private val ENCRYPTED_DNS_DOMAINS = listOf(
-        "domain:dns.google", "domain:cloudflare-dns.com",
-        "domain:mozilla.cloudflare-dns.com", "domain:one.one.one.one",
-        "domain:dns.quad9.net", "domain:dns.adguard-dns.com",
-        "domain:dns.nextdns.io", "domain:doh.opendns.com",
-        "domain:dns.umbrella.com", "domain:doh.cleanbrowsing.org",
-        "domain:dns.controld.com", "domain:doh.mullvad.net",
-        "domain:dns.alidns.com", "domain:common.dot.dns.yandex.net",
-        "domain:doh.pub", "domain:dns.sse.cisco.com",
-        "domain:dns.umbrella.com", "domain:dns.sb", "domain:dns.cloudflare.com",
-        "domain:cloudflare-ech.com",
-    ).distinct()
-    private val ENCRYPTED_DNS_IPS = listOf(
-        "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
-        "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
-        "162.159.61.8", "172.64.41.8", "104.16.248.249", "104.16.249.249",
-        "2606:4700::6810:f8f9", "2606:4700::6810:f9f9",
-        "2a06:98c1:52::8", "2803:f800:53::8",
-        "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
-        "94.140.14.14", "94.140.15.15", "94.140.14.15", "94.140.15.16",
-        "208.67.222.222", "208.67.220.220", "2620:119:35::35", "2620:119:53::53",
-        "45.90.28.0", "45.90.30.0", "185.228.168.9", "185.228.168.10",
-        "76.76.2.0", "76.76.10.0", "194.242.2.2",
-        "223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1",
-        "77.88.8.8", "77.88.8.1", "1.12.12.12", "120.53.53.53",
-        "45.11.45.11", "185.222.222.222", "2a09::", "2a11::",
-    )
+    // internal inbound (class doc) come from EncryptedDns:
+    // HaGeZi's maintained list over the hand seed. Domain
+    // rules ride the TLS and QUIC sniffing the internal
+    // inbound already does; address rules catch IP-literal
+    // DoH and the ECH-hidden IPv6 anycast road.
 
     private fun buildRulesUncached(routingActive: Boolean, hasManualDirect: Boolean): JsonArray = buildJsonArray {
         // LAN guest DNS first: chained to the exit, never into
@@ -564,7 +563,7 @@ object DnsConfig {
                 put("outboundTag", "block")
                 put("port", "443")
                 put("inboundTag", strings(listOf("socks")))
-                put("domain", strings(ENCRYPTED_DNS_DOMAINS))
+                put("domain", strings(EncryptedDns.ruleDomains()))
             },
         )
         add(
@@ -573,7 +572,7 @@ object DnsConfig {
                 put("outboundTag", "block")
                 put("port", "443")
                 put("inboundTag", strings(listOf("socks")))
-                put("ip", strings(ENCRYPTED_DNS_IPS))
+                put("ip", strings(EncryptedDns.ruleIps()))
             },
         )
         // The domestic resolver's own queries go direct: the

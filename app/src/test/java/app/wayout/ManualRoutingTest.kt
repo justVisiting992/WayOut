@@ -4,6 +4,7 @@ package app.wayout
 
 import app.wayout.engine.DnsConfig
 import app.wayout.engine.DnsTest
+import app.wayout.engine.EncryptedDns
 import app.wayout.engine.ManualRouting
 import app.wayout.engine.RoutingRules
 import kotlinx.serialization.json.JsonArray
@@ -619,6 +620,45 @@ class ManualRoutingTest {
         assertTrue(blockedIps.contains("2606:4700::6810:f8f9"))
         assertTrue(blockedIps.contains("2606:4700::6810:f9f9"))
         assertFalse(blockedIps.contains("216.146.35.35"))
+        // Maintained list union: with the bundled
+        // snapshot installed, the same rules carry its
+        // thousands of domains and addresses over the
+        // seed, and the cache follows the list version.
+        val domainsFile = listOf(
+            java.io.File("src/main/assets/encrypted-dns-domains.txt"),
+            java.io.File("app/src/main/assets/encrypted-dns-domains.txt"),
+        ).first { it.isFile }
+        val ipsFile = listOf(
+            java.io.File("src/main/assets/encrypted-dns-ips.txt"),
+            java.io.File("app/src/main/assets/encrypted-dns-ips.txt"),
+        ).first { it.isFile }
+        try {
+            EncryptedDns.installForTest(
+                EncryptedDns.parse(
+                    domainsFile.readText(), ipsFile.readText(),
+                ),
+            )
+            val listed = DnsConfig.buildRules(routingActive = false)
+                .map { it.jsonObject }
+                .filter {
+                    it["outboundTag"]!!.jsonPrimitive.content == "block" &&
+                        it["inboundTag"]?.jsonArray
+                            ?.map { tag -> tag.jsonPrimitive.content } ==
+                        listOf("socks")
+                }
+            val listedDomains = listed[1]["domain"]!!.jsonArray
+                .map { it.jsonPrimitive.content }
+            assertTrue(listedDomains.size > 3_000)
+            assertTrue(listedDomains.contains("domain:doh.18bit.cn"))
+            assertTrue(listedDomains.contains("domain:cloudflare-ech.com"))
+            val listedIps = listed[2]["ip"]!!.jsonArray
+                .map { it.jsonPrimitive.content }
+            assertTrue(listedIps.size > 1_400)
+            assertTrue(listedIps.contains("2606:4700::6810:f8f9"))
+            assertFalse(listedIps.contains("216.146.35.35"))
+        } finally {
+            EncryptedDns.installForTest(null)
+        }
     }
 
     @Test
