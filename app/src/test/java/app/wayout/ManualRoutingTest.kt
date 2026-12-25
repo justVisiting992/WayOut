@@ -338,15 +338,15 @@ class ManualRoutingTest {
             ManualRouting.dnsPresetServers("quad9", ""),
         )
         assertEquals(
-            listOf("94.140.14.140", "94.140.14.141"),
+            listOf("tcp://94.140.14.140", "tcp://94.140.14.141"),
             ManualRouting.dnsPresetServers("adguard", ""),
         )
         assertEquals(
-            listOf("64.6.64.6", "64.6.65.6"),
+            listOf("tcp://64.6.64.6", "tcp://64.6.65.6"),
             ManualRouting.dnsPresetServers("verisign", ""),
         )
         assertEquals(
-            listOf("216.146.35.35", "216.146.36.36"),
+            listOf("tcp://216.146.35.35", "tcp://216.146.36.36"),
             ManualRouting.dnsPresetServers("dyn", ""),
         )
         // Unknown or stale mode, empty custom and all-invalid
@@ -359,9 +359,20 @@ class ManualRoutingTest {
         )
         // Some valid custom servers stand; refused ones are the
         // UI's to show from parseDns.
+        // A bare manual remote address rides TCP through
+        // the exit, never plain UDP (dnsPresetServers doc);
+        // a bare IPv6 address is bracketed in the shape.
         assertEquals(
-            listOf("1.1.1.1"),
+            listOf("tcp://1.1.1.1"),
             ManualRouting.dnsPresetServers("custom", "1.1.1.1\ntls://dns.example.com"),
+        )
+        assertEquals(
+            listOf("tcp://[2606:4700:4700::1111]"),
+            ManualRouting.dnsPresetServers("custom", "2606:4700:4700::1111"),
+        )
+        assertEquals(
+            listOf("https://dns.example.com/dns-query"),
+            ManualRouting.dnsPresetServers("custom", "https://dns.example.com"),
         )
     }
 

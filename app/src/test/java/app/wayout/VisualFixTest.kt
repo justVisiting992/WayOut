@@ -37,8 +37,9 @@ class VisualFixTest {
         // Scroll fallback wraps at the content budget.
         assertTrue(main.contains("mainFit.contentBudgetDp("))
         assertTrue(main.contains("root.minimumHeight = layoutDp("))
-        // Cards over the hero glow in both languages.
-        assertTrue(main.contains("rightColumn.bringToFront()"))
+        // Cards over the hero glow in both languages:
+        // the landscape scroll wrapper carries the column.
+        assertTrue(main.contains("rightScroll.bringToFront()"))
         // dp lengths round, hairlines never vanish.
         assertTrue(main.contains("coerceAtLeast(1)"))
         assertFalse(main.contains("(value * metrics.density).toInt()"))

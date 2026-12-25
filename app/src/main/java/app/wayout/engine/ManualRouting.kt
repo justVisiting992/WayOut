@@ -1235,16 +1235,50 @@ object ManualRouting {
             "cloudflare" -> listOf("https://1.1.1.1/dns-query")
             "google" -> listOf(AUTO_DNS)
             "quad9" -> listOf("https://9.9.9.9/dns-query")
-            // Plain pairs, reached through the tunnel: AdGuard
-            // unfiltered DoH exists, but its hostname has no
-            // hosts pin in DnsConfig, and an unpinned DoH host
-            // would need resolution before the resolver road
-            // stands. Dyn (Oracle recursive) and Verisign
-            // publish no DoH or DoT endpoint.
-            "adguard" -> listOf("94.140.14.140", "94.140.14.141")
-            "verisign" -> listOf("64.6.64.6", "64.6.65.6")
-            "dyn" -> listOf("216.146.35.35", "216.146.36.36")
-            "custom", "manual" -> parseDns(custom).servers.ifEmpty { listOf(AUTO_DNS) }
+            // Plain pairs, reached through the tunnel over
+            // TCP, never UDP: a bare address in the dns
+            // section is Xray's plain UDP client, and that
+            // UDP must relay through the serving exit, which
+            // many exits do not relay at all and the rest
+            // churn per query. Before the fakedns
+            // skipFallback leak fix (DnsConfig) foreign
+            // names never reached this road, the exit
+            // resolved them; with the selected resolver
+            // actually answering, a plain preset on UDP
+            // stalls every new lookup when the exit's UDP
+            // road dies, apps retransmit, and the watcher
+            // reads a dead chain and switches exits
+            // (device log 2026-12-25, Dyn selected: ping
+            // and trace timeouts, tx climbing, rx trickle,
+            // repeated switches). tcp:// is Xray's founded
+            // DNS-over-TCP server shape and rides the same
+            // dns-module rule through the exit as the DoH
+            // presets. AdGuard unfiltered DoH exists, but
+            // its hostname has no hosts pin in DnsConfig,
+            // and an unpinned DoH host would need
+            // resolution before the resolver road stands.
+            // Dyn (Oracle recursive) and Verisign publish
+            // no DoH or DoT endpoint.
+            "adguard" -> listOf("tcp://94.140.14.140", "tcp://94.140.14.141")
+            "verisign" -> listOf("tcp://64.6.64.6", "tcp://64.6.65.6")
+            "dyn" -> listOf("tcp://216.146.35.35", "tcp://216.146.36.36")
+            // A bare manual address is the same plain road
+            // and gets the same TCP shape; https, tcp and
+            // quic shapes stand as typed. Domestic manual
+            // servers keep the bare UDP shape: that road
+            // dials direct on the phone's own network,
+            // where UDP DNS is the native road.
+            "custom", "manual" -> parseDns(custom).servers
+                .map { server ->
+                    if ("://" in server) {
+                        server
+                    } else if (":" in server) {
+                        "tcp://[$server]"
+                    } else {
+                        "tcp://$server"
+                    }
+                }
+                .ifEmpty { listOf(AUTO_DNS) }
             else -> listOf(AUTO_DNS)
         }
 
