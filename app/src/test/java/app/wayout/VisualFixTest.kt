@@ -202,20 +202,38 @@ class VisualFixTest {
         // DNS header and DNS choices: seven call sites
         // beside the definition.
         assertTrue(main.split("selectorLabel(").size == 9)
-        // Footer clears the navigation area in portrait
-        // and landscape: gesture insets join the bar
-        // insets, and both main scrollers clip to their
-        // inset padding or column bounds instead of
-        // drawing the footer under the navigation bar.
-        assertTrue(main.contains("WindowInsets.Type.mandatorySystemGestures()"))
-        assertTrue(main.split("mandatorySystemGestures").size == 3)
+        // No bottom dam (user order 2026-12-25, remove
+        // it completely): gesture insets never fold into
+        // layout padding, the navigation bar is
+        // transparent with no contrast scrim, neither
+        // main scroller clips to padding, and the bottom
+        // inset rides inside the scrolled content as end
+        // padding so cards scroll behind the pill and
+        // the footer rests clear of it.
+        assertFalse(main.contains("mandatorySystemGestures"))
+        assertFalse(main.contains("systemGestures()"))
+        assertTrue(main.contains("window.navigationBarColor = Color.TRANSPARENT"))
+        assertTrue(main.contains("isNavigationBarContrastEnforced = false"))
         val outer = main.substringAfter("val mainOuter: View =")
             .substringBefore("mainOuter.background")
-        assertTrue(outer.contains("clipToPadding = true"))
+        assertTrue(outer.contains("clipToPadding = false"))
+        assertFalse(outer.contains("clipToPadding = true"))
         val right = main.substringAfter("val rightScroll = ScrollView(this).apply {")
             .substringBefore("if (L10n.isFa)")
-        assertTrue(right.contains("clipChildren = true"))
-        assertTrue(right.contains("clipToPadding = true"))
+        assertTrue(right.contains("clipChildren = false"))
+        assertTrue(right.contains("clipToPadding = false"))
+        assertTrue(main.contains("mainRightColumn?.setPadding(0, 0, 0, endPad)"))
+        assertTrue(main.contains("root.setPadding(0, 0, 0, endPad)"))
+        // Swipe up on any card always scrolls: weighted
+        // main sections stand wrap height plus weight,
+        // so the stack measures its true minimum and
+        // overflow is real scroll range, never invisible
+        // overflow past a fixed body with zero range.
+        assertFalse(main.contains(
+            "if (mainFit.scrollFallback) {\n" +
+                "                        LinearLayout.LayoutParams.WRAP_CONTENT",
+        ))
+        assertTrue(main.split("Wrap height plus weight").size == 8)
     }
 
     @Test

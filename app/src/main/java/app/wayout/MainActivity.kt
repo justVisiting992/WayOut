@@ -542,14 +542,16 @@ class MainActivity : Activity() {
     private fun alive(): Boolean = !isFinishing && !isDestroyed
 
     /**
-     * System bar, cutout and gesture insets as left, top,
-     * right, bottom. API 29 safe. The gesture types ride
-     * along because gesture navigation can report a zero
-     * system-bar bottom while its pill still overlays the
-     * footer (device report 2026-12-25, footer under the
-     * navigation bar with no scroll reaching it): the
-     * larger of the bar and gesture bottoms is the space
-     * content must clear, in portrait and landscape alike.
+     * System bar and cutout insets as left, top, right,
+     * bottom. API 29 safe. Gesture insets never ride
+     * along: they name the system's touch areas, not
+     * layout space, and folding the mandatory gesture
+     * bottom into padding built an opaque dam across
+     * the bottom of the screen that hid the country
+     * card and footer (device report 2026-12-25). The
+     * navigation bar is transparent, content scrolls
+     * behind it, and the bar bottom alone is the space
+     * the footer's resting place must clear.
      */
     @Suppress("DEPRECATION")
     private fun barInsets(insets: WindowInsets): IntArray =
@@ -558,16 +560,7 @@ class MainActivity : Activity() {
                 WindowInsets.Type.systemBars() or
                     WindowInsets.Type.displayCutout(),
             )
-            val gestures = insets.getInsets(
-                WindowInsets.Type.systemGestures() or
-                    WindowInsets.Type.mandatorySystemGestures(),
-            )
-            intArrayOf(
-                maxOf(bars.left, gestures.left),
-                maxOf(bars.top, gestures.top),
-                maxOf(bars.right, gestures.right),
-                maxOf(bars.bottom, gestures.bottom),
-            )
+            intArrayOf(bars.left, bars.top, bars.right, bars.bottom)
         } else {
             intArrayOf(
                 insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
@@ -943,12 +936,7 @@ class MainActivity : Activity() {
                 WindowInsets.Type.systemBars() or
                     WindowInsets.Type.displayCutout(),
             )
-            val gestures = windowInsets.getInsets(
-                WindowInsets.Type.systemGestures() or
-                    WindowInsets.Type.mandatorySystemGestures(),
-            )
-            maxOf(bars.top, gestures.top) +
-                maxOf(bars.bottom, gestures.bottom)
+            bars.top + bars.bottom
         } else if (lastBarInsetsPx[1] + lastBarInsetsPx[3] > 0) {
             lastBarInsetsPx[1] + lastBarInsetsPx[3]
         } else {
@@ -1030,7 +1018,14 @@ class MainActivity : Activity() {
         window.setBackgroundDrawable(ColorDrawable(palette.surface))
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = palette.surface
-        window.navigationBarColor = palette.surface
+        // Transparent navigation with no contrast scrim:
+        // content scrolls behind the pill, never under an
+        // opaque band (user order 2026-12-25, remove the
+        // bottom dam completely).
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+        }
         applySystemBarAppearance(window)
 
         // Edge to edge on every supported API level, so the root
@@ -1069,17 +1064,17 @@ class MainActivity : Activity() {
                 isFillViewport = true
                 overScrollMode = View.OVER_SCROLL_NEVER
                 clipChildren = false
-                // Clip to the inset padding: with
-                // clipToPadding off the scrolled stack drew
-                // into the bottom inset and the footer sat
-                // under the navigation bar, unreachable at
-                // max scroll (device report 2026-12-25).
-                // The padding already carries the bar and
-                // gesture insets, so the footer rests above
-                // the navigation area in both orientations
-                // and scroll hops in only past the minimum
-                // height, exactly as ordered.
-                clipToPadding = true
+                // Never clip to padding: clipping at the
+                // bottom inset drew the opaque dam across
+                // the screen that hid the country card
+                // (device report 2026-12-25). The bottom
+                // inset rides inside the scrolled content
+                // as its end padding instead, so cards
+                // scroll behind the transparent navigation
+                // bar and the footer rests above it at
+                // maximum scroll, reachable in both
+                // orientations.
+                clipToPadding = false
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 addView(
@@ -1107,19 +1102,36 @@ class MainActivity : Activity() {
         val sideMargin = layoutDp(if (mainTwoColumn) 24 else 16)
         val maxContent = layoutDp(if (mainTwoColumn) 1040 else DesignTokens.Component.MaxPanelWidthDp)
         val sidePad = maxOf(sideMargin, (windowWidthPx() - maxContent) / 2)
-        mainOuter.setPadding(sidePad, layoutDp(mainFit.rootPadDp), sidePad, layoutDp(mainFit.rootPadDp + 4))
+        mainOuter.setPadding(sidePad, layoutDp(mainFit.rootPadDp), sidePad, 0)
+        if (!mainTwoColumn) {
+            root.setPadding(0, 0, 0, layoutDp(mainFit.rootPadDp + 4))
+        }
         mainOuter.setOnApplyWindowInsetsListener { view, insets ->
             val bars = barInsets(insets)
             lastBarInsetsPx = bars
             // Equal side padding, larger inset both sides:
             // asymmetric padding shifts the capped content
             // column toward the smaller inset in landscape,
-            // the same stuck-right root the menus had.
+            // the same stuck-right root the menus had. No
+            // bottom padding on the outer view: a padded
+            // scroller clips or dams the stack at the
+            // navigation inset. The bottom inset is end
+            // padding inside the scrolled content (the
+            // stack in one column, the right column across
+            // two), so content draws behind the
+            // transparent navigation bar while scrolling
+            // and the footer rests clear of it at the end.
             val sideInset = maxOf(bars[0], bars[2])
             view.setPadding(
                 sidePad + sideInset, bars[1] + layoutDp(mainFit.rootPadDp),
-                sidePad + sideInset, bars[3] + layoutDp(mainFit.rootPadDp + 4),
+                sidePad + sideInset, 0,
             )
+            val endPad = bars[3] + layoutDp(mainFit.rootPadDp + 4)
+            if (mainTwoColumn) {
+                mainRightColumn?.setPadding(0, 0, 0, endPad)
+            } else {
+                root.setPadding(0, 0, 0, endPad)
+            }
             insets
         }
 
@@ -2013,8 +2025,9 @@ class MainActivity : Activity() {
         // lion-and-sun flag right after it in reading order, so
         // Persian mirrors the flag to the left of the words. It
         // is a fixed row in the stack, never an overlay: fit
-        // tiers keep it on screen, and the root insets keep it
-        // clear of the navigation bar. On a narrow window or at
+        // tiers keep it on screen, and the content end
+        // padding keeps its resting place clear of the
+        // transparent navigation bar. On a narrow window or at
         // a large font scale the sentence shrinks a little
         // instead of wrapping or pushing the flag off the row.
         val footerText = L10n.t("Made with love ♥️ in Iran")
@@ -2111,6 +2124,12 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 clipChildren = false
                 clipToPadding = false
+                // End padding inside the scrolled column:
+                // the inset listener raises it by the
+                // navigation inset, so the footer rests
+                // clear of the pill at maximum scroll
+                // while cards draw behind it on the way.
+                setPadding(0, 0, 0, layoutDp(mainFit.rootPadDp + 4))
             }
             mainRightColumn = rightColumn
             rightColumn.addView(
@@ -2133,11 +2152,21 @@ class MainActivity : Activity() {
                 statusCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1.15f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2145,11 +2174,21 @@ class MainActivity : Activity() {
                 trafficCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1.3f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2183,13 +2222,12 @@ class MainActivity : Activity() {
             val rightScroll = ScrollView(this).apply {
                 isFillViewport = true
                 overScrollMode = View.OVER_SCROLL_NEVER
-                // Clip to the column bounds: the root
-                // padding already reserves the navigation
-                // inset, and an unclipped column drew its
-                // footer into that reserve under the
-                // navigation bar in landscape.
-                clipChildren = true
-                clipToPadding = true
+                // No clip dam in landscape either: cards
+                // scroll behind the transparent navigation
+                // bar, the column end padding rests the
+                // footer clear of it.
+                clipChildren = false
+                clipToPadding = false
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 addView(
@@ -2229,11 +2267,21 @@ class MainActivity : Activity() {
                 body,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2247,11 +2295,21 @@ class MainActivity : Activity() {
                 keySection,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     2.6f,
                 ),
             )
@@ -2277,11 +2335,21 @@ class MainActivity : Activity() {
                 statusCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1.4f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2289,11 +2357,21 @@ class MainActivity : Activity() {
                 trafficCard,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1.7f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -2315,11 +2393,21 @@ class MainActivity : Activity() {
                 body,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    if (mainFit.scrollFallback) {
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    } else {
-                        0
-                    },
+                    // Wrap height plus weight: natural
+                    // minimum first, extra height shared
+                    // by weight. A 0-height weighted
+                    // section inside a fixed body
+                    // overflowed past the body bottom
+                    // while the scroller measured zero
+                    // range, so swipe up on the cards
+                    // never scrolled and the footer sat
+                    // under the navigation dam
+                    // (device report 2026-12-25). Wrap
+                    // height makes the stack measure its
+                    // true minimum, and any overflow is
+                    // real scroll range the finger can
+                    // always take from any card.
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
                     1f,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
@@ -11381,6 +11469,13 @@ class MainActivity : Activity() {
         // NullPointerException inside PhoneWindow (device
         // logcat 2026-12-25, five identical fatals).
         val decor = target.decorView
+        if (Build.VERSION.SDK_INT >= 29) {
+            // No platform contrast scrim behind the
+            // transparent navigation bar on any window:
+            // the scrim read as the bottom band hiding
+            // content (device report 2026-12-25).
+            target.isNavigationBarContrastEnforced = false
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             val controller = target.insetsController
             val lightBars = if (!darkMode) {
