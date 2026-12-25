@@ -60,6 +60,12 @@ object CoreManager {
     // dial it without auth, so it never carries the LAN
     // credentials. The shared LAN inbound defaults to 11080.
     const val SOCKS_PORT = 11079
+    // Loopback SOCKS for the DNS test button alone: its
+    // port-53 road chains to the exit (DnsConfig rules)
+    // instead of meeting the hijack, so a plain preset
+    // server can be proven through the tunnel. LAN sharing
+    // refuses this port like the other internal ports.
+    const val DNS_TEST_PORT = 11077
     // Legacy access log name, deleted wherever found: the access
     // log is off now (see servingConfig), so no file of that name
     // may keep a previous build's destinations on disk.
@@ -2505,6 +2511,28 @@ object CoreManager {
                             )
                         },
                     )
+                    // DNS test inbound: loopback, no auth, no
+                    // sniffing, so a test query keeps its named
+                    // destination and chains by the DnsConfig
+                    // test rules. Same loopback exposure class
+                    // as the internal inbound above; its rules
+                    // carry port 53 to the exit and block the
+                    // rest, so it is not a second general road.
+                    add(
+                        buildJsonObject {
+                            put("tag", DnsConfig.DNS_TEST_TAG)
+                            put("listen", "127.0.0.1")
+                            put("port", DNS_TEST_PORT)
+                            put("protocol", "socks")
+                            put(
+                                "settings",
+                                buildJsonObject {
+                                    put("auth", "noauth")
+                                    put("udp", true)
+                                },
+                            )
+                        },
+                    )
                     // PattNG proxy sharing copy (configureInbounds):
                     // sharing on drops the loopback listen so the
                     // SOCKS inbound binds every interface, the port
@@ -2591,6 +2619,7 @@ object CoreManager {
                                     ':' !in user
                             when {
                                 lanPort !in 1..65535 || lanPort == SOCKS_PORT ||
+                                    lanPort == DNS_TEST_PORT ||
                                     lanPort == AetherSupervisor.PORT -> {
                                     LivingLog.log(
                                         "CHAIN",

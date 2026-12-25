@@ -72,11 +72,26 @@ class FlagWashPolicyTest {
         assertEquals(0f, scrim.last(), 0.001f)
         assertTrue(FlagWashPolicy.TEXT_WIDTH_FRACTION <= 0.62f)
         assertTrue(FlagWashPolicy.FLAG_WIDTH_FRACTION in 0.5f..0.65f)
-        // The mask melts at the text-side edge and stands
-        // full at the trailing end.
+        // The mask melts from zero at the text-side edge,
+        // no hard line where the fitted rect begins, and
+        // stands full at the trailing end.
         val alphas = FlagWashPolicy.flagAlphas(320)
-        assertTrue(alphas.first() in 0.6f..0.75f)
+        assertEquals(0f, alphas.first(), 0.001f)
         assertEquals(1f, alphas.last(), 0.001f)
+        assertTrue(alphas[alphas.size - 2] >= 0.9f)
+        for (i in 1 until alphas.size) {
+            assertTrue(alphas[i] > alphas[i - 1])
+            assertTrue(
+                FlagWashPolicy.STOP_POSITIONS[i] >
+                    FlagWashPolicy.STOP_POSITIONS[i - 1],
+            )
+        }
+        // Top and bottom edges melt too, body full.
+        assertTrue(FlagWashPolicy.VERTICAL_ALPHAS.first() < 0.5f)
+        assertTrue(FlagWashPolicy.VERTICAL_ALPHAS.last() < 0.5f)
+        assertEquals(
+            1f, FlagWashPolicy.VERTICAL_ALPHAS[1], 0.001f,
+        )
     }
 
     @Test
@@ -133,7 +148,7 @@ class FlagWashPolicyTest {
         )
         val main = mainCandidates.first { it.exists() }.readText()
         val cardBlock = main.substringAfter("val countryPalette")
-            .substringBefore("countryCard.setOnClickListener")
+            .substringBefore("countryCard.setHapticClickListener")
         assertTrue(cardBlock.contains("DesignTokens.ThemeMode.DARK"))
         assertTrue(cardBlock.contains("countryPalette.surfaceContainer"))
         assertTrue(cardBlock.contains("setTextColor(countryPalette.onSurface)"))
@@ -221,7 +236,7 @@ class FlagWashPolicyTest {
         // Country row wraps; no MATCH_PARENT height row or
         // spacer stands inside the country card again.
         val cardBlock = main.substringAfter("val countryCard = FrameLayout")
-            .substringBefore("countryCard.setOnClickListener")
+            .substringBefore("countryCard.setHapticClickListener")
         assertTrue(cardBlock.contains("FrameLayout.LayoutParams.WRAP_CONTENT"))
         assertEquals(
             1,

@@ -272,6 +272,7 @@ class MainActivity : Activity() {
     // button. Null until the first refresh, so opening the app on an
     // already connected session stays silent.
     private var lastHapticPhase: Engine.Phase? = null
+    private var suppressHapticOnce: View? = null
     private var lastHeroTapMs: Long = 0L
     // Instant decor (user order): a press repaints the key at once,
     // the engine job runs behind it. The optimistic phase paints
@@ -1040,7 +1041,7 @@ class MainActivity : Activity() {
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Chip + 4),
             )
-            setOnClickListener { showShareProxyPanel() }
+            setHapticClickListener { showShareProxyPanel() }
         }
         addPressScale(shareProxyButton)
         headerRow.addView(
@@ -1061,7 +1062,7 @@ class MainActivity : Activity() {
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Chip + 4),
             )
-            setOnClickListener { showAboutPanel() }
+            setHapticClickListener { showAboutPanel() }
         }
         addPressScale(aboutButton)
         headerRow.addView(
@@ -1080,7 +1081,7 @@ class MainActivity : Activity() {
                 rounded(palette.surfaceContainer, DesignTokens.Radius.Chip + 4, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Chip + 4),
             )
-            setOnClickListener { showSettingsPanel() }
+            setHapticClickListener { showSettingsPanel() }
         }
         addPressScale(settingsButton)
         headerRow.addView(
@@ -1202,11 +1203,7 @@ class MainActivity : Activity() {
             // platform step stronger than a plain click, CONFIRM on
             // API 30+, LONG_PRESS below, because VIRTUAL_KEY read as
             // only a faint tick on device.
-            setOnClickListener {
-                performHapticFeedback(
-                    if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
-                    else HapticFeedbackConstants.LONG_PRESS,
-                )
+            setHapticClickListener {
                 lastHeroTapMs = android.os.SystemClock.elapsedRealtime()
                 toggle()
             }
@@ -1299,7 +1296,7 @@ class MainActivity : Activity() {
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
             contentDescription = L10n.t("Status. Tap for this session's steps.")
-            setOnClickListener { showHistorySheet() }
+            setHapticClickListener { showHistorySheet() }
         }
         addPressScale(statusView)
         statusRow.addView(
@@ -1329,7 +1326,7 @@ class MainActivity : Activity() {
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
             contentDescription = L10n.t("Next exit. Switch to another checked exit.")
-            setOnClickListener {
+            setHapticClickListener {
                 if (Engine.blockingHold &&
                     !announcementPowerBlocked()
                 ) {
@@ -1398,7 +1395,7 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             contentDescription =
                 L10n.t("Notifications are off. Tap to allow the persistent notification.")
-            setOnClickListener { askNotificationsAgain() }
+            setHapticClickListener { askNotificationsAgain() }
         }
         notifNote.addView(
             TextView(this).apply {
@@ -1417,7 +1414,7 @@ class MainActivity : Activity() {
             minimumWidth = mainBox()
             minimumHeight = mainBox()
             contentDescription = L10n.t("Close")
-            setOnClickListener {
+            setHapticClickListener {
                 notifNoteDismissed = true
                 preservedNotifDismissed = true
                 notifDismissedPowerGen = Engine.powerIntentGeneration()
@@ -1480,7 +1477,7 @@ class MainActivity : Activity() {
             minimumHeight = mainBox()
             contentDescription = L10n.t("Save this exit")
             visibility = View.INVISIBLE
-            setOnClickListener {
+            setHapticClickListener {
                 Engine.toggleStarActive(this@MainActivity)
                 refresh()
             }
@@ -1494,7 +1491,7 @@ class MainActivity : Activity() {
             minimumHeight = mainBox()
             contentDescription = L10n.t("Pin this exit")
             visibility = View.INVISIBLE
-            setOnClickListener {
+            setHapticClickListener {
                 Engine.togglePinActive(this@MainActivity)
                 refresh()
             }
@@ -1582,7 +1579,7 @@ class MainActivity : Activity() {
         )
         line3Row.minimumHeight = layoutDp(mainFit.statusLine3Dp)
         statusCard.addView(line3Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        statusCard.setOnClickListener { showCleannessSheet() }
+        statusCard.setHapticClickListener { showCleannessSheet() }
 
         // Traffic widget (user redesign, 2026-12-13): only two
         // rectangles, SPEED and TOTAL, each with its word rotated
@@ -1606,7 +1603,7 @@ class MainActivity : Activity() {
             setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
             isClickable = true
             contentDescription = L10n.t("Traffic. Tap for speed test.")
-            setOnClickListener { showSpeedTestSheet() }
+            setHapticClickListener { showSpeedTestSheet() }
         }
         fun tintOf(color: Int): Int = Color.argb(
             if (darkMode) 36 else 24, Color.red(color), Color.green(color), Color.blue(color),
@@ -1907,7 +1904,7 @@ class MainActivity : Activity() {
                 1f - FlagWashPolicy.TEXT_WIDTH_FRACTION,
             ).apply { gravity = Gravity.CENTER_VERTICAL },
         )
-        countryCard.setOnClickListener { showCountryDialog() }
+        countryCard.setHapticClickListener { showCountryDialog() }
         addPressScale(countryCard)
 
         // Footer at the very bottom, under the country card
@@ -2791,6 +2788,42 @@ class MainActivity : Activity() {
      * listener never consumes the event, so clicks and ripples behave
      * exactly as before.
      */
+    /**
+     * The one button haptic (user orders 2026-12-25): every
+     * button, tab, chip, header icon, card, entry, selector
+     * and dialogue action in the app plays the main power
+     * button haptic exactly, CONFIRM on API 30+, LONG_PRESS
+     * below, once per tap. Every click listener goes through
+     * setHapticClickListener; the only plain setOnClickListener
+     * sites left are the switch rows, whose flip buzzes once
+     * in the checked-change road instead, so a row tap and a
+     * direct switch tap each buzz exactly once, never twice.
+     * The expand road (animateSubmenuBody) is silent: the
+     * tap that opened or closed the card already buzzed here.
+     */
+    private fun View.playMainHaptic() {
+        performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= 30) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.LONG_PRESS
+            },
+        )
+    }
+
+    private fun View.setHapticClickListener(action: () -> Unit) {
+        setOnClickListener {
+            // A programmatic click with no finger behind it
+            // (the restored cleanness check) must not buzz.
+            if (suppressHapticOnce === this) {
+                suppressHapticOnce = null
+            } else {
+                playMainHaptic()
+            }
+            action()
+        }
+    }
+
     private fun addPressScale(view: View) {
         view.setOnTouchListener { v, event ->
             if (ValueAnimator.areAnimatorsEnabled()) {
@@ -4337,7 +4370,7 @@ class MainActivity : Activity() {
             dragZone.contentDescription = L10n.t("Close sheet")
             // A modal sheet's handle closes by dragging down
             // only, never by tap (user order 2026-12-17).
-            if (!modal) dragZone.setOnClickListener { dismiss() }
+            if (!modal) dragZone.setHapticClickListener { dismiss() }
             sheet.addView(
                 dragZone,
                 LinearLayout.LayoutParams(
@@ -6187,7 +6220,7 @@ class MainActivity : Activity() {
                     null,
                     rounded(Color.WHITE, DesignTokens.Radius.Card),
                 )
-                setOnClickListener { onClick() }
+                setHapticClickListener { onClick() }
             }
         }
         row.addView(
@@ -6361,7 +6394,7 @@ class MainActivity : Activity() {
         session.addOnDismissStarted {
             if (aboutUpdateSubtitle === builtSubtitle) aboutUpdateSubtitle = null
         }
-        checkRow.setOnClickListener { checkForUpdates(builtSubtitle) }
+        checkRow.setHapticClickListener { checkForUpdates(builtSubtitle) }
         links.addView(checkRow)
 
         // The legacy network-off memory gates nothing: one
@@ -6544,7 +6577,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        card.setOnClickListener { onTap() }
+        card.setHapticClickListener { onTap() }
         return card
     }
 
@@ -6772,7 +6805,7 @@ class MainActivity : Activity() {
                 states,
                 rounded(palette.onPrimary, DesignTokens.Radius.Full),
             )
-            setOnClickListener {
+            setHapticClickListener {
                 val clipboard = getSystemService(
                     Context.CLIPBOARD_SERVICE,
                 ) as ClipboardManager
@@ -7440,7 +7473,7 @@ class MainActivity : Activity() {
                     rounded(Color.WHITE, DesignTokens.Radius.Full),
                 )
             }
-            setOnClickListener { if (!dismissLocked) session.dismiss() }
+            setHapticClickListener { if (!dismissLocked) session.dismiss() }
         }
         addPressScale(gotItButton)
         buttons.addView(
@@ -7465,7 +7498,7 @@ class MainActivity : Activity() {
                 minWidth = 0
                 setPadding(pctW(0.04f), 0, pctW(0.04f), 0)
                 background = filledOnGlow()
-                setOnClickListener {
+                setHapticClickListener {
                     if (isDonationAction) {
                         // Support resolves the announcement for
                         // good, marked dismissed before the
@@ -7667,7 +7700,7 @@ class MainActivity : Activity() {
                 states,
                 rounded(palette.onPrimary, DesignTokens.Radius.Full),
             )
-            setOnClickListener { session.dismiss() }
+            setHapticClickListener { session.dismiss() }
         }
         addPressScale(gotItButton)
         buttons.addView(
@@ -7776,7 +7809,7 @@ class MainActivity : Activity() {
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
-            setOnClickListener {
+            setHapticClickListener {
                 UpdatePrefs.setDismissedVersion(this@MainActivity, info.version)
                 // Later is an answer: no owed retry and no
                 // pending offer may resurrect this version
@@ -7811,7 +7844,7 @@ class MainActivity : Activity() {
                 states,
                 rounded(palette.onPrimary, DesignTokens.Radius.Full),
             )
-            setOnClickListener {
+            setHapticClickListener {
                 openExternal(info.apkUrl.ifEmpty { info.releaseUrl })
                 session.dismiss()
             }
@@ -8087,7 +8120,7 @@ class MainActivity : Activity() {
                 null,
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
-            setOnClickListener { onClick() }
+            setHapticClickListener { onClick() }
         }
         addPressScale(button)
         return button
@@ -8121,7 +8154,10 @@ class MainActivity : Activity() {
             arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
             intArrayOf(palette.primary, palette.surfaceContainerHigh),
         )
-        setOnCheckedChangeListener { _, isChecked -> onChange(isChecked) }
+        setOnCheckedChangeListener { _, isChecked ->
+            playMainHaptic()
+            onChange(isChecked)
+        }
     }
 
     /** One settings row: a label taking the row's width, a switch at its right. The routing row's shape. */
@@ -8412,7 +8448,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 contentDescription = L10n.t("Back to settings")
-                setOnClickListener {
+                setHapticClickListener {
                     updateAppsState()
                     currentSubpage = null
                     swapContent(content)
@@ -8525,7 +8561,7 @@ class MainActivity : Activity() {
                 }
                 markCheck()
                 row.addView(check)
-                row.setOnClickListener {
+                row.setHapticClickListener {
                     if (entry.packageName in stagedPerAppSet) {
                         stagedPerAppSet.remove(entry.packageName)
                     } else {
@@ -8579,7 +8615,7 @@ class MainActivity : Activity() {
                         minHeight = dp(DesignTokens.Component.MinTouchDp)
                         setTextColor(palette.primary)
                         contentDescription = L10n.t("Show more apps")
-                        setOnClickListener {
+                        setHapticClickListener {
                             shownCount += pageSize
                             renderRows()
                         }
@@ -8740,11 +8776,13 @@ class MainActivity : Activity() {
             // settings with sharing off. Off keeps the saved port.
             val parsedPort = stagedLanPort.trim().toIntOrNull()
             if (stagedLanSharing && (parsedPort == null || parsedPort !in 1..65535 ||
-                    parsedPort == CoreManager.SOCKS_PORT || parsedPort == AetherSupervisor.PORT)
+                    parsedPort == CoreManager.SOCKS_PORT ||
+                    parsedPort == CoreManager.DNS_TEST_PORT ||
+                    parsedPort == AetherSupervisor.PORT)
             ) {
                 Toast.makeText(
                     this@MainActivity,
-                    L10n.t("Port must be 1 to 65535, not ${CoreManager.SOCKS_PORT} or ${AetherSupervisor.PORT}"),
+                    L10n.t("Port must be 1 to 65535, not ${CoreManager.SOCKS_PORT}, ${CoreManager.DNS_TEST_PORT} or ${AetherSupervisor.PORT}"),
                     Toast.LENGTH_LONG,
                 ).show()
                 return@panelIconButton
@@ -8756,6 +8794,7 @@ class MainActivity : Activity() {
             } else {
                 parsedPort?.takeIf {
                     it in 1..65535 && it != CoreManager.SOCKS_PORT &&
+                        it != CoreManager.DNS_TEST_PORT &&
                         it != AetherSupervisor.PORT
                 } ?: Engine.lanPort(this@MainActivity)
             }
@@ -8945,7 +8984,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 contentDescription = L10n.t(title)
-                setOnClickListener {
+                setHapticClickListener {
                     // Open state, not visibility: a collapsing
                     // section is still visible, and reading
                     // visibility made a re-tap collapse it again.
@@ -9041,7 +9080,7 @@ class MainActivity : Activity() {
                 if (BatteryReliability.isUnrestricted(this@MainActivity)) View.GONE
                 else View.VISIBLE
             contentDescription = L10n.t("Disable battery optimization")
-            setOnClickListener {
+            setHapticClickListener {
                 BatteryReliability.openBatterySettings(this@MainActivity)
             }
         }
@@ -9141,7 +9180,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 contentDescription = label
-                setOnClickListener {
+                setHapticClickListener {
                     stagedLanguage = lang
                     markLanguages()
                 }
@@ -9246,7 +9285,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 contentDescription = L10n.t(mode.displayName) + L10n.t(" theme")
-                setOnClickListener {
+                setHapticClickListener {
                     stagedTheme = mode
                     markThemes()
                     refreshAccentSwatchesHook()
@@ -9385,7 +9424,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 contentDescription = L10n.t(accent.displayName) + L10n.t(" color theme")
-                setOnClickListener {
+                setHapticClickListener {
                     stagedAccent = accent
                     markAccents()
                     refreshAccentSwatchesHook()
@@ -9439,7 +9478,7 @@ class MainActivity : Activity() {
                 minimumHeight = dp(DesignTokens.Component.MinTouchDp)
                 setPadding(dp(DesignTokens.Space.S1), dp(12), dp(DesignTokens.Space.S1), dp(12))
                 contentDescription = label
-                setOnClickListener { stagedVpnMode = vpn; markModes() }
+                setHapticClickListener { stagedVpnMode = vpn; markModes() }
             }
             addPressScale(row)
             row.addView(TextView(this).apply {
@@ -9485,7 +9524,7 @@ class MainActivity : Activity() {
             minimumHeight = dp(DesignTokens.Component.MinTouchDp)
             setPadding(0, dp(12), 0, dp(12))
             contentDescription = L10n.t("Always-on VPN")
-            setOnClickListener {
+            setHapticClickListener {
                 val opened = runCatching {
                     startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
                 }.isSuccess
@@ -9536,7 +9575,7 @@ class MainActivity : Activity() {
         // Mode clicks refresh the kill switch row beside the
         // radio marks.
         for ((index, row) in modeRows.withIndex()) {
-            row.setOnClickListener {
+            row.setHapticClickListener {
                 stagedVpnMode = index == 0
                 markModes()
                 refreshKillSwitchRow()
@@ -9671,7 +9710,7 @@ class MainActivity : Activity() {
                 palette.surfaceContainer, DesignTokens.Radius.Card, palette.outlineVariant,
             )
             contentDescription = L10n.t("Share log. Addresses and destinations redacted.")
-            setOnClickListener {
+            setHapticClickListener {
                 val stagedSnapshot = listOf(
                     stagedRoutingEnabled, stagedBypassLan, stagedVpnMode,
                     stagedKillSwitch,
@@ -9716,7 +9755,7 @@ class MainActivity : Activity() {
                         L10n.t("Unsaved settings will be discarded. Tap Share log again to continue."),
                         Toast.LENGTH_LONG,
                     ).show()
-                    return@setOnClickListener
+                    return@setHapticClickListener
                 }
                 session.dismiss()
                 shareLog()
@@ -9787,6 +9826,7 @@ class MainActivity : Activity() {
                 intArrayOf(palette.primary, palette.surfaceContainerHigh),
             )
             setOnCheckedChangeListener { _, isChecked ->
+                playMainHaptic()
                 stagedRoutingEnabled = isChecked
                 dnsStatusRefresh?.invoke()
             }
@@ -9872,7 +9912,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                 background = states
                 contentDescription = L10n.t(source.displayName)
-                setOnClickListener {
+                setHapticClickListener {
                     stagedGeoSource = source.id
                     markSources()
                 }
@@ -9912,11 +9952,11 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
             background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.onPrimary, DesignTokens.Radius.Full))
-            setOnClickListener {
-                if (updating) return@setOnClickListener
+            setHapticClickListener {
+                if (updating) return@setHapticClickListener
                 if (stagedGeoSource != Engine.geoSource(this@MainActivity)) {
                     status.text = L10n.t("Save settings first, then update routing data.")
-                    return@setOnClickListener
+                    return@setHapticClickListener
                 }
                 updating = true
                 isEnabled = false
@@ -10193,7 +10233,7 @@ class MainActivity : Activity() {
                     palette.outlineVariant,
                 )
                 contentDescription = L10n.t(label)
-                setOnClickListener {
+                setHapticClickListener {
                     open = !open
                     animateSubmenuBody(list, open)
                     chevron.animate().rotation(if (open) 180f else 0f)
@@ -10233,7 +10273,7 @@ class MainActivity : Activity() {
                     )
                     states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                     background = states
-                    setOnClickListener {
+                    setHapticClickListener {
                         onPick(choice.first)
                         markRows()
                         open = false
@@ -10414,14 +10454,14 @@ class MainActivity : Activity() {
             if (animate) {
                 // Only the box that changed animates; the
                 // other must not flash on every pick.
-                // No haptic here: the dropdown list close
-                // riding the same pick already buzzed, and
+                // No haptic here: the pick tap already
+                // buzzed once in setHapticClickListener, and
                 // two buzzes for one tap read as a fault.
                 if ((remoteManualBox.visibility == View.VISIBLE) != remoteManual) {
-                    animateSubmenuBody(remoteManualBox, remoteManual, haptic = false)
+                    animateSubmenuBody(remoteManualBox, remoteManual)
                 }
                 if ((domesticManualBox.visibility == View.VISIBLE) != domesticManual) {
-                    animateSubmenuBody(domesticManualBox, domesticManual, haptic = false)
+                    animateSubmenuBody(domesticManualBox, domesticManual)
                 }
             } else {
                 remoteManualBox.visibility = if (remoteManual) View.VISIBLE else View.GONE
@@ -10483,8 +10523,8 @@ class MainActivity : Activity() {
                 dnsTestLine.text = ""
             }
         }
-        dnsTestButton.setOnClickListener {
-            if (dnsTestRunning) return@setOnClickListener
+        dnsTestButton.setHapticClickListener {
+            if (dnsTestRunning) return@setHapticClickListener
             // The remote leg rides the serving core, so it
             // only runs connected: testing it direct beside a
             // dead tunnel would leak the query and prove the
@@ -10597,13 +10637,35 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
             states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
             background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.primary, DesignTokens.Radius.Full))
-            setOnClickListener {
+            setHapticClickListener {
                 // Try Developer options first whatever the
                 // flag says (vendor and API 37 unknown):
                 // neutral fallback to About phone, where
                 // Build number lives, then a plain toast.
+                // The highlight extras are the AOSP Settings
+                // road (SettingsActivity.EXTRA_FRAGMENT_ARG_KEY
+                // plus the fragment arguments bundle): stock
+                // Settings scrolls to the named preference and
+                // flashes it. They are internal, not a public
+                // contract, so a vendor Settings that does not
+                // honor them (Xiaomi HyperOS included, until
+                // proven on device) simply opens Developer
+                // options at the top, exactly as before.
+                val highlightKey = ":settings:fragment_args_key"
+                val mockLocationKey = "mock_location_app"
+                val developerOptions = Intent(
+                    Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+                ).apply {
+                    putExtra(highlightKey, mockLocationKey)
+                    putExtra(
+                        ":settings:show_fragment_args",
+                        Bundle().apply {
+                            putString(highlightKey, mockLocationKey)
+                        },
+                    )
+                }
                 val opened = runCatching {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                    startActivity(developerOptions)
                 }.isSuccess || runCatching {
                     startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))
                 }.isSuccess
@@ -10729,7 +10791,7 @@ class MainActivity : Activity() {
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip))
             states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
             background = states
-            setOnClickListener {
+            setHapticClickListener {
                 if (stagedPerAppEnabled) {
                     currentSubpage = "apps"
                     swapContent(buildAppListView())
@@ -11042,10 +11104,9 @@ class MainActivity : Activity() {
     private fun animateSubmenuBody(
         body: LinearLayout,
         open: Boolean,
-        haptic: Boolean = true,
     ) {
         // Settled no-op: re-asking for the standing state
-        // must not flash height, alpha or haptic (DNS boxes).
+        // must not flash height or alpha (DNS boxes).
         if (submenuOpen[body] == open && !submenuAnimators.containsKey(body)) {
             if (open && body.visibility == View.VISIBLE &&
                 body.layoutParams.height == LinearLayout.LayoutParams.WRAP_CONTENT
@@ -11065,21 +11126,11 @@ class MainActivity : Activity() {
         // animates, so children never remeasure, squash
         // or move; the reveal edge alone travels.
         val wrapper = submenuWrapper(body)
-        // Every expandable card and entry open and close
-        // plays the main power button haptic exactly
-        // (user order 2026-12-25): CONFIRM on API 30+,
-        // LONG_PRESS below, once per real state change.
-        // Secondary closes riding another entry opening
-        // pass haptic = false so one tap never buzzes twice.
-        if (haptic) {
-            wrapper.performHapticFeedback(
-                if (Build.VERSION.SDK_INT >= 30) {
-                    HapticFeedbackConstants.CONFIRM
-                } else {
-                    HapticFeedbackConstants.LONG_PRESS
-                },
-            )
-        }
+        // Silent here by design (user order 2026-12-25):
+        // the tap that opened or closed this card already
+        // played the main button haptic in
+        // setHapticClickListener, and secondary closes
+        // riding another entry opening must not buzz again.
         if (!ValueAnimator.areAnimatorsEnabled()) {
             body.visibility = if (open) View.VISIBLE else View.GONE
             body.layoutParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
@@ -11297,7 +11348,7 @@ class MainActivity : Activity() {
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.primary)
                     contentDescription = L10n.t("Undo removing saved exit")
-                    setOnClickListener {
+                    setHapticClickListener {
                         if (!SavedExits.isStarred(this@MainActivity, removed.raw)) {
                             SavedExits.toggleStar(this@MainActivity, removed)
                         }
@@ -11335,7 +11386,7 @@ class MainActivity : Activity() {
                     // and proven live, or remembered for next
                     // connect when off. Header still selects
                     // the whole saved pool. X keeps removal.
-                    setOnClickListener {
+                    setHapticClickListener {
                         Engine.pickSavedExact(this@MainActivity, entry.raw)
                         session.dismiss()
                         refresh()
@@ -11364,7 +11415,7 @@ class MainActivity : Activity() {
                     minHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.onSurfaceVariant)
                     contentDescription = L10n.t("Remove from saved exits")
-                    setOnClickListener {
+                    setHapticClickListener {
                         lastRemovedSaved = entry
                         preservedCountry = preservedCountry?.copy(
                             lastRemovedSaved = entry,
@@ -11418,7 +11469,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
-        texts.setOnClickListener {
+        texts.setHapticClickListener {
             Engine.setCountry(this@MainActivity, Engine.SAVED_CODE)
             session.dismiss()
             refresh()
@@ -11427,7 +11478,7 @@ class MainActivity : Activity() {
             selectedCheckSlot(Engine.selectedCountryCode == Engine.SAVED_CODE),
         )
         header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        chevron.setOnClickListener {
+        chevron.setHapticClickListener {
             val opening = submenuOpen[body] != true &&
                 body.visibility != View.VISIBLE || submenuOpen[body] == false
             if (opening) renderBody()
@@ -11661,7 +11712,7 @@ class MainActivity : Activity() {
                             compoundDrawablePadding = dp(4)
                         }
                     }
-                    setOnClickListener { onClick() }
+                    setHapticClickListener { onClick() }
                 }
                 addPressScale(chip)
                 return chip
@@ -11706,7 +11757,7 @@ class MainActivity : Activity() {
                         contentDescription = L10n.t("Use this config") +
                             " " + L10n.isolate(entry.name) +
                             if (code == entryCode) L10n.t(", selected") else ""
-                        setOnClickListener {
+                        setHapticClickListener {
                             Engine.pickSubscriptionConfig(this@MainActivity, entry.id)
                             subLabelCode = null
                             session.dismiss()
@@ -11744,7 +11795,7 @@ class MainActivity : Activity() {
                             if (armed) "Confirm removing " + entry.name
                             else "Remove " + entry.name
                         )
-                        setOnClickListener { removeEntry(entry, entryCode) }
+                        setHapticClickListener { removeEntry(entry, entryCode) }
                     })
                     body.addView(row)
                     continue
@@ -11790,7 +11841,7 @@ class MainActivity : Activity() {
                     // The header tap still selects the whole
                     // pool, as the row tap did; the chevron and
                     // the chips consume their own taps.
-                    setOnClickListener {
+                    setHapticClickListener {
                         Engine.selectSubscription(this@MainActivity, entry.id)
                         subLabelCode = null
                         session.dismiss()
@@ -11843,13 +11894,13 @@ class MainActivity : Activity() {
                         if (open) "Hide configs" else "Show configs"
                     ) + " " + entry.name
                 }
-                detailChevron.setOnClickListener {
+                detailChevron.setHapticClickListener {
                     if (openSubscriptionId == entry.id) {
                         openSubscriptionId = null
                         preservedCountry = preservedCountry?.copy(
                             openSubscriptionId = null,
                         )
-                        openDetailView?.let { animateSubmenuBody(it, false, haptic = false) }
+                        openDetailView?.let { animateSubmenuBody(it, false) }
                         detailChevron.contentDescription =
                             L10n.t("Show configs") + " " + L10n.isolate(entry.name)
                         detailChevron.animate().rotation(0f)
@@ -12086,7 +12137,7 @@ class MainActivity : Activity() {
                         background = states
                         contentDescription = L10n.t("Use whole subscription") +
                             " " + L10n.isolate(entry.name)
-                        setOnClickListener {
+                        setHapticClickListener {
                             Engine.selectSubscription(
                                 this@MainActivity, entry.id,
                             )
@@ -12148,7 +12199,7 @@ class MainActivity : Activity() {
                             background = states
                             contentDescription = L10n.t("Use only this config") +
                                 " " + L10n.isolate(config.name)
-                            setOnClickListener {
+                            setHapticClickListener {
                                 Engine.pickSubscriptionExact(
                                     this@MainActivity, entry.id, config.raw,
                                 )
@@ -12197,7 +12248,7 @@ class MainActivity : Activity() {
                             minHeight = dp(DesignTokens.Component.MinTouchDp)
                             setTextColor(palette.primary)
                             contentDescription = L10n.t("Show more configs")
-                            setOnClickListener {
+                            setHapticClickListener {
                                 openSubscriptionShown += 200
                                 preservedCountry = preservedCountry?.copy(
                                     openSubscriptionShown = openSubscriptionShown,
@@ -12258,7 +12309,7 @@ class MainActivity : Activity() {
         val plus = FrameLayout(this).apply {
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
             contentDescription = L10n.t("Add subscription or config")
-            setOnClickListener {
+            setHapticClickListener {
                 showAddSubscriptionDialog {
                     // The sheet behind refreshes with the new entry
                     // in view: list open, chevron turned.
@@ -12299,7 +12350,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
         })
-        texts.setOnClickListener { toggle() }
+        texts.setHapticClickListener { toggle() }
         header.addView(headerCheck)
         header.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(
@@ -12309,7 +12360,7 @@ class MainActivity : Activity() {
                 dp(DesignTokens.Component.MinTouchDp),
             ),
         )
-        chevron.setOnClickListener { toggle() }
+        chevron.setHapticClickListener { toggle() }
         header.addView(
             chevron,
             LinearLayout.LayoutParams(
@@ -12441,7 +12492,7 @@ class MainActivity : Activity() {
                 }
                 background = states
                 contentDescription = L10n.t(label)
-                setOnClickListener { action() }
+                setHapticClickListener { action() }
             }
             addPressScale(button)
             val tint = if (filled) palette.onPrimary else palette.onSurface
@@ -12628,7 +12679,7 @@ class MainActivity : Activity() {
             background = states
             contentDescription = L10n.t(label) +
                 if (Engine.selectedCountryCode == code) L10n.t(", selected") else ""
-            setOnClickListener {
+            setHapticClickListener {
                 Engine.setCountry(this@MainActivity, code)
                 session.dismiss()
                 refresh()
@@ -13438,7 +13489,7 @@ class MainActivity : Activity() {
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 gravity = Gravity.CENTER
                 isClickable = true
-                setOnClickListener {
+                setHapticClickListener {
                     if (!SpeedTest.running && provider != chipProvider) {
                         provider = chipProvider
                         styleChips()
@@ -13521,7 +13572,7 @@ class MainActivity : Activity() {
                 setPadding(pctW(0.01f), pctH(0.008f), pctW(0.01f), pctH(0.008f))
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 isClickable = true
-                setOnClickListener {
+                setHapticClickListener {
                     if (!SpeedTest.running && size != chipSize) {
                         size = chipSize
                         styleSizeChips()
@@ -13763,7 +13814,7 @@ class MainActivity : Activity() {
             if (state.error.isNotEmpty()) noteView.text = L10n.t(state.error)
         }
 
-        startButton.setOnClickListener {
+        startButton.setHapticClickListener {
             if (SpeedTest.running) {
                 SpeedTest.cancel()
                 render(SpeedTest.snapshot().state)
@@ -13912,7 +13963,7 @@ class MainActivity : Activity() {
                 setPadding(pctW(0.02f), pctH(0.008f), pctW(0.02f), pctH(0.008f))
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 isClickable = true
-                setOnClickListener { pager.setPage(index, animate = true) }
+                setHapticClickListener { pager.setPage(index, animate = true) }
             }
             tabViews.add(tab)
             tab.isSelected = index == 0
@@ -13975,7 +14026,7 @@ class MainActivity : Activity() {
             setPadding(pctW(0.015f), pctH(0.007f), pctW(0.015f), pctH(0.007f))
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             isClickable = true
-            setOnClickListener {
+            setHapticClickListener {
                 onTap()
                 renderNow()
             }
@@ -14612,7 +14663,7 @@ class MainActivity : Activity() {
                             minimumHeight = dp(DesignTokens.Component.MinTouchDp)
                             gravity = Gravity.CENTER_VERTICAL
                             setPaddingRelative(pctW(0.04f), pctH(0.008f), 0, 0)
-                            setOnClickListener {
+                            setHapticClickListener {
                                 rowLimit += 30
                                 lastStructure = null
                                 renderNow()
@@ -14623,7 +14674,7 @@ class MainActivity : Activity() {
                 if (expanded) buildRows()
                 header.contentDescription = identity.second +
                     L10n.t(if (expanded) ", expanded" else ", collapsed")
-                header.setOnClickListener {
+                header.setHapticClickListener {
                     val opening = group.uid !in expandedApps
                     header.contentDescription = identity.second +
                         L10n.t(if (opening) ", expanded" else ", collapsed")
@@ -14688,7 +14739,7 @@ class MainActivity : Activity() {
                     minimumHeight = dp(DesignTokens.Component.MinTouchDp)
                     setTextColor(palette.primary)
                     setPadding(0, pctH(0.01f), 0, pctH(0.01f))
-                    setOnClickListener {
+                    setHapticClickListener {
                         groupLimit += 30
                         lastStructure = null
                         renderNow()
@@ -15327,7 +15378,7 @@ class MainActivity : Activity() {
                 states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
                 states.addState(intArrayOf(), rounded(palette.primary, DesignTokens.Radius.Full))
                 background = RippleDrawable(ColorStateList.valueOf(rippleOf(palette.onPrimary)), states, rounded(palette.onPrimary, DesignTokens.Radius.Full))
-                setOnClickListener {
+                setHapticClickListener {
                     if (restoredCheckPending) {
                         restoredCheckPending = false
                     } else {
@@ -15390,7 +15441,12 @@ class MainActivity : Activity() {
             )
             content.addView(card, topMarginParams())
             if (restoredCheckPending) {
-                checkNow.post { if (restoredCheckPending) checkNow.performClick() }
+                checkNow.post {
+                    if (restoredCheckPending) {
+                        suppressHapticOnce = checkNow
+                        checkNow.performClick()
+                    }
+                }
             }
             return
         }
@@ -16207,7 +16263,7 @@ class MainActivity : Activity() {
                 rounded(palette.secondaryContainer, DesignTokens.Radius.Full, palette.outlineVariant),
                 rounded(Color.WHITE, DesignTokens.Radius.Full),
             )
-            setOnClickListener { session.dismiss() }
+            setHapticClickListener { session.dismiss() }
         }
         addPressScale(laterButton)
         buttons.addView(
@@ -16232,7 +16288,7 @@ class MainActivity : Activity() {
                 states,
                 rounded(palette.onPrimary, DesignTokens.Radius.Full),
             )
-            setOnClickListener {
+            setHapticClickListener {
                 val opened = runCatching {
                     startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
                 }.isSuccess

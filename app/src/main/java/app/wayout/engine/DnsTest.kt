@@ -21,16 +21,22 @@ import javax.net.ssl.SSLSocketFactory
  *
  * Roads, and why each is leak-safe:
  * - Remote servers are reached only through the serving
- *   core's loopback SOCKS inbound, the same road remote
+ *   core's loopback SOCKS inbounds, the same chain remote
  *   resolution rides in the serving config. The caller
  *   refuses while not connected, so a remote test can never
  *   dial a resolver direct beside a dead tunnel. Plain and
- *   tcp:// servers on port 53 would meet the core's port-53
- *   hijack there and be answered by the serving config's
- *   resolver, not the named server, so that leg reports
- *   unsupported instead of a false success for a dead or
- *   merely staged server; DoH and non-53 tcp:// legs chain
- *   to the named endpoint itself.
+ *   tcp:// or https:// servers on port 53 would meet the
+ *   core's port-53 hijack on the main inbound and be
+ *   answered by the serving config's resolver, not the
+ *   named server, so those legs ride the DNS test inbound
+ *   (CoreManager DNS_TEST_PORT), whose port-53 road chains
+ *   to the exit and reaches the named server itself, staged
+ *   or applied. A plain server is tried over SOCKS UDP
+ *   first, the road the core's plain resolver rides, then
+ *   over SOCKS TCP inside the same deadline, so an exit
+ *   that relays no UDP still proves the server. Every
+ *   remote preset is testable this way: DoH presets over
+ *   the main inbound, plain presets over the test inbound.
  * - Domestic servers are dialed direct from this app's own
  *   process, which Android keeps outside its own VPN, the
  *   same direct road the domestic-dns rule gives the core.
@@ -57,8 +63,8 @@ object DnsTest {
      * one byte at a time; every read re-arms from the
      * remaining budget instead.
      */
-    private class Deadline {
-        private val endNanos = System.nanoTime() + TIMEOUT_MS * 1_000_000L
+    private class Deadline(timeoutMs: Long = TIMEOUT_MS.toLong()) {
+        private val endNanos = System.nanoTime() + timeoutMs * 1_000_000L
 
         fun remainingMs(): Int {
             val left = (endNanos - System.nanoTime()) / 1_000_000L
@@ -76,14 +82,14 @@ object DnsTest {
     }
 
     /**
-     * Whether a remote test of [server] would be answered by
-     * the serving core's port-53 hijack (DnsConfig) instead
-     * of the named server: a plain server, whose road here is
-     * UDP port 53, and any tcp:// or https:// authority on
-     * port 53. Pure, unit tested. Such a test cannot prove
-     * the named server, staged or applied, so [testRemote]
-     * reports it unsupported, the result shape the UI already
-     * words as cannot-test.
+     * Whether a remote test of [server] on the main SOCKS
+     * inbound would be answered by the serving core's
+     * port-53 hijack (DnsConfig) instead of the named
+     * server: a plain server, whose road is UDP port 53,
+     * and any tcp:// or https:// authority on port 53.
+     * Pure, unit tested. Such a leg rides the DNS test
+     * inbound instead, whose port-53 road chains to the
+     * named server through the exit.
      */
     fun remoteRoadIsHijacked(server: String): Boolean {
         val lower = server.lowercase()
@@ -102,20 +108,42 @@ object DnsTest {
         }.getOrDefault(false)
     }
 
-    /** Remote leg through the serving SOCKS inbound. Caller gates on connected. */
-    fun testRemote(server: String): Result = runCatching {
+    /** The loopback SOCKS port a remote test of [server] rides. Pure. */
+    fun remoteTestSocksPort(server: String): Int =
         if (remoteRoadIsHijacked(server)) {
-            return Result(false, 0, 0, unsupported = true)
+            CoreManager.DNS_TEST_PORT
+        } else {
+            CoreManager.SOCKS_PORT
         }
+
+    /** Remote leg through the serving SOCKS inbounds. Caller gates on connected. */
+    fun testRemote(server: String): Result = runCatching {
         val start = System.nanoTime()
-        val deadline = Deadline()
         val lower = server.lowercase()
+        val socksPort = remoteTestSocksPort(server)
         val answers = when {
-            lower.startsWith("https://") -> doh(server, viaSocks = true, deadline)
+            lower.startsWith("https://") ->
+                doh(server, viaSocks = true, Deadline(), socksPort)
             lower.startsWith("tcp://") ->
-                tcpDns(server.substring(6), viaSocks = true, deadline)
-            lower.startsWith("quic://") -> return Result(false, 0, 0, unsupported = true)
-            else -> udpViaSocks(server, deadline)
+                tcpDns(server.substring(6), viaSocks = true, Deadline(), socksPort)
+            lower.startsWith("quic://") ->
+                return Result(false, 0, 0, unsupported = true)
+            else -> {
+                // Plain server: SOCKS UDP first, the core
+                // resolver's own road, bounded to half the
+                // budget so a UDP-dead exit leaves the TCP
+                // leg its share of the same deadline.
+                val udpAnswers = runCatching {
+                    udpViaSocks(server, Deadline(TIMEOUT_MS / 2L), socksPort)
+                }.getOrDefault(0)
+                if (udpAnswers > 0) {
+                    udpAnswers
+                } else {
+                    val spentMs = (System.nanoTime() - start) / 1_000_000L
+                    val leftMs = (TIMEOUT_MS - spentMs).coerceAtLeast(1L)
+                    tcpDns(server, viaSocks = true, Deadline(leftMs), socksPort)
+                }
+            }
         }
         Result(answers > 0, elapsedMs(start), answers)
     }.getOrElse { Result(false, 0, 0) }
@@ -266,12 +294,12 @@ object DnsTest {
     }
 
     /** SOCKS5 UDP associate to the serving core, query to server:53. */
-    private fun udpViaSocks(server: String, deadline: Deadline): Int {
+    private fun udpViaSocks(server: String, deadline: Deadline, socksPort: Int): Int {
         val id = queryId()
         val query = buildQuery(TEST_NAME, id)
         Socket().use { control ->
             control.connect(
-                InetSocketAddress("127.0.0.1", CoreManager.SOCKS_PORT),
+                InetSocketAddress("127.0.0.1", socksPort),
                 deadline.remainingMs(),
             )
             deadline.arm(control)
@@ -440,6 +468,7 @@ object DnsTest {
 
     private fun tcpSocket(
         host: String, port: Int, viaSocks: Boolean, deadline: Deadline,
+        socksPort: Int = CoreManager.SOCKS_PORT,
     ): Socket {
         check(port in 1..65535) { "port" }
         if (!viaSocks) {
@@ -454,7 +483,7 @@ object DnsTest {
         val socket = Socket()
         try {
             socket.connect(
-                InetSocketAddress("127.0.0.1", CoreManager.SOCKS_PORT),
+                InetSocketAddress("127.0.0.1", socksPort),
                 deadline.remainingMs(),
             )
             deadline.arm(socket)
@@ -514,11 +543,14 @@ object DnsTest {
         }
     }
 
-    private fun tcpDns(authority: String, viaSocks: Boolean, deadline: Deadline): Int {
+    private fun tcpDns(
+        authority: String, viaSocks: Boolean, deadline: Deadline,
+        socksPort: Int = CoreManager.SOCKS_PORT,
+    ): Int {
         val (host, port) = splitAuthority(authority, 53)
         val id = queryId()
         val query = buildQuery(TEST_NAME, id)
-        tcpSocket(host, port, viaSocks, deadline).use { socket ->
+        tcpSocket(host, port, viaSocks, deadline, socksPort).use { socket ->
             val out = socket.getOutputStream()
             out.write(query.size shr 8); out.write(query.size); out.write(query); out.flush()
             val input = socket.getInputStream()
@@ -531,7 +563,10 @@ object DnsTest {
     }
 
     /** DoH GET with dns= parameter, binary body kept binary. */
-    private fun doh(url: String, viaSocks: Boolean, deadline: Deadline): Int {
+    private fun doh(
+        url: String, viaSocks: Boolean, deadline: Deadline,
+        socksPort: Int = CoreManager.SOCKS_PORT,
+    ): Int {
         val rest = url.substring(8)
         val slash = rest.indexOf('/')
         val authority = if (slash >= 0) rest.substring(0, slash) else rest
@@ -545,7 +580,7 @@ object DnsTest {
         val id = queryId()
         val encoded = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(buildQuery(TEST_NAME, id))
-        val plain = tcpSocket(host, port, viaSocks, deadline)
+        val plain = tcpSocket(host, port, viaSocks, deadline, socksPort)
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val ssl = factory.createSocket(plain, host, port, true) as SSLSocket
         ssl.use { socket ->

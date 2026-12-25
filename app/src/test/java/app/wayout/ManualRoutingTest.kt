@@ -462,6 +462,11 @@ class ManualRoutingTest {
             fakedns["domains"]!!.jsonArray.map { it.jsonPrimitive.content }
                 .contains("geosite:private"),
         )
+        // Leak root pin: fakedns must skip the fallback list,
+        // or Xray hands it every unmatched foreign name ahead
+        // of the selected remote server and the exit resolver
+        // answers the leak test instead of the dropdown.
+        assertEquals("true", fakedns["skipFallback"]!!.jsonPrimitive.content)
         // The private localhost server stands in both states,
         // so its direct rule does too.
         assertTrue(
@@ -524,6 +529,18 @@ class ManualRoutingTest {
         assertTrue(byInbound.contains(listOf("dns-module") to "proxy"))
         assertTrue(byInbound.contains(listOf("socks") to "dns-out"))
         assertTrue(byInbound.contains(listOf("socks-lan") to "proxy"))
+        // DNS test inbound: port 53 chains to the exit so a
+        // plain preset can be proven, the rest is blocked.
+        val testRules = rules.map { it.jsonObject }
+            .filter {
+                it["inboundTag"]?.jsonArray
+                    ?.map { tag -> tag.jsonPrimitive.content } ==
+                    listOf(DnsConfig.DNS_TEST_TAG)
+            }
+        assertEquals(2, testRules.size)
+        assertEquals("53", testRules[0]["port"]!!.jsonPrimitive.content)
+        assertEquals("proxy", testRules[0]["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("block", testRules[1]["outboundTag"]!!.jsonPrimitive.content)
     }
 
     @Test
@@ -720,21 +737,57 @@ class ManualRoutingTest {
     }
 
     @Test
-    fun dnsTestRemoteHijackedRoadIsCannotTest() {
+    fun dnsTestPlainPresetsRideTestInboundUdpTcp() {
+        // Plain and port-53 legs ride the DNS test inbound,
+        // whose road chains to the named server; DoH and
+        // non-53 legs ride the main inbound. No preset is
+        // cannot-test anymore.
         for (server in listOf(
-            "8.8.8.8", "tcp://8.8.8.8", "tcp://8.8.8.8:53",
-            "tcp://dns.example.com:53", "https://8.8.8.8:53/dns-query",
+            "216.146.35.35", "94.140.14.140", "64.6.64.6",
+            "tcp://8.8.8.8", "tcp://dns.example.com:53",
+            "https://8.8.8.8:53/dns-query",
         )) {
             assertTrue(server, DnsTest.remoteRoadIsHijacked(server))
-            val result = DnsTest.testRemote(server)
-            assertFalse(server, result.ok)
-            assertTrue(server, result.unsupported)
+            assertEquals(
+                server,
+                app.wayout.engine.CoreManager.DNS_TEST_PORT,
+                DnsTest.remoteTestSocksPort(server),
+            )
         }
         for (server in listOf(
-            "https://8.8.8.8/dns-query", "https://8.8.8.8:8443/dns-query",
-            "tcp://8.8.8.8:5353", "quic://8.8.8.8",
+            "https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query",
+            "https://9.9.9.9/dns-query", "tcp://8.8.8.8:5353",
         )) {
             assertFalse(server, DnsTest.remoteRoadIsHijacked(server))
+            assertEquals(
+                server,
+                app.wayout.engine.CoreManager.SOCKS_PORT,
+                DnsTest.remoteTestSocksPort(server),
+            )
+        }
+        // Every remote and domestic preset server has a test
+        // transport: no quic shape, which alone is unsupported.
+        for (mode in listOf(
+            "auto", "cloudflare", "google", "quad9",
+            "adguard", "verisign", "dyn",
+        )) {
+            for (server in ManualRouting.dnsPresetServers(mode, "")) {
+                assertFalse(server, server.startsWith("quic://"))
+                assertTrue(
+                    server,
+                    DnsTest.remoteTestSocksPort(server) in setOf(
+                        app.wayout.engine.CoreManager.SOCKS_PORT,
+                        app.wayout.engine.CoreManager.DNS_TEST_PORT,
+                    ),
+                )
+            }
+        }
+        for (mode in listOf(
+            "system", "electro", "radar", "shecan", "yandex", "alidns",
+        )) {
+            for (server in ManualRouting.domesticDnsServers(mode, "")) {
+                assertFalse(server, server.startsWith("quic://"))
+            }
         }
     }
 }

@@ -20,7 +20,8 @@ import kotlinx.serialization.json.put
  * states, with one named adaptation at the routing seam:
  *
  * - Routing active: a "dns" section whose first server is fakedns,
- *   scoped to the preset's non-blocked domain rules, then a domestic
+ *   scoped to the preset's non-blocked domain rules and
+ *   skipFallback, then a domestic
  *   "localhost" server for those same domains, and finally PattNG's
  *   remote DNS default, Google DNS over HTTPS. There is no top-level
  *   "fakedns" block: the core's default fake IP pools apply, which
@@ -36,7 +37,20 @@ import kotlinx.serialization.json.put
  *   server scoped to the private and localhost names stands
  *   ahead of the remote servers, so dns-out answers those
  *   names on the phone instead of leaking them to the remote
- *   resolver road. The remote servers are the
+ *   resolver road. The fakedns skipFallback is load-bearing
+ *   and named here because PattNG omits it: Xray's sortClients
+ *   puts every non-skipFallback client in the fallback list
+ *   for a domain no server scope matches, and dns-out queries
+ *   with FakeEnable, so an unskipped fakedns answered every
+ *   foreign name with a fake IP ahead of the selected remote
+ *   server. The connection then carried the domain to the
+ *   exit, whose own resolver (Google or Cloudflare on the
+ *   leak test, 2026-12-25) answered instead of the dropdown
+ *   choice. With skipFallback, fakedns answers only its
+ *   scoped direct and manual names, domestic answers those
+ *   same names for the direct road, private names stay
+ *   localhost, and every other name goes to the selected
+ *   remote servers alone. The remote servers are the
  *   user's manual DNS choice (ManualRouting.dnsPresetServers),
  *   auto being PattNG's default; their upstream road is still
  *   the dns-module rule to the proxy outbound, so a custom
@@ -130,6 +144,9 @@ import kotlinx.serialization.json.put
 // these pieces ride in the serving config and whether routing is
 // active. Nothing here dials, resolves, or reads preferences.
 object DnsConfig {
+
+    /** Inbound tag of the loopback DNS test SOCKS (CoreManager). */
+    const val DNS_TEST_TAG = "socks-dns-test"
 
     /** PattNG's remote DNS default (AppConfig DNS_PROXY). */
     private const val REMOTE_DNS = "https://8.8.8.8/dns-query"
@@ -247,6 +264,12 @@ object DnsConfig {
                         buildJsonObject {
                             put("address", "fakedns")
                             put("domains", strings(fakednsDomains))
+                            // Scoped names only: without this,
+                            // Xray's fallback list hands every
+                            // unmatched foreign name to fakedns
+                            // ahead of the selected remote
+                            // server (class doc, leak root).
+                            put("skipFallback", true)
                         },
                     )
                 }
@@ -351,6 +374,30 @@ object DnsConfig {
                 put("outboundTag", "proxy")
                 put("port", "53")
                 put("inboundTag", strings(listOf("socks-lan")))
+            },
+        )
+        // The DNS test inbound (CoreManager DNS_TEST_PORT,
+        // loopback only): its port-53 traffic chains to the
+        // exit instead of meeting the hijack below, so the
+        // test button can reach a named plain resolver
+        // (Dyn, AdGuard, Verisign, a staged manual server)
+        // through the tunnel and prove that server, not the
+        // serving resolver. Every other port from that
+        // inbound is blocked: it exists for DNS tests alone.
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "proxy")
+                put("port", "53")
+                put("inboundTag", strings(listOf(DNS_TEST_TAG)))
+            },
+        )
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "block")
+                put("port", "0-65535")
+                put("inboundTag", strings(listOf(DNS_TEST_TAG)))
             },
         )
         add(

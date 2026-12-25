@@ -218,11 +218,22 @@ class ConnectionsUiTest {
         assertTrue(main.contains("body.layoutParams.height = target"))
         assertTrue(main.contains("wrapper.layoutParams.height ="))
         assertFalse(main.contains("body.layoutParams.height = from"))
-        // Main-button haptic on every expandable entry,
-        // once per change, secondary close suppressed.
-        assertTrue(main.contains("wrapper.performHapticFeedback("))
+        // Main-button haptic on every button in the app
+        // (user order 2026-12-25), once per tap: every
+        // click goes through setHapticClickListener, the
+        // expand road itself is silent so a card tap and
+        // its secondary closes never buzz twice, and the
+        // only plain click sites left are the helper and
+        // the three switch rows whose flip buzzes in the
+        // checked-change road.
+        assertTrue(main.contains("private fun View.playMainHaptic()"))
         assertTrue(main.contains("HapticFeedbackConstants.CONFIRM"))
-        assertTrue(main.contains("animateSubmenuBody(it, false, haptic = false)"))
+        assertTrue(main.contains("HapticFeedbackConstants.LONG_PRESS"))
+        assertFalse(main.contains("wrapper.performHapticFeedback("))
+        assertEquals(4, main.split("setOnClickListener {").size - 1)
+        assertTrue(main.split("setHapticClickListener {").size - 1 >= 70)
+        assertEquals(4, main.split("playMainHaptic()").size - 1)
+        assertTrue(main.contains("suppressHapticOnce = checkNow"))
         // Every window, fullscreen sheet and panel alike,
         // carries light bar icons exactly in light theme.
         assertTrue(main.contains("private fun applySystemBarAppearance(target: Window)"))

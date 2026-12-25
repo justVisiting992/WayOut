@@ -62,9 +62,11 @@ class VisualFixTest {
     @Test
     fun interactionAndDataRacesStand() {
         val main = source("MainActivity.kt")
-        // One buzz per gesture.
+        // One buzz per gesture: the click road buzzes,
+        // the expand road stays silent.
         assertTrue(main.contains("quickOffLanding"))
-        assertTrue(main.contains("haptic = false"))
+        assertTrue(main.contains("private fun View.setHapticClickListener"))
+        assertFalse(main.contains("wrapper.performHapticFeedback("))
         // DNS test voided by a staged change.
         assertTrue(main.contains("dnsTestInvalidate()"))
         assertTrue(main.contains("dnsTestGen++"))

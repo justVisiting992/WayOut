@@ -59,20 +59,37 @@ object FlagWashPolicy {
      * fitted flag rect, not the whole card, so the melt
      * always spans the flag the user sees.
      */
-    val STOP_POSITIONS = floatArrayOf(0f, 0.45f, 1f)
+    val STOP_POSITIONS = floatArrayOf(0f, 0.16f, 0.38f, 0.65f, 1f)
+
+    /**
+     * Vertical melt stops across the fitted flag height,
+     * top to bottom. The flag normally fills the card
+     * height and its top and bottom stripes would meet
+     * the card edge as a hard line; on a tall narrow card
+     * the width cap leaves the flag floating with hard
+     * top and bottom rectangle edges. Both melt here.
+     */
+    val VERTICAL_STOP_POSITIONS = floatArrayOf(0f, 0.12f, 0.88f, 1f)
+
+    /** Flag alpha at [VERTICAL_STOP_POSITIONS]. */
+    val VERTICAL_ALPHAS = floatArrayOf(0.30f, 1f, 1f, 0.30f)
 
     /**
      * Flag alpha at [STOP_POSITIONS], scaled down on
      * low-density panels. The trailing end stands at
      * full strength on a normal panel: the flag must
      * read as a flag on the dark card, not a tint. The
-     * text-side edge still melts, at 68%, so the fitted
-     * rect has no hard rectangle edge against the card
-     * while the flag itself reads clearly on the dark
-     * surface (user report, 2026-12-25: barely visible).
+     * text-side edge stands at zero and rises on an
+     * eased ramp, so the flag melts into the card with
+     * no hard vertical line where the fitted rect
+     * begins (user report 2026-12-25: the 68% edge read
+     * as a cut rectangle, not a wash). The ramp reaches
+     * near-full by two thirds across, so the flag body
+     * and trailing end stay clearly visible and the
+     * words sit on the cleanest part of the melt.
      */
     fun flagAlphas(densityDpi: Int): FloatArray {
-        val base = floatArrayOf(0.68f, 0.92f, 1f)
+        val base = floatArrayOf(0f, 0.38f, 0.78f, 0.96f, 1f)
         val scale = when {
             densityDpi >= 320 -> 1f
             densityDpi >= 240 -> 0.92f
