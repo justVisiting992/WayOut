@@ -144,6 +144,9 @@ object BatteryReliability {
         val raw = runCatching {
             Settings.System.getString(context.contentResolver, XIAOMI_NO_RESTRICT_KEY)
         }.getOrNull() ?: return null
+        // Bounded scan, no split of an unbounded system
+        // list into a string array on every banner check.
+        if (raw.length > 65_536) return null
         return raw.split(",").any { it.trim() == context.packageName }
     }
 
@@ -174,6 +177,7 @@ object BatteryReliability {
      * the next diagnosis, not a guess.
      */
     fun openBatterySettings(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val family = vendorFamily()
         val prefs = activity.getSharedPreferences("wayout_prefs", Context.MODE_PRIVATE)
         val vendorRoadOpenedKey = "battery_vendor_road_opened_$family"
@@ -223,9 +227,9 @@ object BatteryReliability {
                     // facts can read hides the banner first.
                     prefs.edit()
                         .putBoolean(vendorRoadOpenedKey, road.startsWith("vendor-"))
-                        .apply()
+                        .commit()
                 } else if (road.startsWith("vendor-")) {
-                    prefs.edit().putBoolean(vendorRoadOpenedKey, true).apply()
+                    prefs.edit().putBoolean(vendorRoadOpenedKey, true).commit()
                 }
                 LivingLog.log(
                     "APP", "battery settings opened",
@@ -430,9 +434,10 @@ object BatteryReliability {
     fun diagnostics(context: Context): Map<String, String> {
         val pm = context.getSystemService(PowerManager::class.java)
         val am = context.getSystemService(ActivityManager::class.java)
+        // Vendor family and SDK name the layer; the exact
+        // manufacturer and model are device identity the
+        // exported log does not need.
         val fields = linkedMapOf(
-            "manufacturer" to Build.MANUFACTURER,
-            "model" to Build.MODEL,
             "sdk" to Build.VERSION.SDK_INT.toString(),
             "batteryUnrestricted" to isUnrestricted(context).toString(),
             "batteryAospExempt" to isAospExempt(context).toString(),
@@ -481,13 +486,13 @@ object BatteryReliability {
                 ?: return@runCatching null
             val exit = am.getHistoricalProcessExitReasons(context.packageName, 0, 1)
                 .firstOrNull() ?: return@runCatching null
+            // Reason, status and importance name the layer.
+            // Process name, free-text description and the
+            // exact timestamp stay out of the exported log.
             mapOf(
                 "reason" to exitReasonName(exit.reason),
                 "status" to exit.status.toString(),
-                "process" to exit.processName,
                 "importance" to exit.importance.toString(),
-                "timestampMs" to exit.timestamp.toString(),
-                "description" to (exit.description ?: ""),
             )
         }.getOrNull()
     }

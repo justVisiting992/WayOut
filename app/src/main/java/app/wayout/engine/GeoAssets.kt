@@ -89,13 +89,26 @@ object GeoAssets {
      */
     private val geoLock = Any()
 
-    // Manual update single-flight: one download set at a time,
-    // later callers coalesce onto its result instead of
-    // stacking threads behind the same files.
+    // Manual update single-flight: one download set at a
+    // time. Callers coalesce only onto a job with the same
+    // road rule and the same source; a tunnel-only caller
+    // must never ride a direct-allowed job, and a caller
+    // after a source change must never be answered with
+    // the old source's result. Unlike jobs queue bounded
+    // behind the running one instead of stacking threads.
+    private class UpdateJob(
+        val tunnelOnly: Boolean,
+        val source: String,
+        val callbacks: MutableList<(Boolean) -> Unit>,
+    )
     private val updateGate = Any()
     private var updateRunning = false
-    private val updateCallbacks = ArrayList<(Boolean) -> Unit>()
+    private val updateQueue = ArrayDeque<UpdateJob>()
     private val operationSeq = java.util.concurrent.atomic.AtomicLong(0)
+    // Ensure and bundled extraction are one work road:
+    // parallel copies and downloads of the same set waste
+    // a bad connection and race the origin stamp.
+    private val geoWorkLock = Any()
 
     private const val JOURNAL = "geo-apply.journal"
 
@@ -412,11 +425,20 @@ object GeoAssets {
      * change between updates with no version change here, which
      * is why every staged file is validated before it is applied.
      */
-    private fun downloadsFor(source: String): List<Pair<String, String>> = listOf(
-        FILE_NAMES[0] to "https://github.com/$source/releases/latest/download/${FILE_NAMES[0]}",
-        FILE_NAMES[1] to "https://github.com/$source/releases/latest/download/${FILE_NAMES[1]}",
-        FILE_NAMES[2] to SMALL_FILE_URL,
-    )
+    private fun downloadsFor(source: String): List<Pair<String, String>> {
+        // The source is a stored setting: only a known
+        // source may shape the URL, never an arbitrary
+        // path another build or a corrupt store left.
+        val known = SOURCES.firstOrNull { it.id == source }?.id
+            ?: DEFAULT_SOURCE
+        return listOf(
+            FILE_NAMES[0] to
+                "https://github.com/$known/releases/latest/download/${FILE_NAMES[0]}",
+            FILE_NAMES[1] to
+                "https://github.com/$known/releases/latest/download/${FILE_NAMES[1]}",
+            FILE_NAMES[2] to SMALL_FILE_URL,
+        )
+    }
 
     /**
      * Makes sure the three geo files are present in filesDir, for the
@@ -434,7 +456,13 @@ object GeoAssets {
      * on its worker thread. The result names the files fetched and
      * whether all three are valid at the end.
      */
-    fun ensure(context: Context, onProgress: (String) -> Unit = {}): EnsureResult {
+    fun ensure(context: Context, onProgress: (String) -> Unit = {}): EnsureResult =
+        synchronized(geoWorkLock) { ensureLocked(context, onProgress) }
+
+    private fun ensureLocked(
+        context: Context,
+        onProgress: (String) -> Unit = {},
+    ): EnsureResult {
         val appContext = context.applicationContext
         val dir = appContext.filesDir
         synchronized(geoLock) { recoverLocked(dir) }
@@ -480,13 +508,20 @@ object GeoAssets {
                 staged.values.forEach { it.delete() }
                 return@synchronized emptyList<String>()
             }
-            if (applySetLocked(dir, staged)) staged.keys.toList() else null
+            if (applySetLocked(
+                    dir, staged,
+                    "downloaded:" + System.currentTimeMillis(),
+                )
+            ) {
+                staged.keys.toList()
+            } else {
+                null
+            }
         }
         if (applied == null) {
             staged.values.forEach { it.delete() }
             return EnsureResult(emptyList(), allValid(dir))
         }
-        if (applied.isNotEmpty()) stampDownloaded(dir)
         return EnsureResult(applied, allValid(dir))
     }
 
@@ -500,22 +535,33 @@ object GeoAssets {
             )?.trim()
         }.getOrNull()
 
-    private fun writeStamp(dir: File, value: String) {
-        runCatching {
-            val temp = File(dir, "$STAMP_FILE.tmp")
-            temp.writeText(value + "\n")
-            syncFile(temp)
-            if (!temp.renameTo(File(dir, STAMP_FILE))) {
-                temp.delete()
-                File(dir, STAMP_FILE).writeText(value + "\n")
-            }
-            syncDir(dir)
-        }
-    }
+    private fun writeStamp(dir: File, value: String): Boolean =
+        synchronized(geoLock) { writeStampLocked(dir, value) }
 
-    /** A downloaded set stands now; extraction keeps hands off it. */
-    private fun stampDownloaded(dir: File) {
-        writeStamp(dir, "downloaded:" + System.currentTimeMillis())
+    /**
+     * Caller holds the geo lock. Unique temp name, synced,
+     * renamed, directory synced, result reported: the old
+     * shared temp raced concurrent stamp writers, and the
+     * direct-write fallback could tear the stamp a crash
+     * then read as no origin at all.
+     */
+    private fun writeStampLocked(dir: File, value: String): Boolean {
+        val temp = File(
+            dir, "$STAMP_FILE." + operationSeq.incrementAndGet() + ".tmp",
+        )
+        val done = runCatching {
+            temp.writeText(value + "\n")
+            if (!syncFile(temp)) return@runCatching false
+            val dest = File(dir, STAMP_FILE)
+            if (temp.renameTo(dest)) {
+                true
+            } else {
+                dest.delete()
+                temp.renameTo(dest)
+            }
+        }.getOrDefault(false)
+        if (!done) temp.delete() else syncDir(dir)
+        return done
     }
 
     /**
@@ -533,7 +579,10 @@ object GeoAssets {
      * one generation. Synchronous on the caller's background
      * thread; true when a valid set stands afterwards.
      */
-    fun extractBundled(context: Context): Boolean {
+    fun extractBundled(context: Context): Boolean =
+        synchronized(geoWorkLock) { extractBundledLocked(context) }
+
+    private fun extractBundledLocked(context: Context): Boolean {
         val appContext = context.applicationContext
         val dir = appContext.filesDir
         synchronized(geoLock) { recoverLocked(dir) }
@@ -564,7 +613,17 @@ object GeoAssets {
             val copied = runCatching {
                 appContext.assets.open(name).use { input ->
                     temp.outputStream().use { output ->
-                        input.copyTo(output)
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            total += n
+                            if (total > MAX_FILE_BYTES) {
+                                return@runCatching false
+                            }
+                            output.write(buffer, 0, n)
+                        }
                     }
                 }
                 isValid(temp)
@@ -591,12 +650,12 @@ object GeoAssets {
             ) {
                 staged.values.forEach { it.delete() }
                 false
-            } else if (applySetLocked(dir, staged)) {
-                writeStamp(
-                    dir,
+            } else if (applySetLocked(
+                    dir, staged,
                     "bundled:" + generation + ":" +
                         System.currentTimeMillis(),
                 )
+            ) {
                 true
             } else {
                 staged.values.forEach { it.delete() }
@@ -640,48 +699,85 @@ object GeoAssets {
         onDone: (Boolean) -> Unit,
     ) {
         val appContext = context.applicationContext
+        val source = Engine.geoSource(appContext)
+        var startWorker = false
+        var refused = false
         synchronized(updateGate) {
-            if (updateRunning) {
-                updateCallbacks.add(onDone)
-                LivingLog.log("APP", "routing data update already running, callback coalesced")
-                return
+            val same = updateQueue.firstOrNull {
+                it.tunnelOnly == tunnelOnly && it.source == source
             }
-            updateRunning = true
-            updateCallbacks.add(onDone)
-        }
-        Thread({
-            var ok = false
-            try {
-                ok = updateDownload(appContext, tunnelOnly)
-            } catch (e: Throwable) {
-                LivingLog.log(
-                    "APP", "routing data update error",
-                    mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+            when {
+                same != null && same.callbacks.size < 32 ->
+                    same.callbacks.add(onDone)
+                same != null -> refused = true
+                updateQueue.size >= 4 -> refused = true
+                else -> updateQueue.addLast(
+                    UpdateJob(tunnelOnly, source, arrayListOf(onDone)),
                 )
             }
+            if (!refused && !updateRunning) {
+                updateRunning = true
+                startWorker = true
+            }
+        }
+        if (refused) {
+            LivingLog.log(
+                "APP", "routing data update queue full, callback refused",
+            )
+            runCatching { onDone(false) }
+            return
+        }
+        if (!startWorker) {
+            LivingLog.log(
+                "APP",
+                "routing data update already running, callback coalesced or queued",
+            )
+            return
+        }
+        val started = runCatching {
+            Thread({
+                while (true) {
+                    val job = synchronized(updateGate) {
+                        if (updateQueue.isEmpty()) {
+                            updateRunning = false
+                            null
+                        } else {
+                            updateQueue.first()
+                        }
+                    } ?: break
+                    var ok = false
+                    try {
+                        ok = updateDownload(
+                            appContext, job.tunnelOnly, job.source,
+                        )
+                    } catch (e: Throwable) {
+                        LivingLog.log(
+                            "APP", "routing data update error",
+                            mapOf("error" to e.javaClass.simpleName),
+                        )
+                    }
+                    val callbacks = synchronized(updateGate) {
+                        updateQueue.remove(job)
+                        ArrayList(job.callbacks)
+                    }
+                    for (callback in callbacks) {
+                        runCatching { callback(ok) }
+                    }
+                }
+            }, "wayout-geo-update").apply {
+                isDaemon = true
+                start()
+            }
+        }.isSuccess
+        if (!started) {
             val callbacks = synchronized(updateGate) {
                 updateRunning = false
-                val copy = ArrayList(updateCallbacks)
-                updateCallbacks.clear()
-                copy
+                val all = updateQueue.flatMap { it.callbacks }
+                updateQueue.clear()
+                all
             }
-            for (callback in callbacks) runCatching { callback(ok) }
-        }, "wayout-geo-update").apply {
-            try {
-                start()
-            } catch (e: Throwable) {
-                LivingLog.log(
-                    "APP", "routing data update could not start",
-                    mapOf("error" to (e.message ?: e.javaClass.simpleName)),
-                )
-                val callbacks = synchronized(updateGate) {
-                    updateRunning = false
-                    val copy = ArrayList(updateCallbacks)
-                    updateCallbacks.clear()
-                    copy
-                }
-                for (callback in callbacks) runCatching { callback(false) }
-            }
+            LivingLog.log("APP", "routing data update could not start")
+            for (callback in callbacks) runCatching { callback(false) }
         }
     }
 
@@ -689,8 +785,8 @@ object GeoAssets {
     private fun updateDownload(
         appContext: Context,
         tunnelOnly: Boolean = false,
+        source: String = Engine.geoSource(appContext),
     ): Boolean {
-        val source = Engine.geoSource(appContext)
         val dir = appContext.filesDir
         synchronized(geoLock) { recoverLocked(dir) }
         val downloads = downloadsFor(source)
@@ -743,14 +839,16 @@ object GeoAssets {
         }
         val applied = synchronized(geoLock) {
             recoverLocked(dir)
-            applySetLocked(dir, staged)
+            applySetLocked(
+                dir, staged,
+                "downloaded:" + System.currentTimeMillis(),
+            )
         }
         if (!applied) {
             staged.values.forEach { it.delete() }
             LivingLog.log("APP", "routing data update failed", mapOf("source" to source))
             return false
         }
-        stampDownloaded(dir)
         Engine.setGeoUpdatedAt(appContext, System.currentTimeMillis())
         LivingLog.log(
             "APP", "routing data updated",
@@ -817,6 +915,12 @@ object GeoAssets {
     internal fun isOrphanStagedFile(name: String, ageMs: Long): Boolean {
         if (ageMs < ORPHAN_STAGED_MIN_AGE_MS) return false
         if (name == "$STAMP_FILE.tmp" || name == "$JOURNAL.tmp") return true
+        if ((name.startsWith("$STAMP_FILE.") ||
+                name.startsWith("$JOURNAL.")) &&
+            name.endsWith(".tmp")
+        ) {
+            return true
+        }
         return FILE_NAMES.any { base ->
             name.startsWith("$base.") && name.endsWith(".download") &&
                 name.length > base.length + ".download".length + 1
@@ -844,6 +948,19 @@ object GeoAssets {
         }
     }
 
+    private fun sha256Hex(file: File): String? = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }.getOrNull()
+
     private fun recoverLocked(dir: File) {
         val journal = File(dir, JOURNAL)
         if (!journal.isFile) {
@@ -854,12 +971,17 @@ object GeoAssets {
                     val live = File(dir, name)
                     if (!isValid(live) && isValid(backup)) {
                         live.delete()
-                        backup.renameTo(live)
-                        LivingLog.log(
-                            "APP", "geo backup restored, no journal",
-                            mapOf("file" to name),
-                        )
-                    } else {
+                        if (backup.renameTo(live)) {
+                            validCache.clear()
+                            LivingLog.log(
+                                "APP", "geo backup restored, no journal",
+                                mapOf("file" to name),
+                            )
+                        }
+                        // A failed rename keeps the backup:
+                        // deleting it here destroyed the only
+                        // good copy beside an invalid live file.
+                    } else if (isValid(live)) {
                         backup.delete()
                     }
                 }
@@ -868,77 +990,193 @@ object GeoAssets {
             }
             return
         }
-        val entries = runCatching {
-            // Capped: the journal names three files; an
-            // oversized foreign journal reads as no entries
-            // and is deleted below, never held whole.
+        // Journal shape: a header line naming the entry
+        // count and the origin stamp the apply must land,
+        // then one line per file with the staged name and
+        // its SHA-256. The hash is what tells an already
+        // applied file from the old valid file it replaced;
+        // without it recovery completed a mixed set and
+        // called it forward. Old two-field journals still
+        // read, with the old ambiguity named in the verdict.
+        var declaredCount = -1
+        var journalStamp: String? = null
+        val entries = ArrayList<Triple<String, String, String?>>()
+        runCatching {
             (StoredFileGuard.readTextCapped(journal, 64 * 1024) ?: "")
-                .lines().mapNotNull { line ->
-                val tab = line.indexOf('\t')
-                if (tab <= 0) null else line.substring(0, tab) to line.substring(tab + 1)
-            }.filter { (name, stagedName) ->
-                // The journal is ours, but a torn or foreign one
-                // must never name a path outside this directory.
-                name in FILE_NAMES && stagedName.startsWith("$name.") &&
-                    stagedName.endsWith(".download") && '/' !in stagedName
+                .lines().forEach { line ->
+                    val parts = line.split("\t")
+                    when {
+                        parts.size >= 2 && parts[0] == "#count" ->
+                            declaredCount = parts[1].toIntOrNull() ?: -1
+                        parts.size >= 2 && parts[0] == "#stamp" ->
+                            journalStamp = parts[1].takeIf {
+                                it.startsWith("downloaded") ||
+                                    it.startsWith("bundled:")
+                            }
+                        parts.size >= 2 -> {
+                            val name = parts[0]
+                            val stagedName = parts[1]
+                            if (name in FILE_NAMES &&
+                                stagedName.startsWith("$name.") &&
+                                stagedName.endsWith(".download") &&
+                                '/' !in stagedName &&
+                                entries.none { it.first == name }
+                            ) {
+                                entries.add(
+                                    Triple(
+                                        name, stagedName,
+                                        parts.getOrNull(2)?.takeIf {
+                                            it.length == 64 &&
+                                                it.all { c ->
+                                                    c in '0'..'9' ||
+                                                        c in 'a'..'f'
+                                                }
+                                        },
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+        }
+        val journalWhole = entries.isNotEmpty() &&
+            (declaredCount < 0 || declaredCount == entries.size)
+        fun rollbackAll(): Boolean {
+            var done = true
+            for ((name, stagedName, hash) in entries) {
+                val live = File(dir, name)
+                val backup = File(dir, "$name.bak")
+                File(dir, stagedName).delete()
+                when {
+                    backup.isFile -> {
+                        live.delete()
+                        if (!backup.renameTo(live)) done = false
+                    }
+                    hash != null && live.isFile &&
+                        sha256Hex(live) == hash -> {
+                        // Applied with no previous file: a
+                        // half set is worse than a missing
+                        // file, which the ensure re-fetches.
+                        if (!live.delete()) done = false
+                    }
+                    live.exists() && !isValid(live) -> {
+                        if (!live.delete()) done = false
+                    }
+                }
             }
-        }.getOrDefault(emptyList())
-        if (entries.isEmpty()) {
-            journal.delete()
+            if (!journalWhole) {
+                // A torn or foreign journal may have moved
+                // a file it no longer names: every standing
+                // backup rolls back, named or not.
+                for (name in FILE_NAMES) {
+                    val backup = File(dir, "$name.bak")
+                    if (backup.isFile) {
+                        val live = File(dir, name)
+                        live.delete()
+                        if (!backup.renameTo(live)) done = false
+                    }
+                }
+            }
+            return done
+        }
+        if (!journalWhole) {
+            if (rollbackAll()) {
+                validCache.clear()
+                journal.delete()
+                syncDir(dir)
+                LivingLog.log(
+                    "APP", "geo apply journal incomplete, rolled back",
+                )
+            } else {
+                LivingLog.log(
+                    "APP",
+                    "geo apply journal incomplete, rollback kept for retry",
+                )
+            }
             return
         }
-        val canComplete = entries.all { (name, stagedName) ->
+        val canComplete = entries.all { (name, stagedName, hash) ->
             val staged = File(dir, stagedName)
-            (staged.isFile && isValid(staged)) ||
-                (!staged.exists() && isValid(File(dir, name)))
+            val live = File(dir, name)
+            when {
+                staged.isFile ->
+                    isValid(staged) &&
+                        (hash == null || sha256Hex(staged) == hash)
+                hash != null ->
+                    live.isFile && isValid(live) &&
+                        sha256Hex(live) == hash
+                else -> isValid(live)
+            }
         }
         if (canComplete) {
-            for ((name, stagedName) in entries) {
+            var done = true
+            for ((name, stagedName, _) in entries) {
                 val staged = File(dir, stagedName)
                 val live = File(dir, name)
                 val backup = File(dir, "$name.bak")
                 if (staged.isFile) {
-                    if (live.exists() && !backup.exists()) live.renameTo(backup)
-                    live.delete()
-                    staged.renameTo(live)
+                    if (live.exists() && !backup.exists()) {
+                        if (!live.renameTo(backup)) done = false
+                    } else if (live.exists()) {
+                        live.delete()
+                    }
+                    if (done && !staged.renameTo(live)) done = false
+                    if (!done) break
                 }
-                backup.delete()
             }
+            if (done && journalStamp != null) {
+                done = writeStampLocked(dir, journalStamp!!)
+            }
+            if (!done) {
+                // Journal and backups stand for the next
+                // geo touch; deleting either here claimed a
+                // recovery that did not land.
+                LivingLog.log(
+                    "APP", "geo apply recovery incomplete, journal kept",
+                )
+                return
+            }
+            for ((name, _, _) in entries) File(dir, "$name.bak").delete()
+            validCache.clear()
+            journal.delete()
+            syncDir(dir)
             LivingLog.log("APP", "geo apply recovered forward after interruption")
         } else {
-            for ((name, stagedName) in entries) {
-                val live = File(dir, name)
-                val backup = File(dir, "$name.bak")
-                File(dir, stagedName).delete()
-                if (backup.isFile) {
-                    live.delete()
-                    backup.renameTo(live)
-                } else if (!isValid(live)) {
-                    // Applied with no previous file to restore:
-                    // a half set is worse than a missing file,
-                    // which the ensure re-fetches.
-                    live.delete()
-                }
+            if (rollbackAll()) {
+                validCache.clear()
+                journal.delete()
+                syncDir(dir)
+                LivingLog.log("APP", "geo apply rolled back after interruption")
+            } else {
+                LivingLog.log(
+                    "APP", "geo apply rollback incomplete, journal kept",
+                )
             }
-            LivingLog.log("APP", "geo apply rolled back after interruption")
         }
-        journal.delete()
-        syncDir(dir)
     }
 
     /**
-     * Applies staged files as one set under the geo lock: every
-     * staged file is validated and fsynced before any live file
-     * moves, the journal naming the set is written and synced
-     * next, live files are renamed to backups, staged files
-     * renamed in, and any failure rolls the backups back. A
-     * crash anywhere after the journal is recovered by
-     * recoverLocked at the next geo touch. The live set is
-     * therefore always one whole generation, never a mix, and a
+     * Applies staged files as one set under the geo lock:
+     * every staged file is validated, hashed and fsynced
+     * before any live file moves, the journal naming the
+     * set, its count, each staged hash and the origin
+     * stamp is written and synced next, live files are
+     * renamed to backups, staged files renamed in, the
+     * stamp lands, and any failure rolls the backups back.
+     * A crash anywhere after the journal is recovered by
+     * recoverLocked at the next geo touch, stamp included,
+     * so the stamp can never name a set that did not land
+     * or miss one that did. The live set is therefore
+     * always one whole generation, never a mix, and a
      * corrupt staged file is never renamed in.
      */
-    private fun applySetLocked(dir: File, staged: Map<String, File>): Boolean {
+    private fun applySetLocked(
+        dir: File,
+        staged: Map<String, File>,
+        stampValue: String? = null,
+    ): Boolean {
         if (staged.isEmpty()) return true
+        val hashes = LinkedHashMap<String, String>()
         for ((name, file) in staged) {
             if (!isValid(file)) {
                 LivingLog.log("APP", "geo staged file invalid, set not applied", mapOf("file" to name))
@@ -948,13 +1186,24 @@ object GeoAssets {
                 LivingLog.log("APP", "geo staged file fsync failed, set not applied", mapOf("file" to name))
                 return false
             }
+            hashes[name] = sha256Hex(file) ?: return false
         }
         val journal = File(dir, JOURNAL)
-        val journalTemp = File(dir, "$JOURNAL.tmp")
+        val journalTemp = File(
+            dir, "$JOURNAL." + operationSeq.incrementAndGet() + ".tmp",
+        )
+        val journalText = buildString {
+            append("#count\t").append(staged.size).append('\n')
+            if (stampValue != null) {
+                append("#stamp\t").append(stampValue).append('\n')
+            }
+            for ((name, file) in staged) {
+                append(name).append('\t').append(file.name)
+                    .append('\t').append(hashes[name]).append('\n')
+            }
+        }
         val journalWritten = runCatching {
-            journalTemp.writeText(
-                staged.entries.joinToString("\n") { (name, file) -> name + "\t" + file.name } + "\n",
-            )
+            journalTemp.writeText(journalText)
             syncFile(journalTemp) && journalTemp.renameTo(journal)
         }.getOrDefault(false)
         if (!journalWritten) {
@@ -965,19 +1214,29 @@ object GeoAssets {
         syncDir(dir)
         val backedUp = ArrayList<String>()
         val applied = ArrayList<String>()
-        fun rollback() {
-            for (name in applied) File(dir, name).delete()
+        fun rollback(): Boolean {
+            var done = true
+            for (name in applied) {
+                if (!File(dir, name).delete()) done = false
+            }
             for (name in backedUp) {
                 val backup = File(dir, "$name.bak")
-                if (backup.exists() && !backup.renameTo(File(dir, name))) {
+                if (backup.exists() &&
+                    !backup.renameTo(File(dir, name))
+                ) {
+                    done = false
                     LivingLog.log(
                         "APP", "geo rollback could not restore a file",
                         mapOf("file" to name),
                     )
                 }
             }
-            journal.delete()
-            syncDir(dir)
+            if (done) {
+                journal.delete()
+                syncDir(dir)
+            }
+            validCache.clear()
+            return done
         }
         for (name in staged.keys) {
             val live = File(dir, name)
@@ -998,9 +1257,21 @@ object GeoAssets {
             }
             applied.add(name)
         }
+        if (stampValue != null && !writeStampLocked(dir, stampValue)) {
+            // Files landed, stamp did not: journal and
+            // backups stand so recovery lands the stamp
+            // instead of extraction later overwriting a
+            // downloaded set it read as bundled.
+            LivingLog.log(
+                "APP", "geo stamp failed after apply, journal kept",
+            )
+            validCache.clear()
+            return false
+        }
         for (name in backedUp) File(dir, "$name.bak").delete()
         journal.delete()
         syncDir(dir)
+        validCache.clear()
         return true
     }
 
@@ -1024,6 +1295,13 @@ object GeoAssets {
             // landing URL must still be HTTPS, never a downgrade
             // a redirect slipped in.
             if (connection.url.protocol != "https") return false
+            val landingHost = connection.url.host.lowercase()
+            if (landingHost != "github.com" &&
+                !landingHost.endsWith(".github.com") &&
+                !landingHost.endsWith(".githubusercontent.com")
+            ) {
+                return false
+            }
             val declared = connection.contentLengthLong
             if (declared > MAX_FILE_BYTES) return false
             var total = 0L

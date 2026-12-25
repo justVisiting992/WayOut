@@ -189,9 +189,19 @@ object DnsConfig {
     // present; naming the category with the files missing or
     // corrupt would refuse the whole config. The reserved
     // suffix scopes need no geo file and stand routing-off.
+    // Same reserved local scope ManualRouting partitions by:
+    // every suffix here is answered on the phone or not at
+    // all, never leaked to a chosen domestic or remote
+    // resolver. Keep in step with ManualRouting's
+    // PRIVATE_SUFFIXES; a suffix present in one and absent
+    // in the other would scope a manual name to localhost
+    // while the same name from an app leaked remote.
     private val PRIVATE_LOCAL_DOMAINS = listOf(
         "domain:localhost", "full:localhost",
-        "domain:local", "domain:internal",
+        "domain:local", "domain:internal", "domain:home.arpa",
+        "domain:lan", "domain:home", "domain:corp",
+        "domain:intranet", "domain:localdomain",
+        "domain:onion", "domain:exit",
     )
 
     private fun buildDnsSectionUncached(
@@ -201,7 +211,15 @@ object DnsConfig {
         domesticServers: List<String> = listOf(DOMESTIC_DNS),
         privateManualDomains: List<String> = emptyList(),
     ): JsonObject = buildJsonObject {
-        val domestic = domesticServers.ifEmpty { listOf(DOMESTIC_DNS) }
+        // Bounded like the manual parser bounds its lists: a
+        // caller handing duplicates or an oversized list can
+        // never multiply server objects in the config.
+        val domestic = domesticServers.distinct()
+            .take(ManualRouting.MAX_DNS_SERVERS)
+            .ifEmpty { listOf(DOMESTIC_DNS) }
+        val remote = remoteServers.distinct()
+            .take(ManualRouting.MAX_DNS_SERVERS)
+            .ifEmpty { listOf(REMOTE_DNS) }
         // Private names stay out of the fakedns and chosen
         // domestic scopes and ride the localhost scope below.
         // ManualRouting already partitions its scopes; the
@@ -246,13 +264,13 @@ object DnsConfig {
                     // a dead first resolver still leaves the
                     // last one queried and no name falls
                     // through to the remote road.
-                    domestic.distinct().forEachIndexed { serverIndex, server ->
+                    domestic.forEachIndexed { serverIndex, server ->
                         add(
                             buildJsonObject {
                                 put("address", server)
                                 put("domains", strings(fakednsDomains))
                                 put("skipFallback", true)
-                                if (serverIndex == domestic.distinct().lastIndex) {
+                                if (serverIndex == domestic.lastIndex) {
                                     put("finalQuery", true)
                                 }
                                 put("tag", "domestic-dns")
@@ -275,7 +293,7 @@ object DnsConfig {
                         put("tag", "domestic-dns")
                     },
                 )
-                for (server in remoteServers.ifEmpty { listOf(REMOTE_DNS) }) {
+                for (server in remote) {
                     add(JsonPrimitive(server))
                 }
             },

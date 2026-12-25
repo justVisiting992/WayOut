@@ -69,6 +69,18 @@ object ManualRouting {
     /** Valid unique custom DNS servers kept; further valid entries are invalid with reason "limit". */
     const val MAX_DNS_SERVERS = 4
 
+    // Input caps (manual cap): the stored text is re-parsed at
+    // every serving build beside live traffic, so an oversized
+    // paste must not make each rebuild scan, regexp-compile or
+    // retain an unbounded invalid list. Text past the cap is
+    // refused as one "limit" invalid entry naming the first
+    // line past it; entries before it still parse, and nothing
+    // past it is silently kept or silently dropped. 500 kept
+    // entries at the longest accepted shape fit well inside.
+    const val MAX_TEXT_CHARS = 65_536
+    const val MAX_LINES = 2_000
+    const val MAX_INVALID = 500
+
     /** PattNG's remote DNS default, the auto and google preset and the custom fallback. */
     const val AUTO_DNS = "https://8.8.8.8/dns-query"
 
@@ -94,6 +106,39 @@ object ManualRouting {
     /** A parsed custom DNS list: normalized servers in entry order, deduped, and every refused entry. */
     data class DnsParsed(val servers: List<String>, val invalid: List<Invalid>)
 
+    /**
+     * Text bounded to [MAX_TEXT_CHARS]; the refused tail is one
+     * "limit" invalid entry at its first line, so the UI can
+     * name the cap instead of the tail vanishing. The invalid
+     * text kept is itself capped: an invalid entry is UI text,
+     * never a second copy of a huge paste.
+     */
+    private fun capText(text: String, invalid: MutableList<Invalid>): String {
+        if (text.length <= MAX_TEXT_CHARS) return text
+        val kept = text.substring(0, MAX_TEXT_CHARS)
+        val lineNo = kept.count { it == '\n' } + 1
+        addInvalid(
+            invalid,
+            Invalid(lineNo, text.substring(MAX_TEXT_CHARS).trim().take(253), "limit"),
+        )
+        return kept
+    }
+
+    /** Invalid list bounded; past the cap one "limit" entry stands for the rest. */
+    private fun addInvalid(invalid: MutableList<Invalid>, entry: Invalid) {
+        val bounded = if (entry.text.length > 512) {
+            entry.copy(text = entry.text.take(512))
+        } else {
+            entry
+        }
+        when {
+            invalid.size < MAX_INVALID -> invalid.add(bounded)
+            invalid.size == MAX_INVALID ->
+                invalid.add(Invalid(bounded.line, bounded.text, "limit"))
+            else -> Unit
+        }
+    }
+
     private val DOMAIN_PREFIXES = setOf("domain", "full", "keyword", "regexp", "geosite", "sni")
     private val IP_PREFIXES = setOf("geoip", "ip", "cidr")
 
@@ -111,17 +156,23 @@ object ManualRouting {
         val domains = LinkedHashSet<String>()
         val ips = LinkedHashSet<String>()
         val invalid = ArrayList<Invalid>()
-        val lines = text.split('\n')
+        val capped = capText(text, invalid)
+        val lines = capped.split('\n')
         for ((index, rawLine) in lines.withIndex()) {
+            if (index >= MAX_LINES) {
+                addInvalid(invalid, Invalid(index + 1, rawLine.trim().take(253), "limit"))
+                break
+            }
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             val lineNo = index + 1
             when (val result = parseEntry(line)) {
-                is EntryResult.Refused -> invalid.add(Invalid(lineNo, line, result.reason))
+                is EntryResult.Refused ->
+                    addInvalid(invalid, Invalid(lineNo, line, result.reason))
                 is EntryResult.Domain -> {
                     if (result.rule in domains) continue
                     if (domains.size + ips.size >= MAX_ENTRIES) {
-                        invalid.add(Invalid(lineNo, line, "limit"))
+                        addInvalid(invalid, Invalid(lineNo, line, "limit"))
                     } else {
                         domains.add(result.rule)
                     }
@@ -129,7 +180,7 @@ object ManualRouting {
                 is EntryResult.Ip -> {
                     if (result.rule in ips) continue
                     if (domains.size + ips.size >= MAX_ENTRIES) {
-                        invalid.add(Invalid(lineNo, line, "limit"))
+                        addInvalid(invalid, Invalid(lineNo, line, "limit"))
                     } else {
                         ips.add(result.rule)
                     }
@@ -947,17 +998,39 @@ object ManualRouting {
      * @attribute form can never slip past the private
      * exclusion the exact form gets.
      */
+    // Reserved local suffixes (RFC 6761/6762 special-use and
+    // the de facto LAN suffixes routers hand out): a name
+    // under any of them is a local name, answered on the
+    // phone or not at all, never sent to a chosen domestic
+    // or remote resolver and never faked. .onion and .exit
+    // ride here too: leaking them to a resolver is the harm,
+    // and the localhost road simply does not answer them.
+    private val PRIVATE_SUFFIXES = listOf(
+        "localhost", "local", "internal", "home.arpa", "lan",
+        "home", "corp", "intranet", "localdomain", "onion", "exit",
+    )
+
     internal fun isPrivateDomainScope(rule: String): Boolean {
         if (rule == "geosite:private" || rule.startsWith("geosite:private@")) return true
         val host = when {
             rule.startsWith("domain:") -> rule.removePrefix("domain:")
             rule.startsWith("full:") -> rule.removePrefix("full:")
+            // A keyword naming a local suffix whole (keyword:local,
+            // keyword:.lan) scopes local names; a keyword that
+            // merely contains one as a substring stays normal,
+            // since it also matches public names.
+            rule.startsWith("keyword:") -> {
+                val keyword = rule.removePrefix("keyword:").trimStart('.')
+                return keyword in PRIVATE_SUFFIXES
+            }
             else -> return false
         }
-        return host == "localhost" || host.endsWith(".localhost") ||
-            host == "local" || host.endsWith(".local") ||
-            host == "internal" || host.endsWith(".internal")
+        return PRIVATE_SUFFIXES.any { host == it || host.endsWith(".$it") }
     }
+
+    /** A resolver hostname under a reserved local suffix names the phone's own LAN, never a public resolver. */
+    internal fun isPrivateDnsHostname(host: String): Boolean =
+        PRIVATE_SUFFIXES.any { host == it || host.endsWith(".$it") }
 
     /** Whether the list carries any geosite:/geoip: entry, the entries a core start can refuse by category name. */
     fun hasGeoEntries(parsed: Parsed): Boolean =
@@ -1015,8 +1088,12 @@ object ManualRouting {
     fun parseDns(text: String): DnsParsed {
         val servers = LinkedHashSet<String>()
         val invalid = ArrayList<Invalid>()
-        val lines = text.split('\n')
+        val lines = capText(text, invalid).split('\n')
         for ((index, rawLine) in lines.withIndex()) {
+            if (index >= MAX_LINES) {
+                addInvalid(invalid, Invalid(index + 1, rawLine.trim().take(253), "limit"))
+                break
+            }
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             for (token in line.split(',')) {
@@ -1024,11 +1101,14 @@ object ManualRouting {
                 if (entry.isEmpty()) continue
                 val normalized = normalizeDnsServer(entry)
                 if (normalized == null) {
-                    invalid.add(Invalid(index + 1, entry, dnsRefusalReason(entry)))
+                    addInvalid(
+                        invalid,
+                        Invalid(index + 1, entry, dnsRefusalReason(entry)),
+                    )
                 } else if (normalized in servers) {
                     continue
                 } else if (servers.size >= MAX_DNS_SERVERS) {
-                    invalid.add(Invalid(index + 1, entry, "limit"))
+                    addInvalid(invalid, Invalid(index + 1, entry, "limit"))
                 } else {
                     servers.add(normalized)
                 }
@@ -1115,9 +1195,17 @@ object ManualRouting {
                 formatIpv4(v4)
             } else {
                 // A resolver hostname rides the hosts map or the
-                // chain's own resolution; a single label or
-                // localhost would name the phone itself.
-                normalizeHost(host, requireDot = true) ?: return null
+                // chain's own resolution; a single label, a
+                // localhost name or any reserved local suffix
+                // (dns.local, resolver.lan, x.home.arpa) would
+                // name the phone's own LAN as the resolver and
+                // leak that name to whatever road resolves it,
+                // so the whole private scope is refused here,
+                // the same scope DnsConfig keeps off every
+                // non-localhost server.
+                val normalized = normalizeHost(host, requireDot = true) ?: return null
+                if (isPrivateDnsHostname(normalized)) return null
+                normalized
             }
         }
         if (portTail.isNotEmpty() && !validPortTail(portTail)) return null

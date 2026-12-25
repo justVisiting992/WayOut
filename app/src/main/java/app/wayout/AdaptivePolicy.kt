@@ -151,6 +151,14 @@ object AdaptivePolicy {
             get() = touchDp + statusLine2Dp + 4 + statusLine3Dp + 6 +
                 2 * cardPadDp
 
+        /** Country card content: label plus value, or the chip. */
+        val countryContentDp: Int
+            get() = maxOf(countryDp, 40 + 2 * cardPadDp, 36 + 2 * cardPadDp)
+
+        /** Banner slot: close target, vertical padding, one gap. */
+        val bannerDp: Int
+            get() = touchDp + 16 + gapDp
+
         /** Traffic card content: rectangles, graph, padding. */
         val trafficContentDp: Int
             get() = trafficRectsDp +
@@ -167,19 +175,30 @@ object AdaptivePolicy {
         val portraitBudgetDp: Int
             get() = 2 * rootPadDp + 4 + maxOf(headerDp, 52) + keyDp +
                 touchDp + maxOf(statusCardDp, statusContentDp) +
-                maxOf(trafficCardDp, trafficContentDp) + countryDp +
-                14 + 7 * gapDp
+                maxOf(trafficCardDp, trafficContentDp) + countryContentDp +
+                18 + 7 * gapDp
 
-        /** The budget for the shape standing. */
-        fun budgetDp(twoColumn: Boolean): Int =
-            if (twoColumn) rightColumnBudgetDp else portraitBudgetDp
+        /** The budget for the shape standing, banner slot included. */
+        fun budgetDp(twoColumn: Boolean, banner: Boolean = false): Int =
+            (if (twoColumn) rightColumnBudgetDp else portraitBudgetDp) +
+                if (banner) bannerDp else 0
+
+        /**
+         * Budget inside the root padding: the scroll fallback
+         * child height. The outer scroll view already carries
+         * root padding and bar insets, so charging them again
+         * in the child made the page scroll by exactly the
+         * padding it had already paid.
+         */
+        fun contentBudgetDp(twoColumn: Boolean, banner: Boolean = false): Int =
+            budgetDp(twoColumn, banner) - (2 * rootPadDp + 4)
 
         /** Landscape right column budget, key column aside. */
         val rightColumnBudgetDp: Int
             get() = 2 * rootPadDp + 4 + maxOf(headerDp, 52) + gapDp +
                 touchDp + maxOf(statusCardDp, statusContentDp) +
-                maxOf(trafficCardDp, trafficContentDp) + countryDp +
-                14 + 5 * gapDp
+                maxOf(trafficCardDp, trafficContentDp) + countryContentDp +
+                18 + 5 * gapDp
     }
 
     fun fit(
@@ -187,54 +206,112 @@ object AdaptivePolicy {
         fontScale: Float,
         twoColumn: Boolean,
         reservedDp: Float = 0f,
+        bannerVisible: Boolean = false,
     ): Fit {
-        // Tiers by logical budget, not round thresholds: the
-        // highest tier whose measured sections fit the space
-        // inside the bars and the banner stands, so no tier
-        // overflows at its floor. Traffic spare goes first
-        // between tiers, targets last.
+        // Anchor tiers by logical budget, not round
+        // thresholds. Between anchors every field
+        // interpolates with the available height, so a
+        // window one dp taller never shrinks the hero or a
+        // card: discrete tiers jumped the traffic minimum
+        // up by more than the slack they consumed and the
+        // weighted hero visibly shrank as the window grew.
+        // Traffic spare goes first between anchors, targets
+        // last, exactly as the anchor ladder reads. The
+        // banner slot rides inside the budget at the
+        // standing tier's own touch size, never as a fixed
+        // reserve that over-charged compact tiers and
+        // under-charged the tall one.
         val tiers = listOf(
-            // Sub-micro: below micro, the last shrink. Budget
-            // about 347dp portrait, targets 32dp. Below this
-            // the page scrolls (scrollFallback) instead of
-            // clipping.
+            // Sub-micro: below micro, the last shrink,
+            // targets 32dp. Below this the page scrolls
+            // (scrollFallback) instead of clipping.
             Fit(36, 60, 84, 48, 40, 0, 40, 1, 3, 3, 32, 16, 20),
-            // Micro: split screen and short landscape, budget
-            // about 398dp portrait, targets at the 36dp floor.
+            // Micro: split screen and short landscape,
+            // targets at the 36dp floor.
             Fit(40, 76, 92, 56, 44, 0, 44, 2, 4, 4, 36, 18, 22),
-            // Ultra budget about 445dp, targets 40dp.
+            // Ultra, targets 40dp.
             Fit(44, 88, 100, 64, 48, 0, 48, 3, 5, 5, 40, 20, 24),
-            // Traffic spare first: graph 44 to 28 and card
-            // 124 to 104 before targets leave 44dp.
+            // Traffic spare first: graph and card shrink
+            // before targets leave 44dp.
             Fit(48, 104, 108, 104, 52, 28, 52, 5, 7, 7, 44, 22, 26),
-            // Card 168 to 140, graph 72 to 56; targets full 48.
+            // Targets full 48dp.
             Fit(52, 128, 112, 140, 60, 56, 56, 8, 10, 10, 48, 24, 28),
             // Tall phone keeps the exact current design.
             Fit(56, 184, 120, 208, 72, 96, 64, 12, 12, 12, 48, 24, 28),
         )
         val availableDp = windowHeightDp - reservedDp
-        val index = tiers.indexOfLast { tier ->
-            tier.budgetDp(twoColumn) <= availableDp
+        // Large font reserve grows with the scale itself,
+        // not in whole tier steps: text rows grow roughly
+        // 260dp of type by the holder factor, and a step
+        // demotion made one font notch shrink every
+        // section at once while the next notch changed
+        // nothing. Effective height falls monotonically
+        // as the font grows.
+        val fontReserveDp = (holderScale(fontScale) - 1f) * 260f
+        val effectiveDp = availableDp - fontReserveDp
+        fun budget(tier: Fit): Int = tier.budgetDp(twoColumn, bannerVisible)
+        if (effectiveDp < budget(tiers.first())) {
+            return tiers.first().copy(scrollFallback = true)
         }
-        // Font demotion by size, not one tier for every large
-        // scale: text rows grow with the scale, so a 2.0 font
-        // needs three tiers of spare, not one.
-        val demotion = when {
-            fontScale >= 1.75f -> 3
-            fontScale >= 1.5f -> 2
-            fontScale >= 1.3f -> 1
-            else -> 0
-        }
-        val wanted = index - demotion
-        val tier = tiers[wanted.coerceAtLeast(0)]
-        // Scroll only when no tier can stand: the window is
-        // under sub-micro, or the font demotion runs past
-        // the smallest tier and the grown text rows still
-        // overflow it.
-        return tier.copy(
-            scrollFallback = wanted < 0 ||
-                tier.budgetDp(twoColumn) > availableDp,
+        val index = tiers.indexOfLast { budget(it) <= effectiveDp }
+        if (index >= tiers.lastIndex) return tiers.last()
+        val low = tiers[index]
+        val high = tiers[index + 1]
+        val span = (budget(high) - budget(low)).toFloat()
+        val fraction = if (span <= 0f) 0f else
+            ((effectiveDp - budget(low)) / span).coerceIn(0f, 1f)
+        fun lerp(a: Int, b: Int): Int =
+            a + ((b - a) * fraction).toInt()
+        var fitted = Fit(
+            headerDp = lerp(low.headerDp, high.headerDp),
+            keyDp = lerp(low.keyDp, high.keyDp),
+            statusCardDp = lerp(low.statusCardDp, high.statusCardDp),
+            trafficCardDp = lerp(low.trafficCardDp, high.trafficCardDp),
+            trafficRectsDp = lerp(low.trafficRectsDp, high.trafficRectsDp),
+            // A plot under 16dp is a sliver, not a graph:
+            // it stands down until it can read.
+            graphDp = lerp(low.graphDp, high.graphDp)
+                .let { if (it < 16) 0 else it },
+            countryDp = lerp(low.countryDp, high.countryDp),
+            gapDp = lerp(low.gapDp, high.gapDp),
+            cardPadDp = lerp(low.cardPadDp, high.cardPadDp),
+            rootPadDp = lerp(low.rootPadDp, high.rootPadDp),
+            touchDp = lerp(low.touchDp, high.touchDp),
+            statusLine2Dp = lerp(low.statusLine2Dp, high.statusLine2Dp),
+            statusLine3Dp = lerp(low.statusLine3Dp, high.statusLine3Dp),
         )
+        // Rounding and the graph margin can push the
+        // interpolated budget a few dp past the window;
+        // traffic spare pays it back first, so the fit
+        // never budgets over the space it was given.
+        val excess = fitted.budgetDp(twoColumn, bannerVisible) -
+            effectiveDp.toInt()
+        if (excess > 0) {
+            // Pay back in shrink order until the budget
+            // truly fits: graph, traffic rectangles and
+            // card, gaps, then key. Reducing only the card
+            // field did nothing when traffic content, not
+            // the card minimum, set the budget.
+            var remaining = excess
+            fun pay(current: Int, floor: Int): Int {
+                val cut = minOf(remaining, (current - floor).coerceAtLeast(0))
+                remaining -= cut
+                return current - cut
+            }
+            val graph = pay(fitted.graphDp, 0)
+            val rects = pay(fitted.trafficRectsDp, low.trafficRectsDp)
+            val card = pay(fitted.trafficCardDp, low.trafficCardDp)
+            val gap = pay(fitted.gapDp, low.gapDp)
+            val key = pay(fitted.keyDp, low.keyDp)
+            fitted = fitted.copy(
+                graphDp = if (graph < 16) 0 else graph,
+                trafficRectsDp = rects,
+                trafficCardDp = card,
+                gapDp = gap,
+                keyDp = key,
+            )
+        }
+        return fitted
     }
 
     /** Fixed text holder growth with font scale, capped at 1.6. */
@@ -251,7 +328,7 @@ object AdaptivePolicy {
      * pixels squeezed back down.
      */
     fun autoSizeMinSp(baseSp: Float): Float =
-        maxOf(7f, baseSp * 0.6f).coerceAtMost(baseSp)
+        maxOf(11f, baseSp * 0.8f).coerceAtMost(baseSp) // readable floor: wrap before tiny (user 2026-12-25)
 
     /**
      * Fitted size for a measured label: proportional shrink

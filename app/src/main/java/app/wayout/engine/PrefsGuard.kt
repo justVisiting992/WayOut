@@ -53,7 +53,31 @@ internal fun SharedPreferences.safeStringSet(
     default: Set<String>,
 ): Set<String> =
     PrefsGuard.readOrDefault(default, { edit().remove(key).apply() }) {
-        // Copy: the returned set is the store's own and must
-        // never be mutated by a caller.
-        getStringSet(key, default)?.toSet() ?: default
+        // Copy both roads: the returned set is the store's
+        // own or the caller's default, and neither may be
+        // mutated through the result.
+        getStringSet(key, default)?.toSet() ?: default.toSet()
     }
+
+internal fun SharedPreferences.safeFloat(key: String, default: Float): Float =
+    PrefsGuard.readOrDefault(default, { edit().remove(key).apply() }) {
+        getFloat(key, default)
+    }
+
+/**
+ * Bounded string read for stored text that must never be
+ * held or split whole: an oversized value reads as the
+ * default and the key drops, the wrong-type road.
+ */
+internal fun SharedPreferences.safeStringCapped(
+    key: String,
+    default: String?,
+    maxChars: Int,
+): String? {
+    val value = safeString(key, default)
+    if (value != null && value.length > maxChars) {
+        runCatching { edit().remove(key).apply() }
+        return default
+    }
+    return value
+}

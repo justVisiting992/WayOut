@@ -16,6 +16,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.Semaphore
 
 /**
  * Bettbox Connections, adapted (user order 2026-12-23).
@@ -118,6 +119,17 @@ object Connections {
     private const val TAP_PORT = 11078
     private const val MAX_HISTORY = 200
     private const val UDP_IDLE_CLOSE_MS = 60_000L
+    // Resource bounds for the tap itself. The bridge is the
+    // only intended client; a local process flooding the
+    // loopback listener must not mint unbounded threads,
+    // sockets or live rows beside live traffic. Relay past
+    // the recorded-row cap still flows, unrecorded.
+    private const val MAX_TAP_CONNECTIONS = 512
+    private const val MAX_LIVE_ROWS = 1_000
+    private const val HANDSHAKE_TIMEOUT_MS = 10_000
+    private val tapPermits = Semaphore(MAX_TAP_CONNECTIONS)
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeUdpSockets = ConcurrentHashMap.newKeySet<DatagramSocket>()
 
     private class Live(
         val id: String,
@@ -190,6 +202,17 @@ object Connections {
     fun endSession() {
         sessionActive = false
         clearState()
+        // Resolvers capture the service that injected them.
+        // Clearing here means a dead session's service is
+        // never called again and never retained; the next
+        // session injects its own before beginSession.
+        uidResolver = null
+        packageResolver = null
+        // The tap gate closes with the session: relays
+        // already standing are cut here instead of riding
+        // the teardown window to Xray after disconnect.
+        for (socket in activeSockets) runCatching { socket.close() }
+        for (socket in activeUdpSockets) runCatching { socket.close() }
     }
 
     /** Caller holds this object's lock. */
@@ -266,7 +289,12 @@ object Connections {
         // map, and this late flow must not refill them.
         synchronized(this) {
             if (!sessionActive) return
-            if (!pkg.isNullOrEmpty()) uidPackages[uid] = pkg
+            if (!pkg.isNullOrEmpty()) {
+                if (uidPackages.size >= 512 && !uidPackages.containsKey(uid)) {
+                    uidPackages.remove(uidPackages.keys.first())
+                }
+                uidPackages[uid] = pkg.take(256)
+            }
             val claimId = correlator.offerFlow(
                 FlowAttribution.FlowEvent(network, destHost, destinationPort, uid, atMs),
                 System.currentTimeMillis(),
@@ -297,6 +325,19 @@ object Connections {
 
     private fun filtered(host: String): Boolean =
         bypassLanFilter && FlowAttribution.isLanDestination(host)
+
+    /** Caller holds this object's lock. Closed and idle UDP rows fold out before the cap judges. */
+    private fun pruneLiveLocked(now: Long) {
+        for (entry in live.values) {
+            val idleClosed = entry.network == "udp" &&
+                now - entry.lastSeenMs > UDP_IDLE_CLOSE_MS
+            if ((entry.closed || idleClosed) && live.remove(entry.id, entry)) {
+                totals.foldClosed(entry.uid, entry.upBytes.get(), entry.downBytes.get())
+                history.addFirst(entry.toEntry(now, closed = true))
+                while (history.size > MAX_HISTORY) history.removeLast()
+            }
+        }
+    }
 
     @Volatile
     private var tapStarted = false
@@ -337,23 +378,9 @@ object Connections {
             return emptyList<Entry>() to emptyList()
         }
         val now = System.currentTimeMillis()
-        val active = ArrayList<Entry>()
-        for (entry in live.values) {
-            val idleClosed = entry.network == "udp" && now - entry.lastSeenMs > UDP_IDLE_CLOSE_MS
-            if (entry.closed || idleClosed) {
-                if (live.remove(entry.id, entry)) {
-                    // Totals fold once, separate from the capped
-                    // history: eviction below never subtracts.
-                    totals.foldClosed(
-                        entry.uid, entry.upBytes.get(), entry.downBytes.get(),
-                    )
-                    history.addFirst(entry.toEntry(now, closed = true))
-                    while (history.size > MAX_HISTORY) history.removeLast()
-                }
-            } else {
-                active.add(entry.toEntry(now, closed = false))
-            }
-        }
+        pruneLiveLocked(now)
+        val active = live.values.map { it.toEntry(now, closed = false) }
+            .toMutableList()
         active.sortByDescending { it.firstSeenMs }
         return active to history.toList()
     }
@@ -432,9 +459,23 @@ object Connections {
     private fun acceptLoop(server: ServerSocket) {
         while (true) {
             val client = runCatching { server.accept() }.getOrNull() ?: return
-            Thread({ handle(client) }, "connections-tap-conn").apply {
-                isDaemon = true
-                start()
+            // Tap gate: the listener stands for the process,
+            // the relay does not. With no session standing a
+            // local process gets a closed socket, never a
+            // SOCKS road into Xray beside or after a session.
+            if (!sessionActive || !tapPermits.tryAcquire()) {
+                runCatching { client.close() }
+                continue
+            }
+            val started = runCatching {
+                Thread({ handle(client) }, "connections-tap-conn").apply {
+                    isDaemon = true
+                    start()
+                }
+            }.isSuccess
+            if (!started) {
+                tapPermits.release()
+                runCatching { client.close() }
             }
         }
     }
@@ -443,8 +484,15 @@ object Connections {
         var upstream: Socket? = null
         var entry: Live? = null
         var udpSocket: DatagramSocket? = null
+        activeSockets.add(client)
         try {
+            if (!sessionActive) return
             client.tcpNoDelay = true
+            // Handshake bound: a client that never finishes
+            // the greeting or request cannot pin this thread
+            // and socket for the process life. The relay
+            // legs clear it below; long lived flows stand.
+            client.soTimeout = HANDSHAKE_TIMEOUT_MS
             val cin = client.getInputStream()
             val cout = client.getOutputStream()
             // Greeting: VER NMETHODS METHODS...
@@ -475,9 +523,12 @@ object Connections {
             val port = ((portBytes[0].toInt() and 0xff) shl 8) or (portBytes[1].toInt() and 0xff)
             val request = reqHead + addrBytes + portBytes
 
+            if (!sessionActive) return
             val up = Socket()
             upstream = up
+            activeSockets.add(up)
             up.tcpNoDelay = true
+            up.soTimeout = HANDSHAKE_TIMEOUT_MS
             up.connect(InetSocketAddress("127.0.0.1", CoreManager.SOCKS_PORT), 10_000)
             val uin = up.getInputStream()
             val uout = up.getOutputStream()
@@ -511,6 +562,9 @@ object Connections {
                     (replyPort[1].toInt() and 0xff)
                 val udp = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
                 udpSocket = udp
+                activeUdpSockets.add(udp)
+                client.soTimeout = 0
+                up.soTimeout = 0
                 cout.write(
                     byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1,
                         (udp.localPort shr 8).toByte(), udp.localPort.toByte()),
@@ -526,6 +580,8 @@ object Connections {
 
             cout.write(reply); cout.flush()
             if (!succeeded || cmd != 1) return
+            client.soTimeout = 0
+            up.soTimeout = 0
             val liveEntry = Live(
                 "tcp/${seq.incrementAndGet()}", "tcp", host, port, System.currentTimeMillis(),
             )
@@ -539,8 +595,11 @@ object Connections {
             // The relay itself runs either way.
             synchronized(this) {
                 if (sessionActive && !filtered(host)) {
-                    live[liveEntry.id] = liveEntry
-                    claim(liveEntry)
+                    pruneLiveLocked(System.currentTimeMillis())
+                    if (live.size < MAX_LIVE_ROWS) {
+                        live[liveEntry.id] = liveEntry
+                        claim(liveEntry)
+                    }
                 }
             }
             val downThread = Thread({
@@ -561,22 +620,37 @@ object Connections {
                 it.closed = true
                 it.lastSeenMs = System.currentTimeMillis()
             }
+            udpSocket?.let { activeUdpSockets.remove(it) }
             runCatching { udpSocket?.close() }
+            upstream?.let { activeSockets.remove(it) }
             runCatching { upstream?.close() }
+            activeSockets.remove(client)
             runCatching { client.close() }
+            tapPermits.release()
         }
     }
 
     private fun udpRelay(udp: DatagramSocket, relay: InetSocketAddress) {
         val clientAddr = AtomicReference<InetSocketAddress?>(null)
+        // Judge the relay by resolved address and port, not
+        // InetSocketAddress equality: the SOCKS reply may
+        // name the relay by domain while datagrams arrive
+        // from its address, and equality then misreads
+        // every reply as a client datagram.
+        val relayAddress = runCatching {
+            InetAddress.getByName(relay.hostString)
+        }.getOrNull()
         Thread({
             val buf = ByteArray(65_535)
             while (!udp.isClosed) {
                 val packet = DatagramPacket(buf, buf.size)
                 val ok = runCatching { udp.receive(packet) }.isSuccess
                 if (!ok) break
+                if (!sessionActive) break
                 val from = packet.socketAddress as? InetSocketAddress ?: continue
-                if (from == relay) {
+                val fromRelay = from.port == relay.port &&
+                    relayAddress != null && from.address == relayAddress
+                if (fromRelay) {
                     val dest = clientAddr.get() ?: continue
                     val parsed = udpDest(buf, packet.length)
                     if (parsed != null) {
@@ -590,7 +664,16 @@ object Connections {
                         udp.send(DatagramPacket(buf, packet.length, dest))
                     }
                 } else {
-                    clientAddr.set(from)
+                    // First sender owns the association. Any
+                    // other local sender is dropped, never
+                    // allowed to hijack the reply road or
+                    // inject datagrams under this association.
+                    val owner = clientAddr.get()
+                    if (owner == null) {
+                        if (!clientAddr.compareAndSet(null, from)) continue
+                    } else if (owner != from) {
+                        continue
+                    }
                     val parsed = udpDest(buf, packet.length)
                     if (parsed != null) {
                         countUdp(from, parsed.host, parsed.port, up = packet.length.toLong())
@@ -621,6 +704,11 @@ object Connections {
         // resurrect its row and totals.
         synchronized(this) {
             if (!sessionActive) return
+            val existing = live[id]
+            if (existing == null) {
+                pruneLiveLocked(now)
+                if (live.size >= MAX_LIVE_ROWS) return
+            }
             var created = false
             val entry = live.computeIfAbsent(id) {
                 created = true
@@ -688,6 +776,14 @@ object Connections {
     /** SOCKS UDP header: RSV(2) FRAG(1) ATYP DST.ADDR DST.PORT. */
     private fun udpDest(buf: ByteArray, length: Int): UdpDest? {
         if (length < 4) return null
+        // RSV must be zero and FRAG must be zero: fragmented
+        // SOCKS UDP is not relayed here, and a nonzero FRAG
+        // datagram counted as a whole flow would lie.
+        if (buf[0] != 0.toByte() || buf[1] != 0.toByte() ||
+            buf[2] != 0.toByte()
+        ) {
+            return null
+        }
         val atyp = buf[3].toInt() and 0xff
         var offset = 4
         val host = when (atyp) {
@@ -699,7 +795,7 @@ object Connections {
             }
             3 -> {
                 val len = buf[offset].toInt() and 0xff
-                if (length < offset + 1 + len + 2) return null
+                if (len == 0 || length < offset + 1 + len + 2) return null
                 val name = String(buf, offset + 1, len, Charsets.UTF_8)
                 offset += 1 + len
                 name
@@ -713,6 +809,7 @@ object Connections {
             else -> return null
         } ?: return null
         val port = ((buf[offset].toInt() and 0xff) shl 8) or (buf[offset + 1].toInt() and 0xff)
+        if (port == 0 || host.isEmpty()) return null
         return UdpDest(host, port, offset + 2)
     }
 
@@ -720,6 +817,9 @@ object Connections {
         1, 4 -> runCatching { InetAddress.getByAddress(addrBytes).hostAddress }
             .getOrDefault("?")
         3 -> String(addrBytes, 1, addrBytes.size - 1, Charsets.UTF_8)
+            .takeIf { name ->
+                name.isNotEmpty() && name.none { it.code < 32 || it.code == 127 }
+            } ?: "?"
         else -> "?"
     }
 

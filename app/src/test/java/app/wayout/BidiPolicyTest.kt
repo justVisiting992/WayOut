@@ -170,12 +170,30 @@ class BidiPolicyTest {
         // Connections value updaters rewrite with the same
         // isolates the first paint stood.
         assertTrue(main.contains("L10n.isolateRtl("))
-        assertTrue(main.contains("latest.activeCount,"))
+        assertTrue(main.contains("latest.activeCount)"))
         // A remote announcement title and the speed test
         // server parts ride isolates at their seams.
         assertTrue(main.contains("BidiPolicy.isolateLatinRuns(title)"))
-        assertTrue(main.contains("joinToString(\" \u00b7 \") { L10n.isolate(it) }"))
+        assertTrue(main.contains("joinToString(\" · \") { L10n.isolate(it) }"))
         assertTrue(main.contains("serverView.text = L10n.isolate(chipProvider.label)"))
+    }
+
+    @Test
+    fun bracketedQuotedAndGroupedTokensStayAttached() {
+        assertEquals(
+            "نشانی " + iso("[::1]") + " و " + iso("[fe80::1]") +
+                " و " + iso("\u00abGitHub\u00bb") + " و " +
+                iso("1,000") + " مورد.",
+            BidiPolicy.isolateLatinRuns(
+                "نشانی [::1] و [fe80::1] و \u00abGitHub\u00bb و " +
+                    "1,000 مورد.",
+            ),
+        )
+        // Already isolated values never double wrap.
+        val once = BidiPolicy.isolate("example.com")
+        assertEquals(once, BidiPolicy.isolate(once))
+        val rtlOnce = BidiPolicy.isolateRtl("راه دور: Cloudflare")
+        assertEquals(rtlOnce, BidiPolicy.isolateRtl(rtlOnce))
     }
 
     @Test

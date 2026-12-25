@@ -2090,17 +2090,45 @@ object Engine {
                 )
                 return@synchronized false
             }
-            servingOwnerGen = 0
-            runCatching { CoreManager.stopServing(reason) }.getOrDefault(false)
+            // Owner clears only on a confirmed stop: clearing
+            // first made an unconfirmed stop unretryable by
+            // its owner, the retry reading as stale beside a
+            // core still running.
+            val stopped = runCatching {
+                CoreManager.stopServing(reason)
+            }.getOrDefault(false)
+            if (stopped) {
+                servingOwnerGen = 0
+            } else {
+                LivingLog.log(
+                    "CHAIN", "serving stop unconfirmed, owner kept for retry",
+                    mapOf("reason" to reason),
+                )
+            }
+            stopped
         }
 
-    /** Current owner tears its own serving core down before a checked batch. */
-    private fun stopServingForTeardown(reason: String) {
+    /**
+     * Current owner tears its own serving core down before a
+     * checked batch. True only on a confirmed stop: a caller
+     * about to probe beside the core must know whether the
+     * core really went down.
+     */
+    private fun stopServingForTeardown(reason: String): Boolean =
         synchronized(coreStartLock) {
-            servingOwnerGen = 0
-            runCatching { CoreManager.stopServing(reason) }
+            val stopped = runCatching {
+                CoreManager.stopServing(reason)
+            }.getOrDefault(false)
+            if (stopped) {
+                servingOwnerGen = 0
+            } else {
+                LivingLog.log(
+                    "CHAIN", "serving teardown stop unconfirmed, core may still run",
+                    mapOf("reason" to reason),
+                )
+            }
+            stopped
         }
-    }
 
     private fun startEntryOwned(
         gen: Int,
@@ -2413,8 +2441,8 @@ object Engine {
             switching.set(false)
             recoveringEntry.set(false)
             reloading.set(false)
-            proofRetryClaim.set(null)
-            wakeClaim.set(null)
+            proofRetryClaim.set(0)
+            wakeClaim.set(0)
             bumpEpoch("state transition")
             AetherSupervisor.deathListener = null
             AetherSupervisor.condemnedPeerMoveListener = null
@@ -2430,11 +2458,27 @@ object Engine {
         // is waiting to claim.
         stopWatcher("kill switch blocking hold")
         watcherThread = null
-        synchronized(coreStartLock) { servingOwnerGen = 0 }
+        // Stop results are read, never assumed: an
+        // unconfirmed serving stop leaves the core running
+        // behind the held TUN. Traffic still cannot leak
+        // direct (the TUN and bridge stand), but the hold
+        // must not claim cores stopped, and the owner stays
+        // named so the retry prepare stops it for real.
+        val servingStopped = runCatching {
+            CoreManager.stopServing("kill switch blocking hold")
+        }.getOrDefault(false)
+        if (servingStopped) {
+            synchronized(coreStartLock) { servingOwnerGen = 0 }
+        }
         entryOwnerGen = 0
-        runCatching { CoreManager.stopServing("kill switch blocking hold") }
         entrySpawnGen.incrementAndGet()
         runCatching { AetherSupervisor.stop("kill switch blocking hold") }
+        if (!servingStopped) {
+            LivingLog.log(
+                "APP",
+                "kill switch hold entered with serving core stop unconfirmed, traffic held by tun, retry stops it",
+            )
+        }
         synchronized(lifecycleLock) {
             activeCandidate = null
             activeName = ""
@@ -2522,8 +2566,14 @@ object Engine {
     // One background geo worker at a time, claimed by session
     // generation so a dying session's worker never blocks or
     // clears the next session's claim.
+    // AtomicInteger, never AtomicReference<Int?>: that CAS
+    // compares boxed Integer identity, which only holds
+    // inside the -128..127 cache, so past session 127 the
+    // claim could never clear and the worker never ran
+    // again. 0 is the unclaimed sentinel; generations start
+    // at 1.
     private val geoWorkerClaim =
-        java.util.concurrent.atomic.AtomicReference<Int?>(null)
+        java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
      * Routing for the serving build about to start: the
@@ -2566,9 +2616,10 @@ object Engine {
      */
     private fun startGeoWorker(context: Context, gen: Int) {
         if (!sessionRoutingWanted) return
-        if (!geoWorkerClaim.compareAndSet(null, gen)) return
+        if (gen == 0 || !geoWorkerClaim.compareAndSet(0, gen)) return
         val appCtx = context.applicationContext
-        thread(name = "wayout-geo-worker", isDaemon = true) {
+        try {
+            thread(name = "wayout-geo-worker", isDaemon = true) {
             var attempted = false
             var attemptedSpawn = -1
             var lastAttemptOnProvenRoad = false
@@ -2757,8 +2808,14 @@ object Engine {
                     }
                 }
             } finally {
-                geoWorkerClaim.compareAndSet(gen, null)
+                geoWorkerClaim.compareAndSet(gen, 0)
             }
+            }
+        } catch (e: Throwable) {
+            // A worker that cannot start must not hold the
+            // claim for the process.
+            geoWorkerClaim.compareAndSet(gen, 0)
+            LivingLog.log("APP", "geo worker could not start, claim released")
         }
     }
 
@@ -3709,9 +3766,31 @@ object Engine {
      * guard: guests chain, never direct, loopback and reserved
      * blocked, private LAN destinations reachable by chain.
      */
+    /**
+     * The SOCKS5 credential shape CoreManager enforces:
+     * 1 to 255 UTF-8 bytes each after trim, no control
+     * characters, no colon in the username (the share
+     * shape splits user:pass on its first colon). One
+     * definition here so posture, share text and the core
+     * can never disagree about whether auth stands.
+     * Named limit: the settings screen itself is outside
+     * these files, so field-level validation there is
+     * still owed; this gate is what keeps a bad stored
+     * pair from being presented as working auth.
+     */
+    fun lanCredentialShapeOk(username: String, password: String): Boolean {
+        val user = username.trim()
+        val pass = password.trim()
+        return user.toByteArray(Charsets.UTF_8).size in 1..255 &&
+            pass.toByteArray(Charsets.UTF_8).size in 1..255 &&
+            user.none { it.isISOControl() } &&
+            pass.none { it.isISOControl() } &&
+            ':' !in user
+    }
+
     fun lanAuthEffective(context: Context): Boolean =
-        lanAuthEnabled(context) && lanUsername(context).trim().isNotEmpty() &&
-            lanPassword(context).trim().isNotEmpty()
+        lanAuthEnabled(context) &&
+            lanCredentialShapeOk(lanUsername(context), lanPassword(context))
 
     /**
      * Plain LAN posture log at every serving start and LAN
@@ -3725,6 +3804,13 @@ object Engine {
         when {
             lanAuthEffective(context) -> LivingLog.log(
                 "APP", "local network proxy sharing on, authentication on",
+                mapOf("where" to where, "port" to lanPort(context).toString()),
+            )
+            lanAuthEnabled(context) &&
+                lanUsername(context).trim().isNotEmpty() &&
+                lanPassword(context).trim().isNotEmpty() -> LivingLog.log(
+                "APP",
+                "local network proxy authentication requested but credentials outside the socks shape, sharing refused by core",
                 mapOf("where" to where, "port" to lanPort(context).toString()),
             )
             lanAuthEnabled(context) -> LivingLog.log(
@@ -3772,7 +3858,16 @@ object Engine {
             ),
         )
         logLanPosture(context, "settings save")
-        if (sharing && !(auth && username.isNotBlank() && password.isNotBlank()) &&
+        if (sharing && auth && username.isNotBlank() && password.isNotBlank() &&
+            !lanCredentialShapeOk(username, password)
+        ) {
+            narrate(
+                "Local network proxy credentials not usable, sharing refused",
+                StepKind.WARN, StepTone.WARN,
+            )
+        }
+        if (sharing && !(auth && lanCredentialShapeOk(username, password)) &&
+            !(auth && username.isNotBlank() && password.isNotBlank()) &&
             phase != Phase.OFF && phase != Phase.FAILED
         ) {
             narrate(
@@ -3851,7 +3946,7 @@ object Engine {
     fun lanShareUri(ip: String, port: Int, auth: Boolean, username: String, password: String): String {
         val user = username.trim()
         val pass = password.trim()
-        val pw = if (auth && user.isNotEmpty() && pass.isNotEmpty()) "$user:$pass" else ":"
+        val pw = if (auth && lanCredentialShapeOk(user, pass)) "$user:$pass" else ":"
         val userInfo = android.util.Base64.encodeToString(
             pw.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP,
         ).trimEnd('=')
@@ -4042,7 +4137,17 @@ object Engine {
             // is a stale leftover of the ended session: stop
             // it now, so checked selection never probes beside
             // it and it never serves into this session.
-            if (servingRunning()) stopServingForTeardown("stale serving stopped at prepare claim")
+            if (servingRunning() &&
+                !stopServingForTeardown("stale serving stopped at prepare claim")
+            ) {
+                // Named, not hidden: selection probes may run
+                // beside the leftover until the serving start
+                // stops it first or refuses, which is the
+                // hard gate against serving over it.
+                LivingLog.log(
+                    "APP", "stale serving stop unconfirmed at prepare claim",
+                )
+            }
             if (entryOwnerGen != gen && entryRunning()) {
                 entryOwnerGen = 0
                 entrySpawnGen.incrementAndGet()
@@ -4059,8 +4164,8 @@ object Engine {
             switching.set(false)
             recoveringEntry.set(false)
             reloading.set(false)
-            proofRetryClaim.set(null)
-            wakeClaim.set(null)
+            proofRetryClaim.set(0)
+            wakeClaim.set(0)
             deadCandidates.clear()
             cleannessInFlight.clear()
             cleannessForcePending.clear()
@@ -5131,13 +5236,14 @@ object Engine {
     // Single-flight proof retry, claimed by session generation
     // so a dying session's retry can never clear or block the
     // next session's claim.
-    private val proofRetryClaim = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+    private val proofRetryClaim = java.util.concurrent.atomic.AtomicInteger(0)
 
     private fun retryProof(gen: Int) {
-        if (!proofRetryClaim.compareAndSet(null, gen)) return
+        if (gen == 0 || !proofRetryClaim.compareAndSet(0, gen)) return
         val activeRaw = activeCandidate?.raw
         val retryStartedAt = nowMs()
-        thread(name = "wayout-proof-retry", isDaemon = true) {
+        try {
+            thread(name = "wayout-proof-retry", isDaemon = true) {
             try {
                 // Identity is session plus serving config, not
                 // the ownership epoch: an unproven re-serve
@@ -5220,8 +5326,12 @@ object Engine {
                     )
                 }
             } finally {
-                proofRetryClaim.compareAndSet(gen, null)
+                proofRetryClaim.compareAndSet(gen, 0)
             }
+            }
+        } catch (e: Throwable) {
+            proofRetryClaim.compareAndSet(gen, 0)
+            LivingLog.log("CHAIN", "proof retry worker could not start, claim released")
         }
     }
 
@@ -9373,12 +9483,18 @@ object Engine {
                     }
                     lastFillEvidence = BatchEvidence.empty("fill")
                     if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
-                        stopServingForTeardown("entry recovery spare refill")
-                        narrate("Checking spare exits", StepKind.POOL)
-                        fillSpares(
-                            gen, deadlineMs = PING_TIMEOUT_MS,
-                            refillWindow = true, excludeRaw = current.raw,
-                        )
+                        // Refill probes only beside a confirmed
+                        // teardown; an unconfirmed stop skips
+                        // the refill and the serve below
+                        // restarts serving through its own
+                        // stop-first road.
+                        if (stopServingForTeardown("entry recovery spare refill")) {
+                            narrate("Checking spare exits", StepKind.POOL)
+                            fillSpares(
+                                gen, deadlineMs = PING_TIMEOUT_MS,
+                                refillWindow = true, excludeRaw = current.raw,
+                            )
+                        }
                     }
                     ok = serveCheckedLocked(
                         gen, current, null, "Entry reconnected", StepTone.GOOD,
@@ -9537,7 +9653,7 @@ object Engine {
     // Wake claim by session generation, like proof retry: a
     // dying session's wake thread never clears or blocks the
     // next session's claim.
-    private val wakeClaim = java.util.concurrent.atomic.AtomicReference<Int?>(null)
+    private val wakeClaim = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun onWake() {
         logCounters("wake")
@@ -9547,7 +9663,7 @@ object Engine {
         // race them and could double-restart the entry.
         if (!tunUp) return
         val gen = sessionGen.get()
-        if (!wakeClaim.compareAndSet(null, gen)) return
+        if (gen == 0 || !wakeClaim.compareAndSet(0, gen)) return
         var handedOff = false
         try {
             val now = nowMs()
@@ -9585,10 +9701,10 @@ object Engine {
                             recoverEntry(gen, "Entry died in sleep, reconnecting", epoch)
                             if (sessionAlive(gen) && servingPhase() && !networkDown) startWatcher(gen, "wake entry recovery finished")
                         } finally {
-                            wakeClaim.compareAndSet(gen, null)
+                            wakeClaim.compareAndSet(gen, 0)
                         }
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     handedOff = false
                     throw e
                 }
@@ -9596,7 +9712,7 @@ object Engine {
             }
             startWatcher(gen, "wake recheck")
         } finally {
-            if (!handedOff) wakeClaim.compareAndSet(gen, null)
+            if (!handedOff) wakeClaim.compareAndSet(gen, 0)
         }
     }
 
@@ -9695,7 +9811,16 @@ object Engine {
         } else {
             narrate(findingText, StepKind.POOL, StepTone.WARN)
         }
-        stopServingForTeardown("no ready spare, checked batch after teardown")
+        if (!stopServingForTeardown("no ready spare, checked batch after teardown")) {
+            // The batch must never probe beside a serving
+            // core that would not stop, and teardown did not
+            // happen, so the caller keeps the standing exit
+            // instead of restoring over a live core.
+            LivingLog.log(
+                "POOL", "checked batch skipped, serving teardown unconfirmed",
+            )
+            return null to false
+        }
         // Teardown switch batch: spare-fill width 8 and the
         // evidence gate, never the 15-wide pileup that
         // killed the edge road in the 2026-12-16 log. Width
@@ -11493,12 +11618,13 @@ object Engine {
                     staleSpares("handover rebuild")
                     lastFillEvidence = BatchEvidence.empty("fill")
                     if (!isPinned() && spareCount() < SPARE_TARGET && !networkDown) {
-                        stopServingForTeardown("handover spare refill")
-                        narrate("Checking spare exits", StepKind.POOL)
-                        fillSpares(
-                            gen, deadlineMs = PING_TIMEOUT_MS,
-                            refillWindow = true, excludeRaw = current.raw,
-                        )
+                        if (stopServingForTeardown("handover spare refill")) {
+                            narrate("Checking spare exits", StepKind.POOL)
+                            fillSpares(
+                                gen, deadlineMs = PING_TIMEOUT_MS,
+                                refillWindow = true, excludeRaw = current.raw,
+                            )
+                        }
                     }
                     if (!sessionAlive(gen)) {
                         stopServingIfOwned(gen, "handover refill finished after session ended")
@@ -12005,8 +12131,8 @@ object Engine {
             switching.set(false)
             recoveringEntry.set(false)
             reloading.set(false)
-            proofRetryClaim.set(null)
-            wakeClaim.set(null)
+            proofRetryClaim.set(0)
+            wakeClaim.set(0)
             deadCandidates.clear()
             cleannessInFlight.clear()
             cleannessForcePending.clear()
@@ -12076,9 +12202,18 @@ object Engine {
             )
             runCatching { Zeptun.stopSafe() }
             runCatching { HevBridge.stop("engine shutdown") }
-            synchronized(coreStartLock) { servingOwnerGen = 0 }
             entryOwnerGen = 0
-            runCatching { CoreManager.stopServing("engine shutdown") }
+            val servingStopped = runCatching {
+                CoreManager.stopServing("engine shutdown")
+            }.getOrDefault(false)
+            if (servingStopped) {
+                synchronized(coreStartLock) { servingOwnerGen = 0 }
+            } else {
+                LivingLog.log(
+                    "APP",
+                    "engine shutdown with serving stop unconfirmed, next prepare stops it",
+                )
+            }
             entrySpawnGen.incrementAndGet()
             runCatching { AetherSupervisor.stop("engine shutdown") }
             activeCandidate = null

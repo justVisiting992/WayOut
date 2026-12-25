@@ -203,7 +203,10 @@ class HeroKeyView(context: Context) : View(context) {
         val evaluator = ArgbEvaluator()
         colorAnimator?.cancel()
         colorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = DesignTokens.Component.TransitionMs
+            // Same token as the glow crossfade it rides
+            // with: two durations read as the disc and its
+            // halo arriving at different moments.
+            duration = DesignTokens.Component.GlowFadeMs
             interpolator = DesignTokens.Motion.emphasized()
             addUpdateListener { animator ->
                 val f = animator.animatedValue as Float
@@ -327,12 +330,41 @@ class HeroKeyView(context: Context) : View(context) {
     }
 
     private var drawnPressed: Boolean = false
+    private var pressFactor: Float = 1f
+    private var pressAnimator: ValueAnimator? = null
 
     override fun drawableStateChanged() {
         super.drawableStateChanged()
         if (isPressed != drawnPressed) {
             drawnPressed = isPressed
-            invalidate()
+            // The dip rides the press tokens like every
+            // other press in the app instead of snapping
+            // in one frame while the glow fades.
+            pressAnimator?.cancel()
+            val target = if (isPressed) 0.97f else 1f
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                pressFactor = target
+                invalidate()
+                return
+            }
+            val from = pressFactor
+            pressAnimator = ValueAnimator.ofFloat(from, target).apply {
+                duration = if (isPressed) {
+                    DesignTokens.Motion.PressMs
+                } else {
+                    DesignTokens.Motion.PressReleaseMs
+                }
+                interpolator = if (isPressed) {
+                    DesignTokens.Motion.emphasized()
+                } else {
+                    DesignTokens.Motion.emphasizedDecelerate()
+                }
+                addUpdateListener {
+                    pressFactor = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
         }
     }
 
@@ -347,6 +379,10 @@ class HeroKeyView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        pressAnimator?.cancel()
+        pressAnimator = null
+        pressFactor = 1f
+        drawnPressed = false
         colorAnimator?.cancel()
         colorAnimator = null
         stopMotion()
@@ -401,7 +437,7 @@ class HeroKeyView(context: Context) : View(context) {
             RingMode.CONNECTED -> 1f + 0.028f * pulse
             else -> 1f
         }
-        val discScale = breath * if (isPressed) 0.97f else 1f
+        val discScale = breath * pressFactor
         if (discScale != 1f) canvas.scale(discScale, discScale, cx, cy)
 
         // The disc: fill with a whisper of vertical gradient, top lighter.
@@ -496,8 +532,11 @@ class HeroKeyView(context: Context) : View(context) {
             val desired = labelPaint.measureText(labelText)
             val available = 132f * unit
             if (desired > available) {
-                labelPaint.textSize = (baseSize * available / desired)
-                    .coerceAtLeast(baseSize * 0.6f)
+                // Fit the chord exactly: a floor above the
+                // fitted size spilled long words past the
+                // disc edge, which reads worse than a
+                // smaller word inside it.
+                labelPaint.textSize = baseSize * available / desired
             }
             canvas.drawText(labelText, cx, glyphCy + gr + 22f * unit, labelPaint)
         }

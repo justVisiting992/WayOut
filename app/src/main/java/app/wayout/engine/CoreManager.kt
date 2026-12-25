@@ -355,7 +355,24 @@ object CoreManager {
             routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing or corrupt")
             else -> LivingLog.log("CHAIN", "routing off")
         }
-        var firstBuild = servingConfig(snapshot, routingActive, includeLan = true) ?: run {
+        // A build that throws (a preference read, the manual
+        // parser, the outbound builder) is a build failure,
+        // never an exception escaping beside a serving core:
+        // the previous exit is untouched either way.
+        var firstBuild = runCatching {
+            servingConfig(snapshot, routingActive, includeLan = true)
+        }.getOrElse { e ->
+            LivingLog.log(
+                "CHAIN", "serving config build threw, previous exit untouched",
+                mapOf(
+                    "reason" to reason, "callerFn" to callerFn,
+                    "error" to LivingLog.redact(
+                        (e.message ?: e.javaClass.simpleName).take(512),
+                    ),
+                ),
+            )
+            null
+        } ?: run {
             LivingLog.log(
                 "CHAIN", "serving config build failed",
                 mapOf("reason" to reason, "callerFn" to callerFn),
@@ -388,7 +405,9 @@ object CoreManager {
                 "LAN sharing off this session, its port is held by another app, serving continues without sharing",
                 mapOf("lanPort" to firstBuild.lanPort.toString(), "reason" to reason),
             )
-            servingConfig(snapshot, routingActive, includeLan = false)?.let { noLan ->
+            runCatching {
+                servingConfig(snapshot, routingActive, includeLan = false)
+            }.getOrNull()?.let { noLan ->
                 firstBuild = noLan
                 logConfigShape("serving-no-lan-port-held", noLan.text)
             }
@@ -415,6 +434,8 @@ object CoreManager {
         data class Shape(
             val routing: Boolean, val lan: Boolean, val label: String,
             val manualGeo: Boolean,
+            val manualDns: Boolean = true,
+            val manualBypass: Boolean = true,
         )
         val shapes = mutableListOf(
             Shape(routingActive, true, "serving", manualGeo = routingActive),
@@ -436,10 +457,30 @@ object CoreManager {
             val build = if (shapeIndex == 0) {
                 firstBuild
             } else {
-                servingConfig(
-                    snapshot, shape.routing, includeLan = shape.lan,
-                    includeManualGeo = shape.manualGeo,
-                )?.also {
+                // A fallback build that throws is that shape
+                // failing, not the whole start escaping with
+                // the previous core already stopped and no
+                // rollback: the loop moves to the next shape
+                // and the rollback below still stands.
+                runCatching {
+                    servingConfig(
+                        snapshot, shape.routing, includeLan = shape.lan,
+                        includeManualGeo = shape.manualGeo,
+                        includeManualDns = shape.manualDns,
+                        includeManualBypass = shape.manualBypass,
+                    )
+                }.getOrElse { e ->
+                    LivingLog.log(
+                        "CHAIN", "serving fallback config build threw",
+                        mapOf(
+                            "shape" to shape.label, "reason" to reason,
+                            "error" to LivingLog.redact(
+                                (e.message ?: e.javaClass.simpleName).take(512),
+                            ),
+                        ),
+                    )
+                    null
+                }?.also {
                     logConfigShape(shape.label, it.text)
                 }
             }
@@ -504,50 +545,96 @@ object CoreManager {
             val lanPortHeld = build.lanIncluded && build.lanPort in 1..65535 &&
                 portOccupied("0.0.0.0", build.lanPort) &&
                 !portOccupied("127.0.0.1", SOCKS_PORT)
-            if ((outcome == StartOutcome.BIND_FAILED || lanPortHeld) && build.lanIncluded &&
-                shapes.none {
-                    it.routing == shape.routing && !it.lan &&
-                        it.manualGeo == shape.manualGeo
+            // One queue door, deduped on the whole shape: the
+            // same tuple under two labels is one try, and the
+            // shape count stays bounded however the failures
+            // combine.
+            fun queueOnce(candidate: Shape) {
+                if (shapes.size >= 10) return
+                if (shapes.any {
+                        it.routing == candidate.routing && it.lan == candidate.lan &&
+                            it.manualGeo == candidate.manualGeo &&
+                            it.manualDns == candidate.manualDns &&
+                            it.manualBypass == candidate.manualBypass
+                    }
+                ) {
+                    return
                 }
-            ) {
+                queueShape(candidate)
+            }
+            if ((outcome == StartOutcome.BIND_FAILED || lanPortHeld) && build.lanIncluded) {
                 LivingLog.log(
                     "CHAIN",
                     "LAN sharing off this session, its port is held by another app, serving continues without sharing",
                     mapOf("lanPort" to build.lanPort.toString()),
                 )
-                queueShape(
-                    Shape(
-                        shape.routing, false, "no-lan after bind failure",
-                        manualGeo = shape.manualGeo,
-                    ),
+                queueOnce(
+                    shape.copy(lan = false, label = "no-lan after bind failure"),
                 )
             }
-            if (shape.routing && shape.manualGeo && build.hasManualGeo &&
-                shapes.none { it.routing && !it.manualGeo }
-            ) {
-                LivingLog.log(
-                    "CHAIN",
-                    "serving retry dropping manual geo entries, routing preset kept",
-                )
-                queueShape(
-                    Shape(
-                        routing = true,
-                        lan = shape.lan && outcome != StartOutcome.BIND_FAILED,
-                        label = "manual geo dropped retry",
-                        manualGeo = false,
-                    ),
-                )
-            }
-            if (shape.routing && shapes.none { !it.routing }) {
-                LivingLog.log("CHAIN", "serving retry with routing off, geo data refused by core")
-                shapes.add(
-                    Shape(
-                        routing = false,
-                        lan = shape.lan && outcome != StartOutcome.BIND_FAILED,
-                        label = "routing-off retry",
-                        manualGeo = false,
-                    ),
-                )
+            // Config-refusal fallbacks queue only on a refusal,
+            // never on a bind failure: a held port says nothing
+            // about the manual list, and dropping user shapes
+            // for it would lose them for the session. The
+            // no-LAN shape failing as a refusal queues them
+            // from there. Order is least loss first: manual
+            // geo entries, then the manual DNS choice (a
+            // custom server shape the core refuses must not
+            // brick the connect; preset resolvers stand in),
+            // then the manual bypass list whole, then the
+            // routing preset. Each drop is this session only;
+            // the stored list is never edited by a fallback.
+            if (outcome == StartOutcome.FAILED) {
+                if (shape.routing && shape.manualGeo && build.hasManualGeo) {
+                    LivingLog.log(
+                        "CHAIN",
+                        "serving retry dropping manual geo entries, routing preset kept",
+                    )
+                    queueOnce(
+                        shape.copy(
+                            label = "manual geo dropped retry",
+                            manualGeo = false,
+                        ),
+                    )
+                }
+                if (shape.manualDns && build.hasManualDns) {
+                    LivingLog.log(
+                        "CHAIN",
+                        "serving retry with preset dns, manual dns shape refused by core",
+                    )
+                    queueOnce(
+                        shape.copy(
+                            label = "manual dns dropped retry",
+                            manualDns = false,
+                        ),
+                    )
+                }
+                if (shape.manualBypass && build.hasManualBypass) {
+                    LivingLog.log(
+                        "CHAIN",
+                        "serving retry without manual bypass list, shape refused by core",
+                    )
+                    queueOnce(
+                        shape.copy(
+                            label = "manual bypass dropped retry",
+                            manualBypass = false,
+                            manualGeo = false,
+                        ),
+                    )
+                }
+                if (shape.routing) {
+                    LivingLog.log(
+                        "CHAIN",
+                        "serving retry with routing off, geo data refused by core",
+                    )
+                    queueOnce(
+                        shape.copy(
+                            routing = false,
+                            label = "routing-off retry",
+                            manualGeo = false,
+                        ),
+                    )
+                }
             }
             shapeIndex++
         }
@@ -562,17 +649,35 @@ object CoreManager {
                 "CHAIN", "serving start failed, restoring previous exit",
                 mapOf("serving" to (previousName ?: "unknown")),
             )
-            if (tryStart(previousConfig, "rollback to previous exit: $reason") == StartOutcome.STARTED) {
-                lastGoodConfig = previousConfig
-                lastGoodName = previousName
-                LivingLog.log(
-                    "CHAIN", "previous exit restored",
-                    mapOf("reason" to reason, "callerFn" to callerFn) + controllerFields(),
-                )
-            } else {
-                lastGoodConfig = null
-                lastGoodName = null
-                LivingLog.log("CHAIN", "previous exit could not be restored")
+            when (tryStart(previousConfig, "rollback to previous exit: $reason")) {
+                StartOutcome.STARTED -> {
+                    lastGoodConfig = previousConfig
+                    lastGoodName = previousName
+                    LivingLog.log(
+                        "CHAIN", "previous exit restored",
+                        mapOf("reason" to reason, "callerFn" to callerFn) +
+                            controllerFields(),
+                    )
+                }
+                StartOutcome.TIMED_OUT, StartOutcome.INTERRUPTED -> {
+                    // The abandoned rollback stops itself on
+                    // return; the config itself was proven
+                    // good, so it stays named for a later
+                    // rollback instead of being forgotten
+                    // over a hung native call. A confirmed
+                    // stop clears it (stopServingLocked).
+                    lastGoodConfig = previousConfig
+                    lastGoodName = previousName
+                    LivingLog.log(
+                        "CHAIN",
+                        "previous exit rollback abandoned, config kept for later restore",
+                    )
+                }
+                else -> {
+                    lastGoodConfig = null
+                    lastGoodName = null
+                    LivingLog.log("CHAIN", "previous exit could not be restored")
+                }
             }
         }
         return false
@@ -601,7 +706,8 @@ object CoreManager {
         try {
             for (attempt in 1..3) {
                 val ctrlSeq = controllerSeq.incrementAndGet()
-                val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
+                val ctrl = try {
+                    Libv2ray.newCoreController(object : CoreCallbackHandler {
                     override fun startup(): Long = 0
                     override fun shutdown(): Long = 0
                     override fun onEmitStatus(l: Long, s: String?): Long {
@@ -615,8 +721,27 @@ object CoreManager {
                             )
                         }
                         return 0
-                    }
-                })
+                        }
+                    })
+                } catch (e: Throwable) {
+                    // Controller creation throwing (a linkage
+                    // Error included) is a failed start the
+                    // fallback shapes and rollback can answer,
+                    // never an exception escaping past them
+                    // with the previous core already stopped.
+                    LivingLog.log(
+                        "CHAIN", "serving controller creation failed",
+                        mapOf(
+                            "attempt" to attempt.toString(),
+                            "controllerSeq" to ctrlSeq.toString(),
+                            "reason" to reason,
+                            "error" to LivingLog.redact(
+                                (e.message ?: e.javaClass.simpleName).take(512),
+                            ),
+                        ),
+                    )
+                    return StartOutcome.FAILED
+                }
                 var retryable = false
                 var bindFailed = false
                 val attemptStartedAt = System.currentTimeMillis()
@@ -822,58 +947,56 @@ object CoreManager {
      * retry instead of losing it.
      */
     private fun stopLoopBounded(ctrl: CoreController, timeoutMs: Long, what: String): Boolean {
-        val existing = synchronized(workerLock) { stopWorkers[ctrl] }
-        if (existing != null && existing.isAlive) {
-            var interrupted = false
-            try {
-                existing.join(timeoutMs)
-            } catch (e: InterruptedException) {
-                interrupted = true
+        // The claim is atomic with the start (worker claim):
+        // naming the worker in the map and starting it happen
+        // under the same lock hold, so a concurrent stop can
+        // never read a claimed-but-unstarted worker as dead
+        // (isAlive is false before start) and stack a second
+        // native stopLoop beside the first.
+        val errorRef = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
+        var claimedWorker: Thread? = null
+        var existingWorker: Thread? = null
+        var startFailure: Throwable? = null
+        synchronized(workerLock) {
+            val existing = stopWorkers[ctrl]
+            if (existing != null && existing.isAlive) {
+                existingWorker = existing
+            } else {
+                val worker = Thread({
+                    try {
+                        ctrl.stopLoop()
+                    } catch (e: Exception) {
+                        errorRef.set(e)
+                    } catch (e: Throwable) {
+                        errorRef.set(
+                            Exception(e.javaClass.simpleName + ": " + (e.message ?: "")),
+                        )
+                    }
+                }, "wayout-core-stop")
+                worker.isDaemon = true
+                stopWorkers[ctrl] = worker
+                try {
+                    worker.start()
+                    claimedWorker = worker
+                } catch (e: Throwable) {
+                    if (stopWorkers[ctrl] === worker) stopWorkers.remove(ctrl)
+                    startFailure = e
+                }
             }
-            if (interrupted) Thread.currentThread().interrupt()
-            if (existing.isAlive) {
-                LivingLog.log(
-                    "CHAIN", "core stop already running, joined it instead of stacking",
-                    mapOf("what" to what, "budgetMs" to timeoutMs.toString()),
-                )
-                return false
-            }
-            synchronized(workerLock) {
-                if (stopWorkers[ctrl] === existing) stopWorkers.remove(ctrl)
-            }
-            val stillRunning = runCatching { ctrl.isRunning }.getOrDefault(true)
-            if (stillRunning) {
-                LivingLog.log("CHAIN", "core still running after stop", mapOf("what" to what))
-            }
-            return !stillRunning
         }
-        var error: Exception? = null
-        val worker = Thread({
-            try {
-                ctrl.stopLoop()
-            } catch (e: Exception) {
-                error = e
-            } catch (e: Throwable) {
-                error = Exception(e.javaClass.simpleName + ": " + (e.message ?: ""))
-            }
-        }, "wayout-core-stop")
-        worker.isDaemon = true
-        synchronized(workerLock) { stopWorkers[ctrl] = worker }
-        try {
-            worker.start()
-        } catch (e: Throwable) {
-            synchronized(workerLock) {
-                if (stopWorkers[ctrl] === worker) stopWorkers.remove(ctrl)
-            }
+        startFailure?.let { e ->
             LivingLog.log(
                 "CHAIN", "core stop worker could not start",
                 mapOf(
                     "what" to what,
-                    "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
+                    "error" to LivingLog.redact(
+                        (e.message ?: e.javaClass.simpleName).take(512),
+                    ),
                 ),
             )
             return false
         }
+        val worker = claimedWorker ?: existingWorker ?: return false
         var interrupted = false
         try {
             worker.join(timeoutMs)
@@ -885,7 +1008,12 @@ object CoreManager {
             // Kept in stopWorkers: the next stop for this
             // controller joins this worker, never stacks.
             LivingLog.log(
-                "CHAIN", "core stop still running after its budget",
+                "CHAIN",
+                if (claimedWorker != null) {
+                    "core stop still running after its budget"
+                } else {
+                    "core stop already running, joined it instead of stacking"
+                },
                 mapOf("what" to what, "budgetMs" to timeoutMs.toString()),
             )
             return false
@@ -893,7 +1021,7 @@ object CoreManager {
         synchronized(workerLock) {
             if (stopWorkers[ctrl] === worker) stopWorkers.remove(ctrl)
         }
-        error?.let {
+        errorRef.get()?.let {
             LivingLog.log(
                 "CHAIN", "core stop failed",
                 mapOf(
@@ -1023,16 +1151,37 @@ object CoreManager {
      * the append flag line by line, so the tail reader also
      * strips NUL padding if the writer ever seeks instead.
      */
+    /**
+     * The newest [maxBytes] of [file], read bounded: seek,
+     * then read at most the bound, however fast the core is
+     * appending. InputStream.skip may skip less than asked
+     * and readBytes then reads to end of file, so the old
+     * tail read could pull a whole grown log into memory on
+     * the traffic poll beside live traffic.
+     */
+    private fun readLogTail(file: File, maxBytes: Long): ByteArray {
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            val len = raf.length()
+            val keep = minOf(len, maxBytes)
+            raf.seek(len - keep)
+            val buffer = ByteArray(keep.toInt())
+            raf.readFully(buffer)
+            return buffer
+        }
+    }
+
     private fun trimErrorLogIfNeeded() {
         val dir = coreEnvDir ?: return
         val file = File(dir, ERROR_LOG)
         runCatching {
             if (!file.isFile || file.length() <= ERROR_LOG_MAX_BYTES) return
-            val len = file.length()
-            val tail = file.inputStream().use { input ->
-                input.skip(len - ERROR_LOG_KEEP_BYTES)
-                input.readBytes()
-            }
+            val lenBefore = file.length()
+            val tail = readLogTail(file, ERROR_LOG_KEEP_BYTES)
+            // The core appended while the tail was read:
+            // rewriting now would drop those newest lines,
+            // the ones a warning storm is writing. Skip this
+            // round; the next poll trims from a fresh tail.
+            if (file.length() != lenBefore) return
             val text = tail.decodeToString().trimStart('\u0000')
             val cut = text.indexOf('\n')
             file.writeText(if (cut >= 0) text.substring(cut + 1) else text)
@@ -1044,12 +1193,8 @@ object CoreManager {
             if (!file.isFile) return
             // Bounded tail: last 64 KiB only, never the whole file
             // under the CoreManager monitor (audit medium).
-            val len = file.length()
-            val skip = maxOf(0L, len - 65_536L)
-            file.inputStream().use { input ->
-                input.skip(skip)
-                input.readBytes().decodeToString()
-            }.replace("\u0000", "").lines().filter { it.isNotBlank() }.takeLast(20)
+            readLogTail(file, 65_536L).decodeToString()
+                .replace("\u0000", "").lines().filter { it.isNotBlank() }.takeLast(20)
         }.getOrNull() ?: return
         if (lines.isEmpty()) return
         // Destinations and addresses are redacted before the tail
@@ -1085,12 +1230,8 @@ object CoreManager {
         val file = File(dir, ERROR_LOG)
         val lines = runCatching {
             if (!file.isFile || file.length() == 0L) return
-            val len = file.length()
-            val skip = maxOf(0L, len - 16_384L)
-            file.inputStream().use { input ->
-                input.skip(skip)
-                input.readBytes().decodeToString()
-            }.replace("\u0000", "").lines().filter { it.isNotBlank() }.takeLast(8)
+            readLogTail(file, 16_384L).decodeToString()
+                .replace("\u0000", "").lines().filter { it.isNotBlank() }.takeLast(8)
         }.getOrNull() ?: return
         if (lines.isEmpty()) return
         val safe = lines.map { LivingLog.redact(it.take(512)) }
@@ -1330,7 +1471,9 @@ object CoreManager {
         worker.isDaemon = true
         try {
             worker.start()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Throwable: an Error here must not leak the slot
+            // and the permit for the process.
             measureSlot.compareAndSet(generation, null)
             servingMeasurePermits.release()
             LivingLog.log(
@@ -1464,7 +1607,7 @@ object CoreManager {
         worker.isDaemon = true
         try {
             worker.start()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             candidateMeasurePermits.release()
             LivingLog.log(
                 "PROBE", "candidate measure end, worker start failed",
@@ -1555,28 +1698,33 @@ object CoreManager {
                 }
             }, "wayout-cancel-delays")
             worker.isDaemon = true
-            val claimed = synchronized(workerLock) {
+            // Claim and start under one lock hold: a claimed
+            // but unstarted worker reads isAlive false, and a
+            // concurrent cancel claiming over it would run
+            // two native cancels at once.
+            var claimed = false
+            var startFailed = false
+            synchronized(workerLock) {
                 val current = cancelWorker
-                if (current != null && current.isAlive) {
-                    false
-                } else {
+                if (current == null || !current.isAlive) {
                     cancelWorker = worker
-                    true
+                    try {
+                        worker.start()
+                        claimed = true
+                    } catch (e: Throwable) {
+                        if (cancelWorker === worker) cancelWorker = null
+                        startFailed = true
+                    }
                 }
             }
-            if (!claimed) continue
-            try {
-                worker.start()
-            } catch (e: Throwable) {
-                synchronized(workerLock) {
-                    if (cancelWorker === worker) cancelWorker = null
-                }
+            if (startFailed) {
                 LivingLog.log(
                     "CHAIN", "candidate batch cancel worker could not start",
                     mapOf("batch" to batch.take(8), "reason" to reason, "callerFn" to callerFn),
                 )
                 break
             }
+            if (!claimed) continue
             val remaining = deadline - System.currentTimeMillis()
             if (remaining > 0) {
                 try {
@@ -2069,6 +2217,11 @@ object CoreManager {
         // so a core refusal can retry dropping only those
         // before the routing preset gives way.
         val hasManualGeo: Boolean = false,
+        // A non-preset DNS choice stands in this build, and
+        // manual bypass entries stand, so a core refusal can
+        // retry dropping each before the preset gives way.
+        val hasManualDns: Boolean = false,
+        val hasManualBypass: Boolean = false,
     )
 
     /**
@@ -2142,6 +2295,8 @@ object CoreManager {
     private fun servingConfig(
         awake: List<ProxyCandidate>, routingActive: Boolean, includeLan: Boolean,
         includeManualGeo: Boolean = routingActive,
+        includeManualDns: Boolean = true,
+        includeManualBypass: Boolean = true,
     ): ServingBuild? {
         // One serving outbound: the active config, first in the awake
         // set's serving order. PattNG serves one profile, never a
@@ -2184,13 +2339,24 @@ object CoreManager {
         // holds manual destinations with everything else instead
         // of leaking them direct.
         val manualCtx = appContext
-        val manualParsed = if (manualCtx != null) {
+        // Fallback shapes drop the manual pieces by building
+        // without them, never by editing the stored text: the
+        // next ordinary build reads the user's list again.
+        val manualParsed = if (manualCtx != null && includeManualBypass) {
             ManualRouting.parse(Engine.manualBypass(manualCtx))
         } else {
             ManualRouting.parse("")
         }
-        val manualDnsMode = if (manualCtx != null) Engine.manualDnsMode(manualCtx) else "auto"
-        val manualDnsCustom = if (manualCtx != null) Engine.manualDnsCustom(manualCtx) else ""
+        val manualDnsMode = if (manualCtx != null && includeManualDns) {
+            Engine.manualDnsMode(manualCtx)
+        } else {
+            "auto"
+        }
+        val manualDnsCustom = if (manualCtx != null && includeManualDns) {
+            Engine.manualDnsCustom(manualCtx)
+        } else {
+            ""
+        }
         val manualDnsInvalid = if (manualDnsMode == "custom") {
             ManualRouting.parseDns(manualDnsCustom).invalid.size
         } else {
@@ -2202,8 +2368,16 @@ object CoreManager {
             ManualRouting.privateDomainScopes(manualParsed, includeGeo = manualGeo)
         val manualRules = ManualRouting.buildRules(manualParsed, includeGeo = manualGeo)
         val remoteDnsServers = ManualRouting.dnsPresetServers(manualDnsMode, manualDnsCustom)
-        val domesticDnsMode = if (manualCtx != null) Engine.domesticDnsMode(manualCtx) else "system"
-        val domesticDnsCustom = if (manualCtx != null) Engine.domesticDnsCustom(manualCtx) else ""
+        val domesticDnsMode = if (manualCtx != null && includeManualDns) {
+            Engine.domesticDnsMode(manualCtx)
+        } else {
+            "system"
+        }
+        val domesticDnsCustom = if (manualCtx != null && includeManualDns) {
+            Engine.domesticDnsCustom(manualCtx)
+        } else {
+            ""
+        }
         val domesticDnsInvalid = if (domesticDnsMode == "custom") {
             ManualRouting.parseDns(domesticDnsCustom).invalid.size
         } else {
@@ -2396,10 +2570,25 @@ object CoreManager {
                             // PattNG both-required: switch on and
                             // both fields non-blank, or no-auth.
                             val authEffective = prefs.auth && user.isNotEmpty() && pass.isNotEmpty()
+                            // SOCKS5 shape (RFC 1929): 1 to 255
+                            // bytes each. Control characters
+                            // are refused too: a guest cannot
+                            // type them and the share text
+                            // cannot carry them honestly. A
+                            // colon in the username breaks the
+                            // user:pass share shape every
+                            // parser splits on its first colon,
+                            // so it refuses here instead of
+                            // sharing credentials no guest can
+                            // present back. Engine's
+                            // lanAuthEffective holds the same
+                            // shape, so posture and core agree.
                             val credentialShapeOk =
                                 user.toByteArray(Charsets.UTF_8).size in 1..255 &&
                                     pass.toByteArray(Charsets.UTF_8).size in 1..255 &&
-                                    '\u0000' !in user && '\u0000' !in pass
+                                    user.none { it.isISOControl() } &&
+                                    pass.none { it.isISOControl() } &&
+                                    ':' !in user
                             when {
                                 lanPort !in 1..65535 || lanPort == SOCKS_PORT ||
                                     lanPort == AetherSupervisor.PORT -> {
@@ -2532,6 +2721,14 @@ object CoreManager {
                             if (routingActive) {
                                 for (rule in RoutingRules.buildRules()) add(rule)
                             }
+                            // Explicit catch-all last: every
+                            // destination no rule above claimed
+                            // chains through the exit by rule,
+                            // never by the accident of outbound
+                            // order. A future outbound inserted
+                            // first must not silently become
+                            // the default road.
+                            add(RoutingRules.catchAllRule())
                         },
                     )
                 },
@@ -2540,6 +2737,9 @@ object CoreManager {
         return ServingBuild(
             json.toString(), lanIncluded, lanPortUsed,
             hasManualGeo = manualGeo && ManualRouting.hasGeoEntries(manualParsed),
+            hasManualDns = includeManualDns &&
+                (manualDnsMode != "auto" || domesticDnsMode != "system"),
+            hasManualBypass = includeManualBypass && manualParsed.entries > 0,
         )
     }
 

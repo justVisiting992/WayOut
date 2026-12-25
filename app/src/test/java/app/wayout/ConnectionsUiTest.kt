@@ -206,4 +206,27 @@ class ConnectionsUiTest {
         )
         assertTrue(styleAt in 0 until guardAt)
     }
+
+    @Test
+    fun expandRevealClipsNeverSquashesAndBarsFollowTheme() {
+        val main = source("java/app/wayout/MainActivity.kt")
+        // Clipped reveal: wrapper height animates, body
+        // pinned at settled height, children never
+        // remeasure or squash (device video 2026-12-25).
+        assertTrue(main.contains("private fun submenuWrapper(body: LinearLayout): FrameLayout"))
+        assertTrue(main.contains("clipChildren = true"))
+        assertTrue(main.contains("body.layoutParams.height = target"))
+        assertTrue(main.contains("wrapper.layoutParams.height ="))
+        assertFalse(main.contains("body.layoutParams.height = from"))
+        // Main-button haptic on every expandable entry,
+        // once per change, secondary close suppressed.
+        assertTrue(main.contains("wrapper.performHapticFeedback("))
+        assertTrue(main.contains("HapticFeedbackConstants.CONFIRM"))
+        assertTrue(main.contains("animateSubmenuBody(it, false, haptic = false)"))
+        // Every window, fullscreen sheet and panel alike,
+        // carries light bar icons exactly in light theme.
+        assertTrue(main.contains("private fun applySystemBarAppearance(target: Window)"))
+        assertEquals(3, main.split("applySystemBarAppearance(").size - 1 - 1)
+        assertTrue(main.contains("SYSTEM_UI_FLAG_LIGHT_STATUS_BAR"))
+    }
 }

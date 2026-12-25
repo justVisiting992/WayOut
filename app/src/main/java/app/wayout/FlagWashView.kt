@@ -13,7 +13,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.view.View
@@ -22,10 +21,14 @@ import kotlin.math.roundToInt
 
 /**
  * The exit-country card's flag wash: the proven or selected
- * country's flag anchored to the trailing end of the card,
- * melting into the surface through a gradient mask, under
- * a surface scrim that keeps the card text legible over
- * any flag. Two soft diagonal bands over the flag give
+ * country's whole flag fitted inside the card height at
+ * the trailing end, melting toward the text through a
+ * gradient mask across its own width, under a dark
+ * surface scrim that keeps the card text legible over
+ * any flag. The card is always dark (user order
+ * 2026-12-25), so this view takes no theme flag: the
+ * caller hands it the dark palette's surface color in
+ * every theme. Two soft diagonal bands over the flag give
  * the waving-fabric feel of the reference photo without
  * photo assets; everything is static, so reduced motion
  * and battery see no animation except the short country
@@ -41,7 +44,6 @@ import kotlin.math.roundToInt
 class FlagWashView(
     context: Context,
     private val surfaceColor: Int,
-    private val darkMode: Boolean,
     private val densityDpi: Int,
     private val cornerRadiusPx: Float,
 ) : View(context) {
@@ -193,6 +195,21 @@ class FlagWashView(
         fadeAnimator.start()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // A decode that landed while detached was dropped
+        // by the generation guard, but shownCode still
+        // names it, so the standing show() call would
+        // no-op forever over an empty card. Re-ask.
+        val code = shownCode
+        if (code != null && current == null &&
+            code != unavailableCode
+        ) {
+            shownCode = null
+            show(code)
+        }
+    }
+
     override fun onDetachedFromWindow() {
         generation++
         animator?.cancel()
@@ -212,7 +229,10 @@ class FlagWashView(
         )
         canvas.save()
         canvas.clipPath(clipPath)
-        previous?.let { drawFlag(canvas, it, 1f - fade) }
+        // Outgoing flag at full strength under the
+        // incoming one: fading both toward transparent
+        // dipped the wash to the bare card mid-crossfade.
+        previous?.let { drawFlag(canvas, it, 1f) }
         current?.let { drawFlag(canvas, it, fade) }
         drawScrim(canvas)
         canvas.restore()
@@ -221,42 +241,42 @@ class FlagWashView(
     private fun drawFlag(canvas: Canvas, bitmap: Bitmap, alpha: Float) {
         if (alpha <= 0f) return
         val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
-        val flagWidth = width * FlagWashPolicy.FLAG_WIDTH_FRACTION
-        val left = if (rtl) 0f else width - flagWidth
-        val dest = RectF(left, 0f, left + flagWidth, height.toFloat())
-        // Center crop: the flag fills the wash height and
-        // the trailing width without stretching its bands.
-        val srcAspect = bitmap.width.toFloat() / bitmap.height
-        val destAspect = dest.width() / dest.height()
-        val src = if (srcAspect > destAspect) {
-            val cropWidth = (bitmap.height * destAspect).roundToInt()
-            val x = (bitmap.width - cropWidth) / 2
-            Rect(x, 0, x + cropWidth, bitmap.height)
-        } else {
-            val cropHeight = (bitmap.width / destAspect).roundToInt()
-            val y = (bitmap.height - cropHeight) / 2
-            Rect(0, y, bitmap.width, y + cropHeight)
-        }
+        // Whole flag, fit inside, never cropped: center
+        // crop cut the top and bottom off the 320x229
+        // artwork in this short wide card and the flag
+        // read as a faint tint (user screenshot
+        // 2026-12-25). The fitted rect keeps the bitmap
+        // aspect, stands at the trailing end and centers
+        // vertically; the full bitmap draws into it.
+        val rect = FlagWashPolicy.flagRect(
+            width.toFloat(), height.toFloat(),
+            bitmap.width, bitmap.height, rtl,
+        )
+        val dest = RectF(rect[0], rect[1], rect[2], rect[3])
+        if (dest.width() <= 0f || dest.height() <= 0f) return
         val layer = canvas.saveLayer(cardRect, null)
         bitmapPaint.alpha = (alpha * 255).roundToInt()
-        canvas.drawBitmap(bitmap, src, dest, bitmapPaint)
+        canvas.drawBitmap(bitmap, null, dest, bitmapPaint)
         drawWaveBands(canvas, dest, alpha)
-        // Gradient mask: alpha stops run from the text side
-        // to the trailing end, mirrored in RTL so the melt
-        // always falls away from the words.
-        val alphas = FlagWashPolicy.flagAlphas(darkMode, densityDpi)
+        // Gradient mask across the flag itself, text side
+        // to trailing end, mirrored in RTL so the melt
+        // always falls away from the words. Local to the
+        // fitted rect: a card-wide mask left the fitted
+        // flag standing at one flat alpha with a hard
+        // rectangle edge.
+        val alphas = FlagWashPolicy.flagAlphas(densityDpi)
         val positions = FlagWashPolicy.STOP_POSITIONS
         val colors = IntArray(alphas.size) {
             Color.argb((alphas[it] * 255).roundToInt(), 0, 0, 0)
         }
         maskPaint.shader = if (rtl) {
             LinearGradient(
-                width.toFloat(), 0f, 0f, 0f,
+                dest.right, 0f, dest.left, 0f,
                 colors, positions, Shader.TileMode.CLAMP,
             )
         } else {
             LinearGradient(
-                0f, 0f, width.toFloat(), 0f,
+                dest.left, 0f, dest.right, 0f,
                 colors, positions, Shader.TileMode.CLAMP,
             )
         }
@@ -295,7 +315,7 @@ class FlagWashView(
      */
     private fun drawScrim(canvas: Canvas) {
         val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
-        val alphas = FlagWashPolicy.scrimAlphas(darkMode)
+        val alphas = FlagWashPolicy.scrimAlphas()
         val colors = IntArray(alphas.size) {
             Color.argb(
                 (alphas[it] * 255).roundToInt(),

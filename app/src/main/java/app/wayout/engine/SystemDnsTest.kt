@@ -22,7 +22,10 @@ object SystemDnsTest {
     fun test(): DnsTest.Result {
         val start = System.nanoTime()
         val latch = CountDownLatch(1)
-        var answers = 0
+        // Atomic: the callback thread writes and the caller
+        // reads after a timeout with no latch edge between
+        // them, so a plain var could report a stale count.
+        val answers = java.util.concurrent.atomic.AtomicInteger(0)
         val executor = Executors.newSingleThreadExecutor()
         val signal = CancellationSignal()
         return try {
@@ -35,7 +38,7 @@ object SystemDnsTest {
                 signal,
                 object : DnsResolver.Callback<List<InetAddress>> {
                     override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
-                        if (rcode == 0) answers = answer.size
+                        if (rcode == 0) answers.set(answer.size)
                         latch.countDown()
                     }
 
@@ -47,7 +50,7 @@ object SystemDnsTest {
             val finished = latch.await(5, TimeUnit.SECONDS)
             if (!finished) runCatching { signal.cancel() }
             val latency = ((System.nanoTime() - start) / 1_000_000).coerceAtLeast(1)
-            DnsTest.Result(finished && answers > 0, latency, answers)
+            DnsTest.Result(finished && answers.get() > 0, latency, if (finished) answers.get() else 0)
         } catch (e: Exception) {
             DnsTest.Result(false, 0, 0)
         } finally {

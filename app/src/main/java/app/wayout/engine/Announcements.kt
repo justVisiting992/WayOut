@@ -278,10 +278,17 @@ object Announcements {
     private var cached: List<Announcement>? = null
 
     private fun standingEntries(context: Context): List<Announcement> =
-        cached ?: mergeEntries(
-            bundledEntries,
-            parse(AnnouncementPrefs.cachedBody(context)),
-        ).also { cached = it }
+        // One lock for cache read, merge and assignment:
+        // an unsynchronized first read racing a fetch
+        // could overwrite the fetched list with the stale
+        // persisted merge it started from. The lock is
+        // reentrant, so check may call this inside its own.
+        synchronized(checkLock) {
+            cached ?: mergeEntries(
+                bundledEntries,
+                parse(AnnouncementPrefs.cachedBody(context)),
+            ).also { cached = it }
+        }
 
     /**
      * Blocking. Run on a background thread after connecting.
@@ -306,6 +313,12 @@ object Announcements {
                     CoreManager.SOCKS_PORT, HOST, PATH, 20_000,
                     userAgent = "WayOut", connectTimeoutMs = 10_000,
                 )
+                // The session that fetched may have ended
+                // while the fetch ran: its answer is not
+                // offered over a dead session, not persisted
+                // as if the standing session fetched it, and
+                // no throttle stamp is spent on it.
+                if (!CoreManager.isServingRunning()) return null
                 if (response.status != 200 ||
                     response.body.length > MAX_BODY_BYTES
                 ) {
@@ -329,12 +342,26 @@ object Announcements {
                     )
                     return nextEligible(context, currentVersion, now)
                 }
-                cached = mergeEntries(bundledEntries, fetched)
-                AnnouncementPrefs.saveCachedBody(context, response.body)
-                AnnouncementPrefs.setNextCheckMs(
-                    context, now + CHECK_INTERVAL_MS,
+                val persisted = AnnouncementPrefs.saveCachedBody(
+                    context, response.body,
                 )
-                nextEligible(context, currentVersion, now)
+                cached = mergeEntries(bundledEntries, fetched)
+                // A persist that failed must not spend the
+                // full check interval claiming the blocking
+                // entry stands ready at next launch when it
+                // does not: retry on the failure throttle.
+                AnnouncementPrefs.setNextCheckMs(
+                    context,
+                    now + if (persisted) {
+                        CHECK_INTERVAL_MS
+                    } else {
+                        RETRY_INTERVAL_MS
+                    },
+                )
+                nextEligible(
+                    context, currentVersion,
+                    System.currentTimeMillis(),
+                )
             }.getOrElse {
                 runCatching {
                     AnnouncementPrefs.setNextCheckMs(
@@ -351,7 +378,9 @@ object Announcements {
      * list, no fetch: the after-connect queue drain.
      */
     fun nextFromCache(context: Context, currentVersion: String): Announcement? =
-        nextEligible(context, currentVersion, System.currentTimeMillis())
+        synchronized(checkLock) {
+            nextEligible(context, currentVersion, System.currentTimeMillis())
+        }
 
     /**
      * The next blocking action announcement standing ready,
@@ -365,8 +394,8 @@ object Announcements {
     fun nextBlocking(
         context: Context,
         currentVersion: String,
-    ): Announcement? {
-        return eligible(
+    ): Announcement? = synchronized(checkLock) {
+        eligible(
             standingEntries(context),
             AnnouncementPrefs.dismissed(context),
             currentVersion, System.currentTimeMillis(),
@@ -444,8 +473,13 @@ object Announcements {
         val entries = ArrayList<Announcement>()
         for (i in 0 until array.length()) {
             val entry = array.optJSONObject(i) ?: continue
-            parseEntry(entry)?.let {
-                entries.add(it)
+            parseEntry(entry)?.let { parsed ->
+                // Duplicate ids: the last copy is the
+                // maintainer's newest word on that id. Two
+                // standing copies queued the same dialogue
+                // twice under different wording.
+                entries.removeAll { it.id == parsed.id }
+                entries.add(parsed)
                 if (entries.size > MAX_ENTRIES) entries.removeAt(0)
             }
         }
@@ -467,8 +501,21 @@ object Announcements {
         if (bodyFa.isEmpty() && bodyEn.isEmpty() &&
             bodyZh.isEmpty() && bodyRu.isEmpty()
         ) return null
-        val link = optText(entry, "link_url").trim()
-            .takeIf { isHttps(it) }.orEmpty()
+        val rawLink = optText(entry, "link_url").trim()
+        val link = rawLink.takeIf { isHttps(it) }.orEmpty()
+        // A present but unusable link is a broken entry,
+        // not an announcement silently missing its link.
+        if (rawLink.isNotEmpty() && link.isEmpty()) return null
+        val rawExpiry = optText(entry, "expires_at").trim()
+        val expiresAtMs = parseExpiry(rawExpiry)
+        if (rawExpiry.isNotEmpty() && expiresAtMs == null) return null
+        val minVersion = clean(optText(entry, "min_version"), 32)
+        val maxVersion = clean(optText(entry, "max_version"), 32)
+        if ((minVersion.isNotEmpty() && !versionShape(minVersion)) ||
+            (maxVersion.isNotEmpty() && !versionShape(maxVersion))
+        ) {
+            return null
+        }
         // The connection gate: absent is no gate. A present
         // value must be a whole number inside the cap, in the
         // file's snake_case or the camelCase alias; anything
@@ -520,9 +567,9 @@ object Announcements {
             bodyRu = bodyRu,
             linkLabelRu = if (link.isEmpty()) ""
             else clean(optText(entry, "link_label_ru"), MAX_LABEL),
-            expiresAtMs = parseExpiry(optText(entry, "expires_at").trim()),
-            minVersion = clean(optText(entry, "min_version"), 32),
-            maxVersion = clean(optText(entry, "max_version"), 32),
+            expiresAtMs = expiresAtMs,
+            minVersion = minVersion,
+            maxVersion = maxVersion,
             minSuccessfulConnections = minConnections,
             dismissDelaySeconds = dismissDelay,
             action = action,
@@ -650,16 +697,33 @@ object Announcements {
     private fun clean(text: String, cap: Int): String =
         text.replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), "").trim().take(cap)
 
-    private fun isHttps(url: String): Boolean = runCatching {
-        val parsed = URL(url)
-        parsed.protocol == "https" && parsed.userInfo == null &&
-            parsed.host.isNotEmpty()
-    }.getOrDefault(false)
+    private fun versionShape(version: String): Boolean =
+        version.matches(
+            Regex("[0-9]+(\\.[0-9]+)*(-[0-9A-Za-z.-]+)?"),
+        )
+
+    private fun isHttps(url: String): Boolean {
+        if (url.length > MAX_LINK_LENGTH ||
+            url.any { it.code <= 32 || it.code == 127 }
+        ) {
+            return false
+        }
+        return runCatching {
+            val parsed = URL(url)
+            parsed.protocol == "https" && parsed.userInfo == null &&
+                parsed.host.isNotEmpty() &&
+                (parsed.port == -1 || parsed.port == 443) &&
+                parsed.host.none { it == '_' } &&
+                (parsed.host.contains('.') ||
+                    parsed.host.contains(':'))
+        }.getOrDefault(false)
+    }
 
     /**
      * expires_at is a date, shown through that date in UTC, or
-     * a full instant. Anything else reads as no expiry, so a
-     * typo never hides an announcement early or forever.
+     * a full instant. Anything else is null here and the
+     * entry is skipped at parse, so a typo never leaves an
+     * announcement standing forever by accident.
      */
     fun parseExpiry(text: String): Long? {
         if (text.isEmpty()) return null
@@ -714,26 +778,37 @@ object AnnouncementPrefs {
     @Volatile
     private var lastCountedSessionGen = Int.MIN_VALUE
     private val countLock = Any()
+    // Dismissal read-modify-write is one step: two
+    // dialogues dismissed at once must not lose one id.
+    private val dismissedLock = Any()
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun dismissed(context: Context): Set<String> =
-        prefs(context).safeString(KEY_DISMISSED, "").orEmpty()
-            // Bounded read: at most the kept count, each id
-            // at the parser's id shape length, however the
-            // stored value arrived.
-            .split("\n").filter { it.isNotEmpty() && it.length <= 128 }
+    fun dismissed(context: Context): Set<String> {
+        val stored = prefs(context).safeString(KEY_DISMISSED, "").orEmpty()
+        // Bounded before splitting: only the tail that can
+        // hold the kept ids is ever cut into lines, however
+        // large the stored value arrived.
+        val tail = stored.takeLast(MAX_DISMISSED * 129)
+        return tail.split("\n")
+            .filter { it.isNotEmpty() && it.length <= 128 }
             .takeLast(MAX_DISMISSED).toSet()
+    }
 
     fun markDismissed(context: Context, id: String) {
-        val kept = (dismissed(context) + id).toList()
-            .takeLast(MAX_DISMISSED)
-        // commit, not apply: a dismissal must survive the
-        // process being killed right after it, or the same
-        // announcement nags again next launch.
-        prefs(context).edit()
-            .putString(KEY_DISMISSED, kept.joinToString("\n")).commit()
+        // One id, parser shape only: a newline in the value
+        // must never dismiss ids nobody dismissed.
+        if (!id.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}"))) return
+        synchronized(dismissedLock) {
+            val kept = (dismissed(context) + id).toList()
+                .takeLast(MAX_DISMISSED)
+            // commit, not apply: a dismissal must survive
+            // the process being killed right after it, or
+            // the same announcement nags again next launch.
+            prefs(context).edit()
+                .putString(KEY_DISMISSED, kept.joinToString("\n")).commit()
+        }
     }
 
     fun successfulConnections(context: Context): Int =
@@ -778,7 +853,10 @@ object AnnouncementPrefs {
         prefs(context).safeLong(KEY_NEXT_CHECK, 0L)
 
     fun setNextCheckMs(context: Context, atMs: Long) {
-        prefs(context).edit().putLong(KEY_NEXT_CHECK, atMs).apply()
+        // commit: an apply lost to a kill right after a
+        // fetch spent no throttle and the next connection
+        // fetched again at once.
+        prefs(context).edit().putLong(KEY_NEXT_CHECK, atMs).commit()
     }
 
     /**
@@ -798,8 +876,9 @@ object AnnouncementPrefs {
      * the next launch, and the entry must still stand ready
      * before that launch's first connection.
      */
-    fun saveCachedBody(context: Context, body: String) {
-        if (body.length > Announcements.MAX_BODY_CHARS) return
-        prefs(context).edit().putString(KEY_CACHED_BODY, body).commit()
+    fun saveCachedBody(context: Context, body: String): Boolean {
+        if (body.length > Announcements.MAX_BODY_CHARS) return false
+        return prefs(context).edit()
+            .putString(KEY_CACHED_BODY, body).commit()
     }
 }

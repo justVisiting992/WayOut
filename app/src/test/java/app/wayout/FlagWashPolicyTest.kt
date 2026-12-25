@@ -52,34 +52,125 @@ class FlagWashPolicyTest {
 
     @Test
     fun textSideNeverSitsOnFlag() {
-        for (dark in listOf(true, false)) {
-            val alphas = FlagWashPolicy.flagAlphas(dark, 320)
-            assertEquals(0f, alphas.first(), 0.001f)
-            // At the text cap edge the flag is still faint.
-            assertTrue(alphas[1] <= 0.18f)
-            assertTrue(alphas.last() > alphas[1])
-            val scrim = FlagWashPolicy.scrimAlphas(dark)
-            assertTrue(scrim[0] >= 0.60f)
-            assertTrue(scrim[1] >= 0.60f)
-            assertTrue(scrim.last() < scrim[0])
-        }
-        assertTrue(FlagWashPolicy.TEXT_WIDTH_FRACTION <= 0.68f)
+        // The fitted flag on a phone card (360x64, bundled
+        // 320x229 artwork) starts past the text cap, and
+        // the dark scrim stands at least 60% under the
+        // whole text column, so the label and value never
+        // sit on the strong part of any flag.
+        val rect = FlagWashPolicy.flagRect(360f, 64f, 320, 229, false)
+        assertTrue(
+            rect[0] >= 360f * FlagWashPolicy.TEXT_WIDTH_FRACTION,
+        )
+        val scrim = FlagWashPolicy.scrimAlphas()
+        // Over a white flag the label needs this much
+        // scrim to clear 4.5:1; 60% read near 2:1.
+        assertTrue(scrim[0] >= 0.85f)
+        assertTrue(scrim[1] >= 0.85f)
+        // The trailing end stands unscrimmed: the flag
+        // must be visible, not tinted away, while the
+        // text-side scrim above keeps words legible.
+        assertEquals(0f, scrim.last(), 0.001f)
+        assertTrue(FlagWashPolicy.TEXT_WIDTH_FRACTION <= 0.62f)
         assertTrue(FlagWashPolicy.FLAG_WIDTH_FRACTION in 0.5f..0.65f)
+        // The mask melts at the text-side edge and stands
+        // full at the trailing end.
+        val alphas = FlagWashPolicy.flagAlphas(320)
+        assertTrue(alphas.first() in 0.6f..0.75f)
+        assertEquals(1f, alphas.last(), 0.001f)
+    }
+
+    @Test
+    fun wholeFlagFitsNeverCropped() {
+        // Regression 2026-12-25: center crop cut the top
+        // and bottom off the 320x229 flag in the short
+        // wide card. The fitted rect keeps the bitmap
+        // aspect exactly and stands inside the card.
+        for (rtl in listOf(false, true)) {
+            val rect = FlagWashPolicy.flagRect(
+                360f, 64f, 320, 229, rtl,
+            )
+            val width = rect[2] - rect[0]
+            val height = rect[3] - rect[1]
+            assertEquals(320f / 229f, width / height, 0.001f)
+            assertTrue(height <= 64f)
+            assertTrue(rect[1] >= 0f && rect[3] <= 64f)
+            assertTrue(rect[0] >= 0f && rect[2] <= 360f)
+            // Anchored to the trailing end: right in LTR,
+            // left in RTL, text side clean either way.
+            if (rtl) {
+                assertEquals(0f, rect[0], 0.001f)
+            } else {
+                assertEquals(360f, rect[2], 0.001f)
+            }
+        }
+        // Narrow card grown tall by large font: the width
+        // cap binds, the flag still fits whole and never
+        // marches over the text column.
+        val tall = FlagWashPolicy.flagRect(300f, 200f, 320, 229, false)
+        assertTrue(
+            tall[2] - tall[0] <=
+                300f * FlagWashPolicy.FLAG_WIDTH_FRACTION + 0.001f,
+        )
+        assertEquals(
+            320f / 229f,
+            (tall[2] - tall[0]) / (tall[3] - tall[1]),
+            0.001f,
+        )
+        // Degenerate sizes stand empty, never NaN.
+        val empty = FlagWashPolicy.flagRect(0f, 64f, 320, 229, false)
+        assertTrue(empty.all { it == 0f })
+    }
+
+    @Test
+    fun countryCardAlwaysDark() {
+        // User order 2026-12-25: the sole exit-country
+        // card stays dark in light mode, reading from the
+        // dark counterpart palette; no light surface,
+        // text or wash color stands in the card block.
+        val mainCandidates = listOf(
+            File("src/main/java/app/wayout/MainActivity.kt"),
+            File("app/src/main/java/app/wayout/MainActivity.kt"),
+        )
+        val main = mainCandidates.first { it.exists() }.readText()
+        val cardBlock = main.substringAfter("val countryPalette")
+            .substringBefore("countryCard.setOnClickListener")
+        assertTrue(cardBlock.contains("DesignTokens.ThemeMode.DARK"))
+        assertTrue(cardBlock.contains("countryPalette.surfaceContainer"))
+        assertTrue(cardBlock.contains("setTextColor(countryPalette.onSurface)"))
+        assertTrue(
+            cardBlock.contains(
+                "setTextColor(countryPalette.onSurfaceVariant)",
+            ),
+        )
+        assertFalse(cardBlock.contains("setTextColor(palette."))
+        assertFalse(cardBlock.contains("this, palette.surface"))
+        assertFalse(cardBlock.contains("outlinedCard()"))
+        // The wash view takes no theme flag to pass wrong.
+        val viewCandidates = listOf(
+            File("src/main/java/app/wayout/FlagWashView.kt"),
+            File("app/src/main/java/app/wayout/FlagWashView.kt"),
+        )
+        val view = viewCandidates.first { it.exists() }.readText()
+        assertFalse(view.contains("darkMode"))
+        assertTrue(view.contains("drawBitmap(bitmap, null, dest"))
+        // Chevron exact vertical center: fixed square chip
+        // centered in the centered row, vector centered in
+        // the chip, never a baseline-riding text glyph.
+        assertTrue(cardBlock.contains("Gravity.END or Gravity.CENTER_VERTICAL"))
+        assertTrue(cardBlock.contains("layoutDp(36)"))
+        assertTrue(cardBlock.contains("Gravity.CENTER,"))
+        assertFalse(cardBlock.contains("\"›\""))
+        assertFalse(cardBlock.contains("\"‹\""))
     }
 
     @Test
     fun lowDensityWeakensTheWash() {
-        val high = FlagWashPolicy.flagAlphas(true, 480).last()
-        val mid = FlagWashPolicy.flagAlphas(true, 280).last()
-        val low = FlagWashPolicy.flagAlphas(true, 200).last()
+        val high = FlagWashPolicy.flagAlphas(480).last()
+        val mid = FlagWashPolicy.flagAlphas(280).last()
+        val low = FlagWashPolicy.flagAlphas(200).last()
         assertTrue(high > mid)
         assertTrue(mid > low)
-        assertEquals(0.82f, high, 0.001f)
-        // Light theme stands weaker than dark at every tier.
-        assertTrue(
-            FlagWashPolicy.flagAlphas(false, 320).last() <
-                FlagWashPolicy.flagAlphas(true, 320).last(),
-        )
+        assertEquals(1f, high, 0.001f)
     }
 
     @Test
@@ -142,6 +233,7 @@ class FlagWashPolicyTest {
     @Test
     fun stopsAreOrderedAndCoverTheCard() {
         val positions = FlagWashPolicy.STOP_POSITIONS
+        assertEquals(0f, positions.first(), 0.001f)
         assertEquals(1f, positions.last(), 0.001f)
         for (i in 1 until positions.size) {
             assertTrue(positions[i] > positions[i - 1])

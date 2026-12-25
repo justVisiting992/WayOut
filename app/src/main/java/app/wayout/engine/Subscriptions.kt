@@ -281,9 +281,6 @@ object Subscriptions {
                 if (firstFailure == null) firstFailure = e.message
             }
         }
-        if (urls.size > MAX_URLS_PER_ADD) {
-            messages.add("Only the first $MAX_URLS_PER_ADD links were added")
-        }
         for (url in urls.take(MAX_URLS_PER_ADD)) {
             try {
                 messages.add(addSubscriptionUrl(context, url))
@@ -291,8 +288,14 @@ object Subscriptions {
                 if (firstFailure == null) firstFailure = e.message
             }
         }
+        // The cap notice is not a success: counting it as
+        // one returned a success message when every link
+        // tried had failed.
         if (messages.isEmpty()) {
             throw IllegalArgumentException(firstFailure ?: "Nothing was added")
+        }
+        if (urls.size > MAX_URLS_PER_ADD) {
+            messages.add("Only the first $MAX_URLS_PER_ADD links were added")
         }
         if (firstFailure != null) messages.add("One link failed: $firstFailure")
         return messages.joinToString("\n")
@@ -327,9 +330,8 @@ object Subscriptions {
         LivingLog.log(
             "SUB", "subscription entry removed",
             mapOf(
-                "kind" to gone.kind.name, "name" to gone.name,
+                "kind" to gone.kind.name,
                 "count" to gone.configs.size.toString(),
-                "host" to (gone.url?.let { hostOf(it) } ?: "none"),
             ),
         )
         // Selection pointing at the removed entry clears in Engine;
@@ -456,10 +458,19 @@ object Subscriptions {
         maxAgeMs: Long,
         now: Long,
     ): Boolean {
-        val intervalMs = minOf(
-            maxAgeMs,
-            maxOf(MIN_UPDATE_INTERVAL_MINUTES, updateIntervalMinutes) * 60_000L,
-        )
+        // Clamp before multiplying: a stored interval near
+        // Long.MAX_VALUE overflowed the product negative
+        // and read as due on every sweep. A non-positive
+        // cap from a caller falls back to the standing
+        // cadence instead of meaning due always.
+        val capMs = if (maxAgeMs > 0L) {
+            maxAgeMs
+        } else {
+            DEFAULT_UPDATE_INTERVAL_MINUTES * 60_000L
+        }
+        val intervalMinutes = updateIntervalMinutes
+            .coerceIn(MIN_UPDATE_INTERVAL_MINUTES, 30L * 24 * 60)
+        val intervalMs = minOf(capMs, intervalMinutes * 60_000L)
         return fetchedAt <= 0L || fetchedAt > now ||
             now - fetchedAt >= intervalMs
     }
@@ -499,7 +510,7 @@ object Subscriptions {
             }
             LivingLog.log(
                 "SUB", "subscription auto update switched",
-                mapOf("name" to entry.name, "on" to enabled.toString()),
+                mapOf("on" to enabled.toString()),
             )
             true
         }
@@ -518,7 +529,8 @@ object Subscriptions {
             entries.firstOrNull { it.id == id && it.kind == Kind.SUB && it.url != null }
                 ?.let { it.name to it.configs.size }
         } ?: throw IllegalArgumentException("That subscription has no link to update")
-        val refreshed = runCatching {
+        val alreadyRunning = synchronized(lock) { id in refreshing }
+        val refreshed = !alreadyRunning && runCatching {
             refreshNow(context, id, allowDirect = true)
         }.getOrDefault(false)
         val after = synchronized(lock) {
@@ -526,6 +538,10 @@ object Subscriptions {
         }
         return when {
             after == null -> "Subscription removed while updating"
+            // A refresh already standing is not a failure
+            // and not this call's success either.
+            alreadyRunning ->
+                "Subscription update already running: ${after.first} (${after.second} configs)"
             refreshed -> "Subscription updated: ${after.first} (${after.second} configs)"
             else -> "Update failed, cache kept: ${entry.first} (${entry.second} configs)"
         }
@@ -555,7 +571,8 @@ object Subscriptions {
             autoSweepRunning = true
         }
         val appContext = context.applicationContext
-        thread(name = "wayout-sub-auto-update", isDaemon = true) {
+        val sweep = runCatching {
+            thread(name = "wayout-sub-auto-update", isDaemon = true) {
             try {
                 while (AetherSupervisor.isRunning() ||
                     CoreManager.isServingRunning()
@@ -580,6 +597,13 @@ object Subscriptions {
             } finally {
                 synchronized(lock) { autoSweepRunning = false }
             }
+            }
+        }
+        if (sweep.isFailure) {
+            // A sweep thread that never started must not
+            // latch the running flag for the process life.
+            synchronized(lock) { autoSweepRunning = false }
+            LivingLog.log("SUB", "subscription auto update could not start")
         }
     }
 
@@ -608,7 +632,7 @@ object Subscriptions {
             }
             LivingLog.log(
                 "SUB", "single config added",
-                mapOf("name" to name, "protocol" to candidate.protocol.name),
+                mapOf("protocol" to candidate.protocol.name),
             )
             return "Config added: $name"
         }
@@ -652,11 +676,15 @@ object Subscriptions {
             entries.firstOrNull { it.kind == Kind.SUB && it.url == url }?.id
         }
         if (existingId != null) {
-            val refreshed = runCatching { refreshNow(context, existingId, allowDirect = true) }
-                .getOrDefault(false)
+            val alreadyRunning = synchronized(lock) { existingId in refreshing }
+            val refreshed = !alreadyRunning && runCatching {
+                refreshNow(context, existingId, allowDirect = true)
+            }.getOrDefault(false)
             val entry = synchronized(lock) { entries.firstOrNull { it.id == existingId } }
             return if (entry == null) {
                 "Subscription removed while updating"
+            } else if (alreadyRunning) {
+                "Subscription update already running: ${entry.name} (${entry.configs.size} configs)"
             } else if (refreshed) {
                 "Subscription updated: ${entry.name} (${entry.configs.size} configs)"
             } else {
@@ -669,7 +697,7 @@ object Subscriptions {
         if (raws.isEmpty()) {
             LivingLog.log(
                 "SUB", "subscription fetch held no supported configs",
-                mapOf("host" to (hostOf(url) ?: "unknown"), "road" to fetched.road, "bytes" to fetched.body.length.toString()),
+                mapOf("road" to fetched.road, "bytes" to fetched.body.length.toString()),
             )
             throw IllegalArgumentException("That link returned no supported configs")
         }
@@ -697,7 +725,6 @@ object Subscriptions {
         LivingLog.log(
             "SUB", "subscription added",
             mapOf(
-                "name" to name, "host" to (hostOf(url) ?: "unknown"),
                 "road" to fetched.road, "count" to raws.size.toString(),
             ),
         )
@@ -762,7 +789,7 @@ object Subscriptions {
         } catch (e: IllegalArgumentException) {
             LivingLog.log(
                 "SUB", "subscription refresh failed, cache kept",
-                mapOf("host" to (hostOf(url) ?: "unknown"), "reason" to (e.message ?: "fetch failed")),
+                mapOf("reason" to (e.message ?: "fetch failed")),
             )
             return false
         }
@@ -770,7 +797,7 @@ object Subscriptions {
         if (raws.isEmpty()) {
             LivingLog.log(
                 "SUB", "subscription refresh held no supported configs, cache kept",
-                mapOf("host" to (hostOf(url) ?: "unknown"), "road" to fetched.road),
+                mapOf("road" to fetched.road),
             )
             return false
         }
@@ -824,7 +851,7 @@ object Subscriptions {
         LivingLog.log(
             "SUB", "subscription refreshed",
             mapOf(
-                "host" to (hostOf(url) ?: "unknown"), "road" to fetched.road,
+                "road" to fetched.road,
                 "count" to raws.size.toString(),
             ),
         )
@@ -1176,7 +1203,7 @@ object Subscriptions {
             loadFailedSignature = runCatching { fileSignature(file, backup) }.getOrNull()
             LivingLog.log(
                 "SUB", "subscriptions load failed, stored file kept untouched",
-                mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+                mapOf("error" to e.javaClass.simpleName),
             )
         }
     }
@@ -1376,7 +1403,10 @@ object Subscriptions {
                                 "updateIntervalMinutes",
                                 DEFAULT_UPDATE_INTERVAL_MINUTES,
                             )
-                            .coerceAtLeast(MIN_UPDATE_INTERVAL_MINUTES),
+                            .coerceIn(
+                                MIN_UPDATE_INTERVAL_MINUTES,
+                                30L * 24 * 60,
+                            ),
                     ),
                 )
             }
@@ -1392,7 +1422,23 @@ object Subscriptions {
             suffix++
             backup = File(file.parentFile, "$FILE_NAME.corrupt-$suffix")
         }
-        val copied = StoredFileGuard.copyCapped(file, backup, MAX_FILE_BYTES)
+        // An oversized corrupt file is renamed aside whole,
+        // never copied at the load cap: a truncated copy
+        // clearing the pending flag let the next persist
+        // overwrite the original with only its head kept.
+        // Rename preserves every byte at no extra disk cost.
+        val copied = if (file.length() > MAX_FILE_BYTES) {
+            runCatching {
+                val moved = file.renameTo(backup)
+                // Rename keeps the old mtime; without this
+                // the prune below could read the preserved
+                // file as the oldest backup and delete it.
+                if (moved) backup.setLastModified(System.currentTimeMillis())
+                moved
+            }.getOrDefault(false)
+        } else {
+            StoredFileGuard.copyCapped(file, backup, MAX_FILE_BYTES)
+        }
         if (copied) {
             StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
         }
@@ -1504,6 +1550,11 @@ object Subscriptions {
         } else {
             mainKnownGood = true
             grandfatherBytes = textBytes
+            // The rename itself must survive a crash, not
+            // only the temp file's bytes.
+            runCatching {
+                java.io.RandomAccessFile(dir, "r").use { it.fd.sync() }
+            }
         }
         return done
     }
@@ -1547,7 +1598,7 @@ object Subscriptions {
                 LivingLog.log(
                     "SUB", "subscription fetched",
                     mapOf(
-                        "host" to (hostOf(url) ?: "unknown"), "road" to road,
+                        "road" to road,
                         "bytes" to fetched.body.length.toString(),
                     ),
                 )
@@ -1557,7 +1608,7 @@ object Subscriptions {
                 LivingLog.log(
                     "SUB", "subscription fetch road failed",
                     mapOf(
-                        "host" to (hostOf(url) ?: "unknown"), "road" to road,
+                        "road" to road,
                         "reason" to lastReason,
                     ),
                 )
@@ -1568,16 +1619,34 @@ object Subscriptions {
 
     private fun conciseReason(e: Exception): String {
         val message = e.message?.take(120)?.trim().orEmpty()
+        // Only reasons this file itself minted, in exact
+        // shape, reach the log or the user message. Any
+        // other exception text can carry the host, a path
+        // segment or a token with no URL marker in it.
+        val known = setOf(
+            "bad subscription link", "too many redirects",
+            "redirect target refused",
+            "HTTPS to HTTP redirect refused",
+            "redirect to a private address refused",
+            "no response", "host did not resolve",
+            "host resolves to a private address, refused",
+            "engine started, direct fetch stopped",
+            "tunnel started, direct fetch stopped",
+            "subscription body too large",
+            "response body incomplete or exceeds size cap",
+            "header line exceeds size cap",
+            "SOCKS greeting refused", "SOCKS target out of range",
+            "SOCKS bad address type", "stream closed early",
+            "empty response", "fetch failed",
+        )
         return when {
-            message.startsWith("HTTP ") -> message
+            message.matches(Regex("HTTP [0-9]{3}")) -> message
             e is java.net.SocketTimeoutException -> "timed out"
             message.contains("deadline", ignoreCase = true) -> "timed out"
-            // Exception text can carry the whole link, token and
-            // all: a reason with a URL in it never reaches the log
-            // or the user message.
-            message.contains("://") || message.contains('?') -> "fetch failed"
-            message.isNotEmpty() -> message
-            else -> e.javaClass.simpleName
+            message in known -> message
+            message.startsWith("SOCKS connect failed, code ") ->
+                "SOCKS connect failed"
+            else -> "fetch failed"
         }
     }
 
@@ -1884,7 +1953,7 @@ object Subscriptions {
                 if (!literalPrivate && resolved.any { isPrivateAddress(it) }) {
                     LivingLog.log(
                         "SUB", "direct fetch refused, host resolves to a private address",
-                        mapOf("host" to host),
+                        emptyMap(),
                     )
                     throw IOException("host resolves to a private address, refused")
                 }

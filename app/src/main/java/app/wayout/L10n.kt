@@ -190,6 +190,48 @@ object L10n {
         return "\u2066" + faNum(text).replace('.', '٫') + "\u2069"
     }
 
+    /** A count in prose digits: Persian digits in Persian. */
+    fun count(n: Int): String =
+        if (isFa) faNum(n.toString()) else n.toString()
+
+    /**
+     * A gauge percent as one localized unit. Persian
+     * reads the percent sign first with Persian digits;
+     * the raw Latin form stood unlocalized on line 3 in
+     * every language and its sign jumped sides in RTL.
+     */
+    fun percent(n: Int): String = when (language) {
+        PERSIAN -> "\u066a" + faNum(n.toString())
+        else -> "$n%"
+    }
+
+    /** A canvas gauge number: localized digits, no isolate. */
+    fun gaugeNumber(text: String): String =
+        if (isFa) faNum(text).replace('.', '\u066b') else text
+
+    /** A short age: 5s, 3m, 2h in the standing language. */
+    fun ago(seconds: Long): String = when {
+        seconds < 5 -> t("Just now")
+        seconds < 60 -> when (language) {
+            PERSIAN -> faNum(seconds.toString()) + " \u062b\u0627\u0646\u06cc\u0647"
+            CHINESE -> "$seconds \u79d2"
+            RUSSIAN -> "$seconds \u0441"
+            else -> "${seconds}s"
+        }
+        seconds < 3600 -> when (language) {
+            PERSIAN -> faNum((seconds / 60).toString()) + " \u062f\u0642\u06cc\u0642\u0647"
+            CHINESE -> "${seconds / 60} \u5206\u949f"
+            RUSSIAN -> "${seconds / 60} \u043c\u0438\u043d"
+            else -> "${seconds / 60}m"
+        }
+        else -> when (language) {
+            PERSIAN -> faNum((seconds / 3600).toString()) + " \u0633\u0627\u0639\u062a"
+            CHINESE -> "${seconds / 3600} \u5c0f\u65f6"
+            RUSSIAN -> "${seconds / 3600} \u0447"
+            else -> "${seconds / 3600}h"
+        }
+    }
+
     /** Translate one displayed string; English and unknown strings pass through. */
     fun t(text: String): String = translate(text, language)
 

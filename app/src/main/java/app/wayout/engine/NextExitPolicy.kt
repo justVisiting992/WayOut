@@ -38,7 +38,8 @@ object NextExitPolicy {
      * the oldest falls off past [capacity]. Not internally
      * synchronized: Engine guards every access.
      */
-    class RecentExits(private val capacity: Int = RECENT_CAPACITY) {
+    class RecentExits(capacity: Int = RECENT_CAPACITY) {
+        private val capacity: Int = capacity.coerceAtLeast(1)
         private val entries = ArrayDeque<RecentExit>()
 
         fun record(raw: String, dataCenter: String) {
@@ -50,7 +51,8 @@ object NextExitPolicy {
         fun raws(): Set<String> = entries.map { it.raw }.toHashSet()
 
         fun dataCenters(): Set<String> =
-            entries.map { it.dataCenter }.toHashSet()
+            entries.map { it.dataCenter }
+                .filter { it.isNotBlank() }.toHashSet()
 
         fun isRecent(raw: String): Boolean = entries.any { it.raw == raw }
 
@@ -80,13 +82,23 @@ object NextExitPolicy {
         random: Random,
     ): T? {
         if (candidates.isEmpty()) return null
+        // Duplicate raws are one exit, not extra weight in
+        // the draw: the same fast node listed twice must
+        // not win twice as often.
+        val distinct = candidates.distinctBy { rawOf(it) }
         val recentRaws = recent.raws()
         val recentDcs = recent.dataCenters()
         fun notCurrent(c: T) = rawOf(c) != currentRaw
         fun freshRaw(c: T) = rawOf(c) !in recentRaws
-        fun freshDc(c: T) = dataCenterOf(c) !in recentDcs
-        fun otherDc(c: T) =
-            !differentDataCenter || dataCenterOf(c) != currentDataCenter
+        // A blank data center is unknown, not a place:
+        // it neither matches a recent one nor counts as
+        // the same center as a blank current.
+        fun freshDc(c: T) = dataCenterOf(c).isBlank() ||
+            dataCenterOf(c) !in recentDcs
+        fun otherDc(c: T) = !differentDataCenter ||
+            dataCenterOf(c).isBlank() ||
+            currentDataCenter.isNullOrBlank() ||
+            dataCenterOf(c) != currentDataCenter
         val tiers: List<(T) -> Boolean> = listOf(
             { c -> notCurrent(c) && freshRaw(c) && freshDc(c) && otherDc(c) },
             { c -> notCurrent(c) && freshRaw(c) && otherDc(c) },
@@ -96,13 +108,19 @@ object NextExitPolicy {
             { true },
         )
         for (tier in tiers) {
-            val pool = candidates.filter(tier)
+            val pool = distinct.filter(tier)
             if (pool.isNotEmpty()) return pool[random.nextInt(pool.size)]
         }
         return null
     }
 
     /** Uniform random winner among already-proven candidates. */
-    fun <T> chooseProven(proven: List<T>, random: Random): T? =
-        if (proven.isEmpty()) null else proven[random.nextInt(proven.size)]
+    fun <T> chooseProven(proven: List<T>, random: Random): T? {
+        val distinct = proven.distinct()
+        return if (distinct.isEmpty()) {
+            null
+        } else {
+            distinct[random.nextInt(distinct.size)]
+        }
+    }
 }

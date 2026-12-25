@@ -267,6 +267,28 @@ object RoutingRules {
 
     fun directRuleDomains(): List<List<String>> = directRuleDomainList
 
+    /**
+     * The explicit catch-all, last rule of the serving list:
+     * everything no earlier rule claimed goes to the chained
+     * exit outbound by rule. Without it the same traffic
+     * reached the exit only because Xray defaults to the
+     * first outbound, so any future outbound inserted ahead
+     * of the exit would silently become the default road for
+     * the whole phone. Built once like the preset.
+     */
+    private val catchAll: JsonObject by lazy {
+        buildJsonObject {
+            put("type", "field")
+            // The founded catch-all shape names the whole
+            // port range: a field rule with no condition at
+            // all is not a shape to bet the default road on.
+            put("port", "0-65535")
+            put("outboundTag", "proxy")
+        }
+    }
+
+    fun catchAllRule(): JsonObject = catchAll
+
     /** The "block" outbound the preset's block rules name: a blackhole outbound. */
     fun blockOutbound(): JsonObject = buildJsonObject {
         put("protocol", "blackhole")

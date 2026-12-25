@@ -212,7 +212,13 @@ object DesignTokens {
         outline = outline,
         outlineVariant = outlineVariant,
         error = error ?: if (dark) M3Error.Dark else M3Error.Light,
-        onError = if (dark) M3Error.OnDark else M3Error.OnLight,
+        // The on-color follows the actual error fill: the
+        // custom rose errors kept the M3 dark on-color and
+        // read at 3.6:1 on their own fill. readableOn picks
+        // the side of the fill that clears the text floor.
+        onError = readableOn(
+            error ?: if (dark) M3Error.Dark else M3Error.Light,
+        ),
         errorContainer = if (dark) M3Error.DarkContainer else M3Error.LightContainer,
         onErrorContainer = if (dark) M3Error.OnDarkContainer else M3Error.OnLightContainer,
         scrim = ScrimColor,
@@ -328,8 +334,12 @@ object DesignTokens {
     )
 
     private fun daylightPalette(): Palette = paletteOf(
-        primary = 0xFF059669.toInt(), onPrimary = 0xFFFFFFFF.toInt(),
-        primaryContainer = stateLayer(0xFFFFFFFF.toInt(), 0xFF059669.toInt(), 0.12f),
+        // Primary and secondary double as small text on
+        // white cards, so they stand at the darker step
+        // that clears 4.5:1 there (5.5 and 5.9), not the
+        // brighter fill-only step that read at 3.8/4.1.
+        primary = 0xFF047857.toInt(), onPrimary = 0xFFFFFFFF.toInt(),
+        primaryContainer = stateLayer(0xFFFFFFFF.toInt(), 0xFF047857.toInt(), 0.12f),
         onPrimaryContainer = 0xFF047857.toInt(),
         secondaryContainer = 0xFFE9EFF6.toInt(), onSecondaryContainer = 0xFF0F172A.toInt(),
         surface = 0xFFF3F6FA.toInt(), surfaceContainerLow = 0xFFFFFFFF.toInt(),
@@ -337,7 +347,7 @@ object DesignTokens {
         onSurface = 0xFF0F172A.toInt(), onSurfaceVariant = 0xFF475569.toInt(),
         outline = 0xFF94A3B8.toInt(), outlineVariant = 0xFFD5E0EC.toInt(),
         dark = false, error = 0xFFDC2626.toInt(),
-        secondary = 0xFF0284C7.toInt(), onSecondary = 0xFFFFFFFF.toInt(),
+        secondary = 0xFF0369A1.toInt(), onSecondary = 0xFFFFFFFF.toInt(),
         tertiary = 0xFF7C3AED.toInt(), onTertiary = 0xFFFFFFFF.toInt(),
     )
 
@@ -585,9 +595,9 @@ object DesignTokens {
         const val SheetTitle = 22f // titleLarge
         const val Status = 16f // bodyLarge
         const val Body = 16f // bodyLarge
-        const val Detail = 14f // bodyMedium
-        const val Label = 12f // labelMedium
-        const val Small = 12f // labelMedium
+        const val Detail = 15f // bodyMedium raised, card text readable (user 2026-12-25)
+        const val Label = 13f // labelMedium raised
+        const val Small = 13f // labelMedium raised
     }
 
     object Component {
@@ -693,17 +703,47 @@ object DesignTokens {
         fun standardDecelerate(): Interpolator = standardDecelerateInterpolator
     }
 
-    /** Readable text color on an arbitrary fill (the risk chip sits on Bettbox's data colors). */
-    fun readableOn(fill: Int): Int {
-        // WCAG relative luminance: channels linearized first, so a
-        // saturated mid color is judged by the light it emits, not
-        // by its raw byte values.
+    /** WCAG relative luminance of a color, channels linearized. */
+    fun luminance(color: Int): Double {
         fun linear(channel: Int): Double {
             val v = channel / 255.0
-            return if (v <= 0.03928) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)
+            return if (v <= 0.03928) v / 12.92
+            else Math.pow((v + 0.055) / 1.055, 2.4)
         }
-        val luminance = 0.2126 * linear(Color.red(fill)) +
-            0.7152 * linear(Color.green(fill)) + 0.0722 * linear(Color.blue(fill))
-        return if (luminance > 0.35) Seed.N10 else Color.WHITE
+        return 0.2126 * linear(Color.red(color)) +
+            0.7152 * linear(Color.green(color)) +
+            0.0722 * linear(Color.blue(color))
     }
+
+    /** WCAG contrast ratio between two colors, 1 to 21. */
+    fun contrastRatio(a: Int, b: Int): Double {
+        val la = luminance(a)
+        val lb = luminance(b)
+        return (maxOf(la, lb) + 0.05) / (minOf(la, lb) + 0.05)
+    }
+
+    /**
+     * Readable text color on an arbitrary fill (the risk
+     * chip sits on Bettbox's data colors): whichever of
+     * the dark ink and white actually contrasts more,
+     * never a luminance guess that left mid fills with
+     * the weaker side.
+     */
+    fun readableOn(fill: Int): Int =
+        if (contrastRatio(Seed.N10, fill) >= contrastRatio(Color.WHITE, fill)) {
+            Seed.N10
+        } else {
+            Color.WHITE
+        }
+
+    /**
+     * A preview color (another theme's primary standing
+     * on the current surface) that stays visible: the
+     * color itself when it clears the large-mark floor
+     * on the standing surface, the fallback ink when a
+     * dark theme's pale primary would wash out on a
+     * light row, or the reverse.
+     */
+    fun previewOn(color: Int, surface: Int, fallback: Int): Int =
+        if (contrastRatio(color, surface) >= 3.0) color else fallback
 }

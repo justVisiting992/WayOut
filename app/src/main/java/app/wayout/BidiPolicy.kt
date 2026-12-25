@@ -45,7 +45,11 @@ object BidiPolicy {
      * left, and neither disturbs the sentence around it.
      */
     fun isolate(value: String): String =
-        if (value.isEmpty()) value else "$FSI$value$PDI"
+        if (value.isEmpty() || value.first() in "\u2066\u2067\u2068") {
+            value
+        } else {
+            "$FSI$value$PDI"
+        }
 
     /**
      * Wrap a whole label-and-value pair whose first word
@@ -54,7 +58,11 @@ object BidiPolicy {
      * jump between the label and its Latin value.
      */
     fun isolateRtl(value: String): String =
-        if (value.isEmpty()) value else "$RLI$value$PDI"
+        if (value.isEmpty() || value.first() in "\u2066\u2067\u2068") {
+            value
+        } else {
+            "$RLI$value$PDI"
+        }
 
     private fun isLatin(c: Char): Boolean =
         c in 'A'..'Z' || c in 'a'..'z'
@@ -65,7 +73,7 @@ object BidiPolicy {
 
     /** Punctuation that can sit inside a technical token. */
     private fun isInner(c: Char): Boolean =
-        c in ".:/-_@#%+~?&="
+        c in ".:/-_@#%+~?&=,"
 
     /**
      * End index (exclusive) of the Latin run starting at
@@ -94,10 +102,17 @@ object BidiPolicy {
         // parentheses belong to the token, not the
         // Persian sentence around it.
         var paren = false
-        if (text[i] == '(' && i + 1 < text.length &&
-            (isWord(text[i + 1]) || text[i + 1] in "*#")
+        var closer = ')'
+        if (text[i] in "([\u00ab\"" && i + 1 < text.length &&
+            (isWord(text[i + 1]) || text[i + 1] in "*#:")
         ) {
             paren = true
+            closer = when (text[i]) {
+                '(' -> ')'
+                '[' -> ']'
+                '\u00ab' -> '\u00bb'
+                else -> '"'
+            }
             i++
             if (text[i] in "*#" && i + 1 < text.length &&
                 isWord(text[i + 1])
@@ -105,13 +120,15 @@ object BidiPolicy {
                 i++
             }
         }
+        // IPv6 literal: [::1] opens with colons.
+        if (paren) while (i < text.length && text[i] == ':') i++
         if (i >= text.length || !isWord(text[i])) return start
         i = tokenEnd(text, i)
         if (paren) {
             // Ellipsis inside the parentheses is part of
             // the token: (xn--...).
-            while (i < text.length && text[i] in "-.") i++
-            if (i < text.length && text[i] == ')') i++
+            while (i < text.length && text[i] in "-.:") i++
+            if (i < text.length && text[i] == closer) i++
             return i
         }
         // Phrase joining: space, comma-space or
@@ -212,7 +229,7 @@ object BidiPolicy {
                     out.append(LRI).append(c).append(PDI)
                     i++
                 }
-                isWord(c) || c == '(' ||
+                isWord(c) || c in "([\u00ab\"" ||
                     (c in "*#@+-" && i + 1 < text.length &&
                         (isWord(text[i + 1]) ||
                             text[i + 1] == '.')) -> {

@@ -147,8 +147,23 @@ object UpdateChecker {
             val chosenIndex = chooseAssetIndex(
                 assetList.map { optText(it, "name") },
                 Build.SUPPORTED_ABIS.toList(),
+                remote,
             )
+            // Pin the asset whole, not by name alone: it
+            // must be uploaded, carry a valid GitHub https
+            // download address and a real size. A name match
+            // with a broken address handed the caller an APK
+            // name beside an empty link, and a still
+            // uploading asset is not a release asset yet.
             val chosen = chosenIndex?.let { assetList[it] }
+                ?.takeIf { asset ->
+                    val state = optText(asset, "state")
+                    (state.isEmpty() || state == "uploaded") &&
+                        isGithubHttps(
+                            optText(asset, "browser_download_url"),
+                        ) &&
+                        asset.optLong("size") > 0L
+                }
             UpdateCheckResult.Available(
                 UpdateInfo(
                     version = remote,
@@ -168,10 +183,19 @@ object UpdateChecker {
                             .replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), ""),
                     ),
                     releaseUrl = optText(json, "html_url")
-                        .takeIf { isGithubHttps(it) } ?: RELEASES_URL,
+                        .takeIf {
+                            isGithubHttps(it) &&
+                                it.startsWith("$REPO_URL/releases/")
+                        } ?: RELEASES_URL,
                     apkName = chosen?.let { optText(it, "name") }.orEmpty(),
-                    apkUrl = chosen?.let { optText(it, "browser_download_url") }
-                        ?.takeIf { isGithubHttps(it) }.orEmpty(),
+                    apkUrl = chosen?.let { asset ->
+                        optText(asset, "browser_download_url")
+                            .takeIf {
+                                isGithubHttps(it) &&
+                                    it.substringAfterLast('/') ==
+                                    optText(asset, "name")
+                            }
+                    }.orEmpty(),
                     sizeBytes = (chosen?.optLong("size") ?: 0L).coerceAtLeast(0L),
                 ),
             )
@@ -229,11 +253,21 @@ object UpdateChecker {
     internal fun chooseAssetIndex(
         names: List<String>,
         supportedAbis: List<String>,
+        version: String = "",
     ): Int? {
         val primaryAbi = supportedAbis.firstOrNull() ?: return null
         return names.indices.firstOrNull {
             val lower = names[it].lowercase()
-            lower.endsWith(".apk") && namedAbisOf(lower) == listOf(primaryAbi)
+            lower.endsWith(".apk") &&
+                namedAbisOf(lower) == listOf(primaryAbi) &&
+                // Pinned to this release: an asset naming a
+                // different version, or a debug build, is
+                // never the release asset for this phone.
+                // A name with no version at all stays
+                // eligible only when no version is asked.
+                (version.isEmpty() ||
+                    lower.contains(version.lowercase())) &&
+                !lower.contains("debug")
         }
     }
 

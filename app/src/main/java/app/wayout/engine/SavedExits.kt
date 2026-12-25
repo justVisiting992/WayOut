@@ -184,7 +184,7 @@ object SavedExits {
             loadFailedSignature = runCatching { fileSignature(file, backup) }.getOrNull()
             LivingLog.log(
                 "APP", "saved exits load failed, stored file kept untouched",
-                mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+                mapOf("error" to e.javaClass.simpleName),
             )
         }
     }
@@ -379,12 +379,27 @@ object SavedExits {
             suffix++
             backup = File(file.parentFile, "$FILE_NAME.corrupt-$suffix")
         }
-        // Capped copy, bounded count: an oversized corrupt
-        // file backs up its head at the load cap, and only
-        // the newest few corrupt backups survive.
-        val copied = StoredFileGuard.copyCapped(
-            file, backup, MAX_FILE_BYTES.toLong(),
-        )
+        // An oversized corrupt file is renamed aside whole,
+        // never copied at the load cap: a truncated copy
+        // clearing the pending flag let the next persist
+        // overwrite the original with only its head kept.
+        // Rename preserves every byte at no extra disk cost.
+        // A file inside the cap copies whole as before, and
+        // only the newest few corrupt backups survive.
+        val copied = if (file.length() > MAX_FILE_BYTES.toLong()) {
+            runCatching {
+                val moved = file.renameTo(backup)
+                // Rename keeps the old mtime; without this
+                // the prune below could read the preserved
+                // file as the oldest backup and delete it.
+                if (moved) backup.setLastModified(System.currentTimeMillis())
+                moved
+            }.getOrDefault(false)
+        } else {
+            StoredFileGuard.copyCapped(
+                file, backup, MAX_FILE_BYTES.toLong(),
+            )
+        }
         if (copied) {
             StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
         }
@@ -488,6 +503,11 @@ object SavedExits {
         } else {
             mainKnownGood = true
             grandfatherBytes = textBytes
+            // The rename itself must survive a crash, not
+            // only the temp file's bytes.
+            runCatching {
+                java.io.RandomAccessFile(dir, "r").use { it.fd.sync() }
+            }
         }
         return done
     }

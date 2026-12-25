@@ -59,6 +59,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -271,6 +272,7 @@ class MainActivity : Activity() {
     // button. Null until the first refresh, so opening the app on an
     // already connected session stays silent.
     private var lastHapticPhase: Engine.Phase? = null
+    private var lastHeroTapMs: Long = 0L
     // Instant decor (user order): a press repaints the key at once,
     // the engine job runs behind it. The optimistic phase paints
     // until the real phase catches up or the window lapses, then the
@@ -370,7 +372,6 @@ class MainActivity : Activity() {
     private lateinit var countryValueView: TextView
     private lateinit var flagWashView: FlagWashView
     private lateinit var mainKeySection: FrameLayout
-    private lateinit var mainSlack: View
     private var mainTwoColumn: Boolean = false
     private val handler = Handler(Looper.getMainLooper())
     // Live overlays, so onDestroy can take every dialog window down
@@ -384,6 +385,7 @@ class MainActivity : Activity() {
     // its end callback hide a reopened submenu.
     private val submenuAnimators = java.util.WeakHashMap<View, ValueAnimator>()
     private val submenuOpen = java.util.WeakHashMap<View, Boolean>()
+    private val submenuWrappers = java.util.WeakHashMap<View, FrameLayout>()
     private var openOverlayCount = 0
     private var updateDialogOpen = false
     private var firstRunNoticeOpen = false
@@ -613,7 +615,10 @@ class MainActivity : Activity() {
     private var dpCacheDensity: Float = 1f
     private fun dp(value: Int): Int {
         val metrics = resources.displayMetrics
-        if (value <= 1) return (value * metrics.density).toInt()
+        if (value <= 1) {
+            return if (value <= 0) 0 else
+                (value * metrics.density).roundToInt().coerceAtLeast(1)
+        }
         // Window width, not full display width: in split screen the
         // app gets half the display and every length must scale to
         // the half it actually has.
@@ -626,9 +631,12 @@ class MainActivity : Activity() {
             dpCacheScale = (widthDp / 411f).coerceIn(0.85f, 1.15f)
         }
         val scale = dpCacheScale
-        val scaled = (value * metrics.density * scale).toInt()
+        val scaled = (value * metrics.density * scale).roundToInt()
         return if (value >= DesignTokens.Component.MinTouchDp) {
-            maxOf(scaled, (DesignTokens.Component.MinTouchDp * metrics.density).toInt())
+            maxOf(
+                scaled,
+                (DesignTokens.Component.MinTouchDp * metrics.density).roundToInt(),
+            )
         } else scaled
     }
 
@@ -666,13 +674,14 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 30) windowManager.currentWindowMetrics.bounds.width()
         else resources.displayMetrics.widthPixels
 
-    private fun pctH(fraction: Float): Int = (windowHeightPx() * fraction).toInt()
+    private fun pctH(fraction: Float): Int =
+        (windowHeightPx() * fraction).roundToInt()
 
     private fun pctW(fraction: Float): Int =
         // Cap the basis: pctW padding on a tablet window
         // overflowed chip rows; lengths stop growing past
         // a large-phone width, weights take the rest.
-        (minOf(windowWidthPx(), layoutDp(600)) * fraction).toInt()
+        (minOf(windowWidthPx(), layoutDp(600)) * fraction).roundToInt()
 
     /** A true density-independent length for the main layout. */
     private fun layoutDp(value: Int): Int =
@@ -827,14 +836,7 @@ class MainActivity : Activity() {
             }
             dimen("status_bar_height") + dimen("navigation_bar_height")
         }
-        val bannerDp = if (!notificationsGranted() &&
-            !notifNoteDismissed
-        ) {
-            72f
-        } else {
-            0f
-        }
-        return insetsPx / density + bannerDp
+        return insetsPx / density
     }
 
     /** Main fit tier for this window, chosen once at build. */
@@ -844,6 +846,8 @@ class MainActivity : Activity() {
             resources.configuration.fontScale,
             mainLayoutTwoColumn,
             reservedDp = mainReservedDp(),
+            bannerVisible = !notificationsGranted() &&
+                !notifNoteDismissed,
         )
     }
 
@@ -900,10 +904,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = palette.surface
         window.navigationBarColor = palette.surface
-        if (!dark) {
-            window.decorView.systemUiVisibility =
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        }
+        applySystemBarAppearance(window)
 
         // Edge to edge on every supported API level, so the root
         // always receives the full window and the insets below are
@@ -938,7 +939,13 @@ class MainActivity : Activity() {
                     root,
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT,
-                        layoutDp(mainFit.budgetDp(mainTwoColumn)),
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                root.minimumHeight = layoutDp(
+                    mainFit.contentBudgetDp(
+                        mainTwoColumn,
+                        !notificationsGranted() && !notifNoteDismissed,
                     ),
                 )
             }
@@ -1200,6 +1207,7 @@ class MainActivity : Activity() {
                     if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM
                     else HapticFeedbackConstants.LONG_PRESS,
                 )
+                lastHeroTapMs = android.os.SystemClock.elapsedRealtime()
                 toggle()
             }
         }
@@ -1471,7 +1479,7 @@ class MainActivity : Activity() {
             minimumWidth = mainBox()
             minimumHeight = mainBox()
             contentDescription = L10n.t("Save this exit")
-            visibility = View.GONE
+            visibility = View.INVISIBLE
             setOnClickListener {
                 Engine.toggleStarActive(this@MainActivity)
                 refresh()
@@ -1485,7 +1493,7 @@ class MainActivity : Activity() {
             minimumWidth = mainBox()
             minimumHeight = mainBox()
             contentDescription = L10n.t("Pin this exit")
-            visibility = View.GONE
+            visibility = View.INVISIBLE
             setOnClickListener {
                 Engine.togglePinActive(this@MainActivity)
                 refresh()
@@ -1513,7 +1521,7 @@ class MainActivity : Activity() {
                 shape = GradientDrawable.OVAL
                 setColor(palette.primary)
             }
-            visibility = View.GONE
+            visibility = View.INVISIBLE
         }
         line2Row.addView(
             liveDot,
@@ -1596,7 +1604,6 @@ class MainActivity : Activity() {
             }
             minimumHeight = layoutDp(mainFit.trafficCardDp)
             setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
-            visibility = View.GONE
             isClickable = true
             contentDescription = L10n.t("Traffic. Tap for speed test.")
             setOnClickListener { showSpeedTestSheet() }
@@ -1635,6 +1642,17 @@ class MainActivity : Activity() {
                 // from English so they read in RTL direction
                 // (user order 2026-12-13).
                 rotation = if (L10n.isFa) 90f else 270f
+                // Rotated, the word's length stands
+                // vertical: at compact tiers the rectangle
+                // is shorter than the holder and the ends
+                // clipped. Scale the whole word to the
+                // rectangle height it truly has.
+                val wordScale = minOf(
+                    1f,
+                    (mainFit.trafficRectsDp - 16).coerceAtLeast(24) / 72f,
+                )
+                scaleX = wordScale
+                scaleY = wordScale
                 contentDescription = L10n.t(word)
             }, FrameLayout.LayoutParams(
                     layoutDp((72 * AdaptivePolicy.holderScale(resources.configuration.fontScale)).roundToInt()),
@@ -1734,21 +1752,36 @@ class MainActivity : Activity() {
                 .apply { topMargin = layoutDp(8) },
         )
 
-        // Country card above the footer: an M3 outlined card
-        // carrying the exit flag wash behind its text. The
-        // wash anchors to the trailing end and melts toward
-        // the words under a surface scrim, so the label and
-        // value stay legible over any flag; the text column
-        // caps at 68% of the card and the chevron rides a
-        // surface chip. No proven or selected country, no
-        // flag: the plain card stands exactly as before.
+        // Country card above the footer: the sole always-dark
+        // card (user order 2026-12-25). In light mode it alone
+        // reads from the dark counterpart of the standing
+        // accent, because the flag wash on a light surface
+        // washed out to a faint tint while the dark card read
+        // fine. Every other surface keeps the standing theme.
+        // The whole flag fits inside the card height at the
+        // trailing end and melts toward the words under a
+        // dark scrim, so the label and value stay legible
+        // over any flag; the text column caps at 62% of the
+        // card and the chevron rides a dark surface chip. No
+        // proven or selected country, no flag: the plain dark
+        // card stands.
+        val countryPalette = if (darkMode) palette else {
+            DesignTokens.themedPalette(
+                DesignTokens.ThemeMode.DARK, Engine.pureBlack(this), true,
+                DesignTokens.accentById(Engine.appAccentId(this)), this,
+            )
+        }
         val countryCard = FrameLayout(this).apply {
             minimumHeight = layoutDp(mainFit.countryDp)
-            background = outlinedCard().background
+            background = rounded(
+                countryPalette.surfaceContainer,
+                DesignTokens.Radius.Card,
+                countryPalette.outlineVariant,
+            )
             contentDescription = L10n.t("Exit country. Tap to choose.")
         }
         flagWashView = FlagWashView(
-            this, palette.surface, darkMode, densityDpi,
+            this, countryPalette.surfaceContainer, densityDpi,
             dp(DesignTokens.Radius.Card).toFloat(),
         ).apply {
             // No bundled asset for the code: repaint so the
@@ -1791,7 +1824,7 @@ class MainActivity : Activity() {
                 textSize = ts(DesignTokens.Type.Label)
                 fitText(ts(DesignTokens.Type.Label))
                 typeface = rajdhaniBold
-                setTextColor(palette.onSurfaceVariant)
+                setTextColor(countryPalette.onSurfaceVariant)
             },
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1801,7 +1834,7 @@ class MainActivity : Activity() {
         countryValueView = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Body)
             fitText(ts(DesignTokens.Type.Body))
-            setTextColor(palette.onSurface)
+            setTextColor(countryPalette.onSurface)
             setPadding(0, layoutDp(2), 0, 0)
         }
         countryTexts.addView(
@@ -1818,42 +1851,61 @@ class MainActivity : Activity() {
                 FlagWashPolicy.TEXT_WIDTH_FRACTION,
             ),
         )
+        // Exact vertical center, by construction: a fixed
+        // square chip centered in the row, which is itself
+        // centered in the card, with the vector chevron
+        // centered inside the chip. The old text glyph in a
+        // wrap-content spacer rode its font baseline and
+        // padding, so the chip sat visibly below center
+        // (user screenshot, 2026-12-25).
         val countrySpacer = FrameLayout(this)
-        countrySpacer.addView(
-            TextView(this).apply {
-                text = if (resources.configuration.layoutDirection ==
+        val countryChevronChip = FrameLayout(this).apply {
+            // Dark surface chip at 72% alpha: the chevron
+            // stays visible over any flag color.
+            background = rounded(
+                Color.argb(
+                    184,
+                    Color.red(countryPalette.surface),
+                    Color.green(countryPalette.surface),
+                    Color.blue(countryPalette.surface),
+                ),
+                DesignTokens.Radius.Full,
+            )
+            // Decorative: the card itself carries the label.
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        countryChevronChip.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_chevron)
+                setColorFilter(countryPalette.onSurfaceVariant)
+                scaleType = ImageView.ScaleType.CENTER
+                // The vector points down; turn it toward the
+                // trailing end, mirrored in RTL.
+                rotation = if (resources.configuration.layoutDirection ==
                     View.LAYOUT_DIRECTION_RTL
-                ) "‹" else "›"
-                textSize = ts(26f)
-                setTextColor(palette.onSurfaceVariant)
-                gravity = Gravity.CENTER
-                setPadding(layoutDp(8), layoutDp(2), layoutDp(8), layoutDp(2))
-                // Surface chip at 72% alpha: the chevron
-                // stays visible over any flag color.
-                background = rounded(
-                    Color.argb(
-                        184,
-                        Color.red(palette.surface),
-                        Color.green(palette.surface),
-                        Color.blue(palette.surface),
-                    ),
-                    DesignTokens.Radius.Full,
-                )
-                // Decorative: the card itself carries the label.
+                ) 90f else -90f
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             },
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                layoutDp(20),
+                layoutDp(20),
+                Gravity.CENTER,
+            ),
+        )
+        countrySpacer.addView(
+            countryChevronChip,
+            FrameLayout.LayoutParams(
+                layoutDp(36),
+                layoutDp(36),
                 Gravity.END or Gravity.CENTER_VERTICAL,
             ),
         )
         countryRow.addView(
             countrySpacer,
             LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT,
+                0, layoutDp(36),
                 1f - FlagWashPolicy.TEXT_WIDTH_FRACTION,
-            ),
+            ).apply { gravity = Gravity.CENTER_VERTICAL },
         )
         countryCard.setOnClickListener { showCountryDialog() }
         addPressScale(countryCard)
@@ -1878,7 +1930,7 @@ class MainActivity : Activity() {
             text = footerText
             textSize = ts(DesignTokens.Type.Small)
             gravity = Gravity.CENTER
-            maxLines = 1
+            maxLines = 2
             ellipsize = null
             typeface = bodyFont
             setTextColor(palette.onSurfaceVariant)
@@ -1911,6 +1963,12 @@ class MainActivity : Activity() {
         footer.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
             val available = right - left - layoutDp(21) - layoutDp(6)
             if (available > 0) {
+                // Constrained width, so at the readable
+                // floor the sentence wraps to a second
+                // line instead of clipping both ends.
+                if (footerLabel.maxWidth != available) {
+                    footerLabel.maxWidth = available
+                }
                 val base = ts(DesignTokens.Type.Small)
                 val paint = TextPaint(footerLabel.paint).apply {
                     textSize = base * resources.displayMetrics.scaledDensity
@@ -1927,11 +1985,12 @@ class MainActivity : Activity() {
         // Assembly by window size class. Weights distribute only
         // the height left after logical minimums, gaps and insets;
         // nothing is sized from the full window and nothing shrinks
-        // below its logical height. The slack view stands in for
-        // the traffic card while disconnected, so the country card
-        // keeps the bottom and the stack stays centered instead of
-        // one card ballooning.
-        mainSlack = View(this).apply { visibility = View.GONE }
+        // below its logical height. Hero, status and traffic are
+        // weighted in every phase, disconnected included: the
+        // traffic card stands at zero and the key section takes
+        // its share, so no empty slack ever opens in the middle
+        // and the button never sits at its tier minimum on a
+        // tall phone (user screenshot, 2026-12-25).
         statusRow.minimumHeight = mainBox()
         if (mainTwoColumn) {
             // Power left, everything else in the fitted right
@@ -1964,17 +2023,27 @@ class MainActivity : Activity() {
             )
             rightColumn.addView(
                 statusCard,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.15f)
-                    .apply { setMargins(0, mainGap, 0, 0) },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    1.15f,
+                ).apply { setMargins(0, mainGap, 0, 0) },
             )
             rightColumn.addView(
                 trafficCard,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.3f)
-                    .apply { setMargins(0, mainGap, 0, 0) },
-            )
-            rightColumn.addView(
-                mainSlack,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    1.3f,
+                ).apply { setMargins(0, mainGap, 0, 0) },
             )
             rightColumn.addView(
                 countryCard,
@@ -2017,10 +2086,21 @@ class MainActivity : Activity() {
                         .apply { marginStart = layoutDp(16) },
                 )
             }
+            // Cards stand over the hero glow overflow in
+            // both languages: sibling order flipped with
+            // RTL and the field washed over the cards.
+            rightColumn.bringToFront()
             root.addView(
                 body,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-                    .apply { setMargins(0, mainGap, 0, 0) },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    1f,
+                ).apply { setMargins(0, mainGap, 0, 0) },
             )
         } else {
             val body = LinearLayout(this).apply {
@@ -2030,7 +2110,15 @@ class MainActivity : Activity() {
             }
             body.addView(
                 keySection,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2.6f),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    2.6f,
+                ),
             )
             body.addView(
                 statusRow,
@@ -2052,17 +2140,27 @@ class MainActivity : Activity() {
             )
             body.addView(
                 statusCard,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.4f)
-                    .apply { setMargins(0, mainGap, 0, 0) },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    1.4f,
+                ).apply { setMargins(0, mainGap, 0, 0) },
             )
             body.addView(
                 trafficCard,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.7f)
-                    .apply { setMargins(0, mainGap, 0, 0) },
-            )
-            body.addView(
-                mainSlack,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    1.7f,
+                ).apply { setMargins(0, mainGap, 0, 0) },
             )
             body.addView(
                 countryCard,
@@ -2080,8 +2178,15 @@ class MainActivity : Activity() {
             )
             root.addView(
                 body,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-                    .apply { setMargins(0, mainGap, 0, 0) },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (mainFit.scrollFallback) {
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    } else {
+                        0
+                    },
+                    1f,
+                ).apply { setMargins(0, mainGap, 0, 0) },
             )
         }
 
@@ -2501,7 +2606,10 @@ class MainActivity : Activity() {
                 ).apply {
                     duration = breathMs
                     startDelay = index * 300L
-                    interpolator = DecelerateInterpolator()
+                    // Linear time: the keyframes carry the
+                    // breath shape, and a decelerate curve
+                    // pulled the field off the hero's clock.
+                    interpolator = LinearInterpolator()
                     repeatCount = ObjectAnimator.INFINITE
                     repeatMode = ObjectAnimator.RESTART
                     start()
@@ -2537,7 +2645,7 @@ class MainActivity : Activity() {
                     ),
                 ).apply {
                     duration = 2600
-                    interpolator = DecelerateInterpolator()
+                    interpolator = LinearInterpolator()
                     repeatCount = ObjectAnimator.INFINITE
                     repeatMode = ObjectAnimator.RESTART
                     start()
@@ -2587,7 +2695,7 @@ class MainActivity : Activity() {
             beatHolder(View.ALPHA, 0.30f, 0.90f, 0.62f),
         ).apply {
             duration = 2600
-            interpolator = DecelerateInterpolator()
+            interpolator = LinearInterpolator()
             repeatCount = ObjectAnimator.INFINITE
             repeatMode = ObjectAnimator.RESTART
             start()
@@ -3247,7 +3355,9 @@ class MainActivity : Activity() {
             track.background = GradientDrawable(orientation, colors).apply {
                 cornerRadius = dp(5).toFloat()
             }
-            track.alpha = 0.22f
+            // A 22% gradient track vanished on light
+            // cards; the unfilled scale must still read.
+            track.alpha = if (darkMode) 0.22f else 0.40f
             fillView.background = GradientDrawable(orientation, colors).apply {
                 cornerRadius = dp(5).toFloat()
             }
@@ -3349,8 +3459,16 @@ class MainActivity : Activity() {
         // CONFIRM adaptation read as only a faint tick on device
         // (user report, 2026-12-16).
         val previousHapticPhase = lastHapticPhase
+        // A disconnect landing right behind the tap that
+        // asked for it is the same gesture: the tap
+        // already buzzed, a second landing buzz read as
+        // a double. A connected landing, seconds later,
+        // keeps its own.
+        val quickOffLanding = phase == Engine.Phase.OFF &&
+            android.os.SystemClock.elapsedRealtime() - lastHeroTapMs < 1500L
         if (previousHapticPhase != null && phase != previousHapticPhase &&
             (phase == Engine.Phase.CONNECTED || phase == Engine.Phase.OFF) &&
+            !quickOffLanding &&
             ::heroKey.isInitialized
         ) {
             heroKey.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -3361,10 +3479,15 @@ class MainActivity : Activity() {
             displayPhase == Engine.Phase.TESTING || displayPhase == Engine.Phase.PROVING
         val failed = displayPhase == Engine.Phase.FAILED
         // The status line narrates the engine's current action at all
-        // times; it is hidden only while Off. Apparent off hides
-        // it in the disconnect press itself, teardown behind it.
-        // Apparent connecting over the old session still tearing
-        // down reads plain Connecting, never the old exit's line.
+        // times; while Off it stands invisible in its reserved
+        // row, never gone: collapsing the row in one phase and
+        // restoring it in the next resized the weighted hero,
+        // status and traffic sections and shrank the power key
+        // on reconnect (user screenshot, 2026-12-25). Every
+        // phase, apparent and engine alike, therefore keeps
+        // the identical stack geometry. Apparent connecting
+        // over the old session still tearing down reads plain
+        // Connecting, never the old exit's line.
         setTextIfChanged(
             statusView,
             if (optimisticPhase == Engine.Phase.ENTRY &&
@@ -3375,13 +3498,26 @@ class MainActivity : Activity() {
                 Engine.displayStatus
             },
         )
-        setVisibilityIfChanged(statusRow, if (displayPhase == Engine.Phase.OFF) View.GONE else View.VISIBLE)
-        // The traffic widget lives only while connected, the one
-        // state where the stats samples exist. Sampling stops with
-        // the service stats thread on disconnect; here a fresh
-        // sample sequence adds exactly one graph point.
+        setVisibilityIfChanged(
+            statusRow,
+            if (displayPhase == Engine.Phase.OFF) View.INVISIBLE else View.VISIBLE,
+        )
+        statusRow.importantForAccessibility =
+            if (displayPhase == Engine.Phase.OFF) {
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            } else {
+                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            }
+        // The traffic widget stands in every phase, reconnecting
+        // included: connected it carries the live samples,
+        // every other phase it reads zero
+        // with a cleared graph and keeps its weighted share, so
+        // the stack fills the screen identically in both states
+        // and nothing jumps or empties on connect. Sampling
+        // stops with the service stats thread on disconnect;
+        // here a fresh sample sequence adds exactly one point.
         if (::trafficCard.isInitialized) {
-            setVisibilityIfChanged(trafficCard, if (connected) View.VISIBLE else View.GONE)
+            setVisibilityIfChanged(trafficCard, View.VISIBLE)
             if (connected) {
                 if (Engine.trafficDownRate.isNotEmpty()) {
                     // One sign per line: the rectangle carries the
@@ -3408,39 +3544,15 @@ class MainActivity : Activity() {
                             "Download ${trafficDownView.text}, upload ${trafficUpView.text}."
                     )
                 }
-            } else if (trafficLastSeq != -1L) {
-                trafficLastSeq = -1L
-                trafficGraph.clear()
-            }
-        }
-        // While traffic is gone the slack view, not a ballooning
-        // card, absorbs the spare height and the country card keeps
-        // the bottom. Connected, the weighted sections share it.
-        if (::mainSlack.isInitialized && ::mainKeySection.isInitialized) {
-            setVisibilityIfChanged(mainSlack, if (connected) View.GONE else View.VISIBLE)
-            val keyParams = mainKeySection.layoutParams as LinearLayout.LayoutParams
-            val statusParams = statusCard.layoutParams as LinearLayout.LayoutParams
-            if (mainTwoColumn) {
-                // The power column always fills its side; only the
-                // right column's card weight changes.
-                val wantedStatusWeight = if (connected) 1.15f else 0f
-                if (statusParams.weight != wantedStatusWeight) {
-                    statusParams.weight = wantedStatusWeight
-                    statusParams.height = if (connected) 0 else LinearLayout.LayoutParams.WRAP_CONTENT
-                    statusCard.layoutParams = statusParams
-                }
             } else {
-                val wantedKeyWeight = if (connected) 2.1f else 0f
-                val wantedStatusWeight = if (connected) 1.4f else 0f
-                if (keyParams.weight != wantedKeyWeight) {
-                    keyParams.weight = wantedKeyWeight
-                    keyParams.height = if (connected) 0 else LinearLayout.LayoutParams.WRAP_CONTENT
-                    mainKeySection.layoutParams = keyParams
-                }
-                if (statusParams.weight != wantedStatusWeight) {
-                    statusParams.weight = wantedStatusWeight
-                    statusParams.height = if (connected) 0 else LinearLayout.LayoutParams.WRAP_CONTENT
-                    statusCard.layoutParams = statusParams
+                // Zero, never the last session's stale totals.
+                setTextIfChanged(trafficDownView, "0 B")
+                setTextIfChanged(trafficUpView, "0 B")
+                setTextIfChanged(trafficTotalDownView, "0 B")
+                setTextIfChanged(trafficTotalUpView, "0 B")
+                if (trafficLastSeq != -1L) {
+                    trafficLastSeq = -1L
+                    trafficGraph.clear()
                 }
             }
         }
@@ -3466,16 +3578,27 @@ class MainActivity : Activity() {
         }
         if (::notifNote.isInitialized) {
             val held = failed && Engine.blockingHold
+            // Fixed slot while the banner can stand: the
+            // fit budget already paid for it, so collapsing
+            // it while Off and restoring it on connect
+            // resized every weighted section. Granted or
+            // dismissed reclaims the slot once, by the
+            // user's own action.
             setVisibilityIfChanged(
                 notifNote,
-                if ((connecting || connected || held) &&
-                    !notificationsGranted() && !notifNoteDismissed
-                ) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
+                when {
+                    notificationsGranted() || notifNoteDismissed ->
+                        View.GONE
+                    connecting || connected || held -> View.VISIBLE
+                    else -> View.INVISIBLE
                 },
             )
+            notifNote.importantForAccessibility =
+                if (notifNote.visibility == View.VISIBLE) {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                } else {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                }
         }
         updateOpenHistorySheet()
         aboutUpdateSubtitle?.let { subtitle ->
@@ -3567,8 +3690,10 @@ class MainActivity : Activity() {
         }
         // The status rectangle, one state at a time.
         if (!(connected && Engine.exitIp.isNotEmpty())) {
-            setVisibilityIfChanged(starView, View.GONE)
-            setVisibilityIfChanged(pinView, View.GONE)
+            // Fixed slots: collapsing star and pin squeezed
+            // the country line wider on every disconnect.
+            setVisibilityIfChanged(starView, View.INVISIBLE)
+            setVisibilityIfChanged(pinView, View.INVISIBLE)
         }
         when {
             connected && Engine.exitIp.isNotEmpty() -> {
@@ -3643,13 +3768,13 @@ class MainActivity : Activity() {
                 // itself waits for TUN plus proof (slice 3).
                 setTextIfChanged(line1View, Engine.displayStatus)
                 line1View.setTextColor(palette.onSurface)
-                setVisibilityIfChanged(liveDot, if (Engine.pingMs > 0) View.VISIBLE else View.GONE)
+                setVisibilityIfChanged(liveDot, if (Engine.pingMs > 0) View.VISIBLE else View.INVISIBLE)
                 setTextIfChanged(line2View, if (Engine.pingMs > 0) "${Engine.pingMs} ms" else "")
                 renderGauge()
             }
             connecting -> {
                 stopPingTween()
-                setVisibilityIfChanged(liveDot, View.GONE)
+                setVisibilityIfChanged(liveDot, View.INVISIBLE)
                 val selected = Countries.of(Engine.selectedCountryCode)
                 setTextIfChanged(
                     line1View,
@@ -3668,7 +3793,7 @@ class MainActivity : Activity() {
             }
             failed -> {
                 stopPingTween()
-                setVisibilityIfChanged(liveDot, View.GONE)
+                setVisibilityIfChanged(liveDot, View.INVISIBLE)
                 if (Engine.blockingHold) {
                     setTextIfChanged(line1View, "Traffic blocked")
                     setTextIfChanged(line2View, Engine.statusLine)
@@ -3681,7 +3806,7 @@ class MainActivity : Activity() {
             }
             else -> {
                 stopPingTween()
-                setVisibilityIfChanged(liveDot, View.GONE)
+                setVisibilityIfChanged(liveDot, View.INVISIBLE)
                 setTextIfChanged(line1View, "Not connected")
                 line1View.setTextColor(palette.onSurfaceVariant)
                 setTextIfChanged(line2View, "")
@@ -3821,7 +3946,7 @@ class MainActivity : Activity() {
         // carried it too and the card showed it twice (2026-12-11).
         setTextIfChanged(line2View, "")
         line3Row.alpha = 1f
-        setTextIfChanged(percentView, "$percent%")
+        setTextIfChanged(percentView, L10n.percent(percent))
         percentView.setTextColor(palette.primary)
         setTextIfChanged(levelView, "")
         gaugeBar.setProgress(connectShown / 100f, palette.primary, palette.surfaceContainerHigh)
@@ -3840,7 +3965,7 @@ class MainActivity : Activity() {
         val percent = Engine.cleanPercent
         line3Row.alpha = 1f
         if (percent >= 0) {
-            setTextIfChanged(percentView, "$percent%")
+            setTextIfChanged(percentView, L10n.percent(percent))
             percentView.setTextColor(palette.onSurface)
             setTextIfChanged(levelView, when (Engine.cleanLevel) {
                 "LOW" -> "Low risk"
@@ -4107,10 +4232,40 @@ class MainActivity : Activity() {
                 elevation = dp(8).toFloat()
                 outlineProvider = object : android.view.ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: android.graphics.Outline) {
-                        outline.setRoundRect(
-                            0, 0, view.width, view.height,
-                            cornerRadiusPx.toFloat(),
-                        )
+                        // Outline matches the background:
+                        // top corners round, bottom square.
+                        // A full round rect clipped the
+                        // square bottom corners into
+                        // transparent notches and shadowed
+                        // a shape the sheet does not have.
+                        val r = cornerRadiusPx
+                        if (r <= 0) {
+                            outline.setRect(0, 0, view.width, view.height)
+                        } else {
+                            val path = android.graphics.Path().apply {
+                                moveTo(0f, view.height.toFloat())
+                                lineTo(0f, r.toFloat())
+                                quadTo(0f, 0f, r.toFloat(), 0f)
+                                lineTo(
+                                    (view.width - r).toFloat(), 0f,
+                                )
+                                quadTo(
+                                    view.width.toFloat(), 0f,
+                                    view.width.toFloat(), r.toFloat(),
+                                )
+                                lineTo(
+                                    view.width.toFloat(),
+                                    view.height.toFloat(),
+                                )
+                                close()
+                            }
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                outline.setPath(path)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                outline.setConvexPath(path)
+                            }
+                        }
                     }
                 }
                 clipToOutline = true
@@ -4240,10 +4395,7 @@ class MainActivity : Activity() {
                 )
                 statusBarColor = Color.TRANSPARENT
                 navigationBarColor = Color.TRANSPARENT
-                decorView.systemUiVisibility =
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                applySystemBarAppearance(this)
             }
         }
 
@@ -4405,10 +4557,17 @@ class MainActivity : Activity() {
             } else {
                 sheetHeightPx
             }
+            // The height cap guards the keyboard case
+            // only: with the keyboard standing, the top
+            // must stay below the status bar. Without it,
+            // capping at the rest top space pinned a
+            // stretched landscape sheet in place for the
+            // first stretch of every upward drag, the
+            // top edge refusing the finger until docking.
             val topFloorPx = when {
                 dock > 0f -> 0
-                stretchToTop -> bottomMarginPx + insetBottomPx
-                else -> barInsetsPx[1]
+                imeBottomPx > 0 -> barInsetsPx[1]
+                else -> 0
             }
             val heightPx = minOf(
                 rawHeightPx,
@@ -4820,10 +4979,15 @@ class MainActivity : Activity() {
          * sheet moves first in both directions.
          */
         fun shouldConsumeNested(up: Boolean, contentScrollY: Int): Boolean {
-            if (dismissing || maxHeightPx <= sheetHeightPx) return false
+            if (dismissing) return false
             return if (up) {
                 sheet.translationY > 0f || currentHeightPx < maxHeightPx
             } else {
+                // Downward at the content top always
+                // belongs to the sheet, growing or not:
+                // a non-growing modal sheet could only
+                // close by its handle, never by sweeping
+                // its own content down.
                 contentScrollY <= 0
             }
         }
@@ -5607,10 +5771,7 @@ class MainActivity : Activity() {
                 )
                 statusBarColor = Color.TRANSPARENT
                 navigationBarColor = Color.TRANSPARENT
-                decorView.systemUiVisibility =
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                applySystemBarAppearance(this)
             }
         }
 
@@ -7472,7 +7633,7 @@ class MainActivity : Activity() {
         }
         val panel = session.panel
         panel.addView(sheetTitle("First connection"))
-        panel.addView(TextView(this).apply {
+        panel.addView(cappedDialogScroll(TextView(this).apply {
             text = L10n.t(
                 "The first tries can take longer. WayOut tests every way " +
                     "to find a way out, then downloads the config list and " +
@@ -7483,7 +7644,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.25f)
             setPadding(0, dp(8), 0, 0)
-        })
+        }))
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -8802,8 +8963,16 @@ class MainActivity : Activity() {
                     animateSectionHeight(body, open = opening)
                     chevron.animate().rotation(if (opening) 180f else 0f)
                         .setDuration(
-                            if (opening) DesignTokens.Motion.ExpandMs
-                            else DesignTokens.Motion.CollapseMs,
+                            // Proportional to the turn left,
+                            // in sync with the body reveal.
+                            ((if (opening) {
+                                DesignTokens.Motion.ExpandMs
+                            } else {
+                                DesignTokens.Motion.CollapseMs
+                            }) * kotlin.math.abs(
+                                (if (opening) 180f else 0f) -
+                                    chevron.rotation,
+                            ) / 180f).toLong().coerceAtLeast(80L),
                         )
                         .setInterpolator(
                             if (opening) DesignTokens.Motion.emphasized()
@@ -9050,7 +9219,12 @@ class MainActivity : Activity() {
                 val mark = themeMarks[index]
                 if (mode == stagedTheme) {
                     mark.text = "\u25cf"
-                    mark.setTextColor(stagedPrimary)
+                    mark.setTextColor(
+                        DesignTokens.previewOn(
+                            stagedPrimary, palette.surfaceContainer,
+                            palette.onSurface,
+                        ),
+                    )
                 } else {
                     mark.text = "\u25cb"
                     mark.setTextColor(palette.onSurfaceVariant)
@@ -9141,12 +9315,19 @@ class MainActivity : Activity() {
             for ((index, accent) in DesignTokens.Accent.entries.withIndex()) {
                 val mark = accentMarks[index]
                 val ownColor = accentMarkColors.getOrElse(index) { palette.primary }
+                // A preview primary from the other mode
+                // can wash out on the standing row; the
+                // mark falls back to ink it can be seen in.
+                val markColor = DesignTokens.previewOn(
+                    ownColor, palette.surfaceContainer,
+                    palette.onSurfaceVariant,
+                )
                 if (accent == stagedAccent) {
                     mark.text = "\u25cf"
-                    mark.setTextColor(ownColor)
+                    mark.setTextColor(markColor)
                 } else {
                     mark.text = "\u25cb"
-                    mark.setTextColor(ownColor)
+                    mark.setTextColor(markColor)
                 }
                 if (index < accentRows.size) {
                     accentRows[index].contentDescription =
@@ -9826,6 +10007,20 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
             setHintTextColor(palette.onSurfaceVariant)
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Chip, palette.outlineVariant)
+            // The field scrolls its own overflow: without
+            // disallowing parent intercept, a drag inside
+            // a long paste scrolled the settings panel and
+            // the field text past ten lines was unreachable.
+            setOnTouchListener { view, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                    event.actionMasked == MotionEvent.ACTION_MOVE
+                ) {
+                    view.parent?.requestDisallowInterceptTouchEvent(
+                        canScrollVertically(1) || canScrollVertically(-1),
+                    )
+                }
+                false
+            }
             setPadding(dp(DesignTokens.Space.S2), dp(10), dp(DesignTokens.Space.S2), dp(10))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -10204,11 +10399,14 @@ class MainActivity : Activity() {
             refreshValidation()
             return box to { refreshValidation() }
         }
+        var dnsTestInvalidate: () -> Unit = {}
         val (remoteManualBox, _) = dnsManualBox(stagedManualDnsCustom) { text ->
             stagedManualDnsCustom = text
+            dnsTestInvalidate()
         }
         val (domesticManualBox, _) = dnsManualBox(stagedDomesticDnsCustom) { text ->
             stagedDomesticDnsCustom = text
+            dnsTestInvalidate()
         }
         fun syncDnsManualBoxes(animate: Boolean) {
             val remoteManual = stagedManualDnsMode == "custom"
@@ -10216,11 +10414,14 @@ class MainActivity : Activity() {
             if (animate) {
                 // Only the box that changed animates; the
                 // other must not flash on every pick.
+                // No haptic here: the dropdown list close
+                // riding the same pick already buzzed, and
+                // two buzzes for one tap read as a fault.
                 if ((remoteManualBox.visibility == View.VISIBLE) != remoteManual) {
-                    animateSubmenuBody(remoteManualBox, remoteManual)
+                    animateSubmenuBody(remoteManualBox, remoteManual, haptic = false)
                 }
                 if ((domesticManualBox.visibility == View.VISIBLE) != domesticManual) {
-                    animateSubmenuBody(domesticManualBox, domesticManual)
+                    animateSubmenuBody(domesticManualBox, domesticManual, haptic = false)
                 }
             } else {
                 remoteManualBox.visibility = if (remoteManual) View.VISIBLE else View.GONE
@@ -10233,6 +10434,7 @@ class MainActivity : Activity() {
             { stagedManualDnsMode },
         ) { picked ->
             stagedManualDnsMode = picked
+            dnsTestInvalidate()
             syncDnsManualBoxes(animate = true)
         }
         routingBody.addView(remoteDropdown)
@@ -10242,6 +10444,7 @@ class MainActivity : Activity() {
             { stagedDomesticDnsMode },
         ) { picked ->
             stagedDomesticDnsMode = picked
+            dnsTestInvalidate()
             syncDnsManualBoxes(animate = true)
         }
         routingBody.addView(domesticDropdown)
@@ -10269,6 +10472,17 @@ class MainActivity : Activity() {
         addPressScale(dnsTestButton)
         var dnsTestRunning = false
         var dnsTestGen = 0
+        dnsTestInvalidate = {
+            // A staged change mid-test voids the run: its
+            // result would paint servers no longer chosen,
+            // over a button still disabled by the old run.
+            if (dnsTestRunning) {
+                dnsTestGen++
+                dnsTestRunning = false
+                dnsTestButton.isEnabled = true
+                dnsTestLine.text = ""
+            }
+        }
         dnsTestButton.setOnClickListener {
             if (dnsTestRunning) return@setOnClickListener
             // The remote leg rides the serving core, so it
@@ -10302,7 +10516,9 @@ class MainActivity : Activity() {
                             L10n.isolate(
                                 L10n.counter(best!!.toString()) + " ms",
                             )
-                        unsupported == servers.size -> L10n.t("cannot test this kind here")
+                        servers.isNotEmpty() &&
+                            unsupported == servers.size ->
+                            L10n.t("cannot test this kind here")
                         else -> L10n.t("no answer")
                     }
                 }
@@ -10754,6 +10970,56 @@ class MainActivity : Activity() {
 
 
     /**
+     * System bar icon appearance follows the app theme in
+     * every window, main and fullscreen dialog alike. The
+     * sheet and panel windows used to overwrite
+     * systemUiVisibility with layout flags only, dropping
+     * the light-bar flags, so white icons stood on the
+     * light fullscreen sheet (device video 2026-12-25).
+     * One road: layout flags plus light icons exactly
+     * when the theme is light, dark icons never forced
+     * on a dark theme.
+     */
+    private fun applySystemBarAppearance(target: Window) {
+        // Icon contrast follows the standing theme on
+        // every window, main, sheet and panel alike, so
+        // the transparent bars over a scrim never flip
+        // glyph color against the surface beneath them.
+        // The platform controller road on API 30 and up;
+        // assigning deprecated systemUiVisibility there
+        // reset layout flags other code had set.
+        if (Build.VERSION.SDK_INT >= 30) {
+            val controller = target.insetsController
+            val lightBars = if (!darkMode) {
+                android.view.WindowInsetsController
+                    .APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController
+                        .APPEARANCE_LIGHT_NAVIGATION_BARS
+            } else {
+                0
+            }
+            controller?.setSystemBarsAppearance(
+                lightBars,
+                android.view.WindowInsetsController
+                    .APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController
+                        .APPEARANCE_LIGHT_NAVIGATION_BARS,
+            )
+            return
+        }
+        @Suppress("DEPRECATION")
+        var flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        if (!darkMode) {
+            flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+        @Suppress("DEPRECATION")
+        target.decorView.systemUiVisibility = flags
+    }
+
+    /**
      * The one submenu opening road (user order 2026-12-17):
      * every submenu body, country Saved exits and
      * Subscriptions and the settings sections alike, expands
@@ -10765,9 +11031,13 @@ class MainActivity : Activity() {
      * which read as no animation at all. Animators off means
      * the instant flip, as everywhere else.
      */
-    private fun animateSubmenuBody(body: LinearLayout, open: Boolean) {
+    private fun animateSubmenuBody(
+        body: LinearLayout,
+        open: Boolean,
+        haptic: Boolean = true,
+    ) {
         // Settled no-op: re-asking for the standing state
-        // must not flash height or alpha (DNS boxes).
+        // must not flash height, alpha or haptic (DNS boxes).
         if (submenuOpen[body] == open && !submenuAnimators.containsKey(body)) {
             if (open && body.visibility == View.VISIBLE &&
                 body.layoutParams.height == LinearLayout.LayoutParams.WRAP_CONTENT
@@ -10777,18 +11047,45 @@ class MainActivity : Activity() {
         submenuOpen[body] = open
         submenuAnimators.remove(body)?.cancel()
         body.animate().cancel()
+        // Clipped reveal wrapper (device video 2026-12-25):
+        // animating the body's own exact height made
+        // LinearLayout remeasure and squash every child
+        // into the shrinking height each frame, rows
+        // overlapping and shaking like a cold. The body
+        // now stands at its full settled height inside a
+        // clipping wrapper, and only the wrapper height
+        // animates, so children never remeasure, squash
+        // or move; the reveal edge alone travels.
+        val wrapper = submenuWrapper(body)
+        // Every expandable card and entry open and close
+        // plays the main power button haptic exactly
+        // (user order 2026-12-25): CONFIRM on API 30+,
+        // LONG_PRESS below, once per real state change.
+        // Secondary closes riding another entry opening
+        // pass haptic = false so one tap never buzzes twice.
+        if (haptic) {
+            wrapper.performHapticFeedback(
+                if (Build.VERSION.SDK_INT >= 30) {
+                    HapticFeedbackConstants.CONFIRM
+                } else {
+                    HapticFeedbackConstants.LONG_PRESS
+                },
+            )
+        }
         if (!ValueAnimator.areAnimatorsEnabled()) {
             body.visibility = if (open) View.VISIBLE else View.GONE
             body.layoutParams.height = LinearLayout.LayoutParams.WRAP_CONTENT
             body.alpha = 1f
-            body.requestLayout()
+            wrapper.layoutParams.height =
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            wrapper.requestLayout()
             return
         }
         if (open) {
             body.visibility = View.VISIBLE
-            val parent = body.parent as? View
+            val parent = wrapper.parent as? View
             val parentWidth = if (parent == null) 0 else {
-                val lp = body.layoutParams as? ViewGroup.MarginLayoutParams
+                val lp = wrapper.layoutParams as? ViewGroup.MarginLayoutParams
                 (parent.width - parent.paddingStart - parent.paddingEnd -
                     (lp?.marginStart ?: 0) - (lp?.marginEnd ?: 0))
                     .coerceAtLeast(0)
@@ -10799,14 +11096,9 @@ class MainActivity : Activity() {
             // they finally lay out at, so the animator
             // overshoots the real height and the end-of-
             // animation WRAP_CONTENT snap hiccups back down
-            // (device video 2026-12-25). Pin the body to the
-            // parent content width and measure exactly that,
-            // so target height is the settled height and the
-            // height only ever moves one way.
-            if (parentWidth > 0) {
-                body.layoutParams.width =
-                    LinearLayout.LayoutParams.MATCH_PARENT
-            }
+            // (device video 2026-12-25).
+            body.layoutParams.width =
+                FrameLayout.LayoutParams.MATCH_PARENT
             body.measure(
                 if (parentWidth > 0) {
                     View.MeasureSpec.makeMeasureSpec(
@@ -10820,24 +11112,39 @@ class MainActivity : Activity() {
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
             )
             val target = body.measuredHeight
-            val from = if (body.height > 0 && body.layoutParams.height > 0) {
-                body.height
+            val from = if (wrapper.height > 0 &&
+                wrapper.layoutParams.height > 0
+            ) {
+                wrapper.height
             } else {
                 0
             }
-            body.layoutParams.height = from
+            // Body pinned at settled height for the whole
+            // reveal; wrapper clips it.
+            body.layoutParams.height = target
+            wrapper.layoutParams.height = from
             val animator = ValueAnimator.ofInt(from, target).apply {
-                duration = DesignTokens.Motion.ExpandMs
+                // Proportional to the remaining travel: a
+                // reopen from half height at the full
+                // token crawled while the chevron, also
+                // full-token, finished out of sync.
+                duration = if (target > 0) {
+                    (DesignTokens.Motion.ExpandMs *
+                        kotlin.math.abs(target - from) / target)
+                        .coerceAtLeast(80L)
+                } else {
+                    DesignTokens.Motion.ExpandMs
+                }
                 interpolator = DesignTokens.Motion.emphasized()
                 val startAlpha = body.alpha
                 addUpdateListener { anim ->
-                    body.layoutParams.height =
+                    wrapper.layoutParams.height =
                         (anim.animatedValue as Int).coerceIn(
                             minOf(from, target), maxOf(from, target),
                         )
                     body.alpha = startAlpha +
                         (1f - startAlpha) * anim.animatedFraction
-                    body.requestLayout()
+                    wrapper.requestLayout()
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
@@ -10846,8 +11153,10 @@ class MainActivity : Activity() {
                         if (submenuOpen[body] == true) {
                             body.layoutParams.height =
                                 LinearLayout.LayoutParams.WRAP_CONTENT
+                            wrapper.layoutParams.height =
+                                LinearLayout.LayoutParams.WRAP_CONTENT
                             body.alpha = 1f
-                            body.requestLayout()
+                            wrapper.requestLayout()
                         }
                     }
                 })
@@ -10855,16 +11164,25 @@ class MainActivity : Activity() {
             submenuAnimators[body] = animator
             animator.start()
         } else {
-            val from = body.height
+            val from = wrapper.height
+            // Pin the body at its standing height so the
+            // closing clip never squashes children either.
+            if (body.height > 0) body.layoutParams.height = body.height
             val animator = ValueAnimator.ofInt(from, 0).apply {
-                duration = DesignTokens.Motion.CollapseMs
+                duration = if (body.height > 0) {
+                    (DesignTokens.Motion.CollapseMs * from /
+                        body.height.coerceAtLeast(1))
+                        .coerceAtLeast(80L)
+                } else {
+                    DesignTokens.Motion.CollapseMs
+                }
                 interpolator = DesignTokens.Motion.emphasizedAccelerate()
                 val startAlpha = body.alpha
                 addUpdateListener { anim ->
-                    body.layoutParams.height =
+                    wrapper.layoutParams.height =
                         (anim.animatedValue as Int).coerceIn(0, from)
                     body.alpha = startAlpha * (1f - anim.animatedFraction)
-                    body.requestLayout()
+                    wrapper.requestLayout()
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
@@ -10874,8 +11192,10 @@ class MainActivity : Activity() {
                             body.visibility = View.GONE
                             body.layoutParams.height =
                                 LinearLayout.LayoutParams.WRAP_CONTENT
+                            wrapper.layoutParams.height =
+                                LinearLayout.LayoutParams.WRAP_CONTENT
                             body.alpha = 1f
-                            body.requestLayout()
+                            wrapper.requestLayout()
                         }
                     }
                 })
@@ -10883,6 +11203,63 @@ class MainActivity : Activity() {
             submenuAnimators[body] = animator
             animator.start()
         }
+    }
+
+    /**
+     * The clipping reveal wrapper for one submenu body,
+     * created once and standing thereafter: it takes the
+     * body's place, index, margins and weight in the
+     * parent, and the body rides inside it top-aligned
+     * at full width. Settled, the wrapper wraps the body
+     * exactly, so layout, scroll and touch are unchanged.
+     */
+    private fun submenuWrapper(body: LinearLayout): FrameLayout {
+        submenuWrappers[body]?.let { standing ->
+            if (body.parent === standing) return standing
+        }
+        val parent = body.parent as? ViewGroup
+            ?: return FrameLayout(this).apply {
+                clipChildren = true
+                addView(body)
+            }.also { submenuWrappers[body] = it }
+        val index = parent.indexOfChild(body)
+        val oldLp = body.layoutParams
+        parent.removeView(body)
+        val wrapper = FrameLayout(this).apply {
+            clipChildren = true
+            clipToPadding = true
+        }
+        val wrapperLp: ViewGroup.LayoutParams = when (oldLp) {
+            is LinearLayout.LayoutParams -> LinearLayout.LayoutParams(
+                oldLp.width, oldLp.height, oldLp.weight,
+            ).apply {
+                setMargins(oldLp.leftMargin, oldLp.topMargin,
+                    oldLp.rightMargin, oldLp.bottomMargin)
+                marginStart = oldLp.marginStart
+                marginEnd = oldLp.marginEnd
+                gravity = oldLp.gravity
+            }
+            is ViewGroup.MarginLayoutParams -> ViewGroup.MarginLayoutParams(
+                oldLp.width, oldLp.height,
+            ).apply {
+                setMargins(oldLp.leftMargin, oldLp.topMargin,
+                    oldLp.rightMargin, oldLp.bottomMargin)
+                marginStart = oldLp.marginStart
+                marginEnd = oldLp.marginEnd
+            }
+            else -> ViewGroup.LayoutParams(oldLp.width, oldLp.height)
+        }
+        parent.addView(wrapper, index, wrapperLp)
+        wrapper.addView(
+            body,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP,
+            ),
+        )
+        submenuWrappers[body] = wrapper
+        return wrapper
     }
 
     /**
@@ -11052,10 +11429,18 @@ class MainActivity : Activity() {
                 if (opening) "Hide saved exits" else "Show saved exits"
             )
             chevron.animate().rotation(if (opening) 180f else 0f)
-                .setDuration(
-                    if (opening) DesignTokens.Motion.ExpandMs
-                    else DesignTokens.Motion.CollapseMs,
-                )
+                        .setDuration(
+                            // Proportional to the turn left,
+                            // in sync with the body reveal.
+                            ((if (opening) {
+                                DesignTokens.Motion.ExpandMs
+                            } else {
+                                DesignTokens.Motion.CollapseMs
+                            }) * kotlin.math.abs(
+                                (if (opening) 180f else 0f) -
+                                    chevron.rotation,
+                            ) / 180f).toLong().coerceAtLeast(80L),
+                        )
                 .setInterpolator(
                     if (opening) DesignTokens.Motion.emphasized()
                     else DesignTokens.Motion.emphasizedAccelerate(),
@@ -11456,7 +11841,7 @@ class MainActivity : Activity() {
                         preservedCountry = preservedCountry?.copy(
                             openSubscriptionId = null,
                         )
-                        openDetailView?.let { animateSubmenuBody(it, false) }
+                        openDetailView?.let { animateSubmenuBody(it, false, haptic = false) }
                         detailChevron.contentDescription =
                             L10n.t("Show configs") + " " + L10n.isolate(entry.name)
                         detailChevron.animate().rotation(0f)
@@ -11845,10 +12230,18 @@ class MainActivity : Activity() {
                 if (opening) "Hide subscriptions" else "Show subscriptions"
             )
             chevron.animate().rotation(if (opening) 180f else 0f)
-                .setDuration(
-                    if (opening) DesignTokens.Motion.ExpandMs
-                    else DesignTokens.Motion.CollapseMs,
-                )
+                        .setDuration(
+                            // Proportional to the turn left,
+                            // in sync with the body reveal.
+                            ((if (opening) {
+                                DesignTokens.Motion.ExpandMs
+                            } else {
+                                DesignTokens.Motion.CollapseMs
+                            }) * kotlin.math.abs(
+                                (if (opening) 180f else 0f) -
+                                    chevron.rotation,
+                            ) / 180f).toLong().coerceAtLeast(80L),
+                        )
                 .setInterpolator(
                     if (opening) DesignTokens.Motion.emphasized()
                     else DesignTokens.Motion.emphasizedAccelerate(),
@@ -13317,17 +13710,23 @@ class MainActivity : Activity() {
             // Bettbox's tile shape, then the final value. A
             // tile that stands empty through its phase and
             // jumps at the end reads as broken on device.
-            downloadTile.text = formatSpeed(
+            downloadTile.text = L10n.isolate(formatSpeed(
                 if (state.phase == SpeedTest.Phase.DOWNLOAD) state.speedBps
                 else state.downloadBps,
-            )
-            uploadTile.text = formatSpeed(
+            ))
+            uploadTile.text = L10n.isolate(formatSpeed(
                 if (state.phase == SpeedTest.Phase.UPLOAD) state.speedBps
                 else state.uploadBps,
-            )
+            ))
             if (state.latencyMs > 0) {
-                delayTile.text = "${state.latencyMs.roundToInt()} ms"
-                jitterTile.text = "${state.jitterMs.roundToInt()} ms"
+                delayTile.text = L10n.isolate(
+                    L10n.counter(state.latencyMs.roundToInt().toString()) +
+                        " ms",
+                )
+                jitterTile.text = L10n.isolate(
+                    L10n.counter(state.jitterMs.roundToInt().toString()) +
+                        " ms",
+                )
             } else {
                 delayTile.text = "-"
                 jitterTile.text = "-"
@@ -13546,7 +13945,10 @@ class MainActivity : Activity() {
         // App groups expanded by UID; first group opens by
         // default so destinations are visible without a tap.
         val expandedApps = HashSet(preservedConnectionsExpanded)
-        var expansionSeeded = preservedConnectionsExpanded.isNotEmpty()
+        var expansionSeeded = preservedConnectionsSeeded ||
+            preservedConnectionsExpanded.isNotEmpty()
+        var groupLimit = 30
+        var rowLimit = 30
         // Icon and label cache by package: the page re-renders
         // every second and PackageManager is not free.
         val appIdentityCache = HashMap<String, Pair<android.graphics.drawable.Drawable?, String>>()
@@ -13572,8 +13974,8 @@ class MainActivity : Activity() {
         }
         fun styleFilters(activeCount: Int, closedCount: Int) {
             val labels = listOf(
-                "${L10n.t("Active")} $activeCount",
-                "${L10n.t("Closed")} $closedCount",
+                "${L10n.t("Active")} ${L10n.count(activeCount)}",
+                "${L10n.t("Closed")} ${L10n.count(closedCount)}",
                 "TCP",
                 "UDP",
             )
@@ -13628,12 +14030,7 @@ class MainActivity : Activity() {
 
         fun relativeTime(ms: Long): String {
             val seconds = ((System.currentTimeMillis() - ms) / 1000).coerceAtLeast(0)
-            return when {
-                seconds < 5 -> L10n.t("Just now")
-                seconds < 60 -> "${seconds}s"
-                seconds < 3600 -> "${seconds / 60}m"
-                else -> "${seconds / 3600}h"
-            }
+            return L10n.ago(seconds)
         }
         fun rateText(entry: Connections.Entry): String {
             val up = formatRate(entry.upRate)
@@ -13709,7 +14106,24 @@ class MainActivity : Activity() {
                     append(g.uid).append(g.packageName)
                 }
             }
-            val structure = baseStructure + expandedApps.sorted()
+            // Seed before the structure signature: seeding
+            // during the rebuild changed the expanded set
+            // after the signature stood, so the next tick
+            // rebuilt the whole list again. The first
+            // group that actually shows rows opens, never
+            // a filtered-out group nobody can see.
+            if (!expansionSeeded) {
+                val firstShown = snapshot.groups.firstOrNull { group ->
+                    shown.any { it.uid == group.uid }
+                }
+                if (firstShown != null) {
+                    expansionSeeded = true
+                    preservedConnectionsSeeded = true
+                    expandedApps.add(firstShown.uid)
+                }
+            }
+            val structure = baseStructure + expandedApps.sorted() +
+                groupLimit + rowLimit
             preservedConnectionsExpanded.clear()
             preservedConnectionsExpanded.addAll(expandedApps)
             // Same structure, or only the expanded set
@@ -13759,10 +14173,6 @@ class MainActivity : Activity() {
                     append(Engine.activeName)
                 }
             }
-            if (!expansionSeeded && snapshot.groups.isNotEmpty()) {
-                expansionSeeded = true
-                expandedApps.add(snapshot.groups.first().uid)
-            }
             val shownByUid = shown.groupBy { it.uid }
             var renderedRows = 0
             var renderedGroups = 0
@@ -13773,7 +14183,7 @@ class MainActivity : Activity() {
                 // no row under the filter hides, totals stay
                 // session totals on the groups that show.
                 if (rows.isEmpty()) continue
-                if (renderedRows >= 60 || renderedGroups >= 30) {
+                if (renderedRows >= 60 || renderedGroups >= groupLimit) {
                     skippedGroups++
                     continue
                 }
@@ -13837,16 +14247,18 @@ class MainActivity : Activity() {
                     text = L10n.isolate(identity.second)
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniSemiBold
-                    fitText(DesignTokens.Type.Body)
+                    fitText(DesignTokens.Type.Body, lines = 2)
                     setTextColor(palette.onSurface)
                 }, LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                 ))
                 val activeCountView = TextView(this).apply {
-                    text = L10n.isolateRtl("${L10n.t("Active")} ${group.activeCount}")
+                    text = L10n.isolateRtl(
+                        "${L10n.t("Active")} ${L10n.count(group.activeCount)}",
+                    )
                     textSize = DesignTokens.Type.Detail
                     maxWidth = (windowWidthPx() * 0.30f).roundToInt()
-                    fitText(DesignTokens.Type.Detail)
+                    fitText(DesignTokens.Type.Detail, lines = 2)
                     setTextColor(palette.onSurfaceVariant)
                 }
                 titleRow.addView(activeCountView)
@@ -13862,7 +14274,7 @@ class MainActivity : Activity() {
                                 activeCountView,
                                 L10n.isolateRtl(
                                     "${L10n.t("Active")} " +
-                                        latest.activeCount,
+                                        L10n.count(latest.activeCount),
                                 ),
                             )
                         }
@@ -13901,7 +14313,7 @@ class MainActivity : Activity() {
                             // middle truncation only below
                             // the floor.
                             ellipsize = TextUtils.TruncateAt.MIDDLE
-                            fitText(DesignTokens.Type.Detail)
+                            fitText(DesignTokens.Type.Detail, lines = 2)
                             setTextColor(palette.onSurfaceVariant)
                             setPaddingRelative(dp(42) + pctW(0.03f), 0, 0, 0)
                         },
@@ -13923,14 +14335,14 @@ class MainActivity : Activity() {
                     val totalView = TextView(this).apply {
                         text = L10n.isolateRtl("$labelText ${bytesText(total)} $arrow")
                         textSize = DesignTokens.Type.Detail
-                        fitText(DesignTokens.Type.Detail)
+                        fitText(DesignTokens.Type.Detail, lines = 2)
                         typeface = rajdhaniSemiBold
                         setTextColor(palette.onSurface)
                     }
                     val rateView = TextView(this).apply {
                         text = L10n.isolate("${ratePair.first} ${ratePair.second} $arrow")
                         textSize = DesignTokens.Type.Detail
-                        fitText(DesignTokens.Type.Detail)
+                        fitText(DesignTokens.Type.Detail, lines = 2)
                         setTextColor(palette.onSurfaceVariant)
                     }
                     valueUpdaters.add { _ ->
@@ -14020,7 +14432,7 @@ class MainActivity : Activity() {
                 )
                 fun buildRows() {
                     if (body.childCount > 0) return
-                    for (entry in rows.take(30)) {
+                    for (entry in rows.take(rowLimit)) {
                         renderedRows++
                         val row = LinearLayout(this).apply {
                             orientation = LinearLayout.VERTICAL
@@ -14037,7 +14449,7 @@ class MainActivity : Activity() {
                             textSize = DesignTokens.Type.Body
                             typeface = rajdhaniSemiBold
                             ellipsize = TextUtils.TruncateAt.MIDDLE
-                            fitText(DesignTokens.Type.Body)
+                            fitText(DesignTokens.Type.Body, lines = 2)
                             setTextColor(palette.onSurface)
                         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                         val ageView = TextView(this).apply {
@@ -14045,7 +14457,7 @@ class MainActivity : Activity() {
                             else relativeTime(entry.firstSeenMs)
                             textSize = DesignTokens.Type.Detail
                             maxWidth = (windowWidthPx() * 0.26f).roundToInt()
-                            fitText(DesignTokens.Type.Detail)
+                            fitText(DesignTokens.Type.Detail, lines = 2)
                             setTextColor(palette.onSurfaceVariant)
                         }
                         top.addView(ageView)
@@ -14065,7 +14477,7 @@ class MainActivity : Activity() {
                                     textDirection = View.TEXT_DIRECTION_LTR
                                     textSize = DesignTokens.Type.Detail
                                     ellipsize = TextUtils.TruncateAt.MIDDLE
-                                    fitText(DesignTokens.Type.Detail)
+                                    fitText(DesignTokens.Type.Detail, lines = 2)
                                     setTextColor(palette.onSurfaceVariant)
                                 },
                                 LinearLayout.LayoutParams(
@@ -14088,7 +14500,7 @@ class MainActivity : Activity() {
                             val totalView = TextView(this).apply {
                                 text = L10n.isolate("${bytesText(total)} $arrow")
                                 textSize = DesignTokens.Type.Detail
-                                fitText(DesignTokens.Type.Detail)
+                                fitText(DesignTokens.Type.Detail, lines = 2)
                                 typeface = rajdhaniSemiBold
                                 setTextColor(palette.onSurface)
                             }
@@ -14098,7 +14510,7 @@ class MainActivity : Activity() {
                                         "${ratePair.second} $arrow",
                                 )
                                 textSize = DesignTokens.Type.Detail
-                                fitText(DesignTokens.Type.Detail)
+                                fitText(DesignTokens.Type.Detail, lines = 2)
                                 setTextColor(palette.onSurfaceVariant)
                             }
                             valueUpdaters.add { _ ->
@@ -14166,7 +14578,7 @@ class MainActivity : Activity() {
                         row.addView(entryTotals)
                         if (exitChip.isNotEmpty()) {
                             row.addView(TextView(this).apply {
-                                text = exitChip
+                                text = L10n.isolate(exitChip)
                                 textSize = DesignTokens.Type.Detail
                                 fitText(DesignTokens.Type.Detail)
                                 setTextColor(palette.onSurfaceVariant)
@@ -14180,12 +14592,23 @@ class MainActivity : Activity() {
                         }
                         body.addView(row)
                     }
-                    if (rows.size > 30) {
+                    if (rows.size > rowLimit) {
+                        // A real control, not dead text:
+                        // tapping raises the row cap and
+                        // re-renders with the rest standing.
                         body.addView(TextView(this@MainActivity).apply {
-                            text = L10n.t("+${rows.size - 30} more")
+                            text = L10n.t("+${rows.size - rowLimit} more")
                             textSize = DesignTokens.Type.Detail
-                            setTextColor(palette.onSurfaceVariant)
+                            typeface = rajdhaniBold
+                            setTextColor(palette.primary)
+                            minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                            gravity = Gravity.CENTER_VERTICAL
                             setPaddingRelative(pctW(0.04f), pctH(0.008f), 0, 0)
+                            setOnClickListener {
+                                rowLimit += 30
+                                lastStructure = null
+                                renderNow()
+                            }
                         })
                     }
                 }
@@ -14196,6 +14619,8 @@ class MainActivity : Activity() {
                     val opening = group.uid !in expandedApps
                     header.contentDescription = identity.second +
                         L10n.t(if (opening) ", expanded" else ", collapsed")
+                    expansionSeeded = true
+                    preservedConnectionsSeeded = true
                     if (opening) {
                         expandedApps.add(group.uid)
                         buildRows()
@@ -14227,8 +14652,16 @@ class MainActivity : Activity() {
                     animateSubmenuBody(body, opening)
                     chevron.animate().rotation(if (opening) 180f else 0f)
                         .setDuration(
-                            if (opening) DesignTokens.Motion.ExpandMs
-                            else DesignTokens.Motion.CollapseMs,
+                            // Proportional to the turn left,
+                            // in sync with the body reveal.
+                            ((if (opening) {
+                                DesignTokens.Motion.ExpandMs
+                            } else {
+                                DesignTokens.Motion.CollapseMs
+                            }) * kotlin.math.abs(
+                                (if (opening) 180f else 0f) -
+                                    chevron.rotation,
+                            ) / 180f).toLong().coerceAtLeast(80L),
                         )
                         .setInterpolator(
                             if (opening) DesignTokens.Motion.emphasized()
@@ -14242,9 +14675,16 @@ class MainActivity : Activity() {
                 listBox.addView(TextView(this).apply {
                     text = L10n.t("+$skippedGroups more")
                     textSize = DesignTokens.Type.Detail
+                    typeface = rajdhaniBold
                     gravity = Gravity.CENTER
-                    setTextColor(palette.onSurfaceVariant)
+                    minimumHeight = dp(DesignTokens.Component.MinTouchDp)
+                    setTextColor(palette.primary)
                     setPadding(0, pctH(0.01f), 0, pctH(0.01f))
+                    setOnClickListener {
+                        groupLimit += 30
+                        lastStructure = null
+                        renderNow()
+                    }
                 })
             }
             if (listBox.childCount == 0) {
@@ -14672,21 +15112,23 @@ class MainActivity : Activity() {
                 // results against the scale.
                 numberPaint.textSize = size * 0.115f
                 numberPaint.color = palette.onSurface
-                canvas.drawText("DONE", cx, cy + size * 0.055f, numberPaint)
+                canvas.drawText(
+                    L10n.t("Done"), cx, cy + size * 0.055f, numberPaint,
+                )
                 unitPaint.textSize = size * 0.055f
                 canvas.drawText("Mbps", cx, cy + size * 0.14f, unitPaint)
                 return
             }
 
-            val phaseLabel = when (state.phase) {
+            val phaseLabel = L10n.t(when (state.phase) {
                 SpeedTest.Phase.CONNECTING ->
                     if (SpeedTest.running) "Connecting" else "Ready"
                 SpeedTest.Phase.LATENCY -> "Delay"
                 SpeedTest.Phase.DOWNLOAD -> "Download"
                 SpeedTest.Phase.UPLOAD -> "Upload"
-                SpeedTest.Phase.DONE -> "DONE"
+                SpeedTest.Phase.DONE -> "Done"
                 SpeedTest.Phase.FAILED -> "Failed"
-            }
+            })
             phasePaint.textSize = size * 0.058f
             phasePaint.color = if (running) phaseColor
                 else palette.onSurfaceVariant
@@ -14721,7 +15163,10 @@ class MainActivity : Activity() {
                     numberAvailable / numberDesired)
                     .coerceAtLeast(size * 0.13f * 0.6f)
             }
-            canvas.drawText(number, cx, cy + size * 0.085f, numberPaint)
+            canvas.drawText(
+                L10n.gaugeNumber(number), cx,
+                cy + size * 0.085f, numberPaint,
+            )
             unitPaint.textSize = size * 0.055f
             canvas.drawText(
                 when {
@@ -15099,6 +15544,41 @@ class MainActivity : Activity() {
         }
         return scroll
     }
+
+    /**
+     * A small dialogue's body in a capped scroll: in a
+     * short landscape or split window at large font the
+     * direct children clipped inside the panel cap and
+     * the button stood unreachable. The scroll takes
+     * the squeeze, title and buttons stay pinned.
+     */
+    private fun cappedDialogScroll(body: View): ScrollView =
+        object : ScrollView(this) {
+            override fun onMeasure(
+                widthMeasureSpec: Int,
+                heightMeasureSpec: Int,
+            ) {
+                val cap = minOf(
+                    pctH(0.55f),
+                    (pctH(0.94f) - dp(160)).coerceAtLeast(dp(64)),
+                )
+                super.onMeasure(
+                    widthMeasureSpec,
+                    MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST),
+                )
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(
+                body,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
 
     private fun sheetTitle(text: String): TextView = TextView(this).apply {
         this.text = L10n.t(text)
@@ -15689,7 +16169,7 @@ class MainActivity : Activity() {
         }
         val panel = session.panel
         panel.addView(sheetTitle("Always-on VPN"))
-        panel.addView(TextView(this).apply {
+        panel.addView(cappedDialogScroll(TextView(this).apply {
             text = L10n.t(
                 "Android keeps WayOut connected and will restart it. " +
                     "Turn off Always-on VPN for WayOut in Android VPN " +
@@ -15699,7 +16179,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.25f)
             setPadding(0, dp(8), 0, 0)
-        })
+        }))
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -16058,6 +16538,7 @@ class MainActivity : Activity() {
         private var preservedConnectionsTcp: Boolean = true
         private var preservedConnectionsUdp: Boolean = true
         private val preservedConnectionsExpanded = HashSet<Int>()
+        private var preservedConnectionsSeeded: Boolean = false
         private var preservedNotifDismissed: Boolean = false
         private var preservedNotifDismissedPowerGen: Int = -1
         private var preservedUpdateInfo: UpdateInfo? = null

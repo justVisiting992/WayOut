@@ -1377,7 +1377,8 @@ class WayOutVpnService : VpnService() {
      * proof, and the TUN fd must stay open.
      */
     private fun stopHevBounded(reason: String): Boolean {
-        val worker = synchronized(hevStopStateLock) {
+        val worker = try {
+            synchronized(hevStopStateLock) {
             val existing = hevStopWorker
             if (existing != null && existing.isAlive) {
                 existing
@@ -1385,9 +1386,21 @@ class WayOutVpnService : VpnService() {
                 Thread({ runCatching { HevBridge.stop(reason) } }, "hev-stop-bound").also {
                     it.isDaemon = true
                     hevStopWorker = it
-                    it.start()
+                    // Claim and start under the lock, and a
+                    // start failure clears the claim instead
+                    // of escaping as a stop that never ran.
+                    try {
+                        it.start()
+                    } catch (e: Throwable) {
+                        if (hevStopWorker === it) hevStopWorker = null
+                        throw e
+                    }
                 }
             }
+            }
+        } catch (e: Throwable) {
+            LivingLog.log("TUN", "hev stop worker could not start, stop unproven")
+            return false
         }
         val finished = joinBounded(worker, BRIDGE_STOP_JOIN_MS)
         if (finished) {
@@ -1420,17 +1433,37 @@ class WayOutVpnService : VpnService() {
      * queues behind the start in the shim and whose finisher
      * keeps the fd open until that stop proves down.
      */
+    /** Guards the bridge start worker claims. */
+    private val bridgeStartStateLock = Any()
+
     private fun startZeptunBounded(tun: ParcelFileDescriptor, toml: String): Int? {
-        if (zeptunStartWorker?.isAlive == true) return null
         var rc = Int.MIN_VALUE
-        val worker = Thread({
-            rc = Zeptun.startSafe(this, tun.fd, toml) { protocol, source, sourcePort, destination, destinationPort ->
-                Connections.onFlow(protocol, source, sourcePort, destination, destinationPort)
+        // Claim and start atomically: check-then-assign let
+        // two callers both read no live worker and stack two
+        // native starts, and a claimed unstarted worker reads
+        // isAlive false to the next claim.
+        val worker = try {
+            synchronized(bridgeStartStateLock) {
+            if (zeptunStartWorker?.isAlive == true) return null
+            Thread({
+                rc = Zeptun.startSafe(this, tun.fd, toml) { protocol, source, sourcePort, destination, destinationPort ->
+                    Connections.onFlow(protocol, source, sourcePort, destination, destinationPort)
+                }
+            }, "zeptun-start").also {
+                it.isDaemon = true
+                zeptunStartWorker = it
+                try {
+                    it.start()
+                } catch (e: Throwable) {
+                    if (zeptunStartWorker === it) zeptunStartWorker = null
+                    throw e
+                }
             }
-        }, "zeptun-start")
-        worker.isDaemon = true
-        zeptunStartWorker = worker
-        worker.start()
+            }
+        } catch (e: Throwable) {
+            LivingLog.log("TUN", "zeptun start worker could not start")
+            return -1
+        }
         if (!joinBounded(worker, BRIDGE_START_JOIN_MS)) return null
         return rc
     }
@@ -1441,16 +1474,29 @@ class WayOutVpnService : VpnService() {
      * Null means still in flight and unproven, as above.
      */
     private fun startHevBounded(tun: ParcelFileDescriptor, reason: String): Boolean? {
-        if (hevStartWorker?.isAlive == true) return null
         var started = false
-        val worker = Thread({
-            started = runCatching {
-                HevBridge.start(this, tun.fd, Connections.bridgePort(), TUN_MTU, TUN_ADDRESS, TUN_IPV6, reason)
-            }.getOrDefault(false)
-        }, "hev-start")
-        worker.isDaemon = true
-        hevStartWorker = worker
-        worker.start()
+        val worker = try {
+            synchronized(bridgeStartStateLock) {
+                if (hevStartWorker?.isAlive == true) return null
+                Thread({
+                    started = runCatching {
+                        HevBridge.start(this, tun.fd, Connections.bridgePort(), TUN_MTU, TUN_ADDRESS, TUN_IPV6, reason)
+                    }.getOrDefault(false)
+                }, "hev-start").also {
+                    it.isDaemon = true
+                    hevStartWorker = it
+                    try {
+                        it.start()
+                    } catch (e: Throwable) {
+                        if (hevStartWorker === it) hevStartWorker = null
+                        throw e
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            LivingLog.log("TUN", "hev start worker could not start")
+            return false
+        }
         if (!joinBounded(worker, HEV_START_JOIN_MS)) return null
         return started
     }
@@ -2054,29 +2100,52 @@ class WayOutVpnService : VpnService() {
      * modes, the effective app count actually applied, or null
      * for the general-mode fail-safe refusal.
      */
+    /**
+     * Our own package out of the TUN, or no TUN: the Aether
+     * subprocess shares our UID and cannot protect its own
+     * sockets, so an exclusion that fails would loop the
+     * entry road into the tunnel it carries. That failure
+     * was swallowed and the TUN raised anyway; now it
+     * refuses the raise like the general-mode fail-safe.
+     */
+    private fun excludeOwnPackage(builder: Builder): Boolean =
+        try {
+            builder.addDisallowedApplication(packageName)
+            true
+        } catch (e: Exception) {
+            LivingLog.log(
+                "TUN",
+                "split tunneling: own package exclusion failed, refusing tun",
+                mapOf("error" to e.javaClass.simpleName),
+            )
+            false
+        }
+
     private fun configurePerAppProxy(builder: Builder): Pair<String, Int?>? {
         val selected = Engine.perAppSet(this)
         if (!Engine.perAppEnabled(this)) {
-            runCatching { builder.addDisallowedApplication(packageName) }
-            return "off" to null
+            return if (excludeOwnPackage(builder)) "off" to null else null
         }
         if (Engine.perAppBypass(this)) {
             if (selected.isEmpty()) {
-                runCatching { builder.addDisallowedApplication(packageName) }
-                return "off" to null
+                return if (excludeOwnPackage(builder)) "off" to null else null
             }
             var applied = 0
             var stale = 0
             for (pkg in selected) {
+                if (pkg == packageName) continue
                 try {
                     builder.addDisallowedApplication(pkg)
                     applied++
-                } catch (e: PackageManager.NameNotFoundException) {
+                } catch (e: Exception) {
+                    // A stale or unexcludable selected app is
+                    // skipped and counted, never an exception
+                    // escaping the TUN raise.
                     stale++
                     LivingLog.log("TUN", "split tunneling: app not found, skipped", mapOf("package" to pkg))
                 }
             }
-            runCatching { builder.addDisallowedApplication(packageName) }
+            if (!excludeOwnPackage(builder)) return null
             if (stale > 0) {
                 LivingLog.log(
                     "TUN", "split tunneling bypass stale selection",
@@ -2104,7 +2173,7 @@ class WayOutVpnService : VpnService() {
             try {
                 builder.addAllowedApplication(pkg)
                 applied++
-            } catch (e: PackageManager.NameNotFoundException) {
+            } catch (e: Exception) {
                 stale++
                 LivingLog.log("TUN", "split tunneling: app not found, skipped", mapOf("package" to pkg))
             }
@@ -3705,24 +3774,39 @@ class WayOutVpnService : VpnService() {
         // PattNG's fc00:: pattern for the TUN's IPv6 client address.
         private const val TUN_IPV6 = "fc00::172:19:0:1"
 
-        // PattNG's AppConfig.ROUTED_IP_LIST, one named
-        // adaptation: 240.0.0.0/4 dropped. That reserved block
-        // carries no internet traffic, but it contains
-        // 255.255.255.255, so routing it pulled LAN broadcast
-        // discovery (LocalSend fallback) into the TUN where
-        // the bridge drops it. Multicast 224.0.0.0/4 was
-        // already outside the list. Public IPv4 space with
-        // every private and reserved block carved out, routed
-        // into the TUN when bypass LAN is on.
+        // PattNG's AppConfig.ROUTED_IP_LIST with its carveouts
+        // completed (TUN carveouts): PattNG carves only
+        // RFC 1918 and multicast/reserved, so its list routes
+        // loopback (127/8 inside 64/2), link-local
+        // (169.254/16 inside 168/6), CGNAT (100.64/10, the
+        // Tailscale and ISP-LAN space) and this-host (0/8)
+        // into the TUN, where bypass-LAN was supposed to
+        // leave local destinations direct. Those four join
+        // the carveouts; the list below is PattNG's minus
+        // exactly them, recomputed as CIDRs. 198.18.0.0/15
+        // stays routed on purpose: it is the fakedns pool,
+        // and a fake address must enter the TUN to be
+        // restored to its name. Documentation and other
+        // special blocks stay routed and chain or block by
+        // rule instead of leaking direct.
         private val ROUTED_IP_LIST = listOf(
-            "0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8", "12.0.0.0/6",
-            "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/3",
-            "160.0.0.0/5", "168.0.0.0/6", "172.0.0.0/12", "172.32.0.0/11",
-            "172.64.0.0/10", "172.128.0.0/9", "173.0.0.0/8", "174.0.0.0/7",
-            "176.0.0.0/4", "192.0.0.0/9", "192.128.0.0/11", "192.160.0.0/13",
+            "1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/7",
+            "11.0.0.0/8", "12.0.0.0/6", "16.0.0.0/4", "32.0.0.0/3",
+            "64.0.0.0/3", "96.0.0.0/6", "100.0.0.0/10",
+            "100.128.0.0/9", "101.0.0.0/8", "102.0.0.0/7",
+            "104.0.0.0/5", "112.0.0.0/5", "120.0.0.0/6",
+            "124.0.0.0/7", "126.0.0.0/8", "128.0.0.0/3",
+            "160.0.0.0/5", "168.0.0.0/8", "169.0.0.0/9",
+            "169.128.0.0/10", "169.192.0.0/11", "169.224.0.0/12",
+            "169.240.0.0/13", "169.248.0.0/14", "169.252.0.0/15",
+            "169.255.0.0/16", "170.0.0.0/7", "172.0.0.0/12",
+            "172.32.0.0/11", "172.64.0.0/10", "172.128.0.0/9",
+            "173.0.0.0/8", "174.0.0.0/7", "176.0.0.0/4",
+            "192.0.0.0/9", "192.128.0.0/11", "192.160.0.0/13",
             "192.169.0.0/16", "192.170.0.0/15", "192.172.0.0/14",
             "192.176.0.0/12", "192.192.0.0/10", "193.0.0.0/8",
-            "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5", "208.0.0.0/4",
+            "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5",
+            "208.0.0.0/4",
         )
     }
 }

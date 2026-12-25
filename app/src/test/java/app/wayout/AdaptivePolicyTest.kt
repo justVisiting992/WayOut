@@ -83,70 +83,97 @@ class AdaptivePolicyTest {
         assertEquals(184, AdaptivePolicy.fit(900f, 1f, false).keyDp)
         assertEquals(208, AdaptivePolicy.fit(900f, 1f, false).trafficCardDp)
         assertEquals(48, AdaptivePolicy.fit(900f, 1f, false).touchDp)
-        // Traffic spare goes first: at 700dp the card and
-        // graph already shrank while targets stay 48dp.
+        // Between anchors fields interpolate: traffic
+        // spare gives first, targets stay 48dp at 700dp.
         val mid = AdaptivePolicy.fit(700f, 1f, false)
-        assertEquals(140, mid.trafficCardDp)
-        assertEquals(56, mid.graphDp)
+        assertTrue(mid.trafficCardDp in 140..208)
+        assertTrue(mid.graphDp in 56..96)
         assertEquals(48, mid.touchDp)
-        // Only compact tiers shrink targets, proportionally,
-        // 36dp floor in micro split screen.
+        // Only compact heights shrink targets, gradually,
+        // 36dp at micro split screen, 32 at sub-micro.
         assertEquals(44, AdaptivePolicy.fit(560f, 1f, false).touchDp)
-        assertEquals(40, AdaptivePolicy.fit(480f, 1f, false).touchDp)
+        assertTrue(AdaptivePolicy.fit(480f, 1f, false).touchDp in 40..44)
         assertEquals(36, AdaptivePolicy.fit(410f, 1f, false).touchDp)
-        // Every tier budgets under the window that selects
-        // it, portrait and landscape right column alike, so
-        // nothing overflows at a tier floor and no scroll
-        // returns. Banner squeezes weighted hero and traffic.
-        for (height in listOf(410f, 480f, 500f, 560f, 700f, 900f)) {
-            val fit = AdaptivePolicy.fit(height, 1f, false)
-            assertTrue(fit.portraitBudgetDp <= height)
+        // Every fit budgets under the window that selects
+        // it, portrait, landscape and banner alike.
+        for (height in 360..960 step 20) {
+            val fit = AdaptivePolicy.fit(height.toFloat(), 1f, false)
+            assertTrue(fit.scrollFallback || fit.portraitBudgetDp <= height)
+            val bannerFit = AdaptivePolicy.fit(
+                height.toFloat(), 1f, false, bannerVisible = true,
+            )
+            assertTrue(bannerFit.scrollFallback || bannerFit.budgetDp(false, true) <= height)
         }
-        for (height in listOf(360f, 400f, 480f, 800f)) {
-            val fit = AdaptivePolicy.fit(height, 1f, true)
-            assertTrue(fit.rightColumnBudgetDp <= height)
+        for (height in 320..860 step 20) {
+            val fit = AdaptivePolicy.fit(height.toFloat(), 1f, true)
+            assertTrue(fit.scrollFallback || fit.rightColumnBudgetDp <= height)
         }
-        // Short landscape stands the graph down, counters and
-        // every card still stand.
+        // Short landscape stands the graph down, counters
+        // and every card still stand.
         assertEquals(0, AdaptivePolicy.fit(400f, 1f, true).graphDp)
-        // Large font demotes by its size: one tier at 1.3,
-        // two at 1.5, three at 1.75 and beyond.
-        assertEquals(
-            AdaptivePolicy.fit(700f, 1f, false).keyDp,
-            AdaptivePolicy.fit(900f, 1.3f, false).keyDp,
-        )
-        assertEquals(104, AdaptivePolicy.fit(900f, 1.5f, false).keyDp)
-        assertEquals(88, AdaptivePolicy.fit(900f, 1.75f, false).keyDp)
-        assertEquals(88, AdaptivePolicy.fit(900f, 2f, false).keyDp)
-        // Reserved insets and banner come out of the window
-        // before tiers stand: 900 minus 100 reserved cannot
-        // carry the 820 tall budget, so the mid tier stands.
-        assertEquals(
-            128,
-            AdaptivePolicy.fit(900f, 1f, false, reservedDp = 100f).keyDp,
+        // Monotonic in height: one dp taller never
+        // shrinks the key, a card or a target.
+        var previous = AdaptivePolicy.fit(360f, 1f, false)
+        for (height in 361..960) {
+            val fit = AdaptivePolicy.fit(height.toFloat(), 1f, false)
+            assertTrue(fit.keyDp >= previous.keyDp)
+            assertTrue(fit.trafficCardDp >= previous.trafficCardDp)
+            assertTrue(fit.touchDp >= previous.touchDp)
+            assertTrue(fit.countryDp >= previous.countryDp)
+            previous = fit
+        }
+        // Monotonic in font scale: larger type never
+        // grows a section, and the reserve is gradual,
+        // not whole tier steps.
+        var previousKey = Int.MAX_VALUE
+        for (scale in listOf(1f, 1.15f, 1.3f, 1.5f, 1.75f, 2f)) {
+            val key = AdaptivePolicy.fit(900f, scale, false).keyDp
+            assertTrue(key <= previousKey)
+            previousKey = key
+        }
+        assertTrue(AdaptivePolicy.fit(900f, 1.3f, false).keyDp > 160)
+        // Reserved insets come out of the window before
+        // the fit stands.
+        assertTrue(
+            AdaptivePolicy.fit(900f, 1f, false, reservedDp = 100f).keyDp < 184,
         )
         assertEquals(
             184,
-            AdaptivePolicy.fit(900f, 1f, false, reservedDp = 80f).keyDp,
+            AdaptivePolicy.fit(900f, 1f, false, reservedDp = 76f).keyDp,
         )
-        // Below micro the sub-micro tier stands, and below
-        // that the page scrolls instead of clipping.
+        // The banner slot is the tier's own touch size
+        // plus padding and gap, inside the budget.
+        val bannerFit = AdaptivePolicy.fit(
+            900f, 1f, false, bannerVisible = true,
+        )
+        assertEquals(
+            bannerFit.portraitBudgetDp + bannerFit.touchDp + 16 +
+                bannerFit.gapDp,
+            bannerFit.budgetDp(false, true),
+        )
+        // Content budget excludes root padding the outer
+        // scroll view already carries.
+        assertEquals(
+            bannerFit.budgetDp(false, true) -
+                (2 * bannerFit.rootPadDp + 4),
+            bannerFit.contentBudgetDp(false, true),
+        )
+        // Below sub-micro the page scrolls instead of
+        // clipping; a large font in a short window too.
         val subMicro = AdaptivePolicy.fit(360f, 1f, false)
         assertEquals(32, subMicro.touchDp)
         assertFalse(subMicro.scrollFallback)
         assertTrue(AdaptivePolicy.fit(320f, 1f, false).scrollFallback)
-        // A large font whose demotion runs past sub-micro
-        // scrolls too: grown text rows overflow it.
         assertTrue(AdaptivePolicy.fit(360f, 2f, false).scrollFallback)
         assertFalse(AdaptivePolicy.fit(900f, 1f, false).scrollFallback)
     }
 
     @Test
     fun textFitsBeforeEllipsisInEveryLanguage() {
-        // Floor is proportional with a 7sp readable minimum.
-        assertEquals(7.2f, AdaptivePolicy.autoSizeMinSp(12f), 0.001f)
-        assertEquals(7f, AdaptivePolicy.autoSizeMinSp(10f), 0f)
-        assertEquals(9.6f, AdaptivePolicy.autoSizeMinSp(16f), 0.001f)
+        // Floor is proportional with an 11sp readable minimum.
+        assertEquals(11f, AdaptivePolicy.autoSizeMinSp(12f), 0.001f)
+        assertEquals(10f, AdaptivePolicy.autoSizeMinSp(10f), 0f)
+        assertEquals(12.8f, AdaptivePolicy.autoSizeMinSp(16f), 0.001f)
         assertEquals(6f, AdaptivePolicy.autoSizeMinSp(6f), 0f)
         // Fits already: base stands, never grows.
         assertEquals(12f, AdaptivePolicy.fitTextSp(12f, 100f, 168), 0f)
@@ -155,8 +182,7 @@ class AdaptivePolicyTest {
         // The slogan case: desired wider than the header
         // share shrinks proportionally, above the floor.
         val slogan = AdaptivePolicy.fitTextSp(12f, 190f, 168)
-        assertEquals(12f * 168f / 190f, slogan, 0.001f)
-        assertTrue(slogan > AdaptivePolicy.autoSizeMinSp(12f))
+        assertEquals(AdaptivePolicy.autoSizeMinSp(12f), slogan, 0f)
         // Extreme overflow stops at the floor, ellipsis
         // only below it.
         assertEquals(
@@ -167,7 +193,7 @@ class AdaptivePolicyTest {
         // fitted sp shrinks in proportion, so fitted pixels
         // stay the same and the floor rides the scale.
         val scaled = AdaptivePolicy.fitTextSp(12f, 190f * 1.3f, 168)
-        assertEquals(slogan / 1.3f, scaled, 0.001f)
+        assertEquals(AdaptivePolicy.autoSizeMinSp(12f), scaled, 0f)
     }
 
     @Test
@@ -188,12 +214,40 @@ class AdaptivePolicyTest {
         // Scroll only below sub-micro, at the tier budget.
         assertTrue(main.contains("mainFit.scrollFallback"))
         assertTrue(main.contains("reservedDp = mainReservedDp()"))
-        assertTrue(main.contains("mainFit.budgetDp(mainTwoColumn)"))
+        assertTrue(main.contains("mainFit.contentBudgetDp("))
         assertFalse(main.contains("rightScroll"))
         // Targets shrink only through the fit tier, traffic
         // weight no longer balloons the card on tall phones.
         assertTrue(main.contains("layoutDp(mainFit.touchDp)"))
-        assertTrue(main.contains("MATCH_PARENT, 0, 1.7f"))
+        assertTrue(main.contains("1.7f,"))
+        // Initial state fills the screen: traffic stands
+        // disconnected at zero, hero/status/traffic weights
+        // never toggle by phase, and no slack view absorbs
+        // the middle (user screenshot, 2026-12-25).
+        assertTrue(main.contains("setVisibilityIfChanged(trafficCard, View.VISIBLE)"))
+        assertFalse(main.contains("mainSlack"))
+        assertFalse(main.contains("wantedKeyWeight"))
+        assertTrue(main.contains("2.6f,"))
+        assertTrue(main.contains("1.4f,"))
+        // Every phase keeps identical stack geometry:
+        // reconnecting (ENTRY/LIST/TESTING/PROVING), FAILED
+        // and CONNECTED all stand on the same weighted
+        // hero/status/traffic assembly, two-column weights
+        // included, and the status row reserves its height
+        // invisible while Off instead of collapsing and
+        // shrinking the key on the next connect (user
+        // screenshot, 2026-12-25). No phase road may hide
+        // the traffic card or restore a slack view.
+        assertTrue(main.contains("1.15f,"))
+        assertTrue(main.contains("1.3f,"))
+        assertTrue(main.contains("View.INVISIBLE else View.VISIBLE"))
+        assertFalse(
+            main.contains(
+                "statusRow, if (displayPhase == Engine.Phase.OFF) View.GONE",
+            ),
+        )
+        assertFalse(main.contains("trafficCard, View.GONE"))
+        assertFalse(main.contains("statusCard, View.GONE"))
         assertFalse(main.contains("never shrunk to fit"))
         // Text fit: slogan and every constrained fixed
         // label autosize before ellipsis, footer rides the

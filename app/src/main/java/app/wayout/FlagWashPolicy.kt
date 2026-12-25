@@ -2,30 +2,49 @@
 // Copyright (C) 2026 the WayOut project
 package app.wayout
 
+import kotlin.math.min
+
 /**
  * Pure policy for the exit-country flag wash: which country
- * the card shows, how strongly the flag may stand at each
- * point across the card, and how much surface scrim keeps
- * the text legible over the worst flag pixel behind it.
+ * the card shows, where the whole flag stands inside the
+ * card, how strongly it may stand across its own width,
+ * and how much dark surface scrim keeps the text legible.
  *
- * The wash is a gradient, never a rectangle: the flag
- * anchors to the trailing end of the card and melts into
- * the surface toward the text, like the reference photo.
- * Text sits in the start 68% of the card, where the flag
- * alpha is at most 18% and the scrim at least 60%, so
- * normal text keeps its contrast even over a white flag
- * (Japan, Canada) in either theme. Low-density panels get
- * a weaker wash through the same density tiers as the neon
- * policy, because a soft translucent gradient bands and
- * dirties first where physical pixels are scarce.
+ * The exit-country card is always dark, in every theme
+ * (user order 2026-12-25): in light mode the wash, the
+ * scrim and the card text all read from the dark palette,
+ * so there is no light variant of this policy to drift
+ * back into the washed-out light card the user rejected.
+ *
+ * The whole flag stands, never a crop: the bundled flags
+ * are 320x229, and center-cropping that into the short,
+ * wide card cut the top and bottom off and left the flag
+ * practically invisible (user screenshot 2026-12-25,
+ * Singapore). The flag therefore fits inside the card
+ * height at its own aspect, anchored to the trailing end,
+ * and melts toward the text through a gradient mask
+ * across its own width. Text sits in the start 62% of
+ * the card, clear of the fitted flag on phone widths,
+ * under at least 60% dark scrim, so normal text keeps
+ * its contrast even over a white flag (Japan, Canada).
+ * Low-density panels get a weaker wash through the same
+ * density tiers as the neon policy, because a soft
+ * translucent gradient bands and dirties first where
+ * physical pixels are scarce.
  */
 object FlagWashPolicy {
 
-    /** Flag width as a fraction of the card, trailing end. */
+    /**
+     * Widest the fitted flag may stand, as a fraction of
+     * the card. The card height is normally the binding
+     * limit; this cap only bites on a narrow card grown
+     * tall by large font, where the flag must not march
+     * over the text column.
+     */
     const val FLAG_WIDTH_FRACTION = 0.58f
 
     /** Text column cap as a fraction of the card width. */
-    const val TEXT_WIDTH_FRACTION = 0.68f
+    const val TEXT_WIDTH_FRACTION = 0.62f
 
     /**
      * Country-change crossfade on the shared fade token,
@@ -34,42 +53,89 @@ object FlagWashPolicy {
      */
     const val CROSSFADE_MS = DesignTokens.Motion.FadeMs
 
-    /** Gradient stop positions, start edge to trailing end. */
-    val STOP_POSITIONS = floatArrayOf(0.38f, 0.55f, 0.78f, 1f)
+    /**
+     * Gradient mask stops across the flag itself, text
+     * side to trailing end. The mask is local to the
+     * fitted flag rect, not the whole card, so the melt
+     * always spans the flag the user sees.
+     */
+    val STOP_POSITIONS = floatArrayOf(0f, 0.45f, 1f)
 
     /**
-     * Flag alpha at [STOP_POSITIONS] for the theme, scaled
-     * down on low-density panels. Zero at the text side is
-     * the legibility floor: the label never sits on flag.
+     * Flag alpha at [STOP_POSITIONS], scaled down on
+     * low-density panels. The trailing end stands at
+     * full strength on a normal panel: the flag must
+     * read as a flag on the dark card, not a tint. The
+     * text-side edge still melts, at 68%, so the fitted
+     * rect has no hard rectangle edge against the card
+     * while the flag itself reads clearly on the dark
+     * surface (user report, 2026-12-25: barely visible).
      */
-    fun flagAlphas(darkMode: Boolean, densityDpi: Int): FloatArray {
-        val base = if (darkMode) {
-            floatArrayOf(0f, 0.18f, 0.55f, 0.82f)
-        } else {
-            floatArrayOf(0f, 0.12f, 0.38f, 0.62f)
-        }
+    fun flagAlphas(densityDpi: Int): FloatArray {
+        val base = floatArrayOf(0.68f, 0.92f, 1f)
         val scale = when {
             densityDpi >= 320 -> 1f
-            densityDpi >= 240 -> 0.85f
-            else -> 0.7f
+            densityDpi >= 240 -> 0.92f
+            else -> 0.82f
         }
         return FloatArray(base.size) { base[it] * scale }
     }
 
     /** Scrim stop positions, start edge to trailing end. */
-    val SCRIM_POSITIONS = floatArrayOf(0f, 0.38f, 0.68f, 1f)
+    val SCRIM_POSITIONS = floatArrayOf(0f, 0.62f, 0.80f, 1f)
 
     /**
-     * Surface-color scrim alpha at [SCRIM_POSITIONS]. At
-     * least 60% under the whole text column, fading toward
-     * the flag end so the flag still reads as a flag.
+     * Dark surface scrim alpha at [SCRIM_POSITIONS]. At
+     * least 60% under the whole text column, then falling
+     * away fast to nothing at the trailing end so the
+     * fitted flag stands unscrimmed and visible there.
+     * Legibility is carried by the text-side stops alone;
+     * no scrim is spent where no text stands.
      */
-    fun scrimAlphas(darkMode: Boolean): FloatArray =
-        if (darkMode) {
-            floatArrayOf(0.62f, 0.60f, 0.35f, 0.12f)
-        } else {
-            floatArrayOf(0.68f, 0.65f, 0.42f, 0.18f)
+    fun scrimAlphas(): FloatArray =
+        // 60% read fine over a dark flag and failed over a
+        // white one: the variant label sat near 2:1 where
+        // the fitted flag reaches under the text column.
+        // 86% under the whole text column keeps the label
+        // past 4.5:1 over a white flag at full strength;
+        // the trailing end still stands unscrimmed.
+        floatArrayOf(0.88f, 0.86f, 0.25f, 0f)
+
+    /**
+     * Where the whole flag stands inside the card, as
+     * left, top, right, bottom in card pixels. Fit
+     * inside, never crop: the rect keeps the bitmap
+     * aspect exactly, fits the card height and the
+     * [FLAG_WIDTH_FRACTION] width cap, centers
+     * vertically and anchors to the trailing end, left
+     * in RTL so the text start side stays clean.
+     * Degenerate sizes return an empty rect at the
+     * trailing corner rather than a NaN the canvas
+     * would choke on.
+     */
+    fun flagRect(
+        cardWidth: Float,
+        cardHeight: Float,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        rtl: Boolean,
+    ): FloatArray {
+        if (cardWidth <= 0f || cardHeight <= 0f ||
+            bitmapWidth <= 0 || bitmapHeight <= 0
+        ) {
+            val x = if (rtl) 0f else cardWidth.coerceAtLeast(0f)
+            return floatArrayOf(x, 0f, x, 0f)
         }
+        val scale = min(
+            cardWidth * FLAG_WIDTH_FRACTION / bitmapWidth,
+            cardHeight / bitmapHeight,
+        )
+        val flagWidth = bitmapWidth * scale
+        val flagHeight = bitmapHeight * scale
+        val left = if (rtl) 0f else cardWidth - flagWidth
+        val top = (cardHeight - flagHeight) / 2f
+        return floatArrayOf(left, top, left + flagWidth, top + flagHeight)
+    }
 
     /** A displayable code is exactly two ASCII letters. */
     fun normalize(code: String?): String? {
