@@ -3,7 +3,10 @@
 package app.wayout.engine
 
 import android.app.AppOpsManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.location.Criteria
 import android.location.Location
 import android.location.LocationManager
@@ -12,6 +15,7 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
+import app.wayout.proxy.CountryCoordinates
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -94,8 +98,29 @@ object GpsSpoof {
     private var pushGeneration: Int = 0
     private var failedIdentity: String? = null
     private var failedStanding: GpsSpoofPolicy.Standing? = null
+    // The decision standing the failure latched under, so a
+    // location on or off flip, which changes the decision
+    // standing, retries once instead of staying latched.
+    private var failedDecisionStanding: GpsSpoofPolicy.Standing? = null
+    // The point the failure latched on: a picked point
+    // change keeps the picked identity, and must retry.
+    private var failedPoint: GpsSpoofPolicy.Point? = null
     private var restoreOwed: Boolean = false
     private var restoreRetryFuture: ScheduledFuture<*>? = null
+    private var restoreRetryAttempts: Int = 0
+    // When the keep-last gap began, elapsed realtime, 0 when
+    // no gap stands. The policy bound reads it through Facts.
+    private var gapSinceMs: Long = 0L
+    private var keepLastFuture: ScheduledFuture<*>? = null
+    // The last session reconcile, for the location mode
+    // receiver and the keep-last expiry to re-judge with.
+    // Cleared on restore and the no-session road, so a dead
+    // session is never re-judged as standing.
+    private var lastSessionContext: Context? = null
+    private var lastSessionConnected: Boolean = false
+    private var lastSessionHold: Boolean = false
+    private var lastSessionGen: Int = 0
+    private var locationReceiverRegistered: Boolean = false
 
     private val pusher: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -152,12 +177,21 @@ object GpsSpoof {
         blockingHold: Boolean,
         gen: Int,
     ) {
+        registerLocationReceiver(context)
         synchronized(lock) {
             // Owner generation guard inside the lock: a
             // queued reconcile from a dead session never
             // touches a newer session's providers.
             if (gen != 0 && ownerGen > gen) return
+            if (sessionStanding) {
+                lastSessionContext = context.applicationContext
+                lastSessionConnected = connected
+                lastSessionHold = blockingHold
+                lastSessionGen = gen
+            }
             val desired = Engine.gpsDesired(context)
+            val gapExpired = gapSinceMs != 0L &&
+                SystemClock.elapsedRealtime() - gapSinceMs >= KEEP_LAST_BOUND_MS
             val decision = GpsSpoofPolicy.decide(
                 desired,
                 GpsSpoofPolicy.Facts(
@@ -171,14 +205,18 @@ object GpsSpoof {
                     locationEnabled = locationEnabled(context),
                     proxyOrSplit = !Engine.isVpnMode(context) ||
                         Engine.perAppEnabled(context),
+                    keepLastExpired = gapExpired,
                 ),
             )
+            trackGapLocked(context, desired, decision, connected, blockingHold)
             when (decision.action) {
                 GpsSpoofPolicy.Action.KEEP -> {
                     standing = decision.standing
                     ownerGen = gen
-                    failedIdentity = null
-                    failedStanding = null
+                    clearFailureLatchLocked()
+                    // The point stands proven: its journal is
+                    // its own, no restore is owed over it.
+                    restoreOwed = false
                     // KEEP liveness: a dead push loop restarts
                     // instead of a standing claim with no fixes.
                     val point = decision.point
@@ -190,11 +228,16 @@ object GpsSpoof {
                 }
                 GpsSpoofPolicy.Action.APPLY -> {
                     // Failure latch: the same identity failing
-                    // the same way does not churn providers on
-                    // every identity noise tick. A changed
-                    // identity, role or toggle clears it.
+                    // under the same decision standing does not
+                    // churn providers on every identity noise
+                    // tick. A changed identity, a location flip,
+                    // and every stand-down road (toggle off,
+                    // role loss, proxy or split, restore, none)
+                    // clear it, so re-enabling always retries.
                     if (failedIdentity == decision.identity &&
-                        failedStanding != null
+                        failedStanding != null &&
+                        failedDecisionStanding == decision.standing &&
+                        failedPoint == decision.point
                     ) {
                         standing = failedStanding!!
                     } else {
@@ -202,6 +245,7 @@ object GpsSpoof {
                     }
                 }
                 GpsSpoofPolicy.Action.RESTORE -> {
+                    clearFailureLatchLocked()
                     val restored = restoreLocked(context)
                     standing = if (restored) {
                         decision.standing
@@ -209,14 +253,26 @@ object GpsSpoof {
                         GpsSpoofPolicy.Standing.PROVIDER_FAILED
                     }
                 }
-                GpsSpoofPolicy.Action.NONE -> standing = decision.standing
+                GpsSpoofPolicy.Action.NONE -> {
+                    clearFailureLatchLocked()
+                    // A restore still owed outranks the quiet
+                    // standing: providers may still stand.
+                    standing = if (restoreOwed) {
+                        GpsSpoofPolicy.Standing.PROVIDER_FAILED
+                    } else {
+                        decision.standing
+                    }
+                }
             }
         }
     }
 
     /** No session stands: spoofing cannot stand either. */
     fun reconcileNoSession(context: Context) {
+        registerLocationReceiver(context)
         synchronized(lock) {
+            clearLastSessionLocked()
+            clearFailureLatchLocked()
             val desired = Engine.gpsDesired(context)
             val decision = GpsSpoofPolicy.decide(
                 desired,
@@ -251,7 +307,9 @@ object GpsSpoof {
                 // A leftover journal with nothing applied in
                 // this process is the crash road.
                 recoverLeftoverLocked(context, liveGen = 0)
-                if (standing == GpsSpoofPolicy.Standing.APPLIED) {
+                if (restoreOwed) {
+                    standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
+                } else if (standing == GpsSpoofPolicy.Standing.APPLIED) {
                     standing = decision.standing
                 } else if (decision.standing != GpsSpoofPolicy.Standing.OFF ||
                     !desired.enabled
@@ -269,6 +327,8 @@ object GpsSpoof {
      */
     fun restore(context: Context, reason: String) {
         synchronized(lock) {
+            clearLastSessionLocked()
+            clearFailureLatchLocked()
             if (appliedIdentity == null && !journalStanding(context) && !restoreOwed) {
                 standing = if (Engine.gpsDesired(context).enabled) {
                     GpsSpoofPolicy.Standing.WAITING_CONNECTION
@@ -337,6 +397,138 @@ object GpsSpoof {
         }
     }
 
+    private fun clearFailureLatchLocked() {
+        failedIdentity = null
+        failedStanding = null
+        failedDecisionStanding = null
+        failedPoint = null
+    }
+
+    private fun clearLastSessionLocked() {
+        lastSessionContext = null
+        lastSessionConnected = false
+        lastSessionHold = false
+        lastSessionGen = 0
+    }
+
+    /**
+     * Keep-last gap clock: starts at the first gap keep,
+     * never pushed out by later ticks, and arms one expiry
+     * re-judge so the bound lands even when no identity
+     * tick arrives to notice it. Any proven keep, apply or
+     * stand-down ends the gap.
+     */
+    private fun trackGapLocked(
+        context: Context,
+        desired: GpsSpoofPolicy.Desired,
+        decision: GpsSpoofPolicy.Decision,
+        connected: Boolean,
+        blockingHold: Boolean,
+    ) {
+        val exitUnproven = desired.source ==
+            GpsSpoofPolicy.Source.FOLLOW_EXIT &&
+            CountryCoordinates.pointOf(
+                Engine.exitCountry.trim().uppercase(),
+            ) == null
+        val gapKeep = decision.action == GpsSpoofPolicy.Action.KEEP &&
+            (blockingHold || !connected || exitUnproven)
+        if (!gapKeep) {
+            gapSinceMs = 0L
+            keepLastFuture?.cancel(false)
+            keepLastFuture = null
+            return
+        }
+        if (gapSinceMs == 0L) {
+            gapSinceMs = SystemClock.elapsedRealtime()
+        }
+        if (keepLastFuture == null || keepLastFuture!!.isDone) {
+            val remaining = (gapSinceMs + KEEP_LAST_BOUND_MS -
+                SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            val appContext = context.applicationContext
+            keepLastFuture = pusher.schedule(
+                {
+                    val snapshot = synchronized(lock) {
+                        keepLastFuture = null
+                        lastSessionContext?.let {
+                            listOf<Any>(
+                                it, lastSessionConnected,
+                                lastSessionHold, lastSessionGen,
+                            )
+                        }
+                    }
+                    if (snapshot != null) {
+                        reconcile(
+                            snapshot[0] as Context,
+                            sessionStanding = true,
+                            connected = snapshot[1] as Boolean,
+                            blockingHold = snapshot[2] as Boolean,
+                            gen = snapshot[3] as Int,
+                        )
+                    } else {
+                        reconcileNoSession(appContext)
+                    }
+                },
+                remaining, TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    /**
+     * Location mode receiver: location off and on re-judge
+     * at once instead of waiting for an identity tick that
+     * may never come, so the standing line never claims
+     * applied with fixes stopped, nor location-off after
+     * the user turned location back on. One receiver for
+     * the process, registered on first reconcile; the
+     * broadcasts are system broadcasts, which a
+     * not-exported receiver still receives.
+     */
+    private fun registerLocationReceiver(context: Context) {
+        synchronized(lock) {
+            if (locationReceiverRegistered) return
+            locationReceiverRegistered = true
+        }
+        val appContext = context.applicationContext
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val snapshot = synchronized(lock) {
+                    lastSessionContext?.let {
+                        listOf<Any>(
+                            it, lastSessionConnected,
+                            lastSessionHold, lastSessionGen,
+                        )
+                    }
+                }
+                if (snapshot != null) {
+                    reconcile(
+                        snapshot[0] as Context,
+                        sessionStanding = true,
+                        connected = snapshot[1] as Boolean,
+                        blockingHold = snapshot[2] as Boolean,
+                        gen = snapshot[3] as Int,
+                    )
+                } else {
+                    reconcileNoSession(appContext)
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(LocationManager.MODE_CHANGED_ACTION)
+            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(
+                    receiver, filter, Context.RECEIVER_NOT_EXPORTED,
+                )
+            } else {
+                appContext.registerReceiver(receiver, filter)
+            }
+        }.onFailure {
+            synchronized(lock) { locationReceiverRegistered = false }
+        }
+    }
+
     // ---------------------------------------------------------- apply and restore
 
     private fun applyLocked(
@@ -353,12 +545,24 @@ object GpsSpoof {
             standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
             failedIdentity = identity
             failedStanding = standing
+            failedDecisionStanding = decision.standing
+            failedPoint = decision.point
             LivingLog.log("APP", "gps spoofing failed, journal not committed")
             return
         }
         val manager = locationManager(context)
         if (manager == null) {
+            // The journal stands committed with nothing
+            // applied by this call: a restore is owed and
+            // retried, never left for the next open alone.
             standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
+            failedIdentity = identity
+            failedStanding = standing
+            failedDecisionStanding = decision.standing
+            failedPoint = decision.point
+            restoreOwed = true
+            restoreRetryAttempts = 0
+            scheduleRestoreRetry(context)
             LivingLog.log("APP", "gps spoofing failed, no location manager")
             return
         }
@@ -381,24 +585,26 @@ object GpsSpoof {
             // The role was revoked or never landed between
             // the app-op read and the add. Clean up what may
             // stand, name the state, never fail the session.
-            val cleaned = removeProviders(manager)
-            if (cleaned) clearJournal(context)
-            clearApplied()
-            standing = GpsSpoofPolicy.Standing.ROLE_REVOKED
-            failedIdentity = identity
-            failedStanding = standing
+            val cleaned = cleanupAfterFailureLocked(
+                context, manager, identity,
+                GpsSpoofPolicy.Standing.ROLE_REVOKED, decision.standing,
+                decision.point,
+            )
             LivingLog.log(
                 "APP", "gps spoofing refused, mock role not held",
                 mapOf("cleaned" to cleaned.toString()),
             )
             return
         } catch (e: Exception) {
-            val cleaned = removeProviders(manager)
-            if (cleaned) clearJournal(context)
-            clearApplied()
-            standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
-            failedIdentity = identity
-            failedStanding = standing
+            // A partial apply, one provider standing and the
+            // other refused, is a restore owed when cleanup
+            // cannot hand both names back: journal kept,
+            // retry armed, standing named failed.
+            val cleaned = cleanupAfterFailureLocked(
+                context, manager, identity,
+                GpsSpoofPolicy.Standing.PROVIDER_FAILED, decision.standing,
+                decision.point,
+            )
             LivingLog.log(
                 "APP", "gps spoofing provider failed",
                 mapOf(
@@ -414,9 +620,11 @@ object GpsSpoof {
         appliedPicked = identity == "picked"
         ownerGen = gen
         standing = decision.standing
-        failedIdentity = null
-        failedStanding = null
+        clearFailureLatchLocked()
         restoreOwed = false
+        restoreRetryFuture?.cancel(false)
+        restoreRetryFuture = null
+        restoreRetryAttempts = 0
         startPushLoop(context, point)
         LivingLog.log(
             "APP", "gps spoofing applied",
@@ -427,8 +635,48 @@ object GpsSpoof {
         )
     }
 
+    /**
+     * One failure cleanup for apply and push roads: hand
+     * both names back, clear the journal only when they
+     * went, latch the failure under its decision standing,
+     * and when cleanup itself failed mark the restore owed
+     * and arm its retry instead of orphaning a provider.
+     * Returns whether cleanup completed.
+     */
+    private fun cleanupAfterFailureLocked(
+        context: Context,
+        manager: LocationManager,
+        identity: String?,
+        failureStanding: GpsSpoofPolicy.Standing,
+        decisionStanding: GpsSpoofPolicy.Standing,
+        point: GpsSpoofPolicy.Point? = null,
+    ): Boolean {
+        val cleaned = removeProviders(manager)
+        if (cleaned) clearJournal(context)
+        clearApplied()
+        standing = failureStanding
+        failedIdentity = identity
+        failedStanding = failureStanding
+        failedDecisionStanding = decisionStanding
+        failedPoint = point
+        restoreOwed = !cleaned
+        if (restoreOwed) {
+            restoreRetryAttempts = 0
+            scheduleRestoreRetry(context)
+        } else {
+            restoreRetryFuture?.cancel(false)
+            restoreRetryFuture = null
+            restoreRetryAttempts = 0
+        }
+        return cleaned
+    }
+
     /** True when both providers are gone and the journal is cleared. */
-    private fun restoreLocked(context: Context): Boolean {
+    private fun restoreLocked(
+        context: Context,
+        fromRetry: Boolean = false,
+    ): Boolean {
+        if (!fromRetry) restoreRetryAttempts = 0
         stopPushLoop()
         val manager = locationManager(context)
         // A null manager proves nothing: not success.
@@ -439,6 +687,7 @@ object GpsSpoof {
         if (done) {
             restoreRetryFuture?.cancel(false)
             restoreRetryFuture = null
+            restoreRetryAttempts = 0
         } else {
             LivingLog.log("APP", "gps spoofing restore incomplete, journal kept, retry owed")
             scheduleRestoreRetry(context)
@@ -446,22 +695,45 @@ object GpsSpoof {
         return done
     }
 
-    /** Restore owed is first-class: retry until the journal clears, coalesced to one timer. */
+    /**
+     * Restore owed is first-class: retry until the journal
+     * clears, coalesced to one timer. With the mock role
+     * gone removal refuses by contract and only re-granting
+     * the role changes that, so role-gone retries are
+     * bounded instead of waking the phone forever; the
+     * journal and the owed flag stand, and the next
+     * explicit restore, reconcile stand-down or app open
+     * re-arms a fresh bounded round. With the role held a
+     * failure is transient by shape and retries stand.
+     */
     private fun scheduleRestoreRetry(context: Context) {
         if (restoreRetryFuture != null && !restoreRetryFuture!!.isDone) return
+        if (!isMockApp(context)) {
+            if (restoreRetryAttempts >= MAX_ROLE_GONE_RESTORE_RETRIES) {
+                LivingLog.log(
+                    "APP",
+                    "gps spoofing restore retry bounded, mock role gone, journal kept",
+                )
+                return
+            }
+            restoreRetryAttempts++
+        }
         val appContext = context.applicationContext
         restoreRetryFuture = pusher.schedule(
             {
                 synchronized(lock) {
                     restoreRetryFuture = null
-                    if (restoreOwed && appliedIdentity == null) {
-                        val restored = restoreLocked(appContext)
-                        if (restored) {
-                            standing = if (Engine.gpsDesired(appContext).enabled) {
+                    if (restoreOwed) {
+                        val restored = restoreLocked(
+                            appContext, fromRetry = true,
+                        )
+                        if (restored) clearFailureLatchLocked()
+                        standing = when {
+                            restored &&
+                                Engine.gpsDesired(appContext).enabled ->
                                 GpsSpoofPolicy.Standing.WAITING_CONNECTION
-                            } else {
-                                GpsSpoofPolicy.Standing.OFF
-                            }
+                            restored -> GpsSpoofPolicy.Standing.OFF
+                            else -> GpsSpoofPolicy.Standing.PROVIDER_FAILED
                         }
                     }
                 }
@@ -475,6 +747,9 @@ object GpsSpoof {
     }.getOrDefault(true)
 
     private fun clearApplied() {
+        gapSinceMs = 0L
+        keepLastFuture?.cancel(false)
+        keepLastFuture = null
         appliedIdentity = null
         appliedPoint = null
         appliedCountry = ""
@@ -544,25 +819,34 @@ object GpsSpoof {
                     } catch (e: SecurityException) {
                         // Role revoked mid session: stop, try
                         // to hand the names back, name it.
-                        // Never a silent failing loop.
+                        // Never a silent failing loop. A cleanup
+                        // that fails is a restore owed, retried
+                        // on the bounded road.
                         stopPushLoop()
-                        val cleaned = removeProviders(manager)
-                        if (cleaned) clearJournal(appContext)
-                        clearApplied()
-                        standing = GpsSpoofPolicy.Standing.ROLE_REVOKED
+                        val cleaned = cleanupAfterFailureLocked(
+                            appContext, manager, appliedIdentity,
+                            GpsSpoofPolicy.Standing.ROLE_REVOKED,
+                            GpsSpoofPolicy.Standing.APPLIED,
+                            appliedPoint,
+                        )
                         LivingLog.log(
                             "APP", "gps spoofing role revoked while applied",
                             mapOf("cleaned" to cleaned.toString()),
                         )
                     } catch (e: Exception) {
                         stopPushLoop()
-                        val cleaned = removeProviders(manager)
-                        if (cleaned) clearJournal(appContext)
-                        clearApplied()
-                        standing = GpsSpoofPolicy.Standing.PROVIDER_FAILED
+                        val cleaned = cleanupAfterFailureLocked(
+                            appContext, manager, appliedIdentity,
+                            GpsSpoofPolicy.Standing.PROVIDER_FAILED,
+                            GpsSpoofPolicy.Standing.APPLIED,
+                            appliedPoint,
+                        )
                         LivingLog.log(
                             "APP", "gps spoofing push failed",
-                            mapOf("error" to e.javaClass.simpleName),
+                            mapOf(
+                                "error" to e.javaClass.simpleName,
+                                "cleaned" to cleaned.toString(),
+                            ),
                         )
                     }
                 }
@@ -669,4 +953,8 @@ object GpsSpoof {
     private const val KEY_JOURNAL_PROVIDERS = "gps_journal_providers"
     private const val KEY_JOURNAL_BOOT = "gps_journal_boot"
     private const val RESTORE_RETRY_MS = 30_000L
+    private const val MAX_ROLE_GONE_RESTORE_RETRIES = 5
+    // Keep-last bridge bound: switch and recovery gaps are
+    // seconds; a minute unproven is a terminal state.
+    private const val KEEP_LAST_BOUND_MS = 60_000L
 }

@@ -2786,6 +2786,10 @@ object Engine {
         // the exact pick serving, so it is consumed here
         // exactly as on a landed trace proof.
         appContext?.let { consumeExactPickOnProof(it, activeCandidate?.raw) }
+        // A real delay reply through the serving chain is
+        // proof enough for recent memory, same as the
+        // exact pick consumption above.
+        activeCandidate?.let { recordRecentExit(it) }
         connectedSinceMs = System.currentTimeMillis()
         LivingLog.log("CHAIN", "connected on watcher real delay reply, exit ip proof still retrying")
         countSuccessfulConnection(gen)
@@ -4908,7 +4912,10 @@ object Engine {
         // name and ping, waits for the exit proof below, so
         // the screen never shows an exit that has not proven.
         activeCandidate = first
-        recordRecentExit(first)
+        // Recent memory records on exit proof below, not
+        // at serve start: a candidate that never proves
+        // was never a served exit and must not deprioritize
+        // itself or its data center for the next press.
         // Prefill the four spares now, before the serving
         // controller starts: PattNG leaves profiles
         // untested beside a live Aether session, and
@@ -4991,6 +4998,7 @@ object Engine {
             exitIp = proof.ip
             exitCountry = proof.country
             rememberProvenCountry(first.raw, proof.country)
+            recordRecentExit(first)
             consumeExactPickOnProof(context, first.raw)
             resetStallIncident()
             LivingLog.log(
@@ -5180,6 +5188,7 @@ object Engine {
                         exitIp = proof.ip
                         exitCountry = proof.country
                         rememberProvenCountry(activeRaw ?: "", proof.country)
+                        activeCandidate?.let { recordRecentExit(it) }
                         appContext?.let { consumeExactPickOnProof(it, activeRaw) }
                         watcherSuspicion = false
                         lastVerdictWasEntry = null
@@ -5539,6 +5548,7 @@ object Engine {
         val pool = orderedCandidates(
             exclude = activeCandidate, strictDead = true,
             limit = MAX_TESTED_CANDIDATES * 4,
+            excludeRaws = held + setOfNotNull(excludeRaw),
         ).filter { it.raw !in held && it.raw != excludeRaw }
         // Different data centers first, same-host candidates
         // after as reserve, and the scan cap is the selection
@@ -6185,6 +6195,7 @@ object Engine {
         strictDead: Boolean = false,
         exactRaw: String? = null,
         limit: Int = MAX_TESTED_CANDIDATES,
+        excludeRaws: Set<String> = emptySet(),
     ): List<ProxyCandidate> {
         val pool = poolCandidates()
         // Audit H4: a pinned config is the connect candidate,
@@ -6290,6 +6301,11 @@ object Engine {
         }
         for (candidate in pool) {
             if (candidate.raw == exclude?.raw) continue
+            // Tried candidates leave before tier choice, not
+            // after sampling: filtering a sampled top tier
+            // afterwards emptied the batch while untried
+            // recent or dead tiers still stood.
+            if (candidate.raw in excludeRaws) continue
             if (!seen.add(candidate.raw)) continue
             if (required != null) {
                 val known = provenCountryKnown(candidate.raw)
@@ -7207,8 +7223,8 @@ object Engine {
             }
             val ordered = orderedCandidates(
                 exclude, differentDataCenterFrom, exactRaw = exactRaw,
-                limit = (MAX_TESTED_CANDIDATES - budget.tested + excludeRaws.size)
-                    .coerceAtMost(MAX_TESTED_CANDIDATES),
+                limit = MAX_TESTED_CANDIDATES - budget.tested,
+                excludeRaws = excludeRaws,
             ).filter { it.raw !in excludeRaws }
                 .take(MAX_TESTED_CANDIDATES - budget.tested)
             if (ordered.isEmpty()) {
@@ -9638,6 +9654,30 @@ object Engine {
         }
         if (!owns(gen, epoch) || networkDown) return null to false
         if (guardPin && isPinned()) return null to false
+        // Teardown precheck: with no untried candidate in
+        // the pool (a one-config subscription, saved list
+        // or country pool whose only config already
+        // serves, or every other config already tried in
+        // this switch), tearing serving down can only
+        // batch an empty set and restore. Stay standing.
+        // Exact picks are exempt: their candidate differs
+        // from the serving config by the caller's check.
+        if (exactRaw == null && eligiblePickPoolSize(
+                current,
+                if (differentDataCenter) current else null,
+                excludeRaws, null, requiredCountry(),
+            ) == 0
+        ) {
+            lastPickEvidence = BatchEvidence.empty("pick")
+            LivingLog.log(
+                "POOL", "no untried candidate in pool, staying without teardown",
+                mapOf(
+                    "pool" to (selectedCountryCode ?: "automatic"),
+                    "tried" to excludeRaws.size.toString(),
+                ) + stateFields(),
+            )
+            return null to false
+        }
         LivingLog.log(
             "POOL", "no ready spare, tearing serving down before checked batch",
             mapOf(
@@ -10164,7 +10204,9 @@ object Engine {
         // publish only in the proven branch, so an unproven
         // switch never shows the new exit as the exit.
         activeCandidate = next
-        recordRecentExit(next)
+        // Recent memory waits for the serving proof below:
+        // a switch candidate whose proof fails and rolls
+        // back was never served.
         val spareAgesBeforeServe = spareAgesField()
         synchronized(spareLock) { spares.removeAll { it.candidate.raw == next.raw } }
         LivingLog.log(
@@ -10268,6 +10310,7 @@ object Engine {
             exitIp = proof.ip
             exitCountry = proof.country
             rememberProvenCountry(next.raw, proof.country)
+            recordRecentExit(next)
             consumeExactPickOnProof(context, next.raw)
             watcherSuspicion = false
             lastServeEvidence = lastServeEvidence?.copy(

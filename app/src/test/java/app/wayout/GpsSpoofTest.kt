@@ -40,6 +40,8 @@ class GpsSpoofTest {
         role: Boolean = true,
         appliedIdentity: String? = null,
         appliedPoint: GpsSpoofPolicy.Point? = null,
+        locationEnabled: Boolean = true,
+        keepLastExpired: Boolean = false,
     ) = GpsSpoofPolicy.Facts(
         sessionStanding = session,
         connected = connected,
@@ -48,6 +50,8 @@ class GpsSpoofTest {
         mockRoleHeld = role,
         appliedIdentity = appliedIdentity,
         appliedPoint = appliedPoint,
+        locationEnabled = locationEnabled,
+        keepLastExpired = keepLastExpired,
     )
 
     @Test
@@ -101,6 +105,82 @@ class GpsSpoofTest {
         assertEquals(GpsSpoofPolicy.Standing.APPLIED, d.standing)
         assertEquals(GpsSpoofPolicy.Action.KEEP, d.action)
         assertEquals("DE", d.country)
+    }
+
+    @Test
+    fun keepLastGapIsBoundedAndStandsDownByName() {
+        val de = CountryCoordinates.pointOf("DE")
+        // Connected with the exit still unknown past the
+        // bound: terminal, restore and name the wait.
+        val unknown = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                country = "", appliedIdentity = "follow:DE",
+                appliedPoint = de, keepLastExpired = true,
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, unknown.action)
+        assertEquals(GpsSpoofPolicy.Standing.WAITING_EXIT, unknown.standing)
+        // Connected settled on a no-point country past the
+        // bound: restore and name the country state.
+        val noPoint = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                country = "AQ", appliedIdentity = "follow:DE",
+                appliedPoint = de, keepLastExpired = true,
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, noPoint.action)
+        assertEquals(
+            GpsSpoofPolicy.Standing.NO_POINT_FOR_COUNTRY,
+            noPoint.standing,
+        )
+        // A hold gap past the bound stands down the same way.
+        val held = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                hold = true, country = "",
+                appliedIdentity = "follow:DE", appliedPoint = de,
+                keepLastExpired = true,
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.RESTORE, held.action)
+        assertEquals(
+            GpsSpoofPolicy.Standing.WAITING_CONNECTION,
+            held.standing,
+        )
+        // Inside the bound the same gaps still keep.
+        val gap = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                country = "AQ", appliedIdentity = "follow:DE",
+                appliedPoint = de,
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.KEEP, gap.action)
+    }
+
+    @Test
+    fun gapKeepNamesLocationOffAndPickedHasNoCountry() {
+        val off = GpsSpoofPolicy.decide(
+            follow,
+            facts(
+                country = "", appliedIdentity = "follow:DE",
+                appliedPoint = CountryCoordinates.pointOf("DE"),
+                locationEnabled = false,
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.KEEP, off.action)
+        assertEquals(GpsSpoofPolicy.Standing.LOCATION_OFF, off.standing)
+        val keptPicked = GpsSpoofPolicy.decide(
+            picked,
+            facts(
+                hold = true, country = "",
+                appliedIdentity = "picked", appliedPoint = pickedPoint,
+            ),
+        )
+        assertEquals(GpsSpoofPolicy.Action.KEEP, keptPicked.action)
+        assertEquals("", keptPicked.country)
     }
 
     @Test

@@ -314,9 +314,22 @@ object Announcements {
                     )
                     return nextEligible(context, currentVersion, now)
                 }
-                cached = mergeEntries(
-                    bundledEntries, parse(response.body),
-                )
+                // A broken fetched file never overwrites the
+                // standing cache: wrong shape, or entries
+                // present with none parseable, keeps the last
+                // good file and retries on the failure
+                // throttle instead of silencing announcements
+                // for the full check interval. A well-shaped
+                // empty list is the maintainer retiring every
+                // plain entry and stands.
+                val fetched = parseFetched(response.body)
+                if (fetched == null) {
+                    AnnouncementPrefs.setNextCheckMs(
+                        context, now + RETRY_INTERVAL_MS,
+                    )
+                    return nextEligible(context, currentVersion, now)
+                }
+                cached = mergeEntries(bundledEntries, fetched)
                 AnnouncementPrefs.saveCachedBody(context, response.body)
                 AnnouncementPrefs.setNextCheckMs(
                     context, now + CHECK_INTERVAL_MS,
@@ -407,32 +420,54 @@ object Announcements {
      * with an announcements list; a bare list is accepted too.
      * Broken entries are skipped, never fatal.
      */
-    fun parse(body: String): List<Announcement> {
+    fun parse(body: String): List<Announcement> =
+        parseFetched(body) ?: emptyList()
+
+    /**
+     * Fetched-file verdict, pure and unit-tested: the parsed
+     * entries when the file shape stands, null when it is
+     * broken. Broken is unparseable JSON, a root that is
+     * neither a list nor an object holding an announcements
+     * list, or a nonempty list where no entry parses. The
+     * cap keeps the newest entries: the file appends newest
+     * last and selection reads newest first, so keeping the
+     * first twenty made every entry past them unreachable
+     * forever. The body cap bounds the scan.
+     */
+    fun parseFetched(body: String): List<Announcement>? {
         val array: JSONArray = runCatching {
             val trimmed = body.trim()
             if (trimmed.startsWith("[")) JSONArray(trimmed)
             else JSONObject(trimmed).optJSONArray("announcements")
-                ?: JSONArray()
-        }.getOrDefault(JSONArray())
+                ?: return null
+        }.getOrElse { return null }
         val entries = ArrayList<Announcement>()
-        for (i in 0 until minOf(array.length(), MAX_ENTRIES)) {
+        for (i in 0 until array.length()) {
             val entry = array.optJSONObject(i) ?: continue
-            parseEntry(entry)?.let { entries.add(it) }
+            parseEntry(entry)?.let {
+                entries.add(it)
+                if (entries.size > MAX_ENTRIES) entries.removeAt(0)
+            }
         }
+        if (array.length() > 0 && entries.isEmpty()) return null
         return entries
     }
 
+    /** JSON text or empty: a JSON null is the field saying nothing, never the word null shown to the user, and a number or boolean is not text either. */
+    private fun optText(entry: JSONObject, key: String): String =
+        (entry.opt(key) as? String).orEmpty()
+
     private fun parseEntry(entry: JSONObject): Announcement? {
-        val id = entry.optString("id").trim()
+        val id = optText(entry, "id").trim()
         if (!ID_SHAPE.matches(id)) return null
-        val bodyFa = clean(entry.optString("body_fa"), MAX_TEXT)
-        val bodyEn = clean(entry.optString("body_en"), MAX_TEXT)
-        val bodyZh = clean(entry.optString("body_zh"), MAX_TEXT)
-        val bodyRu = clean(entry.optString("body_ru"), MAX_TEXT)
+        val bodyFa = clean(optText(entry, "body_fa"), MAX_TEXT)
+        val bodyEn = clean(optText(entry, "body_en"), MAX_TEXT)
+        val bodyZh = clean(optText(entry, "body_zh"), MAX_TEXT)
+        val bodyRu = clean(optText(entry, "body_ru"), MAX_TEXT)
         if (bodyFa.isEmpty() && bodyEn.isEmpty() &&
             bodyZh.isEmpty() && bodyRu.isEmpty()
         ) return null
-        val link = entry.optString("link_url").trim()
+        val link = optText(entry, "link_url").trim()
             .takeIf { isHttps(it) }.orEmpty()
         // The connection gate: absent is no gate. A present
         // value must be a whole number inside the cap, in the
@@ -468,26 +503,26 @@ object Announcements {
         }
         return Announcement(
             id = id,
-            titleFa = clean(entry.optString("title_fa"), MAX_TITLE),
-            titleEn = clean(entry.optString("title_en"), MAX_TITLE),
+            titleFa = clean(optText(entry, "title_fa"), MAX_TITLE),
+            titleEn = clean(optText(entry, "title_en"), MAX_TITLE),
             bodyFa = bodyFa,
             bodyEn = bodyEn,
             linkUrl = link,
             linkLabelFa = if (link.isEmpty()) ""
-            else clean(entry.optString("link_label_fa"), MAX_LABEL),
+            else clean(optText(entry, "link_label_fa"), MAX_LABEL),
             linkLabelEn = if (link.isEmpty()) ""
-            else clean(entry.optString("link_label_en"), MAX_LABEL),
-            titleZh = clean(entry.optString("title_zh"), MAX_TITLE),
+            else clean(optText(entry, "link_label_en"), MAX_LABEL),
+            titleZh = clean(optText(entry, "title_zh"), MAX_TITLE),
             bodyZh = bodyZh,
             linkLabelZh = if (link.isEmpty()) ""
-            else clean(entry.optString("link_label_zh"), MAX_LABEL),
-            titleRu = clean(entry.optString("title_ru"), MAX_TITLE),
+            else clean(optText(entry, "link_label_zh"), MAX_LABEL),
+            titleRu = clean(optText(entry, "title_ru"), MAX_TITLE),
             bodyRu = bodyRu,
             linkLabelRu = if (link.isEmpty()) ""
-            else clean(entry.optString("link_label_ru"), MAX_LABEL),
-            expiresAtMs = parseExpiry(entry.optString("expires_at").trim()),
-            minVersion = clean(entry.optString("min_version"), 32),
-            maxVersion = clean(entry.optString("max_version"), 32),
+            else clean(optText(entry, "link_label_ru"), MAX_LABEL),
+            expiresAtMs = parseExpiry(optText(entry, "expires_at").trim()),
+            minVersion = clean(optText(entry, "min_version"), 32),
+            maxVersion = clean(optText(entry, "max_version"), 32),
             minSuccessfulConnections = minConnections,
             dismissDelaySeconds = dismissDelay,
             action = action,

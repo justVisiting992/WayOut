@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the WayOut project
 package app.wayout
 
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -157,6 +158,24 @@ class BidiPolicyTest {
             counter + " " + iso("MB"),
             BidiPolicy.isolateLatinRuns(counter + " MB"),
         )
+    }
+
+    @Test
+    fun updatersAnnouncementAndSpeedServerKeepIsolates() {
+        val candidates = listOf(
+            File("src/main/java/app/wayout/MainActivity.kt"),
+            File("app/src/main/java/app/wayout/MainActivity.kt"),
+        )
+        val main = candidates.first { it.exists() }.readText()
+        // Connections value updaters rewrite with the same
+        // isolates the first paint stood.
+        assertTrue(main.contains("L10n.isolateRtl("))
+        assertTrue(main.contains("latest.activeCount,"))
+        // A remote announcement title and the speed test
+        // server parts ride isolates at their seams.
+        assertTrue(main.contains("BidiPolicy.isolateLatinRuns(title)"))
+        assertTrue(main.contains("joinToString(\" \u00b7 \") { L10n.isolate(it) }"))
+        assertTrue(main.contains("serverView.text = L10n.isolate(chipProvider.label)"))
     }
 
     @Test

@@ -25,10 +25,12 @@ import javax.net.ssl.SSLSocketFactory
  *   resolution rides in the serving config. The caller
  *   refuses while not connected, so a remote test can never
  *   dial a resolver direct beside a dead tunnel. Plain and
- *   tcp:// servers on port 53 meet the core's port-53
- *   hijack there, so that leg proves the resolution road,
- *   not the named server in isolation; DoH legs chain to
- *   the named endpoint itself.
+ *   tcp:// servers on port 53 would meet the core's port-53
+ *   hijack there and be answered by the serving config's
+ *   resolver, not the named server, so that leg reports
+ *   unsupported instead of a false success for a dead or
+ *   merely staged server; DoH and non-53 tcp:// legs chain
+ *   to the named endpoint itself.
  * - Domestic servers are dialed direct from this app's own
  *   process, which Android keeps outside its own VPN, the
  *   same direct road the domestic-dns rule gives the core.
@@ -47,8 +49,36 @@ object DnsTest {
     private const val TEST_NAME = "example.com"
     private const val TIMEOUT_MS = 5_000
 
+    /**
+     * Whether a remote test of [server] would be answered by
+     * the serving core's port-53 hijack (DnsConfig) instead
+     * of the named server: a plain server, whose road here is
+     * UDP port 53, and any tcp:// or https:// authority on
+     * port 53. Pure, unit tested. Such a test cannot prove
+     * the named server, staged or applied, so [testRemote]
+     * reports it unsupported, the result shape the UI already
+     * words as cannot-test.
+     */
+    fun remoteRoadIsHijacked(server: String): Boolean {
+        val lower = server.lowercase()
+        return when {
+            lower.startsWith("tcp://") ->
+                splitAuthority(server.substring(6).substringBefore('/'), 53)
+                    .second == 53
+            lower.startsWith("https://") ->
+                splitAuthority(
+                    server.substring(8).substringBefore('/'), 443,
+                ).second == 53
+            lower.startsWith("quic://") -> false
+            else -> true
+        }
+    }
+
     /** Remote leg through the serving SOCKS inbound. Caller gates on connected. */
     fun testRemote(server: String): Result = runCatching {
+        if (remoteRoadIsHijacked(server)) {
+            return Result(false, 0, 0, unsupported = true)
+        }
         val start = System.nanoTime()
         val answers = when {
             server.startsWith("https://") -> doh(server, viaSocks = true)

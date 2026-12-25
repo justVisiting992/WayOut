@@ -27,8 +27,12 @@ object FlagWashPolicy {
     /** Text column cap as a fraction of the card width. */
     const val TEXT_WIDTH_FRACTION = 0.68f
 
-    /** Country-change crossfade, instant under reduced motion. */
-    const val CROSSFADE_MS = 250L
+    /**
+     * Country-change crossfade on the shared fade token,
+     * instant under reduced motion. One token for every
+     * fade, never a private duration beside it.
+     */
+    const val CROSSFADE_MS = DesignTokens.Motion.FadeMs
 
     /** Gradient stop positions, start edge to trailing end. */
     val STOP_POSITIONS = floatArrayOf(0.38f, 0.55f, 0.78f, 1f)

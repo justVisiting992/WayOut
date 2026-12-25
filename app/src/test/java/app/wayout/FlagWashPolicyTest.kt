@@ -2,8 +2,10 @@
 // Copyright (C) 2026 the WayOut project
 package app.wayout
 
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -78,6 +80,27 @@ class FlagWashPolicyTest {
             FlagWashPolicy.flagAlphas(false, 320).last() <
                 FlagWashPolicy.flagAlphas(true, 320).last(),
         )
+    }
+
+    @Test
+    fun crossfadeRidesFadeTokenAndUnknownFallsBack() {
+        assertEquals(
+            DesignTokens.Motion.FadeMs,
+            FlagWashPolicy.CROSSFADE_MS,
+        )
+        val candidates = listOf(
+            File("src/main/java/app/wayout/FlagWashView.kt"),
+            File("app/src/main/java/app/wayout/FlagWashView.kt"),
+        )
+        val view = candidates.first { it.exists() }.readText()
+        // Cleanup on the animator end, never a timed post
+        // the OS scale can outrun or strand.
+        assertTrue(view.contains("onAnimationEnd"))
+        assertFalse(view.contains("postDelayed"))
+        // A code with no asset reports unavailable so the
+        // caller restores the flag emoji.
+        assertTrue(view.contains("unavailableCode = clean"))
+        assertTrue(view.contains("fun isShowing(code: String?)"))
     }
 
     @Test

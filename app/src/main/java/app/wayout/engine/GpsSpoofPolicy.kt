@@ -80,6 +80,12 @@ object GpsSpoofPolicy {
         val appliedPoint: Point?,
         val locationEnabled: Boolean = true,
         val proxyOrSplit: Boolean = false,
+        // The keep-last gap has outlived its bound: the
+        // applied point is no longer a bridge over a switch
+        // or recovery gap, it is a claim nothing proves.
+        // The caller owns the clock; the policy owns the
+        // verdict that an expired gap stands down.
+        val keepLastExpired: Boolean = false,
     )
 
     enum class Action { APPLY, KEEP, RESTORE, NONE }
@@ -120,15 +126,30 @@ object GpsSpoofPolicy {
         // exit is momentarily unproven keeps the point it
         // proved, instead of flashing the real location
         // mid-switch. Only disable, role loss, proxy or
-        // split, and session end restore.
+        // split, and session end restore. The gap is
+        // bounded, though: a connected session whose exit
+        // stays unknown, or settles on a country with no
+        // point, is a terminal state, not a gap, and past
+        // the bound the point stands down by name instead
+        // of claiming applied forever. Location off names
+        // itself here too: providers standing with no fixes
+        // flowing is not applied, gap or not.
         fun keepLast(standing: Standing): Decision? =
-            if (facts.sessionStanding && facts.appliedIdentity != null &&
+            if (!facts.keepLastExpired && facts.sessionStanding &&
+                facts.appliedIdentity != null &&
                 facts.appliedPoint != null
             ) {
                 Decision(
-                    Action.KEEP, standing, facts.appliedPoint,
+                    Action.KEEP,
+                    if (facts.locationEnabled) standing
+                    else Standing.LOCATION_OFF,
+                    facts.appliedPoint,
                     facts.appliedIdentity,
-                    facts.appliedIdentity.removePrefix("follow:"),
+                    if (facts.appliedIdentity.startsWith("follow:")) {
+                        facts.appliedIdentity.removePrefix("follow:")
+                    } else {
+                        ""
+                    },
                 )
             } else {
                 null

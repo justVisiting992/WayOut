@@ -109,11 +109,36 @@ class AdaptivePolicyTest {
         // Short landscape stands the graph down, counters and
         // every card still stand.
         assertEquals(0, AdaptivePolicy.fit(400f, 1f, true).graphDp)
-        // Large font demotes one tier.
+        // Large font demotes by its size: one tier at 1.3,
+        // two at 1.5, three at 1.75 and beyond.
         assertEquals(
             AdaptivePolicy.fit(700f, 1f, false).keyDp,
             AdaptivePolicy.fit(900f, 1.3f, false).keyDp,
         )
+        assertEquals(104, AdaptivePolicy.fit(900f, 1.5f, false).keyDp)
+        assertEquals(88, AdaptivePolicy.fit(900f, 1.75f, false).keyDp)
+        assertEquals(88, AdaptivePolicy.fit(900f, 2f, false).keyDp)
+        // Reserved insets and banner come out of the window
+        // before tiers stand: 900 minus 100 reserved cannot
+        // carry the 820 tall budget, so the mid tier stands.
+        assertEquals(
+            128,
+            AdaptivePolicy.fit(900f, 1f, false, reservedDp = 100f).keyDp,
+        )
+        assertEquals(
+            184,
+            AdaptivePolicy.fit(900f, 1f, false, reservedDp = 80f).keyDp,
+        )
+        // Below micro the sub-micro tier stands, and below
+        // that the page scrolls instead of clipping.
+        val subMicro = AdaptivePolicy.fit(360f, 1f, false)
+        assertEquals(32, subMicro.touchDp)
+        assertFalse(subMicro.scrollFallback)
+        assertTrue(AdaptivePolicy.fit(320f, 1f, false).scrollFallback)
+        // A large font whose demotion runs past sub-micro
+        // scrolls too: grown text rows overflow it.
+        assertTrue(AdaptivePolicy.fit(360f, 2f, false).scrollFallback)
+        assertFalse(AdaptivePolicy.fit(900f, 1f, false).scrollFallback)
     }
 
     @Test
@@ -153,13 +178,17 @@ class AdaptivePolicyTest {
         )
         val main = candidates.first { it.exists() }.readText()
         assertTrue(main.contains("neonShadow(5, wordColor, 140, 65)"))
-        assertTrue(main.contains("setGradientPositions(floatArrayOf(0f, 0.55f, 1f))"))
+        assertTrue(main.contains("floatArrayOf(0f, 0.55f, 1f)"))
+        assertFalse(main.contains("setGradientPositions"))
         assertTrue(main.contains("AdaptivePolicy.Ambient.STATIC"))
         assertTrue(main.contains("AdaptivePolicy.Ambient.FULL"))
         assertTrue(main.contains("AdaptivePolicy.typeFactor"))
         assertTrue(main.contains("isPowerSaveMode"))
         assertTrue(main.contains("isLowRamDevice"))
-        assertTrue(main.contains("No scroll on the main page"))
+        // Scroll only below sub-micro, at the tier budget.
+        assertTrue(main.contains("mainFit.scrollFallback"))
+        assertTrue(main.contains("reservedDp = mainReservedDp()"))
+        assertTrue(main.contains("mainFit.budgetDp(mainTwoColumn)"))
         assertFalse(main.contains("rightScroll"))
         // Targets shrink only through the fit tier, traffic
         // weight no longer balloons the card on tall phones.

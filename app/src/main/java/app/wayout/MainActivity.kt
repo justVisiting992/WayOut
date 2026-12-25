@@ -231,9 +231,19 @@ class MainActivity : Activity() {
     private lateinit var statusRow: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var notifNote: LinearLayout
-    // Dismissed for this connection only: reset while Off, so the
-    // next connect can remind once without nagging mid-session.
+    // Dismissed for this connection only: re-armed while Off
+    // and whenever the power intent generation moves, so a
+    // tile disconnect and reconnect while this activity was
+    // stopped (Off never observed here) still reminds once
+    // on the next connect without nagging mid-session.
     private var notifNoteDismissed: Boolean = preservedNotifDismissed
+    private var notifDismissedPowerGen: Int =
+        preservedNotifDismissedPowerGen
+    // Last ambient level the rings and hero key were driven
+    // with: a battery saver toggle mid-session re-reads on
+    // the refresh cadence instead of waiting for a phase
+    // change that may never come while connected.
+    private var lastAmbientLevel: AdaptivePolicy.Ambient? = null
     // The connected state's rings around the key: the calm breathing
     // pulse and the one-shot burst on entering CONNECTED. Both are
     // PulseRingViews animated through view properties only.
@@ -785,11 +795,57 @@ class MainActivity : Activity() {
     /** One vertical rhythm, by height class: 8, 12 or 16dp. */
     private fun mainGap(): Int = layoutDp(mainFit.gapDp)
 
-    /** Main fit tier for this window, font scale and shape. */
-    private val mainFit: AdaptivePolicy.Fit
-        get() = AdaptivePolicy.fit(
-            windowHeightDp, resources.configuration.fontScale, mainLayoutTwoColumn,
+    /**
+     * Height the fit budget cannot spend, in dp: the system
+     * bar and cutout insets the root padding adds, plus the
+     * notification banner while it can stand (permission
+     * denied and not dismissed: its close target plus
+     * padding and one gap). Reserving only while the banner
+     * can stand keeps the granted phone on its exact tier;
+     * a dismissal or grant mid-session keeps the tier until
+     * recreation, so the stack never jumps under the user.
+     */
+    private fun mainReservedDp(): Float {
+        val density = resources.displayMetrics.density
+        val insetsPx = if (Build.VERSION.SDK_INT >= 30) {
+            val bars = windowManager.currentWindowMetrics.windowInsets
+                .getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout(),
+                )
+            bars.top + bars.bottom
+        } else if (lastBarInsetsPx[1] + lastBarInsetsPx[3] > 0) {
+            lastBarInsetsPx[1] + lastBarInsetsPx[3]
+        } else {
+            fun dimen(name: String): Int {
+                val id = resources.getIdentifier(name, "dimen", "android")
+                return if (id > 0) {
+                    resources.getDimensionPixelSize(id)
+                } else {
+                    0
+                }
+            }
+            dimen("status_bar_height") + dimen("navigation_bar_height")
+        }
+        val bannerDp = if (!notificationsGranted() &&
+            !notifNoteDismissed
+        ) {
+            72f
+        } else {
+            0f
+        }
+        return insetsPx / density + bannerDp
+    }
+
+    /** Main fit tier for this window, chosen once at build. */
+    private val mainFit: AdaptivePolicy.Fit by lazy {
+        AdaptivePolicy.fit(
+            windowHeightDp,
+            resources.configuration.fontScale,
+            mainLayoutTwoColumn,
+            reservedDp = mainReservedDp(),
         )
+    }
 
     /** The hero key's laid-out size in px, set from its measured section. */
     private var keySizePx: Int = 0
@@ -864,13 +920,30 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
         // Default one column (every portrait window, tablet
-        // included) and two columns alike: nothing scrolls.
-        // No scroll on the main page, any window (user order
-        // 2026-12-25): fit tiers step every section minimum
-        // down and weights absorb the rest, so header, key,
-        // status, traffic, country and footer all stand on
-        // one screen, small phones and large fonts included.
-        val mainOuter: View = root
+        // included) and two columns alike: fit tiers step
+        // every section minimum down and weights absorb the
+        // rest, so header, key, status, traffic, country and
+        // footer stand on one screen, small phones and large
+        // fonts included (user order 2026-12-25). Only below
+        // the sub-micro tier, where no tier budgets under the
+        // window inside its bars and banner, does the page
+        // scroll at the tier's budget height instead of
+        // clipping the footer off a split-screen sliver.
+        val mainOuter: View = if (mainFit.scrollFallback) {
+            ScrollView(this).apply {
+                isFillViewport = true
+                isVerticalScrollBarEnabled = false
+                addView(
+                    root,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        layoutDp(mainFit.budgetDp(mainTwoColumn)),
+                    ),
+                )
+            }
+        } else {
+            root
+        }
         mainOuter.background = ambientBackground()
         // Side margins by width class, with a readable content cap:
         // 600dp in one column, 1040dp across two. Insets add once,
@@ -1172,6 +1245,13 @@ class MainActivity : Activity() {
                     }
                     glowBack.translationY = -size * 0.06f
                     glowFront.translationY = -size * 0.06f
+                    // The gradient radius is baked in px at
+                    // creation: a tap that reweights the stack
+                    // resizes the key, and the standing glow
+                    // must re-bake at the new size instead of
+                    // keeping the old tap's radius.
+                    val shownGlow = if (glowOnFront) glowFront else glowBack
+                    shownGlow.background = glowDrawable(glowColorShown)
                 }
             }
         }
@@ -1331,6 +1411,8 @@ class MainActivity : Activity() {
             setOnClickListener {
                 notifNoteDismissed = true
                 preservedNotifDismissed = true
+                notifDismissedPowerGen = Engine.powerIntentGeneration()
+                preservedNotifDismissedPowerGen = notifDismissedPowerGen
                 refresh()
             }
         }
@@ -1667,7 +1749,12 @@ class MainActivity : Activity() {
         flagWashView = FlagWashView(
             this, palette.surface, darkMode, densityDpi,
             dp(DesignTokens.Radius.Card).toFloat(),
-        )
+        ).apply {
+            // No bundled asset for the code: repaint so the
+            // country value takes its flag emoji back instead
+            // of standing flagless over a plain card.
+            onUnavailable = { refresh() }
+        }
         countryCard.addView(
             flagWashView,
             FrameLayout.LayoutParams(
@@ -2052,8 +2139,37 @@ class MainActivity : Activity() {
         scheduleBatteryRechecks()
         // Returning from Developer options: the mock app
         // check is a read, rechecked on resume so the
-        // Location standing line corrects itself.
+        // Location standing line corrects itself. A fresh
+        // grant also reconciles at once: picking WayOut as
+        // the mock app while connected must apply the spoof
+        // on return, not wait for the next exit change
+        // while the line reads applying forever.
         gpsStandingRefresh?.invoke()
+        reconcileGpsOnReturn()
+    }
+
+    private fun reconcileGpsOnReturn() {
+        if (!Engine.gpsEnabled(this)) return
+        val sessionStanding = Engine.phase != Engine.Phase.OFF &&
+            Engine.phase != Engine.Phase.FAILED
+        if (!sessionStanding) {
+            if (GpsSpoof.standing ==
+                GpsSpoofPolicy.Standing.APPLIED
+            ) {
+                runCatching { GpsSpoof.reconcileNoSession(this) }
+            }
+            return
+        }
+        if (GpsSpoof.isMockApp(this) &&
+            GpsSpoof.standing != GpsSpoofPolicy.Standing.APPLIED
+        ) {
+            runCatching {
+                startForegroundService(
+                    Intent(this, WayOutVpnService::class.java)
+                        .setAction(WayOutVpnService.ACTION_GPS_RECONCILE),
+                )
+            }
+        }
     }
 
     private fun refreshBatteryEntry() {
@@ -2240,8 +2356,22 @@ class MainActivity : Activity() {
             Engine.Phase.TESTING, Engine.Phase.PROVING -> FieldMode.CONNECTING
             else -> FieldMode.OFF
         }
-        if (!force && !entering && phase == lastRingPhase &&
-            fieldTarget == fieldMode
+        // Ambient level re-read on every refresh: battery
+        // saver or low RAM toggled mid-session stands the
+        // pulse, field and hero still (or wakes them) at
+        // once, not at the next phase change.
+        val ambient = ambientLevel()
+        val ambientChanged = ambient != lastAmbientLevel
+        if (ambientChanged) {
+            lastAmbientLevel = ambient
+            if (::heroKey.isInitialized) {
+                heroKey.setAmbientStatic(
+                    ambient == AdaptivePolicy.Ambient.STATIC,
+                )
+            }
+        }
+        if (!force && !entering && !ambientChanged &&
+            phase == lastRingPhase && fieldTarget == fieldMode
         ) return
         lastRingPhase = phase
         if (phase != Engine.Phase.CONNECTED) {
@@ -2259,7 +2389,9 @@ class MainActivity : Activity() {
             }
             startPulse()
         }
-        if (force || fieldTarget != fieldMode) startField(fieldTarget)
+        if (force || ambientChanged || fieldTarget != fieldMode) {
+            startField(fieldTarget)
+        }
     }
 
     /**
@@ -2712,14 +2844,20 @@ class MainActivity : Activity() {
                 if (keySizePx > 0) keySizePx
                 else dp(DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
             ).toFloat() / 2f
-            colors = intArrayOf(
-                Color.argb(alphas[0], Color.red(color), Color.green(color), Color.blue(color)),
-                Color.argb(alphas[1], Color.red(color), Color.green(color), Color.blue(color)),
-                Color.TRANSPARENT,
+            // Three stops with their positions in the one
+            // founded call (setColors with offsets, API 29,
+            // the app floor): the middle stop carries the
+            // falloff so a low bit depth panel does not band
+            // the wash. GradientDrawable has no separate
+            // positions setter.
+            setColors(
+                intArrayOf(
+                    Color.argb(alphas[0], Color.red(color), Color.green(color), Color.blue(color)),
+                    Color.argb(alphas[1], Color.red(color), Color.green(color), Color.blue(color)),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
             )
-            // Three stops: the middle carries the falloff so a
-            // low bit depth panel does not band the wash.
-            setGradientPositions(floatArrayOf(0f, 0.55f, 1f))
         }
     }
 
@@ -2730,7 +2868,23 @@ class MainActivity : Activity() {
      * overlap mid-fade is a true blend, not a dip.
      */
     private fun setGlow(color: Int, animate: Boolean) {
-        if (color == glowColorShown) return
+        if (color == glowColorShown) {
+            // Same color, but a cancelled crossfade (stop, a
+            // rapid tap back) can leave both washes partway:
+            // with no animator running, settle the alphas
+            // instead of standing stale under the key.
+            if (glowAnimator?.isRunning != true &&
+                ::glowFront.isInitialized && ::glowBack.isInitialized
+            ) {
+                val shownGlow = if (glowOnFront) glowFront else glowBack
+                val hiddenGlow = if (glowOnFront) glowBack else glowFront
+                if (shownGlow.alpha != 1f || hiddenGlow.alpha != 0f) {
+                    shownGlow.alpha = 1f
+                    hiddenGlow.alpha = 0f
+                }
+            }
+            return
+        }
         glowColorShown = color
         val incoming = if (glowOnFront) glowBack else glowFront
         val outgoing = if (glowOnFront) glowFront else glowBack
@@ -3282,18 +3436,33 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // The notification banner lives only while connecting or
-        // connected with the permission denied (issue 2), below
-        // the status row. Granted, dismissed or Off all hide it;
-        // Off also re-arms it for the next connection.
-        if (displayPhase == Engine.Phase.OFF) {
+        // The notification banner lives while connecting,
+        // connected or held after a failure with the
+        // permission denied (issue 2), below the status row:
+        // the kill switch hold is exactly when the missing
+        // persistent notification matters. Granted, dismissed
+        // or Off all hide it. Off re-arms it, and so does a
+        // moved power intent generation: a tile disconnect
+        // and reconnect while this activity was stopped never
+        // showed Off here, and the dismissal from the old
+        // connection must not silence the new one.
+        if (displayPhase == Engine.Phase.OFF ||
+            (notifNoteDismissed &&
+                Engine.powerIntentGeneration() !=
+                notifDismissedPowerGen)
+        ) {
             notifNoteDismissed = false
             preservedNotifDismissed = false
+            notifDismissedPowerGen = -1
+            preservedNotifDismissedPowerGen = -1
         }
         if (::notifNote.isInitialized) {
+            val held = failed && Engine.blockingHold
             setVisibilityIfChanged(
                 notifNote,
-                if ((connecting || connected) && !notificationsGranted() && !notifNoteDismissed) {
+                if ((connecting || connected || held) &&
+                    !notificationsGranted() && !notifNoteDismissed
+                ) {
                     View.VISIBLE
                 } else {
                     View.GONE
@@ -3546,7 +3715,7 @@ class MainActivity : Activity() {
                 Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
                 selected != null && washCode == FlagWashPolicy.normalize(
                     Engine.selectedCountryCode,
-                ) -> selected.name
+                ) && flagWashView.isShowing(washCode) -> selected.name
                 selected != null -> "${selected.flag} ${selected.name}"
                 Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic \u00b7 checked first"
                 subscriptionLabel() != null -> subscriptionLabel()!!
@@ -4360,9 +4529,13 @@ class MainActivity : Activity() {
                 1f,
             )
             val distancePx = kotlin.math.abs(deltaPx).toFloat()
+            // Fullscreen token only for a sheet that can
+            // actually grow: with maxLift at zero, settling
+            // back to rest met target >= max and took the
+            // long fullscreen duration for a short landing.
+            val growing = maxLiftPx > 0f && targetLiftPx >= maxLiftPx
             val baseMs = when {
-                targetLiftPx >= maxLiftPx ->
-                    DesignTokens.Motion.FullscreenMs
+                growing -> DesignTokens.Motion.FullscreenMs
                 leaving -> DesignTokens.Motion.SheetExitMs
                 else -> DesignTokens.Motion.SettleMaxMs
             }
@@ -4381,8 +4554,7 @@ class MainActivity : Activity() {
             settleScroller = OverScroller(
                 this@MainActivity,
                 when {
-                    targetLiftPx >= maxLiftPx ->
-                        DesignTokens.Motion.emphasized()
+                    growing -> DesignTokens.Motion.emphasized()
                     leaving ->
                         DesignTokens.Motion.emphasizedAccelerate()
                     else -> DesignTokens.Motion.emphasizedDecelerate()
@@ -4730,16 +4902,17 @@ class MainActivity : Activity() {
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            // Height is the tallest page, measured even while
-            // GONE, so the slide never jumps the sheet height.
-            var maxHeight = 0
-            for (page in pages) {
-                measureChild(page, widthMeasureSpec, heightMeasureSpec)
-                maxHeight = maxOf(maxHeight, page.measuredHeight)
-            }
+            // Height is the standing page alone. Measuring
+            // the GONE page too made the pager as tall as the
+            // taller tab, so the shorter tab stood over a
+            // blank scroll of the other tab's height, and
+            // every layout pass paid to measure a hidden
+            // connections list nobody could see.
+            val page = pages[currentPage]
+            measureChild(page, widthMeasureSpec, heightMeasureSpec)
             setMeasuredDimension(
                 resolveSize(suggestedMinimumWidth, widthMeasureSpec),
-                resolveSize(maxHeight, heightMeasureSpec),
+                resolveSize(page.measuredHeight, heightMeasureSpec),
             )
         }
 
@@ -4766,18 +4939,27 @@ class MainActivity : Activity() {
             // end side going forward in LTR, start side in RTL.
             val sign = if (forward != rtl) 1f else -1f
             val generation = ++transitionGeneration
+            // A rapid second tap reverses mid-slide: both
+            // pages keep the translations they stand at and
+            // slide back from there. Snapping the incoming
+            // page to a full width teleported it across the
+            // sheet before it slid.
+            val toWasVisible = to.visibility == View.VISIBLE
             pages.forEach { it.animate().cancel() }
             currentPage = index
             onPageChanged(index)
             markA11y(index)
             to.visibility = View.VISIBLE
+            // Height is the incoming page from this frame,
+            // not from the slide's end.
+            requestLayout()
             if (!animate || !ValueAnimator.areAnimatorsEnabled() || width == 0) {
                 from.visibility = View.GONE
                 from.translationX = 0f
                 to.translationX = 0f
                 return
             }
-            to.translationX = sign * width
+            if (!toWasVisible) to.translationX = sign * width
             from.animate().translationX(-sign * width)
                 .setDuration(DesignTokens.Motion.TabMs)
                 .setInterpolator(DesignTokens.Motion.emphasized())
@@ -7020,7 +7202,14 @@ class MainActivity : Activity() {
         val panel = session.panel
         val title = entry.title(L10n.language).ifEmpty { L10n.t("Announcement") }
         val titleView = TextView(this).apply {
-            text = title
+            // A remote title never passed L10n: its Latin
+            // tokens ride isolates in a Persian title, the
+            // same road every local string takes.
+            text = if (L10n.isFa) {
+                BidiPolicy.isolateLatinRuns(title)
+            } else {
+                title
+            }
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             // On the flowing glow, onPrimary is the readable
@@ -8420,6 +8609,10 @@ class MainActivity : Activity() {
                 savedPassword = Engine.lanPassword(this@MainActivity),
                 savedPort = Engine.lanPort(this@MainActivity),
             )
+            val vpnModeChanged =
+                stagedVpnMode != Engine.isVpnMode(this@MainActivity)
+            val perAppChanged =
+                stagedPerAppEnabled != Engine.perAppEnabled(this@MainActivity)
             val networkSettingsChanged =
                 stagedRoutingEnabled != Engine.routingEnabled(this@MainActivity) ||
                     stagedBypassLan != Engine.bypassLan(this@MainActivity) ||
@@ -8474,11 +8667,21 @@ class MainActivity : Activity() {
             // once here, so turning it off never waits.
             val gpsSettingsChanged =
                 stagedGpsEnabled != Engine.gpsEnabled(this@MainActivity)
-            if (gpsSettingsChanged) {
-                Engine.setGpsSpoofing(
-                    this@MainActivity, stagedGpsEnabled,
-                    GpsSpoofPolicy.Source.FOLLOW_EXIT, "", "",
-                )
+            // The mode seam: GPS stands down in proxy or split
+            // mode, so a mode or split change with GPS on must
+            // reconcile too, even when the GPS switch itself
+            // never moved. Without this the spoof kept
+            // standing in the mode that forbids it, or stayed
+            // down after returning to full VPN.
+            val gpsReconcileNeeded = gpsSettingsChanged ||
+                ((vpnModeChanged || perAppChanged) && stagedGpsEnabled)
+            if (gpsReconcileNeeded) {
+                if (gpsSettingsChanged) {
+                    Engine.setGpsSpoofing(
+                        this@MainActivity, stagedGpsEnabled,
+                        GpsSpoofPolicy.Source.FOLLOW_EXIT, "", "",
+                    )
+                }
                 val sessionStanding = Engine.phase != Engine.Phase.OFF &&
                     Engine.phase != Engine.Phase.FAILED
                 if (sessionStanding) {
@@ -8495,13 +8698,15 @@ class MainActivity : Activity() {
                 } else {
                     runCatching { GpsSpoof.reconcileNoSession(this@MainActivity) }
                 }
-                Engine.noteStep(
-                    if (stagedGpsEnabled) {
-                        "GPS spoofing saved, applies while connected"
-                    } else {
-                        "GPS spoofing turned off, real location restored"
-                    },
-                )
+                if (gpsSettingsChanged) {
+                    Engine.noteStep(
+                        if (stagedGpsEnabled) {
+                            "GPS spoofing saved, applies while connected"
+                        } else {
+                            "GPS spoofing turned off, real location restored"
+                        },
+                    )
+                }
             }
             preservedSettings = null
             unregisterOverlay(OverlayKind.SETTINGS)
@@ -9879,20 +10084,58 @@ class MainActivity : Activity() {
             "alidns" to "AliDNS",
             "custom" to "Manual",
         )
+        // Geo validity is read once per settings open: the
+        // parse walks the geo files and the status refresh
+        // runs on every routing toggle and bypass keystroke.
+        var dnsGeoValid: Boolean? = null
         fun refreshDnsStatus() {
-            val fakeDnsOn = stagedRoutingEnabled ||
-                ManualRouting.parse(stagedManualBypass).domainRules.isNotEmpty()
+            // FakeDNS truth, the serving road exactly:
+            // routing active is routing on AND geo valid
+            // (CoreManager), and manual names count only as
+            // direct scopes, geo-filtered and private-free
+            // (ManualRouting.directDomainScopes). A private
+            // or geosite-only manual list, or routing on
+            // over broken geo, stands no fakedns server and
+            // the line must not claim one.
+            val geoValid = dnsGeoValid
+                ?: GeoAssets.allValid(filesDir).also { dnsGeoValid = it }
+            val routingActive = stagedRoutingEnabled && geoValid
+            val manualScopes = ManualRouting.directDomainScopes(
+                ManualRouting.parse(stagedManualBypass),
+                includeGeo = routingActive,
+            )
+            val fakeDnsOn = routingActive || manualScopes.isNotEmpty()
+            // Staged marker: the line reads staged values, so
+            // while they differ from the saved ones it carries
+            // a star instead of posing as the standing
+            // configuration.
+            val dnsStaged =
+                stagedRoutingEnabled !=
+                    Engine.routingEnabled(this@MainActivity) ||
+                    stagedManualBypass !=
+                    Engine.manualBypass(this@MainActivity) ||
+                    stagedManualDnsMode !=
+                    Engine.manualDnsMode(this@MainActivity) ||
+                    stagedManualDnsCustom !=
+                    Engine.manualDnsCustom(this@MainActivity) ||
+                    stagedDomesticDnsMode !=
+                    Engine.domesticDnsMode(this@MainActivity) ||
+                    stagedDomesticDnsCustom !=
+                    Engine.domesticDnsCustom(this@MainActivity)
             // Label and value pairs ride RLI isolates:
             // the separator dot can never jump between a
             // Persian label and its Latin provider name.
-            dnsStatusLine.text = L10n.isolateRtl(
+            val statusText = L10n.isolateRtl(
                 L10n.t("Remote") + ": " +
                     dnsChoiceLabel(stagedManualDnsMode, remoteDnsChoices),
             ) + " · " + L10n.isolateRtl(
                 L10n.t("Domestic") + ": " +
                     dnsChoiceLabel(stagedDomesticDnsMode, domesticDnsChoices),
             ) + " · " +
-                L10n.t(if (fakeDnsOn) "FakeDNS on" else "FakeDNS off")
+                L10n.t(if (fakeDnsOn) "FakeDNS on" else "FakeDNS off") +
+                if (dnsStaged) " *" else ""
+            dnsStatusLine.text = statusText
+            dnsStatusLine.contentDescription = statusText
         }
         dnsStatusRefresh = { refreshDnsStatus() }
         fun dnsManualBox(
@@ -12793,7 +13036,7 @@ class MainActivity : Activity() {
                         // No stale results from the previous provider.
                         SpeedTest.select(provider, size)
                         resetResults()
-                        serverView.text = chipProvider.label
+                        serverView.text = L10n.isolate(chipProvider.label)
                     }
                 }
             }
@@ -13056,7 +13299,11 @@ class MainActivity : Activity() {
             if (state.serverColo.isNotEmpty()) serverParts.add(state.serverColo)
             if (state.serverSponsor.isNotEmpty()) serverParts.add(state.serverSponsor)
             serverParts.add(provider.label)
-            serverView.text = serverParts.joinToString(" · ")
+            // Each dynamic part is its own bidi unit: the
+            // separator dots cannot jump between a Persian
+            // city or sponsor and the Latin provider name.
+            serverView.text = serverParts
+                .joinToString(" · ") { L10n.isolate(it) }
             gauge.setState(state)
             // Tiles carry the live phase speed while it runs,
             // Bettbox's tile shape, then the final value. A
@@ -13414,37 +13661,47 @@ class MainActivity : Activity() {
             if (view.text?.toString() != value) view.text = value
         }
         fun render() {
-            // Never rebuild the list under a running card
-            // expand or collapse: the tick renders after.
-            if (System.currentTimeMillis() < animatingUntilMs) return
             val snapshot = Connections.snapshotAll()
             val active = snapshot.active
             val closed = snapshot.closed
             fun protoCount(rows: List<Connections.Entry>): Int = rows.count {
                 (tcpOn && it.network == "tcp") || (udpOn && it.network == "udp")
             }
+            // Chip style and the preserved choice land at
+            // once, even mid card animation: a chip tapped
+            // during an expand read stale until the next tick
+            // and lost its choice if the sheet closed first.
+            // Only the list rebuild waits the animation out.
             styleFilters(protoCount(active), protoCount(closed))
+            preservedConnectionsFilter = filter
+            preservedConnectionsTcp = tcpOn
+            preservedConnectionsUdp = udpOn
+            if (System.currentTimeMillis() < animatingUntilMs) return
             val shown = (if (filter == 0) active else closed)
                 .filter {
                     (tcpOn && it.network == "tcp") ||
                         (udpOn && it.network == "udp")
                 }
+            // Stable order signature: rows and groups sort
+            // by identity, never by rank. Totals move every
+            // second and rank swaps between two standing
+            // groups are not a structure change; folding the
+            // ranked order in rebuilt the whole list on a
+            // swap. The standing order holds until membership
+            // truly changes, values update in place.
             val baseStructure = buildString {
                 append(filter).append(tcpOn).append(udpOn)
                 append(Engine.exitCountry).append(Engine.activeName)
-                for (e in shown) {
+                for (e in shown.sortedBy { it.id }) {
                     append(e.id).append(e.uid).append(e.network)
                         .append(e.displayHost).append(e.remotePort)
                         .append(e.closed)
                 }
-                for (g in snapshot.groups) {
+                for (g in snapshot.groups.sortedBy { it.uid }) {
                     append(g.uid).append(g.packageName)
                 }
             }
             val structure = baseStructure + expandedApps.sorted()
-            preservedConnectionsFilter = filter
-            preservedConnectionsTcp = tcpOn
-            preservedConnectionsUdp = udpOn
             preservedConnectionsExpanded.clear()
             preservedConnectionsExpanded.addAll(expandedApps)
             // Same structure, or only the expanded set
@@ -13588,10 +13845,17 @@ class MainActivity : Activity() {
                 valueUpdaters.add { _ ->
                     latestGroupByUid[group.uid]
                         ?.let { latest ->
+                            // Updaters write the same isolates
+                            // the first paint stood: a raw
+                            // rewrite stripped them on the
+                            // first tick and the Persian row
+                            // reordered under the user.
                             setTextIfChanged(
                                 activeCountView,
-                                "${L10n.t("Active")} " +
-                                    latest.activeCount,
+                                L10n.isolateRtl(
+                                    "${L10n.t("Active")} " +
+                                        latest.activeCount,
+                                ),
                             )
                         }
                 }
@@ -13675,13 +13939,17 @@ class MainActivity : Activity() {
                                 )
                                 setTextIfChanged(
                                     totalView,
-                                    "$labelText " +
-                                        "${bytesText(latestTotal)} $arrow",
+                                    L10n.isolateRtl(
+                                        "$labelText " +
+                                            "${bytesText(latestTotal)} $arrow",
+                                    ),
                                 )
                                 setTextIfChanged(
                                     rateView,
-                                    "${latestRate.first} " +
-                                        "${latestRate.second} $arrow",
+                                    L10n.isolate(
+                                        "${latestRate.first} " +
+                                            "${latestRate.second} $arrow",
+                                    ),
                                 )
                             }
                     }
@@ -13817,8 +14085,10 @@ class MainActivity : Activity() {
                                 setTextColor(palette.onSurface)
                             }
                             val rateView = TextView(this).apply {
-                                text = "${ratePair.first} " +
-                                    "${ratePair.second} $arrow"
+                                text = L10n.isolate(
+                                    "${ratePair.first} " +
+                                        "${ratePair.second} $arrow",
+                                )
                                 textSize = DesignTokens.Type.Detail
                                 fitText(DesignTokens.Type.Detail)
                                 setTextColor(palette.onSurfaceVariant)
@@ -13837,12 +14107,16 @@ class MainActivity : Activity() {
                                     )
                                     setTextIfChanged(
                                         totalView,
-                                        "${bytesText(latestTotal)} $arrow",
+                                        L10n.isolate(
+                                            "${bytesText(latestTotal)} $arrow",
+                                        ),
                                     )
                                     setTextIfChanged(
                                         rateView,
-                                        "${latestRate.first} " +
-                                            "${latestRate.second} $arrow",
+                                        L10n.isolate(
+                                            "${latestRate.first} " +
+                                                "${latestRate.second} $arrow",
+                                        ),
                                     )
                                 }
                             }
@@ -13924,9 +14198,24 @@ class MainActivity : Activity() {
                     // tick must update values, not rebuild
                     // the list under the finger.
                     tapExpandedSync = true
+                    // The guard is a wall-clock deadline, so
+                    // it rides the OS animator scale exactly
+                    // once through osScaledMs: at scale 2 the
+                    // unscaled guard let the tick rebuild
+                    // mid-animation, at scale 0 it blocked
+                    // renders for a motion that never ran.
                     animatingUntilMs = System.currentTimeMillis() +
-                        (if (opening) DesignTokens.Motion.ExpandMs
-                        else DesignTokens.Motion.CollapseMs) + 300L
+                        if (ValueAnimator.areAnimatorsEnabled()) {
+                            osScaledMs(
+                                (if (opening) {
+                                    DesignTokens.Motion.ExpandMs
+                                } else {
+                                    DesignTokens.Motion.CollapseMs
+                                }) + 300L,
+                            )
+                        } else {
+                            0L
+                        }
                     animateSubmenuBody(body, opening)
                     chevron.animate().rotation(if (opening) 180f else 0f)
                         .setDuration(
@@ -15762,6 +16051,7 @@ class MainActivity : Activity() {
         private var preservedConnectionsUdp: Boolean = true
         private val preservedConnectionsExpanded = HashSet<Int>()
         private var preservedNotifDismissed: Boolean = false
+        private var preservedNotifDismissedPowerGen: Int = -1
         private var preservedUpdateInfo: UpdateInfo? = null
         private var preservedAnnouncement: Announcement? = null
         // The preserved announcement's dismiss delay still

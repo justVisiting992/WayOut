@@ -175,6 +175,12 @@ object Connections {
      */
     @Synchronized
     fun beginSession(bypassLan: Boolean) {
+        // First raise after a disconnect starts empty even
+        // if a late tap or attribution event landed after
+        // endSession cleared: nothing from the dead session
+        // may ride into this one's rows or totals. A repeat
+        // raise inside one session keeps them.
+        if (!sessionActive) clearState()
         bypassLanFilter = bypassLan
         sessionActive = true
     }
@@ -183,6 +189,11 @@ object Connections {
     @Synchronized
     fun endSession() {
         sessionActive = false
+        clearState()
+    }
+
+    /** Caller holds this object's lock. */
+    private fun clearState() {
         live.clear()
         history.clear()
         correlator.clear()
@@ -206,6 +217,10 @@ object Connections {
         destination: ByteArray,
         destinationPort: Int,
     ) {
+        // The tap and bridge callbacks outlive a session;
+        // after disconnect nothing may record again until
+        // the next beginSession.
+        if (!sessionActive) return
         val network = when (protocol) {
             6 -> "tcp"
             17 -> "udp"
@@ -233,6 +248,7 @@ object Connections {
         destinationPort: Int,
         atMs: Long,
     ) {
+        if (!sessionActive) return
         val src = runCatching { InetAddress.getByAddress(source) }.getOrNull() ?: return
         val dst = runCatching { InetAddress.getByAddress(destination) }.getOrNull() ?: return
         val destHost = dst.hostAddress ?: return
@@ -240,15 +256,23 @@ object Connections {
         val uid = runCatching {
             uidResolver?.invoke(protocol, src, sourcePort, dst, destinationPort)
         }.getOrNull()?.takeIf { it >= 0 } ?: FlowAttribution.UNKNOWN_UID
-        if (uid != FlowAttribution.UNKNOWN_UID) {
-            val pkg = runCatching { packageResolver?.invoke(uid) }.getOrNull()
-            if (!pkg.isNullOrEmpty()) uidPackages[uid] = pkg
+        val pkg = if (uid != FlowAttribution.UNKNOWN_UID) {
+            runCatching { packageResolver?.invoke(uid) }.getOrNull()
+        } else {
+            null
         }
-        val claimId = correlator.offerFlow(
-            FlowAttribution.FlowEvent(network, destHost, destinationPort, uid, atMs),
-            System.currentTimeMillis(),
-        )
-        if (claimId != null) attach(claimId, uid)
+        // Rechecked under the session lock: a disconnect
+        // that landed during UID resolution cleared every
+        // map, and this late flow must not refill them.
+        synchronized(this) {
+            if (!sessionActive) return
+            if (!pkg.isNullOrEmpty()) uidPackages[uid] = pkg
+            val claimId = correlator.offerFlow(
+                FlowAttribution.FlowEvent(network, destHost, destinationPort, uid, atMs),
+                System.currentTimeMillis(),
+            )
+            if (claimId != null) attach(claimId, uid)
+        }
     }
 
     private fun attach(id: String, uid: Int) {
@@ -305,6 +329,13 @@ object Connections {
 
     @Synchronized
     fun snapshot(): Pair<List<Entry>, List<Entry>> {
+        if (!sessionActive) {
+            // No session, no rows: a stray live entry from
+            // a dead session drops here instead of folding
+            // into history and totals after disconnect.
+            clearState()
+            return emptyList<Entry>() to emptyList()
+        }
         val now = System.currentTimeMillis()
         val active = ArrayList<Entry>()
         for (entry in live.values) {
@@ -502,9 +533,15 @@ object Connections {
             // Bypass-LAN noise rows are relayed, never recorded
             // or counted. Kill switch turns the filter off at
             // session begin, so captured LAN stays visible.
-            if (!filtered(host)) {
-                live[liveEntry.id] = liveEntry
-                claim(liveEntry)
+            // Recorded only inside a standing session,
+            // under the session lock so a disconnect clear
+            // cannot interleave and leave this row behind.
+            // The relay itself runs either way.
+            synchronized(this) {
+                if (sessionActive && !filtered(host)) {
+                    live[liveEntry.id] = liveEntry
+                    claim(liveEntry)
+                }
             }
             val downThread = Thread({
                 copyCounted(
@@ -573,29 +610,39 @@ object Connections {
         up: Long = 0,
         down: Long = 0,
     ) {
-        if (filtered(host)) return
+        if (!sessionActive || filtered(host)) return
         // Keyed by association client plus destination: the
         // old destination-only key merged every app into one
         // row and made attribution impossible.
         val id = "udp/${client.address.hostAddress}:${client.port}/$host:$port"
         val now = System.currentTimeMillis()
-        var created = false
-        val entry = live.computeIfAbsent(id) {
-            created = true
-            Live(id, "udp", host, port, now)
+        // Same session lock as the TCP road: a datagram
+        // counted after the disconnect clear would
+        // resurrect its row and totals.
+        synchronized(this) {
+            if (!sessionActive) return
+            var created = false
+            val entry = live.computeIfAbsent(id) {
+                created = true
+                Live(id, "udp", host, port, now)
+            }
+            if (created) claim(entry)
+            entry.lastSeenMs = now
+            if (up > 0) entry.upBytes.addAndGet(up)
+            if (down > 0) entry.downBytes.addAndGet(down)
         }
-        if (created) claim(entry)
-        entry.lastSeenMs = now
-        if (up > 0) entry.upBytes.addAndGet(up)
-        if (down > 0) entry.downBytes.addAndGet(down)
     }
 
     private fun observeDns(buf: ByteArray, offset: Int, length: Int) {
-        if (offset < 0 || offset >= length) return
+        if (!sessionActive || offset < 0 || offset >= length) return
         val message = buf.copyOfRange(offset, length)
         runCatching {
             attributionExecutor.execute {
-                dnsNames.observe(message, message.size, System.currentTimeMillis())
+                synchronized(this) {
+                    if (sessionActive) {
+                        dnsNames.observe(message, message.size, System.currentTimeMillis())
+                    }
+                }
             }
         }
     }
@@ -620,9 +667,16 @@ object Connections {
                 if (messageLength <= 0 || pending.size < 2 + messageLength) break
                 val message = pending.copyOfRange(2, 2 + messageLength)
                 pending = pending.copyOfRange(2 + messageLength, pending.size)
+                if (!sessionActive) continue
                 runCatching {
                     attributionExecutor.execute {
-                        dnsNames.observe(message, message.size, System.currentTimeMillis())
+                        synchronized(this@Connections) {
+                            if (sessionActive) {
+                                dnsNames.observe(
+                                    message, message.size, System.currentTimeMillis(),
+                                )
+                            }
+                        }
                     }
                 }
             }

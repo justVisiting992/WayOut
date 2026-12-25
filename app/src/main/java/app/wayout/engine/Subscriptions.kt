@@ -188,8 +188,14 @@ object Subscriptions {
     private val lock = Any()
     private var loaded = false
     private var entries: MutableList<Stored> = ArrayList()
-    private var corruptPendingBackup = false
-    private var corruptPendingFile: File? = null
+    // Every corrupt file still waiting for its backup copy,
+    // by name: a set, never one slot, so a second failed
+    // backup cannot evict the first file's pending copy.
+    private val corruptPendingFiles = LinkedHashSet<String>()
+    // Stored files a newer build wrote, by name, still to be
+    // preserved aside before an older persist may overwrite
+    // or rotate over them.
+    private val newerVersionFiles = LinkedHashSet<String>()
     // Neither file could be read: persist refuses until a load
     // succeeds, and the load retries only when the files change.
     private var loadFailed = false
@@ -1067,6 +1073,19 @@ object Subscriptions {
             if (it.isFile) "${it.length()}:${it.lastModified()}" else "missing"
         }
 
+    /** Bounded head read naming a newer-version backup a good main leaves unread. */
+    private fun probeBackupVersion(backup: File) {
+        if (!backup.isFile) return
+        val head = runCatching {
+            backup.inputStream().use { input ->
+                val buffer = ByteArray(4096)
+                val read = input.read(buffer)
+                if (read <= 0) "" else String(buffer, 0, read, Charsets.UTF_8)
+            }
+        }.getOrDefault("")
+        if (newerVersionInHead(head)) newerVersionFiles.add(backup.name)
+    }
+
     private fun ensureLoaded(context: Context) {
         if (loaded) return
         val dir = runCatching { context.applicationContext.filesDir }.getOrNull()
@@ -1093,6 +1112,7 @@ object Subscriptions {
                 mainKnownGood = main.second == 0
                 grandfatherBytes = file.length()
                 entries = main.first
+                probeBackupVersion(backup)
                 if (main.second > 0) {
                     backupCorrupt(file, "partial, ${main.second} items skipped or trimmed")
                 }
@@ -1179,6 +1199,81 @@ object Subscriptions {
             number.toDouble() == number.toInt().toDouble()
     }
 
+    /**
+     * Pure pending-set verdict, unit-tested: a landed backup
+     * copy clears only its own file, a failed one adds its
+     * file beside every earlier pending file. One slot here
+     * let a second failure silently drop the first file,
+     * and persist then overwrote it unbacked.
+     */
+    internal fun corruptPendingAfter(
+        pending: Collection<String>,
+        fileName: String,
+        copied: Boolean,
+    ): Set<String> =
+        if (copied) (pending - fileName).toSet() else (pending + fileName).toSet()
+
+    /** Pure newer-version verdict, unit-tested: a numeric version past 1 is a newer build's store. */
+    internal fun storedVersionNewer(version: Any?): Boolean =
+        (version as? Number)?.toDouble()?.let { it > 1.0 } == true
+
+    /**
+     * Pure head probe, unit-tested: our writer puts version
+     * first in the root object, so a bounded head read names
+     * a newer backup without parsing the whole store on
+     * every load. The exact parse verdict covers any file
+     * actually read whole; this covers the backup a good
+     * main file leaves unread.
+     */
+    internal fun newerVersionInHead(head: String): Boolean =
+        Regex(""""version"\s*:\s*(\d+)""").find(head)
+            ?.groupValues?.get(1)?.toLongOrNull()?.let { it > 1L } == true
+
+    /** JSON text or empty: a JSON null, number or boolean is never the word null standing as a value. */
+    private fun optText(item: JSONObject?, key: String): String =
+        (item?.opt(key) as? String).orEmpty()
+
+    /**
+     * Preserve every newer-version stored file aside before
+     * persist may overwrite the main or rotate over the
+     * backup. False when a copy failed: persist then
+     * refuses, and the newer store survives whole for its
+     * build instead of being silently downgraded away.
+     */
+    private fun preserveNewerVersionFiles(dir: File): Boolean {
+        for (name in ArrayList(newerVersionFiles)) {
+            val source = File(dir, name)
+            if (!source.isFile) {
+                newerVersionFiles.remove(name)
+                continue
+            }
+            // A newer store past the copy cap would preserve
+            // truncated: refuse instead of downgrading it.
+            if (source.length() > MAX_FILE_BYTES) return false
+            var preserved = File(dir, "$FILE_NAME.newer")
+            var suffix = 1
+            while (preserved.exists()) {
+                suffix++
+                preserved = File(dir, "$FILE_NAME.newer-$suffix")
+            }
+            if (!StoredFileGuard.copyCapped(source, preserved, MAX_FILE_BYTES)) {
+                LivingLog.log(
+                    "SUB",
+                    "subscriptions persist refused, newer-version store not preserved",
+                    mapOf("file" to name),
+                )
+                return false
+            }
+            newerVersionFiles.remove(name)
+            LivingLog.log(
+                "SUB",
+                "subscriptions newer-version store preserved aside",
+                mapOf("file" to name, "preserved" to preserved.name),
+            )
+        }
+        return true
+    }
+
     /** Entries plus loss count, or null when the file cannot be read whole. */
     private fun parseStoredFile(file: File): Pair<MutableList<Stored>, Int>? {
         if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
@@ -1197,6 +1292,9 @@ object Subscriptions {
             // over the good backup. Refuse whole instead, so
             // the caller backs it up and recovers the backup,
             // or keeps both files untouched when neither reads.
+            if (storedVersionNewer(root.opt("version"))) {
+                newerVersionFiles.add(file.name)
+            }
             if (!rootShapeAccepted(
                     root.optJSONArray("entries") != null,
                     root.has("version"),
@@ -1211,8 +1309,8 @@ object Subscriptions {
             var skipped = 0
             for (i in 0 until array.length()) {
                 val item = array.optJSONObject(i)
-                val id = item?.optString("id").orEmpty()
-                val kind = runCatching { Kind.valueOf(item?.optString("kind").orEmpty()) }.getOrNull()
+                val id = optText(item, "id")
+                val kind = runCatching { Kind.valueOf(optText(item, "kind")) }.getOrNull()
                 // Grandfathered caps: entry count, configs per
                 // subscription, total configs and name length
                 // bind new adds, never trim stored history.
@@ -1226,7 +1324,7 @@ object Subscriptions {
                 val configs = ArrayList<String>()
                 val seenConfigs = HashSet<String>()
                 for (j in 0 until configsArray.length()) {
-                    val storedConfig = configsArray.optString(j)
+                    val storedConfig = (configsArray.opt(j) as? String).orEmpty()
                     val config = storedConfig.trim()
                     if (config != storedConfig) skipped++
                     if (config.isEmpty() || config.length > MAX_LINE_CHARS ||
@@ -1237,8 +1335,8 @@ object Subscriptions {
                     }
                     configs.add(config)
                 }
-                val rawStored = item.optString("raw")
-                val urlStored = item.optString("url")
+                val rawStored = optText(item, "raw")
+                val urlStored = optText(item, "url")
                 val raw = rawStored.trim().ifEmpty { null }
                 val url = urlStored.trim().ifEmpty { null }
                 if (rawStored.trim() != rawStored || urlStored.trim() != urlStored) skipped++
@@ -1252,7 +1350,7 @@ object Subscriptions {
                     skipped++
                     continue
                 }
-                val storedName = item.optString("name")
+                val storedName = optText(item, "name")
                 val name = cleanName(storedName, capChars = Int.MAX_VALUE) ?: "Subscription"
                 if (name != storedName) skipped++
                 val fetchedStored = item.optLong("fetchedAt", 0L)
@@ -1298,8 +1396,11 @@ object Subscriptions {
         if (copied) {
             StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
         }
-        corruptPendingBackup = !copied
-        corruptPendingFile = if (copied) null else file
+        val pending = corruptPendingAfter(
+            corruptPendingFiles, file.name, copied,
+        )
+        corruptPendingFiles.clear()
+        corruptPendingFiles.addAll(pending)
         LivingLog.log(
             "SUB", "subscriptions file corrupt, backed up",
             mapOf("reason" to reason, "backup" to if (copied) backup.name else "failed"),
@@ -1361,19 +1462,21 @@ object Subscriptions {
         }
         val dir = context.applicationContext.filesDir
         val file = File(dir, FILE_NAME)
-        if (corruptPendingBackup) {
-            val pending = corruptPendingFile?.takeIf { it.isFile }
-            if (pending == null) {
-                corruptPendingBackup = false
-                corruptPendingFile = null
+        // Every pending corrupt file gets its retry; any
+        // one still unbacked refuses the persist whole.
+        for (name in ArrayList(corruptPendingFiles)) {
+            val pending = File(dir, name)
+            if (!pending.isFile) {
+                corruptPendingFiles.remove(name)
             } else {
                 backupCorrupt(pending, "retry before persist")
-                if (corruptPendingBackup) {
-                    LivingLog.log("SUB", "subscriptions persist refused, corrupt file not yet backed up")
-                    return false
-                }
             }
         }
+        if (corruptPendingFiles.isNotEmpty()) {
+            LivingLog.log("SUB", "subscriptions persist refused, corrupt file not yet backed up")
+            return false
+        }
+        if (!preserveNewerVersionFiles(dir)) return false
         val temp = File(dir, "$FILE_NAME.tmp")
         val backup = File(dir, "$FILE_NAME.bak")
         val done = runCatching {

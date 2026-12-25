@@ -295,6 +295,7 @@ run {
         "flags.zip decoded from base64 chunks has sha256 $sha256"
     }
     assetsFlags.asFile.mkdirs()
+    val written = mutableSetOf<String>()
     var count = 0
     ZipInputStream(ByteArrayInputStream(zipBytes)).use { zip ->
         var entry = zip.nextEntry
@@ -309,11 +310,24 @@ run {
                     String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP"
             ) { "${entry.name} decoded from flags.zip is not WebP" }
             assetsFlags.file(entry.name).asFile.writeBytes(bytes)
+            written.add(entry.name)
             count++
             entry = zip.nextEntry
         }
     }
     check(count == 251) { "flags.zip holds $count flags, expected 251" }
+    // Stale cleanup: this directory is generated whole by
+    // the decode above, so anything in it that this bundle
+    // did not write is a leftover from an older bundle or
+    // a stray file, and would otherwise ship in assets
+    // beside the current flags forever.
+    assetsFlags.asFile.listFiles()?.forEach { stale ->
+        if (stale.name !in written) {
+            check(stale.deleteRecursively()) {
+                "stale flag file ${stale.name} could not be removed"
+            }
+        }
+    }
 }
 
 dependencies {

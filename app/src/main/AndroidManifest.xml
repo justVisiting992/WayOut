@@ -35,9 +35,12 @@
          phones, a partial wake lock keeps the CPU forwarding
          with the screen off. Never held without sharing. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- Split tunneling only: the app picker lists installed apps
-         so the user can choose which ones use WayOut. Nothing else
-         reads the package list. -->
+    <!-- Two roads only: the split tunneling app picker lists
+         installed apps so the user can choose which ones use
+         WayOut, and the Connections page resolves a connection
+         owner UID to its package name, label and icon so rows
+         and per-app totals can name the app. Nothing else reads
+         the package list, and neither road logs or sends it. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- QR scan only: the scanner activity asks at runtime and
          nothing else touches the camera. -->

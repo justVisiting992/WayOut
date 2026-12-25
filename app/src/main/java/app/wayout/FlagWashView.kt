@@ -47,6 +47,21 @@ class FlagWashView(
 ) : View(context) {
 
     private var shownCode: String? = null
+    // A valid two-letter code with no bundled asset (XX and
+    // its kin from a trace proof): the wash stands empty
+    // and the caller must fall back to the flag emoji it
+    // suppressed while the wash was expected to stand.
+    private var unavailableCode: String? = null
+
+    /** Fired once when a code turns out to have no asset. */
+    var onUnavailable: (() -> Unit)? = null
+
+    /** True while [code]'s flag is decoded or decoding. */
+    fun isShowing(code: String?): Boolean {
+        val clean = FlagWashPolicy.normalize(code) ?: return false
+        return clean == shownCode && clean != unavailableCode
+    }
+
     private var current: Bitmap? = null
     private var previous: Bitmap? = null
     private var fade = 1f
@@ -80,6 +95,7 @@ class FlagWashView(
         if (clean == shownCode) return
         shownCode = clean
         val gen = ++generation
+        if (clean != unavailableCode) unavailableCode = null
         if (clean == null) {
             crossfadeTo(null)
             return
@@ -101,6 +117,10 @@ class FlagWashView(
                 // A newer country, or a detached card, wins:
                 // a late decode never paints over either.
                 if (gen == generation && isAttachedToWindow) {
+                    if (bitmap == null) {
+                        unavailableCode = clean
+                        onUnavailable?.invoke()
+                    }
                     crossfadeTo(bitmap)
                 }
             }
@@ -118,21 +138,39 @@ class FlagWashView(
             return
         }
         fade = 0f
-        animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = FlagWashPolicy.CROSSFADE_MS
-            interpolator = DesignTokens.Motion.standardDecelerate()
-            addUpdateListener {
-                fade = it.animatedValue as Float
-                invalidate()
-            }
-            start()
-        }
+        // Cleanup rides the animator's own end, never a
+        // timed post: the OS animator scale stretches or
+        // shrinks the fade, and a fixed delay cleared the
+        // outgoing flag mid-fade at scale 2 or left it
+        // standing forever when the delay fired early.
+        // The identity guard keeps a cancelled fade's end
+        // from clearing the newer fade that replaced it.
         // The outgoing bitmap is released by the cache
         // policy, never recycled here: it may be the cached
         // one a later country change stands again.
-        postDelayed({
-            if (fade >= 1f) previous = null
-        }, FlagWashPolicy.CROSSFADE_MS + 50)
+        val fadeAnimator = ValueAnimator.ofFloat(0f, 1f)
+        fadeAnimator.duration = FlagWashPolicy.CROSSFADE_MS
+        fadeAnimator.interpolator =
+            DesignTokens.Motion.standardDecelerate()
+        fadeAnimator.addUpdateListener {
+            fade = it.animatedValue as Float
+            invalidate()
+        }
+        fadeAnimator.addListener(object :
+            android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(
+                animation: android.animation.Animator,
+            ) {
+                if (animator === fadeAnimator) {
+                    animator = null
+                    fade = 1f
+                    previous = null
+                    invalidate()
+                }
+            }
+        })
+        animator = fadeAnimator
+        fadeAnimator.start()
     }
 
     override fun onDetachedFromWindow() {

@@ -799,11 +799,16 @@ object GeoAssets {
     /**
      * Pure orphan verdict, unit-tested: a tagged staged
      * download (or stamp/journal temp) older than any live
-     * operation can be. Downloads are bounded at
-     * [ENTRY_DOWNLOAD_TIMEOUT_MS] and extraction copies in
-     * seconds, so ten minutes untouched means the process
-     * that staged it died, was killed, or was replaced by an
-     * update mid-download. Without this sweep those files,
+     * operation can be. The first file of a live set stands
+     * untouched while the rest download: three files, each
+     * up to [ENTRY_DOWNLOAD_TIMEOUT_MS] through the tunnel
+     * and the same again direct on the update road, is
+     * twelve minutes before validation and apply, so the
+     * old ten minute bound swept live staged files out from
+     * under a running update. Thirty minutes is past twice
+     * that worst live age; untouched past it means the
+     * process that staged it died, was killed, or was
+     * replaced by an update mid-download. Without this sweep those files,
      * up to a whole geo set each, accumulate in filesDir for
      * the life of the install: the operation tag restarts
      * with the process, so only the first tag's names are
@@ -818,7 +823,7 @@ object GeoAssets {
         }
     }
 
-    private const val ORPHAN_STAGED_MIN_AGE_MS = 10L * 60 * 1000
+    private const val ORPHAN_STAGED_MIN_AGE_MS = 30L * 60 * 1000
 
     /** Deletes orphan staged files; caller holds the geo lock and no journal stands. */
     private fun sweepOrphanStagedLocked(dir: File) {

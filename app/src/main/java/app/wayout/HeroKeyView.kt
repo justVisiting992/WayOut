@@ -41,7 +41,10 @@ import kotlin.math.roundToInt
  * Motion discipline: every animation honors the system animator scale.
  * With animators disabled, colors snap, the arcs stand still, and
  * [setMotionEnabled] stops the motion outright (the activity calls
- * it from onStop, so nothing animates while paused).
+ * it from onStop, so nothing animates while paused). Battery saver
+ * or a low RAM device stands the ambient orbit and heartbeat still
+ * through [setAmbientStatic]: infinite decoration is the first
+ * thing to stop, the state colors and label still stand.
  */
 class HeroKeyView(context: Context) : View(context) {
 
@@ -76,6 +79,7 @@ class HeroKeyView(context: Context) : View(context) {
     private var orbitDegrees: Float = 0f
     private var pulse: Float = 0f
     private var motionEnabled: Boolean = true
+    private var ambientStatic: Boolean = false
 
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -212,6 +216,25 @@ class HeroKeyView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Battery saver or low RAM (AdaptivePolicy STATIC): the
+     * orbit and heartbeat stand still at rest. The activity
+     * re-reads the level on its refresh cadence, so toggling
+     * battery saver lands without a restart either way.
+     */
+    fun setAmbientStatic(static: Boolean) {
+        if (ambientStatic == static) return
+        ambientStatic = static
+        if (static) {
+            stopMotion()
+            invalidate()
+        } else if (motionEnabled &&
+            (mode == RingMode.CONNECTING || mode == RingMode.CONNECTED)
+        ) {
+            startMotion()
+        }
+    }
+
     /** The activity gates motion with its lifecycle: paused means still. */
     fun setMotionEnabled(enabled: Boolean) {
         if (motionEnabled == enabled && enabled) return
@@ -252,7 +275,9 @@ class HeroKeyView(context: Context) : View(context) {
 
     private fun startMotion() {
         if (motionAnimator != null) return
-        if (!motionEnabled || !ValueAnimator.areAnimatorsEnabled()) {
+        if (!motionEnabled || ambientStatic ||
+            !ValueAnimator.areAnimatorsEnabled()
+        ) {
             pulse = 0f
             return
         }

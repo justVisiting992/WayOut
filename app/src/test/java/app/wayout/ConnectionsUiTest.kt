@@ -46,6 +46,14 @@ class ConnectionsUiTest {
                 "to.animate().translationX(0f)",
             ),
         )
+        // Height is the standing page alone: the GONE page
+        // is never measured into a blank scroll, and a
+        // rapid reverse tap slides back from the standing
+        // translations instead of teleporting a full width.
+        assertTrue(main.contains("val page = pages[currentPage]"))
+        assertFalse(main.contains("Height is the tallest page"))
+        assertTrue(main.contains("val toWasVisible = to.visibility == View.VISIBLE"))
+        assertTrue(main.contains("if (!toWasVisible) to.translationX = sign * width"))
     }
 
     @Test
@@ -90,6 +98,13 @@ class ConnectionsUiTest {
             main.split("Settings.Global.ANIMATOR_DURATION_SCALE").size - 1,
         )
         assertTrue(main.contains("val settleMs = osScaledMs("))
+        // The connections animation guard is a wall-clock
+        // deadline on the same scaled road, and a sheet
+        // that cannot grow never takes the fullscreen
+        // settle token for landing back at rest.
+        assertTrue(main.contains("animatingUntilMs = System.currentTimeMillis() +"))
+        assertTrue(main.contains("val growing = maxLiftPx > 0f"))
+        assertFalse(main.contains("targetLiftPx >= maxLiftPx ->"))
     }
 
     @Test
@@ -178,5 +193,17 @@ class ConnectionsUiTest {
         assertTrue(main.contains("tapExpandedSync = true"))
         assertFalse(main.contains("append(e.upTotal)"))
         assertFalse(main.contains("append(g.sentBytes)"))
+        // Rank swaps are not structure: the signature sorts
+        // by identity, so totals moving groups past each
+        // other update in place instead of rebuilding.
+        assertTrue(main.contains("shown.sortedBy { it.id }"))
+        assertTrue(main.contains("snapshot.groups.sortedBy { it.uid }"))
+        // Chip style lands before the animation guard, so a
+        // chip tapped mid-expand never reads stale.
+        val styleAt = main.indexOf("styleFilters(protoCount(active), protoCount(closed))")
+        val guardAt = main.indexOf(
+            "if (System.currentTimeMillis() < animatingUntilMs) return",
+        )
+        assertTrue(styleAt in 0 until guardAt)
     }
 }

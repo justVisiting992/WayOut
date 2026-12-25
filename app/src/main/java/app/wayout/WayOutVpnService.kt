@@ -3332,6 +3332,16 @@ class WayOutVpnService : VpnService() {
             LivingLog.log("APP", "stale service stop ignored")
             return
         }
+        // Connections clear at the claim, not on the
+        // teardown thread: disconnect means the rows,
+        // destinations and totals are gone at once, and
+        // the session gate in Connections keeps teardown
+        // traffic from refilling them while the bridge
+        // and engine stop. teardownClaimed repeats the
+        // clear for the destroy road, which has no claim
+        // here; no new session can begin before teardown
+        // finishes, so the repeat cannot clear a live one.
+        runCatching { Connections.endSession() }
         val caller = Thread.currentThread()
         val teardown = Thread({
             try {

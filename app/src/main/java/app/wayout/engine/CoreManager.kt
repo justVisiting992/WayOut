@@ -404,19 +404,42 @@ object CoreManager {
         // kill the session, and the internal port cannot move
         // (its dialers are fixed, see the servingConfig limit),
         // so sharing is the part that gives way. A failure with
-        // routing active retries routing-off: corrupt geo the
-        // framing check cannot see must not brick the connect.
-        // Both fallbacks can chain, so the last shape can be
-        // routing-off without sharing.
-        data class Shape(val routing: Boolean, val lan: Boolean, val label: String)
-        val shapes = mutableListOf(Shape(routingActive, true, "serving"))
+        // manual geo entries standing retries with those entries
+        // dropped and the preset kept: an unknown manual
+        // category or attribute is the user's line, and it must
+        // not sacrifice the whole routing preset. Only then
+        // does a failure with routing active retry routing-off:
+        // corrupt geo the framing check cannot see must not
+        // brick the connect. The fallbacks can chain, so the
+        // last shape can be routing-off without sharing.
+        data class Shape(
+            val routing: Boolean, val lan: Boolean, val label: String,
+            val manualGeo: Boolean,
+        )
+        val shapes = mutableListOf(
+            Shape(routingActive, true, "serving", manualGeo = routingActive),
+        )
+        // A shape that keeps the preset always queues ahead of
+        // the routing-off shape, whenever in the chain it is
+        // discovered.
         var shapeIndex = 0
+        fun queueShape(shape: Shape) {
+            val routingOffAt = shapes.indexOfFirst { !it.routing }
+            if (shape.routing && routingOffAt > shapeIndex) {
+                shapes.add(routingOffAt, shape)
+            } else {
+                shapes.add(shape)
+            }
+        }
         while (shapeIndex < shapes.size) {
             val shape = shapes[shapeIndex]
             val build = if (shapeIndex == 0) {
                 firstBuild
             } else {
-                servingConfig(snapshot, shape.routing, includeLan = shape.lan)?.also {
+                servingConfig(
+                    snapshot, shape.routing, includeLan = shape.lan,
+                    includeManualGeo = shape.manualGeo,
+                )?.also {
                     logConfigShape(shape.label, it.text)
                 }
             }
@@ -441,6 +464,7 @@ object CoreManager {
                         "socks" to SOCKS_PORT.toString(),
                         "shape" to shape.label,
                         "routing" to shape.routing.toString(),
+                        "manualGeo" to shape.manualGeo.toString(),
                         "lanSharing" to build.lanIncluded.toString(),
                         "reason" to reason, "callerFn" to callerFn,
                     ) + controllerFields(),
@@ -481,14 +505,38 @@ object CoreManager {
                 portOccupied("0.0.0.0", build.lanPort) &&
                 !portOccupied("127.0.0.1", SOCKS_PORT)
             if ((outcome == StartOutcome.BIND_FAILED || lanPortHeld) && build.lanIncluded &&
-                shapes.none { it.routing == shape.routing && !it.lan }
+                shapes.none {
+                    it.routing == shape.routing && !it.lan &&
+                        it.manualGeo == shape.manualGeo
+                }
             ) {
                 LivingLog.log(
                     "CHAIN",
                     "LAN sharing off this session, its port is held by another app, serving continues without sharing",
                     mapOf("lanPort" to build.lanPort.toString()),
                 )
-                shapes.add(Shape(shape.routing, false, "no-lan after bind failure"))
+                queueShape(
+                    Shape(
+                        shape.routing, false, "no-lan after bind failure",
+                        manualGeo = shape.manualGeo,
+                    ),
+                )
+            }
+            if (shape.routing && shape.manualGeo && build.hasManualGeo &&
+                shapes.none { it.routing && !it.manualGeo }
+            ) {
+                LivingLog.log(
+                    "CHAIN",
+                    "serving retry dropping manual geo entries, routing preset kept",
+                )
+                queueShape(
+                    Shape(
+                        routing = true,
+                        lan = shape.lan && outcome != StartOutcome.BIND_FAILED,
+                        label = "manual geo dropped retry",
+                        manualGeo = false,
+                    ),
+                )
             }
             if (shape.routing && shapes.none { !it.routing }) {
                 LivingLog.log("CHAIN", "serving retry with routing off, geo data refused by core")
@@ -497,6 +545,7 @@ object CoreManager {
                         routing = false,
                         lan = shape.lan && outcome != StartOutcome.BIND_FAILED,
                         label = "routing-off retry",
+                        manualGeo = false,
                     ),
                 )
             }
@@ -2016,6 +2065,10 @@ object CoreManager {
         val text: String,
         val lanIncluded: Boolean,
         val lanPort: Int = 0,
+        // Manual geosite:/geoip: entries stand in this build,
+        // so a core refusal can retry dropping only those
+        // before the routing preset gives way.
+        val hasManualGeo: Boolean = false,
     )
 
     /**
@@ -2088,6 +2141,7 @@ object CoreManager {
      */
     private fun servingConfig(
         awake: List<ProxyCandidate>, routingActive: Boolean, includeLan: Boolean,
+        includeManualGeo: Boolean = routingActive,
     ): ServingBuild? {
         // One serving outbound: the active config, first in the awake
         // set's serving order. PattNG serves one profile, never a
@@ -2120,7 +2174,9 @@ object CoreManager {
         // Geo entries ride only while routing is active, the
         // state where the geo files are proven present; the
         // routing-off fallback shape keeps the plain entries and
-        // drops the geo ones, never the whole list. Counts only
+        // drops the geo ones, never the whole list, and the
+        // manual-geo-dropped shape ahead of it drops the same
+        // entries while the preset stands. Counts only
         // in the log, never an entry or a custom server: the
         // list is the user's own destinations. Manual direct
         // rides only while this serving core runs, the preset's
@@ -2140,8 +2196,11 @@ object CoreManager {
         } else {
             0
         }
-        val manualDomains = ManualRouting.directDomainScopes(manualParsed, includeGeo = routingActive)
-        val manualRules = ManualRouting.buildRules(manualParsed, includeGeo = routingActive)
+        val manualGeo = routingActive && includeManualGeo
+        val manualDomains = ManualRouting.directDomainScopes(manualParsed, includeGeo = manualGeo)
+        val privateManualDomains =
+            ManualRouting.privateDomainScopes(manualParsed, includeGeo = manualGeo)
+        val manualRules = ManualRouting.buildRules(manualParsed, includeGeo = manualGeo)
         val remoteDnsServers = ManualRouting.dnsPresetServers(manualDnsMode, manualDnsCustom)
         val domesticDnsMode = if (manualCtx != null) Engine.domesticDnsMode(manualCtx) else "system"
         val domesticDnsCustom = if (manualCtx != null) Engine.domesticDnsCustom(manualCtx) else ""
@@ -2162,7 +2221,7 @@ object CoreManager {
                     "domainRules" to manualParsed.domainRules.size.toString(),
                     "ipRules" to manualParsed.ipRules.size.toString(),
                     "invalid" to manualParsed.invalid.size.toString(),
-                    "geoIncluded" to routingActive.toString(),
+                    "geoIncluded" to manualGeo.toString(),
                     "dnsMode" to manualDnsMode,
                     "dnsServers" to remoteDnsServers.size.toString(),
                     "dnsInvalid" to manualDnsInvalid.toString(),
@@ -2429,7 +2488,13 @@ object CoreManager {
                 },
             )
             put("outbounds", outbounds)
-            put("dns", DnsConfig.buildDnsSection(routingActive, manualDomains, remoteDnsServers, domesticDnsServers))
+            put(
+                "dns",
+                DnsConfig.buildDnsSection(
+                    routingActive, manualDomains, remoteDnsServers, domesticDnsServers,
+                    privateManualDomains,
+                ),
+            )
             put(
                 "routing",
                 buildJsonObject {
@@ -2454,7 +2519,8 @@ object CoreManager {
                             // only manual names resolve domestic.
                             for (rule in DnsConfig.buildRules(
                                 routingActive,
-                                hasManualDirect = manualDomains.isNotEmpty(),
+                                hasManualDirect = manualDomains.isNotEmpty() ||
+                                    privateManualDomains.isNotEmpty(),
                             )) add(rule)
                             // Manual rules ahead of the preset:
                             // the user's explicit bypass wins
@@ -2471,7 +2537,10 @@ object CoreManager {
                 },
             )
         }
-        return ServingBuild(json.toString(), lanIncluded, lanPortUsed)
+        return ServingBuild(
+            json.toString(), lanIncluded, lanPortUsed,
+            hasManualGeo = manualGeo && ManualRouting.hasGeoEntries(manualParsed),
+        )
     }
 
     private fun aetherOutbound(includeMux: Boolean = true) = buildJsonObject {

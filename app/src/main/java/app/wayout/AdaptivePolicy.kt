@@ -113,13 +113,21 @@ object AdaptivePolicy {
      * most vertical spare), then hero, gaps and padding, and
      * only then touch targets, proportionally: 48dp wherever
      * height allows, 44 and 40 in compact tiers, 36 only in
-     * the micro tier (split screen, short landscape), never
-     * below that floor. Readability hierarchy stands: type
-     * sizes and the location card design never shrink, only
-     * spacing and spare. Large font scale demotes one tier,
-     * because text rows grow while the window does not.
-     * The notification banner, when it stands, squeezes the
-     * weighted hero and traffic sections first.
+     * the micro tier (split screen, short landscape). Below
+     * micro one sub-micro tier stands (32dp targets, the
+     * last shrink), and below that the page scrolls rather
+     * than clipping the footer: no tier can budget under a
+     * window smaller than its own minimums. Readability
+     * hierarchy stands: type sizes and the location card
+     * design never shrink, only spacing and spare. Large
+     * font scale demotes by its size, one tier at 1.3, two
+     * at 1.5, three at 1.75, because text rows grow while
+     * the window does not and one tier cannot absorb a
+     * double-size font. The caller reserves the system bar
+     * insets and the standing notification banner height
+     * out of the window before tiers are chosen: the budget
+     * is the space inside the bars, never the full window
+     * the bars then eat into.
      */
     data class Fit(
         val headerDp: Int,
@@ -135,6 +143,8 @@ object AdaptivePolicy {
         val touchDp: Int,
         val statusLine2Dp: Int,
         val statusLine3Dp: Int,
+        /** True when even sub-micro cannot budget under the window. */
+        val scrollFallback: Boolean = false,
     ) {
         /** Status card content: touch row, two lines, padding. */
         val statusContentDp: Int
@@ -160,6 +170,10 @@ object AdaptivePolicy {
                 maxOf(trafficCardDp, trafficContentDp) + countryDp +
                 14 + 7 * gapDp
 
+        /** The budget for the shape standing. */
+        fun budgetDp(twoColumn: Boolean): Int =
+            if (twoColumn) rightColumnBudgetDp else portraitBudgetDp
+
         /** Landscape right column budget, key column aside. */
         val rightColumnBudgetDp: Int
             get() = 2 * rootPadDp + 4 + maxOf(headerDp, 52) + gapDp +
@@ -168,12 +182,23 @@ object AdaptivePolicy {
                 14 + 5 * gapDp
     }
 
-    fun fit(windowHeightDp: Float, fontScale: Float, twoColumn: Boolean): Fit {
+    fun fit(
+        windowHeightDp: Float,
+        fontScale: Float,
+        twoColumn: Boolean,
+        reservedDp: Float = 0f,
+    ): Fit {
         // Tiers by logical budget, not round thresholds: the
-        // highest tier whose measured sections fit the window
-        // stands, so no tier overflows at its floor. Traffic
-        // spare goes first between tiers, targets last.
+        // highest tier whose measured sections fit the space
+        // inside the bars and the banner stands, so no tier
+        // overflows at its floor. Traffic spare goes first
+        // between tiers, targets last.
         val tiers = listOf(
+            // Sub-micro: below micro, the last shrink. Budget
+            // about 347dp portrait, targets 32dp. Below this
+            // the page scrolls (scrollFallback) instead of
+            // clipping.
+            Fit(36, 60, 84, 48, 40, 0, 40, 1, 3, 3, 32, 16, 20),
             // Micro: split screen and short landscape, budget
             // about 398dp portrait, targets at the 36dp floor.
             Fit(40, 76, 92, 56, 44, 0, 44, 2, 4, 4, 36, 18, 22),
@@ -187,16 +212,29 @@ object AdaptivePolicy {
             // Tall phone keeps the exact current design.
             Fit(56, 184, 120, 208, 72, 96, 64, 12, 12, 12, 48, 24, 28),
         )
-        var index = tiers.indexOfLast { tier ->
-            val budget = if (twoColumn) {
-                tier.rightColumnBudgetDp
-            } else {
-                tier.portraitBudgetDp
-            }
-            budget <= windowHeightDp
-        }.coerceAtLeast(0)
-        if (fontScale >= 1.3f && index > 0) index--
-        return tiers[index]
+        val availableDp = windowHeightDp - reservedDp
+        val index = tiers.indexOfLast { tier ->
+            tier.budgetDp(twoColumn) <= availableDp
+        }
+        // Font demotion by size, not one tier for every large
+        // scale: text rows grow with the scale, so a 2.0 font
+        // needs three tiers of spare, not one.
+        val demotion = when {
+            fontScale >= 1.75f -> 3
+            fontScale >= 1.5f -> 2
+            fontScale >= 1.3f -> 1
+            else -> 0
+        }
+        val wanted = index - demotion
+        val tier = tiers[wanted.coerceAtLeast(0)]
+        // Scroll only when no tier can stand: the window is
+        // under sub-micro, or the font demotion runs past
+        // the smallest tier and the grown text rows still
+        // overflow it.
+        return tier.copy(
+            scrollFallback = wanted < 0 ||
+                tier.budgetDp(twoColumn) > availableDp,
+        )
     }
 
     /** Fixed text holder growth with font scale, capped at 1.6. */

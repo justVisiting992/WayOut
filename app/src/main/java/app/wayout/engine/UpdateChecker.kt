@@ -126,7 +126,7 @@ object UpdateChecker {
             for (i in 0 until releases.length()) {
                 val entry = releases.optJSONObject(i) ?: continue
                 if (entry.optBoolean("draft")) continue
-                val tag = entry.optString("tag_name").trim()
+                val tag = optText(entry, "tag_name").trim()
                     .removePrefix("v").removePrefix("V")
                 if (tag.isEmpty()) continue
                 if (json == null || isNewer(tag, remote)) {
@@ -145,7 +145,7 @@ object UpdateChecker {
                 }
             }
             val chosenIndex = chooseAssetIndex(
-                assetList.map { it.optString("name") },
+                assetList.map { optText(it, "name") },
                 Build.SUPPORTED_ABIS.toList(),
             )
             val chosen = chosenIndex?.let { assetList[it] }
@@ -161,16 +161,16 @@ object UpdateChecker {
                     // starve the Persian note out before the
                     // dialogue could select it.
                     notes = ReleaseNotes.capPerLanguage(
-                        json.optString("body")
+                        optText(json, "body")
                             .replace("\r\n", "\n")
                             // Format characters go, except ZWNJ/ZWJ:
                             // Persian words are built with them.
                             .replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), ""),
                     ),
-                    releaseUrl = json.optString("html_url")
+                    releaseUrl = optText(json, "html_url")
                         .takeIf { isGithubHttps(it) } ?: RELEASES_URL,
-                    apkName = chosen?.optString("name").orEmpty(),
-                    apkUrl = chosen?.optString("browser_download_url")
+                    apkName = chosen?.let { optText(it, "name") }.orEmpty(),
+                    apkUrl = chosen?.let { optText(it, "browser_download_url") }
                         ?.takeIf { isGithubHttps(it) }.orEmpty(),
                     sizeBytes = (chosen?.optLong("size") ?: 0L).coerceAtLeast(0L),
                 ),
@@ -195,6 +195,10 @@ object UpdateChecker {
             UpdateCheckResult.Failed("Update check failed.")
         }
     }
+
+    /** JSON text or empty: a JSON null release field is absent, never the word null as notes, a name or a link. */
+    private fun optText(item: JSONObject, key: String): String =
+        (item.opt(key) as? String).orEmpty()
 
     private fun isGithubHttps(url: String): Boolean = runCatching {
         val parsed = URL(url)

@@ -148,10 +148,11 @@ object ManualRouting {
     private fun parseEntry(line: String): EntryResult {
         if (line.any { it.code > 127 }) return EntryResult.Refused("idn")
         if (line.any { it.isWhitespace() }) return EntryResult.Refused("format")
-        if ('%' in line) {
+        if ('%' in line && !line.lowercase().startsWith("regexp:")) {
             // An IPv6 zone id (fe80::1%eth0) names an interface
             // the core cannot route by; a percent anywhere else
-            // is not a host either.
+            // is not a host either. A regexp pattern is the one
+            // shape where a percent is plain literal text.
             return EntryResult.Refused(if (line.contains(':')) "zone" else "format")
         }
         val lower = line.lowercase()
@@ -192,7 +193,13 @@ object ManualRouting {
             "full" -> hostRule(rest, "full", requireDot = false)
             "keyword" -> {
                 val keyword = rest.lowercase()
-                if (keyword.length > MAX_KEYWORD_LENGTH ||
+                // A one-character or punctuation-only keyword
+                // (keyword:a, keyword:.) matches nearly every
+                // name and would bypass the whole tunnel by
+                // accident; refuse it by name like any other
+                // invalid line instead of warning past it.
+                if (keyword.length < 2 || keyword.length > MAX_KEYWORD_LENGTH ||
+                    keyword.none { it.isLetterOrDigit() } ||
                     keyword.any { !(it.isLetterOrDigit() || it == '-' || it == '.' || it == '_') }
                 ) {
                     EntryResult.Refused("keyword")
@@ -201,23 +208,25 @@ object ManualRouting {
                 }
             }
             "regexp" -> {
-                // Xray compiles with Go RE2: lookahead, lookbehind
-                // and backreferences compile in Java but make the
-                // core refuse the whole config, so refuse them here.
-                if (rest.length > MAX_REGEXP_LENGTH ||
-                    rest.contains("(?=") || rest.contains("(?!") ||
-                    rest.contains("(?<=") || rest.contains("(?<!") || rest.contains("(?>") ||
-                    rest.contains("(?P") || rest.contains("\\C") ||
-                    Regex("""\\[1-9]""").containsMatchIn(rest) ||
-                    // Possessive quantifiers compile in Java,
-                    // not in Go RE2.
-                    Regex("""[*+?}]\+""").containsMatchIn(rest)
+                // Xray compiles with Go RE2 and matches the
+                // pattern against the lowercased domain. Java
+                // alone accepts shapes RE2 refuses or reads
+                // differently (\G, \h, \R, \v, class
+                // intersection [a-z&&[^e]], \p{Is...}, the
+                // (?x)/(?u)/(?U) flags, repeat counts over
+                // 1000), and one such entry makes the core
+                // refuse the whole config, so validation is
+                // the RE2-safe subset in isRe2SafeRegexp plus
+                // the Java compile. The stored pattern is
+                // lowercased outside escapes, so an uppercase
+                // literal can still match a domain.
+                val normalized = lowerRegexp(rest)
+                if (rest.length > MAX_REGEXP_LENGTH || !isRe2SafeRegexp(rest) ||
+                    runCatching { Regex(normalized) }.isFailure
                 ) {
                     EntryResult.Refused("regexp")
-                } else if (runCatching { Regex(rest) }.isFailure) {
-                    EntryResult.Refused("regexp")
                 } else {
-                    EntryResult.Domain("regexp:$rest")
+                    EntryResult.Domain("regexp:" + normalized)
                 }
             }
             "geosite" -> categoryRule(rest, "geosite")?.let { EntryResult.Domain(it) }
@@ -239,6 +248,333 @@ object ManualRouting {
         }
     }
 
+    // RE2-safe regexp subset. The scanner is an allowlist, not
+    // a denylist of the shapes seen so far: an escape, group
+    // form, class form or flag outside the list is refused,
+    // because Java accepting it proves nothing about RE2.
+    // Named subset limits: \p names are Unicode general
+    // categories only (RE2 script names like \p{Greek} do not
+    // compile in Java, and Java script forms like \p{IsGreek}
+    // do not compile in RE2, so neither rides), (?P<name>)
+    // stays refused as before, and \v is refused because Java
+    // reads it as vertical whitespace where RE2 reads the
+    // vertical-tab character.
+    private val REGEXP_CATEGORIES = setOf(
+        "C", "Cc", "Cf", "Cn", "Co", "Cs",
+        "L", "Ll", "Lm", "Lo", "Lt", "Lu",
+        "M", "Mc", "Me", "Mn",
+        "N", "Nd", "Nl", "No",
+        "P", "Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps",
+        "S", "Sc", "Sk", "Sm", "So",
+        "Z", "Zl", "Zp", "Zs",
+    )
+    private val REGEXP_POSIX = setOf(
+        "alnum", "alpha", "ascii", "blank", "cntrl", "digit",
+        "graph", "lower", "print", "punct", "space", "upper",
+        "word", "xdigit",
+    )
+
+    private fun isRe2SafeRegexp(pattern: String): Boolean {
+        var i = 0
+        var inClass = false
+        var classFirst = false
+        var prevQuantifier = false
+        var lazyUsed = false
+        while (i < pattern.length) {
+            val c = pattern[i]
+            if (inClass) {
+                when {
+                    c == '\\' -> {
+                        i = regexpEscapeEnd(pattern, i, inClass = true)
+                        if (i < 0) return false
+                        classFirst = false
+                    }
+                    c == '[' -> {
+                        // Only a POSIX class may open inside a
+                        // class. A nested class is union in
+                        // Java and literal text in RE2, and
+                        // [a-z&&[^e]] is intersection in Java
+                        // where RE2 reads plain union.
+                        if (!pattern.startsWith("[:", i)) return false
+                        val close = pattern.indexOf(":]", i + 2)
+                        if (close < 0) return false
+                        val name = pattern.substring(i + 2, close).removePrefix("^")
+                        if (name.lowercase() !in REGEXP_POSIX) return false
+                        i = close + 2
+                        classFirst = false
+                    }
+                    c == '&' && pattern.getOrNull(i + 1) == '&' -> return false
+                    c == ']' && !classFirst -> {
+                        inClass = false
+                        prevQuantifier = false
+                        i++
+                    }
+                    else -> {
+                        if (!(classFirst && c == '^')) classFirst = false
+                        i++
+                    }
+                }
+                continue
+            }
+            when (c) {
+                '\\' -> {
+                    i = regexpEscapeEnd(pattern, i, inClass = false)
+                    if (i < 0) return false
+                    prevQuantifier = false
+                }
+                '[' -> {
+                    inClass = true
+                    classFirst = true
+                    prevQuantifier = false
+                    i++
+                }
+                '(' -> {
+                    if (pattern.getOrNull(i + 1) != '?') {
+                        i++
+                    } else if (pattern.startsWith("(?:", i)) {
+                        i += 3
+                    } else if (pattern.startsWith("(?<", i)) {
+                        // Named group. (?<= and (?<! land here
+                        // too and fail the name shape, which is
+                        // the lookbehind refusal.
+                        val close = pattern.indexOf('>', i + 3)
+                        if (close < 0) return false
+                        val name = pattern.substring(i + 3, close)
+                        if (name.isEmpty() || !name.first().isLetter() ||
+                            name.any { !(it.isLetterOrDigit() || it == '_') }
+                        ) {
+                            return false
+                        }
+                        i = close + 1
+                    } else {
+                        // Flag group (?ims), (?ims:...) or with a
+                        // minus part. Every other (? form is
+                        // refused: lookahead, atomic groups,
+                        // (?P, comments, and the Java-only or
+                        // differently-read flags x, u, d and U.
+                        var j = i + 2
+                        var flags = 0
+                        while (j < pattern.length && pattern[j] in "ims") {
+                            j++; flags++
+                        }
+                        if (pattern.getOrNull(j) == '-') {
+                            j++
+                            var offFlags = 0
+                            while (j < pattern.length && pattern[j] in "ims") {
+                                j++; offFlags++
+                            }
+                            if (offFlags == 0) return false
+                            flags += offFlags
+                        }
+                        if (flags == 0 || pattern.getOrNull(j) !in listOf(')', ':')) {
+                            return false
+                        }
+                        i = j + 1
+                    }
+                    prevQuantifier = false
+                }
+                '*', '+' -> {
+                    // A second quantifier is possessive in Java
+                    // (a++, a*+) and a refusal in RE2.
+                    if (prevQuantifier) return false
+                    prevQuantifier = true
+                    lazyUsed = false
+                    i++
+                }
+                '?' -> {
+                    if (prevQuantifier) {
+                        if (lazyUsed) return false
+                        lazyUsed = true
+                    } else {
+                        prevQuantifier = true
+                        lazyUsed = false
+                    }
+                    i++
+                }
+                '{' -> {
+                    val repeat = Regex("""\{(\d+)(,(\d*))?\}""")
+                        .matchAt(pattern, i)
+                    if (repeat == null) {
+                        prevQuantifier = false
+                        i++
+                    } else {
+                        if (prevQuantifier) return false
+                        val min = repeat.groupValues[1].toLongOrNull() ?: return false
+                        val maxText = repeat.groupValues[3]
+                        val max = if (maxText.isEmpty()) {
+                            null
+                        } else {
+                            maxText.toLongOrNull() ?: return false
+                        }
+                        // RE2 caps repeat counts at 1000.
+                        if (min > 1000 || (max != null && (max > 1000 || max < min))) {
+                            return false
+                        }
+                        prevQuantifier = true
+                        lazyUsed = false
+                        i = repeat.range.last + 1
+                    }
+                }
+                else -> {
+                    prevQuantifier = false
+                    i++
+                }
+            }
+        }
+        return !inClass
+    }
+
+    /** Index just past the escape at [start], or -1 when RE2 refuses or misreads it. */
+    private fun regexpEscapeEnd(pattern: String, start: Int, inClass: Boolean): Int {
+        val e = pattern.getOrNull(start + 1) ?: return -1
+        return when {
+            e in "dDsSwWaftnr" -> start + 2
+            e in "bBAz" -> if (inClass) -1 else start + 2
+            e == 'p' || e == 'P' -> {
+                if (pattern.getOrNull(start + 2) == '{') {
+                    val close = pattern.indexOf('}', start + 3)
+                    if (close < 0) return -1
+                    val name = pattern.substring(start + 3, close).removePrefix("^")
+                    if (REGEXP_CATEGORIES.none { it.equals(name, ignoreCase = true) }) {
+                        -1
+                    } else {
+                        close + 1
+                    }
+                } else {
+                    val name = pattern.getOrNull(start + 2) ?: return -1
+                    if (name.toString() !in REGEXP_CATEGORIES) -1 else start + 3
+                }
+            }
+            e == 'Q' -> {
+                if (inClass) return -1
+                val close = pattern.indexOf("\\E", start + 2)
+                if (close < 0) pattern.length else close + 2
+            }
+            e == 'x' -> {
+                if (pattern.getOrNull(start + 2) == '{') {
+                    val close = pattern.indexOf('}', start + 3)
+                    if (close < 0) return -1
+                    val hex = pattern.substring(start + 3, close)
+                    val value = hex.toIntOrNull(16) ?: return -1
+                    if (hex.isEmpty() || hex.length > 6 || value > 0x10FFFF ||
+                        value in 0xD800..0xDFFF
+                    ) {
+                        -1
+                    } else {
+                        close + 1
+                    }
+                } else {
+                    val hex = pattern.substring(start + 2, minOf(start + 4, pattern.length))
+                    if (hex.length == 2 && hex.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                        start + 4
+                    } else {
+                        -1
+                    }
+                }
+            }
+            e == '0' -> {
+                // Octal, capped where Java and RE2 still read
+                // the same digits: \0 plus at most two more,
+                // and a third octal digit would split the two
+                // readings, so it is refused.
+                var j = start + 2
+                var digits = 0
+                while (digits < 2 && pattern.getOrNull(j)?.let { it in '0'..'7' } == true) {
+                    j++; digits++
+                }
+                if (digits == 2 &&
+                    pattern.getOrNull(j)?.let { it in '0'..'7' } == true
+                ) {
+                    -1
+                } else {
+                    j
+                }
+            }
+            // Every other letter or digit escape is Java-only
+            // or a backreference: \G \h \H \R \v \V \X \e \c
+            // \u \k \C \1 and their kin.
+            e.isLetterOrDigit() -> -1
+            else -> start + 2
+        }
+    }
+
+    /**
+     * The pattern lowercased for matching against a lowercased
+     * domain. Escape letters, \p names, POSIX names, flag
+     * letters and group names keep their case, because their
+     * case is syntax: \D must not become \d. Literal text,
+     * class letters and \Q...\E content lowercase.
+     */
+    private fun lowerRegexp(pattern: String): String {
+        val out = StringBuilder(pattern.length)
+        var i = 0
+        var inClass = false
+        while (i < pattern.length) {
+            val c = pattern[i]
+            when {
+                c == '\\' && pattern.getOrNull(i + 1) == 'Q' -> {
+                    val close = pattern.indexOf("\\E", i + 2)
+                    val end = if (close < 0) pattern.length else close
+                    out.append("\\Q")
+                    out.append(pattern.substring(i + 2, end).lowercase())
+                    if (close >= 0) out.append("\\E")
+                    i = if (close < 0) pattern.length else close + 2
+                }
+                c == '\\' && pattern.getOrNull(i + 1) in listOf('p', 'P') &&
+                    pattern.getOrNull(i + 2) == '{' -> {
+                    // Category case is canonicalized (\p{LU}
+                    // stores as \p{Lu}), the one uppercase
+                    // form lowercasing alone would break.
+                    val close = pattern.indexOf('}', i + 3)
+                    if (close < 0) {
+                        out.append(pattern, i, pattern.length)
+                        i = pattern.length
+                    } else {
+                        val raw = pattern.substring(i + 3, close)
+                        val negated = raw.startsWith("^")
+                        val name = raw.removePrefix("^")
+                        val canonical = REGEXP_CATEGORIES
+                            .firstOrNull { it.equals(name, ignoreCase = true) }
+                        out.append(pattern[i]).append(pattern[i + 1]).append('{')
+                        if (negated) out.append('^')
+                        out.append(canonical ?: name).append('}')
+                        i = close + 1
+                    }
+                }
+                c == '\\' -> {
+                    out.append(pattern, i, minOf(i + 2, pattern.length))
+                    i += 2
+                }
+                inClass && pattern.startsWith("[:", i) -> {
+                    val close = pattern.indexOf(":]", i + 2)
+                    val end = if (close < 0) pattern.length else close + 2
+                    out.append(pattern.substring(i, end).lowercase())
+                    i = end
+                }
+                pattern.startsWith("(?<", i) -> {
+                    val close = pattern.indexOf('>', i + 3)
+                    val end = if (close < 0) pattern.length else close + 1
+                    out.append(pattern, i, end)
+                    i = end
+                }
+                pattern.startsWith("(?", i) -> {
+                    var j = i + 2
+                    while (j < pattern.length && pattern[j] !in listOf(')', ':')) j++
+                    val end = minOf(j + 1, pattern.length)
+                    out.append(pattern, i, end)
+                    i = end
+                }
+                else -> {
+                    if (c == '[') inClass = true
+                    if (c == ']') inClass = false
+                    out.append(c.lowercaseChar())
+                    i++
+                }
+            }
+        }
+        return out.toString()
+    }
+
     /** geosite:/geoip: category, with an optional @attribute: lowercase letters, digits, dash, underscore. */
     private fun categoryRule(rest: String, kind: String): String? {
         val category = rest.lowercase()
@@ -251,6 +587,15 @@ object ManualRouting {
         }
         if (!validPart(parts[0])) return null
         if (parts.size == 2 && !validPart(parts[1])) return null
+        // geoip:private and geoip:cn ride the small ext file
+        // by exact category (buildRules rewrite). An
+        // @attribute form would slip past that rewrite and
+        // name a category the main geoip file may not carry,
+        // refusing the whole config, so it is refused here
+        // by name and the exact form is the road.
+        if (kind == "geoip" && parts.size == 2 && parts[0] in setOf("private", "cn")) {
+            return null
+        }
         return "$kind:$category"
     }
 
@@ -346,19 +691,26 @@ object ManualRouting {
     /**
      * A validated lowercase hostname, or null. Labels are LDH
      * (letters, digits, hyphen, never leading or trailing),
-     * punycode xn-- labels included; a trailing dot is stripped.
+     * punycode xn-- labels included, plus service labels with
+     * one leading underscore (_dmarc, _acme-challenge), the
+     * founded DNS shape a bypass entry may name; an underscore
+     * anywhere else stays refused. A trailing dot is stripped.
      * An all-numeric last label is an IP shape, not a host.
      */
     private fun normalizeHost(host: String, requireDot: Boolean): String? {
         var name = host.lowercase()
         if (name.endsWith(".")) name = name.dropLast(1)
         if (name.isEmpty() || name.length > 253) return null
-        if (name.any { !(it.isLetterOrDigit() || it == '-' || it == '.') }) return null
+        if (name.any { !(it.isLetterOrDigit() || it == '-' || it == '.' || it == '_') }) {
+            return null
+        }
         val labels = name.split('.')
         if (requireDot && labels.size == 1 && name != "localhost") return null
         for (label in labels) {
             if (label.isEmpty() || label.length > 63) return null
-            if (label.first() == '-' || label.last() == '-') return null
+            val body = if (label.startsWith("_")) label.substring(1) else label
+            if (body.isEmpty() || '_' in body) return null
+            if (body.first() == '-' || body.last() == '-') return null
             if (label.startsWith("xn--") && label.length <= 4) return null
         }
         if (labels.last().all { it.isDigit() }) return null
@@ -563,27 +915,89 @@ object ManualRouting {
 
     /**
      * The manual domain rules DnsConfig scopes fakedns and the
-     * domestic localhost server to, geo-filtered like the rules.
-     * geosite:private and the localhost names stay out, the
-     * preset's own LAN adaptation (DnsConfig): the dns section
-     * cannot scope a server by inbound, so private names are
-     * never answered from the phone's domestic resolver scope;
-     * the direct routing rule still carries them, resolved by
-     * the direct outbound.
+     * chosen domestic servers to, geo-filtered like the rules.
+     * Private and localhost names stay out of this scope: they
+     * ride [privateDomainScopes] to the localhost resolver
+     * only, never to a chosen domestic server and never to
+     * fakedns, whose fake answer would send a local name to
+     * the direct outbound as a fake address.
      */
     fun directDomainScopes(parsed: Parsed, includeGeo: Boolean): List<String> =
         parsed.domainRules.filter { rule ->
-            (includeGeo || !rule.startsWith("geosite:")) &&
-                rule != "geosite:private" &&
-                rule != "domain:localhost" &&
-                rule != "full:localhost"
+            (includeGeo || !rule.startsWith("geosite:")) && !isPrivateDomainScope(rule)
         }
 
-    /** PattNG's rewrite, shared with RoutingRules: private and cn resolve from the small ext file. */
-    private fun rewriteGeoIp(entry: String): String = when (entry) {
-        "geoip:private" -> "ext:geoip-only-cn-private.dat:private"
-        "geoip:cn" -> "ext:geoip-only-cn-private.dat:cn"
+    /**
+     * The manual private and localhost domain rules DnsConfig
+     * scopes to the localhost resolver, geo-filtered like the
+     * rules, so a manual local name is answered on the phone
+     * and never leaks to the remote resolver road.
+     */
+    fun privateDomainScopes(parsed: Parsed, includeGeo: Boolean): List<String> =
+        parsed.domainRules.filter { rule ->
+            (includeGeo || !rule.startsWith("geosite:")) && isPrivateDomainScope(rule)
+        }
+
+    /**
+     * A domain rule naming private or localhost space:
+     * geosite:private in exact or @attribute form, and
+     * domain:/full: names at or under localhost, local or
+     * internal, the reserved local suffixes. DnsConfig
+     * partitions its scopes by this same test, so an
+     * @attribute form can never slip past the private
+     * exclusion the exact form gets.
+     */
+    internal fun isPrivateDomainScope(rule: String): Boolean {
+        if (rule == "geosite:private" || rule.startsWith("geosite:private@")) return true
+        val host = when {
+            rule.startsWith("domain:") -> rule.removePrefix("domain:")
+            rule.startsWith("full:") -> rule.removePrefix("full:")
+            else -> return false
+        }
+        return host == "localhost" || host.endsWith(".localhost") ||
+            host == "local" || host.endsWith(".local") ||
+            host == "internal" || host.endsWith(".internal")
+    }
+
+    /** Whether the list carries any geosite:/geoip: entry, the entries a core start can refuse by category name. */
+    fun hasGeoEntries(parsed: Parsed): Boolean =
+        parsed.domainRules.any { it.startsWith("geosite:") } ||
+            parsed.ipRules.any { it.startsWith("geoip:") }
+
+    /**
+     * PattNG's rewrite, shared with RoutingRules: private and
+     * cn resolve from the small ext file. The parser refuses
+     * the @attribute forms of both; the rewrite still carries
+     * one through if a Parsed ever holds it, so the ext road
+     * cannot be bypassed by construction either.
+     */
+    private fun rewriteGeoIp(entry: String): String = when {
+        entry == "geoip:private" || entry.startsWith("geoip:private@") ->
+            "ext:geoip-only-cn-private.dat:private" +
+                entry.removePrefix("geoip:private")
+        entry == "geoip:cn" || entry.startsWith("geoip:cn@") ->
+            "ext:geoip-only-cn-private.dat:cn" + entry.removePrefix("geoip:cn")
         else -> entry
+    }
+
+    /**
+     * An address no resolver can stand at: unspecified
+     * (0.0.0.0 and the 0/8 block, ::), multicast (224/4,
+     * ff00::/8) and the IPv4 broadcast. Refused at parse time
+     * in bare and URL host form alike, mapped IPv6 spellings
+     * included, instead of handed to the core as a dead or
+     * config-refusing server.
+     */
+    private fun isUnusableDnsV4(value: Long): Boolean {
+        val first = (value shr 24).toInt()
+        return first == 0 || first in 224..239 || value == 0xFFFFFFFFL
+    }
+
+    private fun isUnusableDnsV6(groups: IntArray): Boolean {
+        if (groups.all { it == 0 }) return true
+        if (groups[0] and 0xFF00 == 0xFF00) return true
+        return isIpv4Mapped(groups) &&
+            isUnusableDnsV4((groups[6].toLong() shl 16) or groups[7].toLong())
     }
 
     /**
@@ -649,8 +1063,11 @@ object ManualRouting {
             } else {
                 entry
             }
-            parseIpv4(bare)?.let { return formatIpv4(it) }
+            parseIpv4(bare)?.let {
+                return if (isUnusableDnsV4(it)) null else formatIpv4(it)
+            }
             parseIpv6(bare)?.let { groups ->
+                if (isUnusableDnsV6(groups)) return null
                 if (isIpv4Mapped(groups)) {
                     return formatIpv4((groups[6].toLong() shl 16) or groups[7].toLong())
                 }
@@ -677,6 +1094,7 @@ object ManualRouting {
             host = rest.substring(1, close)
             portTail = rest.substring(close + 1)
             val groups = parseIpv6(host) ?: return null
+            if (isUnusableDnsV6(groups)) return null
             host = if (isIpv4Mapped(groups)) {
                 formatIpv4((groups[6].toLong() shl 16) or groups[7].toLong())
             } else {
@@ -692,6 +1110,7 @@ object ManualRouting {
                 rest
             }
             val v4 = parseIpv4(host)
+            if (v4 != null && isUnusableDnsV4(v4)) return null
             host = if (v4 != null) {
                 formatIpv4(v4)
             } else {

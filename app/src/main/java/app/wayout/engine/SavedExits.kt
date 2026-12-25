@@ -73,9 +73,10 @@ object SavedExits {
     private var pinnedRaw: String? = null
     private var exactPickRaw: String? = null
 
-    /** A corrupt or partial file still waiting for its backup: persist must not replace it until the copy lands. */
-    private var corruptPendingBackup = false
-    private var corruptPendingFile: File? = null
+    /** Corrupt or partial files still waiting for their backup, by name: a set, never one slot, so a second failed backup cannot evict the first file's pending copy. Persist must not replace any of them until its copy lands. */
+    private val corruptPendingFiles = LinkedHashSet<String>()
+    /** Stored files a newer build wrote, by name, still to be preserved aside before an older persist may overwrite or rotate over them. */
+    private val newerVersionFiles = LinkedHashSet<String>()
     private var mainKnownGood = false
 
     /** Neither file could be read: persist refuses until a load succeeds. */
@@ -89,6 +90,19 @@ object SavedExits {
         listOf(file, backup).joinToString("|") {
             if (it.isFile) "${it.length()}:${it.lastModified()}" else "missing"
         }
+
+    /** Bounded head read naming a newer-version backup a good main leaves unread. */
+    private fun probeBackupVersion(backup: File) {
+        if (!backup.isFile) return
+        val head = runCatching {
+            backup.inputStream().use { input ->
+                val buffer = ByteArray(4096)
+                val read = input.read(buffer)
+                if (read <= 0) "" else String(buffer, 0, read, Charsets.UTF_8)
+            }
+        }.getOrDefault("")
+        if (newerVersionInHead(head)) newerVersionFiles.add(backup.name)
+    }
 
     private fun ensureLoaded(context: Context) {
         if (loaded) return
@@ -116,6 +130,7 @@ object SavedExits {
                 mainKnownGood = main.skipped == 0
                 grandfatherBytes = file.length()
                 commit(main)
+                probeBackupVersion(backup)
                 if (main.skipped > 0) {
                     backupCorrupt(file, "partial, ${main.skipped} items skipped or trimmed")
                 }
@@ -205,6 +220,81 @@ object SavedExits {
             number.toDouble() == number.toInt().toDouble()
     }
 
+    /**
+     * Pure pending-set verdict, unit-tested: a landed backup
+     * copy clears only its own file, a failed one adds its
+     * file beside every earlier pending file. One slot here
+     * let a second failure silently drop the first file,
+     * and persist then overwrote it unbacked.
+     */
+    internal fun corruptPendingAfter(
+        pending: Collection<String>,
+        fileName: String,
+        copied: Boolean,
+    ): Set<String> =
+        if (copied) (pending - fileName).toSet() else (pending + fileName).toSet()
+
+    /** Pure newer-version verdict, unit-tested: a numeric version past 1 is a newer build's store. */
+    internal fun storedVersionNewer(version: Any?): Boolean =
+        (version as? Number)?.toDouble()?.let { it > 1.0 } == true
+
+    /**
+     * Pure head probe, unit-tested: our writer puts version
+     * first in the root object, so a bounded head read names
+     * a newer backup without parsing the whole store on
+     * every load. The exact parse verdict covers any file
+     * actually read whole; this covers the backup a good
+     * main file leaves unread.
+     */
+    internal fun newerVersionInHead(head: String): Boolean =
+        Regex(""""version"\s*:\s*(\d+)""").find(head)
+            ?.groupValues?.get(1)?.toLongOrNull()?.let { it > 1L } == true
+
+    /** JSON text or empty: a JSON null, number or boolean is never the word null standing as a value. */
+    private fun optText(item: JSONObject?, key: String): String =
+        (item?.opt(key) as? String).orEmpty()
+
+    /**
+     * Preserve every newer-version stored file aside before
+     * persist may overwrite the main or rotate over the
+     * backup. False when a copy failed: persist then
+     * refuses, and the newer store survives whole for its
+     * build instead of being silently downgraded away.
+     */
+    private fun preserveNewerVersionFiles(dir: File): Boolean {
+        for (name in ArrayList(newerVersionFiles)) {
+            val source = File(dir, name)
+            if (!source.isFile) {
+                newerVersionFiles.remove(name)
+                continue
+            }
+            // A newer store past the copy cap would preserve
+            // truncated: refuse instead of downgrading it.
+            if (source.length() > MAX_FILE_BYTES.toLong()) return false
+            var preserved = File(dir, "$FILE_NAME.newer")
+            var suffix = 1
+            while (preserved.exists()) {
+                suffix++
+                preserved = File(dir, "$FILE_NAME.newer-$suffix")
+            }
+            if (!StoredFileGuard.copyCapped(source, preserved, MAX_FILE_BYTES.toLong())) {
+                LivingLog.log(
+                    "APP",
+                    "saved exits persist refused, newer-version store not preserved",
+                    mapOf("file" to name),
+                )
+                return false
+            }
+            newerVersionFiles.remove(name)
+            LivingLog.log(
+                "APP",
+                "saved exits newer-version store preserved aside",
+                mapOf("file" to name, "preserved" to preserved.name),
+            )
+        }
+        return true
+    }
+
     private fun parseStoredFile(file: File): LoadedState? {
         if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
         return runCatching {
@@ -219,7 +309,7 @@ object SavedExits {
             // which refuses a longer link anywhere it is used.
             fun validRaw(value: String): String? = value.trim()
                 .takeIf { it.isNotEmpty() && it.length <= MAX_RAW_CHARS && ProxyLink.parse(it) != null }
-            val pinnedStored = root.optString("pinned")
+            val pinnedStored = optText(root, "pinned")
             val parsedPinned = validRaw(pinnedStored)
             if (pinnedStored.isNotEmpty() && parsedPinned != pinnedStored) skipped++
             // Root shape is the migration contract, the
@@ -232,6 +322,9 @@ object SavedExits {
             // good backup. Refuse whole instead, so the caller
             // backs it up and recovers the backup, or keeps
             // both files untouched when neither reads.
+            if (storedVersionNewer(root.opt("version"))) {
+                newerVersionFiles.add(file.name)
+            }
             if (!rootShapeAccepted(
                     root.optJSONArray("saved") != null,
                     root.has("version"),
@@ -245,20 +338,20 @@ object SavedExits {
             val seen = HashSet<String>()
             for (i in 0 until array.length()) {
                 val entry = array.optJSONObject(i)
-                val rawStored = entry?.optString("raw").orEmpty()
-                val raw = entry?.let { validRaw(it.optString("raw")) }
+                val rawStored = optText(entry, "raw")
+                val raw = entry?.let { validRaw(optText(it, "raw")) }
                 if (entry == null || raw == null || !seen.add(raw)) {
                     skipped++
                     continue
                 }
                 if (raw != rawStored) skipped++
-                val name = cleanName(entry.optString("name"), capChars = Int.MAX_VALUE)
-                val exitIp = entry.optString("ip").trim()
+                val name = cleanName(optText(entry, "name"), capChars = Int.MAX_VALUE)
+                val exitIp = optText(entry, "ip").trim()
                     .takeIf { Cleanness.isValidIpLiteral(it) }.orEmpty()
-                val country = entry.optString("country").trim().uppercase()
+                val country = optText(entry, "country").trim().uppercase()
                     .takeIf { it.length == 2 && it.all { c -> c in 'A'..'Z' } }.orEmpty()
-                if (name != entry.optString("name") || exitIp != entry.optString("ip") ||
-                    country != entry.optString("country")
+                if (name != optText(entry, "name") || exitIp != optText(entry, "ip") ||
+                    country != optText(entry, "country")
                 ) {
                     skipped++
                 }
@@ -271,7 +364,7 @@ object SavedExits {
             // exactly like the pin above. Membership in its
             // subscription is judged again at pick and refresh
             // time in Engine, never by the star list here.
-            val pickStored = root.optString("exactPick")
+            val pickStored = optText(root, "exactPick")
             val parsedExactPick = validRaw(pickStored)
             if (pickStored.isNotEmpty() && parsedExactPick != pickStored) skipped++
             LoadedState(parsedPinned, parsedExactPick, parsedSaved, skipped)
@@ -295,8 +388,11 @@ object SavedExits {
         if (copied) {
             StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
         }
-        corruptPendingBackup = !copied
-        corruptPendingFile = if (copied) null else file
+        val pending = corruptPendingAfter(
+            corruptPendingFiles, file.name, copied,
+        )
+        corruptPendingFiles.clear()
+        corruptPendingFiles.addAll(pending)
         LivingLog.log(
             "APP",
             "saved exits file corrupt, backed up",
@@ -352,19 +448,21 @@ object SavedExits {
         }
         val dir = context.applicationContext.filesDir
         val file = File(dir, FILE_NAME)
-        if (corruptPendingBackup) {
-            val pending = corruptPendingFile?.takeIf { it.isFile }
-            if (pending == null) {
-                corruptPendingBackup = false
-                corruptPendingFile = null
+        // Every pending corrupt file gets its retry; any
+        // one still unbacked refuses the persist whole.
+        for (name in ArrayList(corruptPendingFiles)) {
+            val pending = File(dir, name)
+            if (!pending.isFile) {
+                corruptPendingFiles.remove(name)
             } else {
                 backupCorrupt(pending, "retry before persist")
-                if (corruptPendingBackup) {
-                    LivingLog.log("APP", "saved exits persist refused, corrupt file not yet backed up")
-                    return false
-                }
             }
         }
+        if (corruptPendingFiles.isNotEmpty()) {
+            LivingLog.log("APP", "saved exits persist refused, corrupt file not yet backed up")
+            return false
+        }
+        if (!preserveNewerVersionFiles(dir)) return false
         val temp = File(dir, "$FILE_NAME.tmp")
         val backup = File(dir, "$FILE_NAME.bak")
         val done = runCatching {
