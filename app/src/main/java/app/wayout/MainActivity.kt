@@ -10988,6 +10988,14 @@ class MainActivity : Activity() {
         // The platform controller road on API 30 and up;
         // assigning deprecated systemUiVisibility there
         // reset layout flags other code had set.
+        // Reading decorView first installs the decor:
+        // PhoneWindow.getInsetsController dereferences it
+        // directly, and the main window calls this from
+        // onCreate before setContentView, so the bare
+        // controller read crashed every launch with a
+        // NullPointerException inside PhoneWindow (device
+        // logcat 2026-12-25, five identical fatals).
+        val decor = target.decorView
         if (Build.VERSION.SDK_INT >= 30) {
             val controller = target.insetsController
             val lightBars = if (!darkMode) {
@@ -11016,7 +11024,7 @@ class MainActivity : Activity() {
                 View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
         @Suppress("DEPRECATION")
-        target.decorView.systemUiVisibility = flags
+        decor.systemUiVisibility = flags
     }
 
     /**

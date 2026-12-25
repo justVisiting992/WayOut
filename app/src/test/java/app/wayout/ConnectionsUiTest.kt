@@ -228,5 +228,13 @@ class ConnectionsUiTest {
         assertTrue(main.contains("private fun applySystemBarAppearance(target: Window)"))
         assertEquals(3, main.split("applySystemBarAppearance(").size - 1 - 1)
         assertTrue(main.contains("SYSTEM_UI_FLAG_LIGHT_STATUS_BAR"))
+        // Decor installs before the controller read: the
+        // main window calls this before setContentView,
+        // and PhoneWindow.getInsetsController dereferences
+        // the decor directly, so the bare read crashed
+        // every launch (device logcat 2026-12-25).
+        val decorAt = main.indexOf("val decor = target.decorView")
+        val controllerAt = main.indexOf("val controller = target.insetsController")
+        assertTrue(decorAt in 0 until controllerAt)
     }
 }
