@@ -1603,7 +1603,7 @@ object Engine {
                     else -> "low"
                 },
                 "tun" to tunUp.toString(),
-                "dns" to if (tunUp) "tun-1.1.1.1" else "not-reached",
+                "dns" to if (tunUp) "tun-172.19.0.2" else "not-reached",
                 "phase" to phase.name,
             ) + comboFields(capture?.combination) +
                 networkFields(capture?.networkKey) + memoryFields,

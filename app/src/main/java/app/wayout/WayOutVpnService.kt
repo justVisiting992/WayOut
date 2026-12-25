@@ -1830,7 +1830,18 @@ class WayOutVpnService : VpnService() {
             // package, disallowed from the VPN, so its MASQUE entry
             // keeps the direct IPv6 road untouched.
             .addAddress(TUN_IPV6, 126)
-            .addDnsServer("1.1.1.1")
+            .addDnsServer(TUN_DNS)
+        // The advertised DNS address is private, inside the
+        // TUN subnet, so bypass-LAN public routes would
+        // leave it outside: its /32 always rides the TUN,
+        // where the port-53 hijack answers it in the core.
+        // A known provider address here (1.1.1.1 before)
+        // invited Chrome and Android to auto-upgrade the
+        // system resolver to that provider's encrypted DNS
+        // beside the selected resolver (leak test
+        // 2026-12-25); WhiteDNS advertises 198.18.0.2 in
+        // its fake-ip range for the same reason.
+        builder.addRoute(TUN_DNS, 32)
         if (bypassLan) {
             // PattNG's bypass-LAN routes verbatim: public IPv4 space
             // only, so private and local addresses never enter the
@@ -1892,7 +1903,7 @@ class WayOutVpnService : VpnService() {
                 "INCIDENT", "verdict",
                 mapOf(
                     "layer" to "tun", "verdict" to "establish-null",
-                    "dns" to "1.1.1.1", "tun" to "false",
+                    "dns" to TUN_DNS, "tun" to "false",
                 ),
             )
             LivingLog.log("TUN", "establish returned null")
@@ -3771,6 +3782,11 @@ class WayOutVpnService : VpnService() {
         private const val NETWORK_RETRY_FIRST_POLLS = 5
         private const val NETWORK_RETRY_CAP_POLLS = 30
         private const val TUN_ADDRESS = "172.19.0.1"
+        // Advertised system DNS, private inside the TUN
+        // subnet, answered by the core port-53 hijack
+        // whatever destination a query names. Never a
+        // known provider address: see raiseTun.
+        private const val TUN_DNS = "172.19.0.2"
         // PattNG's fc00:: pattern for the TUN's IPv6 client address.
         private const val TUN_IPV6 = "fc00::172:19:0:1"
 

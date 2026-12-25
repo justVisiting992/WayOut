@@ -586,9 +586,9 @@ class ManualRoutingTest {
         assertEquals("53", testRules[0]["port"]!!.jsonPrimitive.content)
         assertEquals("proxy", testRules[0]["outboundTag"]!!.jsonPrimitive.content)
         assertEquals("block", testRules[1]["outboundTag"]!!.jsonPrimitive.content)
-        // Encrypted-DNS bypass block: known DoH and DoT
-        // endpoints blocked on the internal inbound only,
-        // ports 443 and 853, by domain and by address, so
+        // Encrypted-DNS bypass block: all of 853 and known
+        // DoH endpoints on 443 blocked on the internal
+        // inbound only, by domain and by address, so
         // browser Secure DNS and opportunistic Private DNS
         // fall back to the hijack. The core upstream tags
         // and the LAN and test inbounds never match.
@@ -597,19 +597,27 @@ class ManualRoutingTest {
                 it["inboundTag"]?.jsonArray
                     ?.map { tag -> tag.jsonPrimitive.content } == listOf("socks")
         }
-        assertEquals(2, bypassBlocks.size)
-        for (rule in bypassBlocks) {
-            assertEquals("443,853", rule["port"]!!.jsonPrimitive.content)
-        }
-        val blockedDomains = bypassBlocks[0]["domain"]!!.jsonArray
+        assertEquals(3, bypassBlocks.size)
+        // All of 853, any destination, no domain or ip
+        // condition: the dedicated encrypted-DNS port.
+        assertEquals("853", bypassBlocks[0]["port"]!!.jsonPrimitive.content)
+        assertFalse(bypassBlocks[0].containsKey("domain"))
+        assertFalse(bypassBlocks[0].containsKey("ip"))
+        assertEquals("443", bypassBlocks[1]["port"]!!.jsonPrimitive.content)
+        assertEquals("443", bypassBlocks[2]["port"]!!.jsonPrimitive.content)
+        val blockedDomains = bypassBlocks[1]["domain"]!!.jsonArray
             .map { it.jsonPrimitive.content }
         assertTrue(blockedDomains.contains("domain:dns.google"))
         assertTrue(blockedDomains.contains("domain:cloudflare-dns.com"))
         assertTrue(blockedDomains.contains("domain:mozilla.cloudflare-dns.com"))
-        val blockedIps = bypassBlocks[1]["ip"]!!.jsonArray
+        assertTrue(blockedDomains.contains("domain:cloudflare-ech.com"))
+        val blockedIps = bypassBlocks[2]["ip"]!!.jsonArray
             .map { it.jsonPrimitive.content }
         assertTrue(blockedIps.contains("8.8.8.8"))
         assertTrue(blockedIps.contains("1.1.1.1"))
+        // IPv6 DoH anycast, the ECH-hidden gap.
+        assertTrue(blockedIps.contains("2606:4700::6810:f8f9"))
+        assertTrue(blockedIps.contains("2606:4700::6810:f9f9"))
         assertFalse(blockedIps.contains("216.146.35.35"))
     }
 

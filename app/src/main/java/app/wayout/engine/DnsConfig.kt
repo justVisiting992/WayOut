@@ -153,22 +153,34 @@ import kotlinx.serialization.json.put
  *   never touch port 53: DoH on 443 and DoT on 853 ride
  *   the TUN as ordinary TLS to the provider the browser or
  *   system chose, TUN DNS 1.1.1.1 inviting Cloudflare
- *   upgrade, bypassing the dropdown entirely. Known public
- *   encrypted-DNS endpoints are therefore blocked on the
- *   internal inbound only, ports 443 and 853, by sniffed
- *   domain and by address, ahead of manual and preset
- *   rules. Opportunistic Private DNS and browser Secure
+ *   upgrade, bypassing the dropdown entirely. The TUN
+ *   therefore advertises a private DNS address inside its
+ *   own subnet (WayOutVpnService TUN_DNS, WhiteDNS's
+ *   198.18.0.2 shape), never a known provider address
+ *   Chrome or Android can auto-upgrade, and encrypted DNS
+ *   is blocked on the internal inbound only, ahead of
+ *   manual and preset rules: all of port 853, the
+ *   dedicated DoT and DoQ port, to any destination, and
+ *   known DoH endpoints on 443 by sniffed domain and by
+ *   address, IPv6 addresses included, because ECH hides
+ *   the inner SNI of a Cloudflare DoH connection and the
+ *   IPv6 anycast addresses were the gap in the first
+ *   block (latest9 leak test still Google and
+ *   Cloudflare, 2026-12-25). Opportunistic Private DNS
+ *   and browser Secure
  *   DNS then fall back to system DNS, which is the port-53
  *   hijack into the selected resolver. The core's own
  *   upstream is exempt by inbound tag (dns-module and
  *   domestic-dns never match), so selecting Google or
  *   Cloudflare still works through the core. Named limits:
  *   an unknown or custom encrypted-DNS endpoint still
- *   bypasses, a strict Private DNS hostname on the known
- *   list breaks instead of falling back, split-excluded
- *   apps bypass the TUN whole, and LAN guests keep their
- *   chained road. Blocking all of 853 was rejected: it
- *   breaks strict Private DNS to unknown hosts too.
+ *   bypasses, a strict Private DNS hostname breaks
+ *   instead of falling back, split-excluded apps bypass
+ *   the TUN whole, and LAN guests keep their chained
+ *   road. All of 853 is blocked on the internal inbound:
+ *   nothing but encrypted DNS legitimately rides that
+ *   port, and the known-endpoint-only shape left strict
+ *   and unknown DoT hosts answering beside the dropdown.
  * - IPv6: the dns section sets no queryStrategy, PattNG's
  *   shape, so AAAA answers ride as the resolvers give them,
  *   fakedns answers from its default pools, and the LAN
@@ -459,12 +471,15 @@ object DnsConfig {
         "domain:dns.controld.com", "domain:doh.mullvad.net",
         "domain:dns.alidns.com", "domain:common.dot.dns.yandex.net",
         "domain:doh.pub", "domain:dns.sse.cisco.com",
-        "domain:dns.umbrella.com", "domain:dns.sb",
+        "domain:dns.umbrella.com", "domain:dns.sb", "domain:dns.cloudflare.com",
+        "domain:cloudflare-ech.com",
     ).distinct()
     private val ENCRYPTED_DNS_IPS = listOf(
         "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
         "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
         "162.159.61.8", "172.64.41.8", "104.16.248.249", "104.16.249.249",
+        "2606:4700::6810:f8f9", "2606:4700::6810:f9f9",
+        "2a06:98c1:52::8", "2803:f800:53::8",
         "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
         "94.140.14.14", "94.140.15.15", "94.140.14.15", "94.140.15.16",
         "208.67.222.222", "208.67.220.220", "2620:119:35::35", "2620:119:53::53",
@@ -472,7 +487,7 @@ object DnsConfig {
         "76.76.2.0", "76.76.10.0", "194.242.2.2",
         "223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1",
         "77.88.8.8", "77.88.8.1", "1.12.12.12", "120.53.53.53",
-        "45.11.45.11", "185.222.222.222",
+        "45.11.45.11", "185.222.222.222", "2a09::", "2a11::",
     )
 
     private fun buildRulesUncached(routingActive: Boolean, hasManualDirect: Boolean): JsonArray = buildJsonArray {
@@ -523,8 +538,9 @@ object DnsConfig {
             },
         )
         // Encrypted-DNS bypass block, internal inbound only
-        // (class doc): known DoH and DoT endpoints on 443
-        // and 853, by sniffed domain and by address, so
+        // (class doc): all of port 853, TCP and UDP, to any
+        // destination, and known DoH endpoints on 443 by
+        // sniffed domain and by address, IPv6 included, so
         // browser Secure DNS and opportunistic Private DNS
         // fall back to the hijacked system road and the
         // selected resolver answers. Ahead of manual and
@@ -538,7 +554,15 @@ object DnsConfig {
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "block")
-                put("port", "443,853")
+                put("port", "853")
+                put("inboundTag", strings(listOf("socks")))
+            },
+        )
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "block")
+                put("port", "443")
                 put("inboundTag", strings(listOf("socks")))
                 put("domain", strings(ENCRYPTED_DNS_DOMAINS))
             },
@@ -547,7 +571,7 @@ object DnsConfig {
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "block")
-                put("port", "443,853")
+                put("port", "443")
                 put("inboundTag", strings(listOf("socks")))
                 put("ip", strings(ENCRYPTED_DNS_IPS))
             },
