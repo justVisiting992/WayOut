@@ -119,18 +119,30 @@ import kotlinx.serialization.json.put
  *   never enters dns-out, no direct rule names the guest
  *   inbound, and the answer still chains to the exit, never
  *   direct to the phone's LAN.
- * - Private DNS (DNS over TLS, port 853) is not port 53 and
- *   is not hijacked: from the TUN it rides the routing rules
- *   like any TCP connection, chained to the exit unless a
- *   direct rule matches its resolver, and from a LAN client it
- *   chains or is blocked by the LAN guard, never direct. The
- *   resolver then sees the exit address, not the phone, but
- *   the core resolver and its domestic scoping are bypassed.
- *   DNS over HTTPS from an app is ordinary HTTPS and has the
- *   same property. Neither can be told apart from other TLS
- *   by port alone beyond 853, and blocking 853 outright would
- *   break Private DNS instead of rerouting it, so it is named
- *   here rather than silently assumed hijacked.
+ * - Encrypted DNS bypass (device leak test 2026-12-25,
+ *   Dyn selected, Google and Cloudflare answering): the
+ *   core road was exact, fakedns skipFallback, domestic and
+ *   private scoped, Dyn TCP the only fallback, port 53
+ *   hijacked. Browser Secure DNS and Android Private DNS
+ *   never touch port 53: DoH on 443 and DoT on 853 ride
+ *   the TUN as ordinary TLS to the provider the browser or
+ *   system chose, TUN DNS 1.1.1.1 inviting Cloudflare
+ *   upgrade, bypassing the dropdown entirely. Known public
+ *   encrypted-DNS endpoints are therefore blocked on the
+ *   internal inbound only, ports 443 and 853, by sniffed
+ *   domain and by address, ahead of manual and preset
+ *   rules. Opportunistic Private DNS and browser Secure
+ *   DNS then fall back to system DNS, which is the port-53
+ *   hijack into the selected resolver. The core's own
+ *   upstream is exempt by inbound tag (dns-module and
+ *   domestic-dns never match), so selecting Google or
+ *   Cloudflare still works through the core. Named limits:
+ *   an unknown or custom encrypted-DNS endpoint still
+ *   bypasses, a strict Private DNS hostname on the known
+ *   list breaks instead of falling back, split-excluded
+ *   apps bypass the TUN whole, and LAN guests keep their
+ *   chained road. Blocking all of 853 was rejected: it
+ *   breaks strict Private DNS to unknown hosts too.
  * - IPv6: the dns section sets no queryStrategy, PattNG's
  *   shape, so AAAA answers ride as the resolvers give them,
  *   fakedns answers from its default pools, and the LAN
@@ -361,6 +373,37 @@ object DnsConfig {
             buildRulesUncached(routingActive, true)
         }
 
+    // Known public encrypted-DNS endpoints blocked on the
+    // internal inbound (class doc): browser Secure DNS and
+    // opportunistic Private DNS defaults plus every preset
+    // provider's encrypted face. Domain rules ride the
+    // TLS and QUIC sniffing the internal inbound already
+    // does; address rules catch IP-literal DoH and DoT.
+    private val ENCRYPTED_DNS_DOMAINS = listOf(
+        "domain:dns.google", "domain:cloudflare-dns.com",
+        "domain:mozilla.cloudflare-dns.com", "domain:one.one.one.one",
+        "domain:dns.quad9.net", "domain:dns.adguard-dns.com",
+        "domain:dns.nextdns.io", "domain:doh.opendns.com",
+        "domain:dns.umbrella.com", "domain:doh.cleanbrowsing.org",
+        "domain:dns.controld.com", "domain:doh.mullvad.net",
+        "domain:dns.alidns.com", "domain:common.dot.dns.yandex.net",
+        "domain:doh.pub", "domain:dns.sse.cisco.com",
+        "domain:dns.umbrella.com", "domain:dns.sb",
+    ).distinct()
+    private val ENCRYPTED_DNS_IPS = listOf(
+        "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "162.159.61.8", "172.64.41.8", "104.16.248.249", "104.16.249.249",
+        "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
+        "94.140.14.14", "94.140.15.15", "94.140.14.15", "94.140.15.16",
+        "208.67.222.222", "208.67.220.220", "2620:119:35::35", "2620:119:53::53",
+        "45.90.28.0", "45.90.30.0", "185.228.168.9", "185.228.168.10",
+        "76.76.2.0", "76.76.10.0", "194.242.2.2",
+        "223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1",
+        "77.88.8.8", "77.88.8.1", "1.12.12.12", "120.53.53.53",
+        "45.11.45.11", "185.222.222.222",
+    )
+
     private fun buildRulesUncached(routingActive: Boolean, hasManualDirect: Boolean): JsonArray = buildJsonArray {
         // LAN guest DNS first: chained to the exit, never into
         // dns-out, so the domestic localhost scope for Iranian
@@ -406,6 +449,36 @@ object DnsConfig {
                 put("outboundTag", "dns-out")
                 put("port", "53")
                 put("inboundTag", strings(listOf("socks")))
+            },
+        )
+        // Encrypted-DNS bypass block, internal inbound only
+        // (class doc): known DoH and DoT endpoints on 443
+        // and 853, by sniffed domain and by address, so
+        // browser Secure DNS and opportunistic Private DNS
+        // fall back to the hijacked system road and the
+        // selected resolver answers. Ahead of manual and
+        // preset rules by construction in CoreManager: a
+        // manual bypass entry naming a resolver endpoint
+        // cannot reopen the leak. The core upstream rides
+        // dns-module and domestic-dns inbound tags and
+        // never matches, and the DNS test inbound keeps
+        // its own port-53 road above.
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "block")
+                put("port", "443,853")
+                put("inboundTag", strings(listOf("socks")))
+                put("domain", strings(ENCRYPTED_DNS_DOMAINS))
+            },
+        )
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "block")
+                put("port", "443,853")
+                put("inboundTag", strings(listOf("socks")))
+                put("ip", strings(ENCRYPTED_DNS_IPS))
             },
         )
         // The domestic resolver's own queries go direct: the

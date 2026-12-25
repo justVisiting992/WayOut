@@ -16,9 +16,10 @@ import java.util.concurrent.Executors
  * country flag in the cached or seed list and unions what it
  * finds with the default 23, so a country the Collector list
  * carries beyond the 23 is selectable on the same road, and
- * [visible] then omits any country under
+ * [visible] then shows only [MANUAL_CODES] at or above
  * [MIN_SELECTABLE_CONFIGS] configs, the selected country
- * excepted. A flag in a config name is the list's claim, not
+ * excepted. Manual-list filtering never touches the
+ * Automatic pool: every config stays available there. A flag in a config name is the list's claim, not
  * proof; the country proof gate in Engine decides whether a
  * tested exit really landed there. The flag is derived from
  * the code with the same regional indicator math the parser
@@ -73,8 +74,26 @@ object Countries {
     const val MIN_SELECTABLE_CONFIGS = 10
 
     /**
-     * Countries shown in the selection list (user order
-     * 2026-12-19): a country with fewer than
+     * Manual selection list, user order 2026-12-25 from the
+     * arrow-marked screenshot: exactly these 47 countries
+     * appear for manual picking. Every other country and
+     * config remains in the Automatic pool unchanged; this
+     * set gates the menu only, never pool membership,
+     * serving, proof, or display of a proven exit.
+     */
+    val MANUAL_CODES: Set<String> = setOf(
+        "AR", "AU", "AT", "BE", "BR", "BG", "CA", "HR",
+        "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HK",
+        "HU", "IN", "IE", "IL", "IT", "JP", "LV", "LT",
+        "LU", "MX", "NL", "NZ", "NO", "PL", "PT", "RO",
+        "RU", "RS", "SC", "SG", "SK", "KR", "ES", "SE",
+        "CH", "TW", "TR", "AE", "UA", "GB", "US",
+    )
+
+    /**
+     * Countries shown in the selection list (user orders
+     * 2026-12-19 and 2026-12-25): only [MANUAL_CODES], and
+     * a manual country with fewer than
      * [MIN_SELECTABLE_CONFIGS] configs in the cached list is
      * omitted, exactly 10 is shown. The one exception is the
      * currently selected country: if its count later falls
@@ -103,7 +122,8 @@ object Countries {
         val selectedCode = selected?.code?.uppercase()
             ?.takeIf { code -> code.length == 2 && code.all { it in 'A'..'Z' } && code != "EU" }
         val shown = countries.filter { (country, count) ->
-            count >= MIN_SELECTABLE_CONFIGS || country.code == selectedCode
+            country.code == selectedCode ||
+                (country.code in MANUAL_CODES && count >= MIN_SELECTABLE_CONFIGS)
         }
         if (selected == null || selectedCode == null) return shown
         if (countries.any { it.first.code == selectedCode }) return shown
@@ -138,7 +158,7 @@ object Countries {
      * Selectable countries, dynamic from the cached mixed list:
      * every country flag found in a cached config name is
      * counted, unioned with the default 23. The selection list
-     * then shows only countries at or above
+     * then shows only [MANUAL_CODES] at or above
      * [MIN_SELECTABLE_CONFIGS] through [visible], so a country
      * the list rotated out, or one with only a handful of
      * configs, is omitted. No usable cache, where usable is

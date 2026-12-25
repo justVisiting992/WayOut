@@ -21,7 +21,10 @@ import org.junit.Test
  * no exception, and EU never resurrects. Count source: a
  * tiny cache yields to seed counts, a usable cache never
  * touches the seed, and tiny counts on both sides count as
- * neither.
+ * neither. Manual list: exactly the 47 arrow-marked
+ * countries show; every other country is menu-hidden at
+ * any count, Vietnam included, while a standing selected
+ * country outside the set stays visible with its check.
  */
 class CountriesTest {
 
@@ -35,6 +38,44 @@ class CountriesTest {
             selectedCode = null,
         )
         assertEquals(listOf("NL", "US"), visible.map { it.first.code })
+    }
+
+    @Test
+    fun manualListIsExactlyTheArrowMarkedCountries() {
+        assertEquals(
+            setOf(
+                "AR", "AU", "AT", "BE", "BR", "BG", "CA", "HR",
+                "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HK",
+                "HU", "IN", "IE", "IL", "IT", "JP", "LV", "LT",
+                "LU", "MX", "NL", "NZ", "NO", "PL", "PT", "RO",
+                "RU", "RS", "SC", "SG", "SK", "KR", "ES", "SE",
+                "CH", "TW", "TR", "AE", "UA", "GB", "US",
+            ),
+            Countries.MANUAL_CODES,
+        )
+        assertEquals(47, Countries.MANUAL_CODES.size)
+    }
+
+    @Test
+    fun nonManualCountriesHiddenAtAnyCount() {
+        val visible = Countries.visible(
+            listOf(
+                country("BD", 500), country("VN", 500),
+                country("SG", 500), country("BR", 500),
+                country("AE", 500),
+            ),
+            selectedCode = null,
+        )
+        assertEquals(listOf("SG", "BR", "AE"), visible.map { it.first.code })
+    }
+
+    @Test
+    fun selectedNonManualCountryStaysVisible() {
+        val visible = Countries.visible(
+            listOf(country("BD", 500), country("SG", 500)),
+            selectedCode = "BD",
+        )
+        assertEquals(listOf("BD", "SG"), visible.map { it.first.code })
     }
 
     @Test
