@@ -108,9 +108,27 @@ class AdaptivePolicyTest {
             val fit = AdaptivePolicy.fit(height.toFloat(), 1f, true)
             assertTrue(fit.scrollFallback || fit.rightColumnBudgetDp <= height)
         }
-        // Short landscape stands the graph down, counters
-        // and every card still stand.
+        // Short portrait-fit math stands the graph down;
+        // actual landscape never uses it, see below.
         assertEquals(0, AdaptivePolicy.fit(400f, 1f, true).graphDp)
+        // Landscape stands natural and scrolls (user order
+        // 2026-12-25): the tall anchor whole at a landscape
+        // phone height, two columns or narrow single, large
+        // font and split alike. Cards keep design height,
+        // targets stay 48dp, graph stands, key proper.
+        for (twoColumn in listOf(true, false)) {
+            for (font in listOf(1f, 1.5f, 2f)) {
+                val land = AdaptivePolicy.fit(
+                    360f, font, twoColumn, landscapeScroll = true,
+                )
+                assertEquals(184, land.keyDp)
+                assertEquals(208, land.trafficCardDp)
+                assertEquals(96, land.graphDp)
+                assertEquals(48, land.touchDp)
+                assertEquals(64, land.countryDp)
+                assertFalse(land.scrollFallback)
+            }
+        }
         // Monotonic in height: one dp taller never
         // shrinks the key, a card or a target.
         var previous = AdaptivePolicy.fit(360f, 1f, false)
@@ -207,47 +225,47 @@ class AdaptivePolicyTest {
         assertTrue(main.contains("floatArrayOf(0f, 0.55f, 1f)"))
         assertFalse(main.contains("setGradientPositions"))
         assertTrue(main.contains("AdaptivePolicy.Ambient.STATIC"))
-        assertTrue(main.contains("AdaptivePolicy.Ambient.FULL"))
+        assertFalse(main.contains("AdaptivePolicy.Ambient.FULL"))
         assertTrue(main.contains("AdaptivePolicy.typeFactor"))
         assertTrue(main.contains("isPowerSaveMode"))
         assertTrue(main.contains("isLowRamDevice"))
-        // Scroll only below sub-micro, at the tier budget.
+        // Portrait fit, landscape natural scroll: the fit
+        // order was portrait only (user order 2026-12-25).
+        // Two columns scroll the right column, narrow
+        // landscape the whole stack, and the single-column
+        // fill-viewport scroller hops in whenever minimum
+        // content height exceeds the window, any
+        // orientation, split shape or font scale.
         assertTrue(main.contains("mainFit.scrollFallback"))
         assertTrue(main.contains("reservedDp = mainReservedDp()"))
         assertTrue(main.contains("mainFit.contentBudgetDp("))
-        assertFalse(main.contains("rightScroll"))
+        assertTrue(main.contains("landscapeScroll = mainLandscape"))
+        assertTrue(main.contains("val rightScroll = ScrollView(this)"))
+        assertEquals(
+            2,
+            Regex("isFillViewport = true").findAll(
+                main.substringBefore("localeTextDirection(mainOuter)"),
+            ).count(),
+        )
         // Targets shrink only through the fit tier, traffic
         // weight no longer balloons the card on tall phones.
         assertTrue(main.contains("layoutDp(mainFit.touchDp)"))
         assertTrue(main.contains("1.7f,"))
-        // Initial state fills the screen: traffic stands
-        // disconnected at zero, hero/status/traffic weights
-        // never toggle by phase, and no slack view absorbs
-        // the middle (user screenshot, 2026-12-25).
-        assertTrue(main.contains("setVisibilityIfChanged(trafficCard, View.VISIBLE)"))
+        // Original disconnected screen: status row, banner,
+        // status card and traffic card collapse while Off,
+        // key takes all freed portrait weight (5.7 = hero
+        // 2.6 + status 1.4 + traffic 1.7), two-column right
+        // side bottom-aligns country and footer, and no
+        // slack view absorbs the middle (user order
+        // 2026-12-25). Standing phases keep the weights.
+        assertTrue(main.contains("if (disconnected) View.GONE else View.VISIBLE"))
+        assertTrue(main.contains("val wantedWeight = if (disconnected) 5.7f else 2.6f"))
+        assertTrue(main.contains("if (disconnected) Gravity.BOTTOM else Gravity.TOP"))
         assertFalse(main.contains("mainSlack"))
-        assertFalse(main.contains("wantedKeyWeight"))
         assertTrue(main.contains("2.6f,"))
         assertTrue(main.contains("1.4f,"))
-        // Every phase keeps identical stack geometry:
-        // reconnecting (ENTRY/LIST/TESTING/PROVING), FAILED
-        // and CONNECTED all stand on the same weighted
-        // hero/status/traffic assembly, two-column weights
-        // included, and the status row reserves its height
-        // invisible while Off instead of collapsing and
-        // shrinking the key on the next connect (user
-        // screenshot, 2026-12-25). No phase road may hide
-        // the traffic card or restore a slack view.
         assertTrue(main.contains("1.15f,"))
         assertTrue(main.contains("1.3f,"))
-        assertTrue(main.contains("View.INVISIBLE else View.VISIBLE"))
-        assertFalse(
-            main.contains(
-                "statusRow, if (displayPhase == Engine.Phase.OFF) View.GONE",
-            ),
-        )
-        assertFalse(main.contains("trafficCard, View.GONE"))
-        assertFalse(main.contains("statusCard, View.GONE"))
         assertFalse(main.contains("never shrunk to fit"))
         // Text fit: slogan and every constrained fixed
         // label autosize before ellipsis, footer rides the

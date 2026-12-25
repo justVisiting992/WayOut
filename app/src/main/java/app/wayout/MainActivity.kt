@@ -253,20 +253,6 @@ class MainActivity : Activity() {
     private var pulseAnimator: ObjectAnimator? = null
     private var burstAnimator: ObjectAnimator? = null
     private var lastRingPhase: Engine.Phase = Engine.Phase.OFF
-    // The landscape field (user order, 2026-12-23): broken arc
-    // lines at four diameters covering the wide space around the
-    // key in the two-column landscape shape. Static layers moved
-    // by rotation, scale and alpha only; empty in portrait, where
-    // the space does not exist and the calm pulse is enough.
-    private val fieldRings = mutableListOf<PulseRingView>()
-    private val fieldAnimators = mutableListOf<ObjectAnimator>()
-    // Largest field diameter as a multiple of the key size, from
-    // the key section's real bounds: the outer ring may spill a
-    // little past the section into the gap, never deep over the
-    // right column's cards.
-    private var fieldFitScale: Float = 1.6f
-    private enum class FieldMode { OFF, CONNECTING, CONNECTED }
-    private var fieldMode: FieldMode = FieldMode.OFF
     // Windscribe copy: ConnectionViewmodel drops the first state, then
     // a Connected or Disconnected state plays LongPress on the connect
     // button. Null until the first refresh, so opening the app on an
@@ -373,6 +359,7 @@ class MainActivity : Activity() {
     private lateinit var countryValueView: TextView
     private lateinit var flagWashView: FlagWashView
     private lateinit var mainKeySection: FrameLayout
+    private var mainRightColumn: LinearLayout? = null
     private var mainTwoColumn: Boolean = false
     private val handler = Handler(Looper.getMainLooper())
     // Live overlays, so onDestroy can take every dialog window down
@@ -656,7 +643,8 @@ class MainActivity : Activity() {
     // padding, sections sized by wrap_content, match_parent and
     // LinearLayout weights inside the safe area, and logical
     // minimum heights that shrink in budget order. Extra height is
-    // distributed by weight; fit tiers keep every element on one screen. Portrait is
+    // distributed by weight; portrait fit tiers keep every element on one
+    // screen, landscape stands natural and scrolls. Portrait is
     // always the default one column, tablet included (user order
     // 2026-12-20): width alone never promotes a portrait window
     // into the landscape shape. A landscape window at medium
@@ -708,6 +696,17 @@ class MainActivity : Activity() {
      */
     private val mainLayoutTwoColumn: Boolean
         get() = windowWidthPx() > windowHeightPx() && windowWidthDp >= 600f
+
+    /**
+     * Landscape window, wider than tall, the same test the
+     * menus use; square counts as portrait. Landscape
+     * stands at natural heights and scrolls (user order
+     * 2026-12-25): the fit-to-one-screen order was about
+     * portrait, and shrinking every card into a landscape
+     * phone's little vertical space crushed the screen.
+     */
+    private val mainLandscape: Boolean
+        get() = windowWidthPx() > windowHeightPx()
 
     /** Official compact-height breakpoint: most landscape phones. */
     private val mainLayoutCompactHeight: Boolean
@@ -849,6 +848,7 @@ class MainActivity : Activity() {
             reservedDp = mainReservedDp(),
             bannerVisible = !notificationsGranted() &&
                 !notifNoteDismissed,
+            landscapeScroll = mainLandscape,
         )
     }
 
@@ -921,19 +921,29 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        // Default one column (every portrait window, tablet
-        // included) and two columns alike: fit tiers step
-        // every section minimum down and weights absorb the
-        // rest, so header, key, status, traffic, country and
-        // footer stand on one screen, small phones and large
-        // fonts included (user order 2026-12-25). Only below
-        // the sub-micro tier, where no tier budgets under the
-        // window inside its bars and banner, does the page
-        // scroll at the tier's budget height instead of
-        // clipping the footer off a split-screen sliver.
-        val mainOuter: View = if (mainFit.scrollFallback) {
+        // Portrait fits one screen: fit tiers step every
+        // section minimum down and weights absorb the rest
+        // (user order 2026-12-25). Landscape stands natural
+        // and scrolls, the initial road: two columns scroll
+        // the right column only, a narrow landscape window
+        // scrolls the whole stack. The single-column stack
+        // always rides a fill-viewport scroller, so scroll
+        // hops in exactly when the content's minimum height
+        // exceeds the window, in any orientation, split
+        // shape or font scale, instead of a tier condition
+        // guessing wrong and clipping the footer; when the
+        // portrait fit stands, the scroller fills the
+        // viewport exactly and nothing can scroll. Below
+        // the sub-micro tier the root also keeps the tier's
+        // budget height as its minimum.
+        val mainOuter: View = if (mainTwoColumn) {
+            root
+        } else {
             ScrollView(this).apply {
                 isFillViewport = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                clipChildren = false
+                clipToPadding = false
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 addView(
@@ -943,15 +953,15 @@ class MainActivity : Activity() {
                         FrameLayout.LayoutParams.WRAP_CONTENT,
                     ),
                 )
-                root.minimumHeight = layoutDp(
-                    mainFit.contentBudgetDp(
-                        mainTwoColumn,
-                        !notificationsGranted() && !notifNoteDismissed,
-                    ),
-                )
+                if (mainFit.scrollFallback) {
+                    root.minimumHeight = layoutDp(
+                        mainFit.contentBudgetDp(
+                            mainTwoColumn,
+                            !notificationsGranted() && !notifNoteDismissed,
+                        ),
+                    )
+                }
             }
-        } else {
-            root
         }
         mainOuter.background = ambientBackground()
         // Side margins by width class, with a readable content cap:
@@ -1133,41 +1143,6 @@ class MainActivity : Activity() {
         glowFront.alpha = 1f
         glowBack.alpha = 0f
         glowColorShown = palette.primary
-        // The landscape field rings, under everything but the
-        // glow: broken arc lines at four diameters. Only the
-        // two-column landscape shape has the space for them;
-        // portrait keeps the calm pulse alone. Each ring is laid
-        // out at the key's size and reaches its diameter through
-        // its scale transform, so a resize is one layout pass and
-        // the motion itself never touches layout or draw.
-        if (mainTwoColumn) {
-            // segments, sweep, stroke units per ring, inner first:
-            // fewer, longer, bolder arcs near the key, more and
-            // finer lines farther out, like orbit tracks.
-            val fieldShapes = listOf(
-                Triple(3, 74f, 2.0f),
-                Triple(5, 42f, 1.5f),
-                Triple(4, 56f, 1.1f),
-                Triple(7, 30f, 0.8f),
-            )
-            for ((segments, sweep, stroke) in fieldShapes) {
-                val ring = PulseRingView(this).apply {
-                    this.segments = segments
-                    sweepDegrees = sweep
-                    strokeUnits = stroke
-                    radiusFraction = 0.96f
-                    ringColor = palette.secondary
-                    visibility = View.GONE
-                }
-                fieldRings.add(ring)
-                keySection.addView(
-                    ring,
-                    FrameLayout.LayoutParams(keySize, keySize).apply {
-                        gravity = Gravity.CENTER
-                    },
-                )
-            }
-        }
         // The connected rings, under the key column: same size, same
         // center. Hidden until refresh() runs them; they draw one
         // static circle each and are animated by properties only.
@@ -1221,29 +1196,23 @@ class MainActivity : Activity() {
             val sectionHeight = bottom - top
             if (sectionWidth > 0 && sectionHeight > 0) {
                 val cap = layoutDp(if (mainTwoColumn) 240 else 208)
+                // Proper size from the section, floored at
+                // the tier key, but never past the section
+                // itself: a short landscape split gives the
+                // key column less than the natural key, and
+                // the disc must shrink to its space instead
+                // of spilling over header and cards.
                 val size = minOf(sectionWidth, sectionHeight, cap)
-                    .coerceAtLeast(layoutDp(mainFit.keyDp))
-                // The field's outer diameter: cover the section
-                // and spill a little into the gap beside it, but
-                // stay clear of the right column's cards and the
-                // window's top and bottom edges.
-                if (fieldRings.isNotEmpty()) {
-                    val fit = minOf(sectionWidth * 1.30f, sectionHeight * 1.18f) / size
-                    val clamped = fit.coerceIn(1.25f, 2.60f)
-                    if (kotlin.math.abs(clamped - fieldFitScale) > 0.08f) {
-                        fieldFitScale = clamped
-                        // A real bounds change (split drag, fold)
-                        // re-aims the running field at the new fit.
-                        if (fieldMode != FieldMode.OFF) {
-                            val mode = fieldMode
-                            fieldMode = FieldMode.OFF
-                            startField(mode)
-                        }
-                    }
-                }
+                    .coerceAtLeast(
+                        minOf(
+                            layoutDp(mainFit.keyDp),
+                            sectionWidth,
+                            sectionHeight,
+                        ),
+                    )
                 if (size != keySizePx) {
                     keySizePx = size
-                    for (view in listOf(glowBack, glowFront, pulseRing, burstRing, heroKey) + fieldRings) {
+                    for (view in listOf(glowBack, glowFront, pulseRing, burstRing, heroKey)) {
                         val params = view.layoutParams
                         params.width = size
                         params.height = size
@@ -1759,7 +1728,8 @@ class MainActivity : Activity() {
         // trailing end and melts toward the words under a
         // dark scrim, so the label and value stay legible
         // over any flag; the text column caps at 62% of the
-        // card and the chevron rides a dark surface chip. No
+        // card. No chevron or spacer stands over the flag
+        // (user order 2026-12-25). No
         // proven or selected country, no flag: the plain dark
         // card stands.
         val countryPalette = if (darkMode) palette else {
@@ -1848,62 +1818,6 @@ class MainActivity : Activity() {
                 FlagWashPolicy.TEXT_WIDTH_FRACTION,
             ),
         )
-        // Exact vertical center, by construction: a fixed
-        // square chip centered in the row, which is itself
-        // centered in the card, with the vector chevron
-        // centered inside the chip. The old text glyph in a
-        // wrap-content spacer rode its font baseline and
-        // padding, so the chip sat visibly below center
-        // (user screenshot, 2026-12-25).
-        val countrySpacer = FrameLayout(this)
-        val countryChevronChip = FrameLayout(this).apply {
-            // Dark surface chip at 72% alpha: the chevron
-            // stays visible over any flag color.
-            background = rounded(
-                Color.argb(
-                    184,
-                    Color.red(countryPalette.surface),
-                    Color.green(countryPalette.surface),
-                    Color.blue(countryPalette.surface),
-                ),
-                DesignTokens.Radius.Full,
-            )
-            // Decorative: the card itself carries the label.
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        countryChevronChip.addView(
-            ImageView(this).apply {
-                setImageResource(R.drawable.ic_chevron)
-                setColorFilter(countryPalette.onSurfaceVariant)
-                scaleType = ImageView.ScaleType.CENTER
-                // The vector points down; turn it toward the
-                // trailing end, mirrored in RTL.
-                rotation = if (resources.configuration.layoutDirection ==
-                    View.LAYOUT_DIRECTION_RTL
-                ) 90f else -90f
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            },
-            FrameLayout.LayoutParams(
-                layoutDp(20),
-                layoutDp(20),
-                Gravity.CENTER,
-            ),
-        )
-        countrySpacer.addView(
-            countryChevronChip,
-            FrameLayout.LayoutParams(
-                layoutDp(36),
-                layoutDp(36),
-                Gravity.END or Gravity.CENTER_VERTICAL,
-            ),
-        )
-        countryRow.addView(
-            countrySpacer,
-            LinearLayout.LayoutParams(
-                0, layoutDp(36),
-                1f - FlagWashPolicy.TEXT_WIDTH_FRACTION,
-            ).apply { gravity = Gravity.CENTER_VERTICAL },
-        )
         countryCard.setHapticClickListener { showCountryDialog() }
         addPressScale(countryCard)
 
@@ -1982,12 +1896,15 @@ class MainActivity : Activity() {
         // Assembly by window size class. Weights distribute only
         // the height left after logical minimums, gaps and insets;
         // nothing is sized from the full window and nothing shrinks
-        // below its logical height. Hero, status and traffic are
-        // weighted in every phase, disconnected included: the
-        // traffic card stands at zero and the key section takes
-        // its share, so no empty slack ever opens in the middle
-        // and the button never sits at its tier minimum on a
-        // tall phone (user screenshot, 2026-12-25).
+        // below its logical height. The original disconnected
+        // screen stands header, key, country card and footer
+        // only (user order 2026-12-25): refresh() collapses the
+        // status row, banner, status card and traffic card while
+        // Off, and the key section alone takes the freed weight,
+        // so the button fills its section at proper size with no
+        // empty slack and no other card. Connecting, connected
+        // and failed restore the weighted status and traffic
+        // cards exactly as assembled here.
         statusRow.minimumHeight = mainBox()
         if (mainTwoColumn) {
             // Power left, everything else in the fitted right
@@ -2002,6 +1919,7 @@ class MainActivity : Activity() {
                 clipChildren = false
                 clipToPadding = false
             }
+            mainRightColumn = rightColumn
             rightColumn.addView(
                 statusRow,
                 LinearLayout.LayoutParams(
@@ -2056,15 +1974,37 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
-            // Right column stands whole, no scroll: weighted
-            // status and traffic cards flex to the height.
-            // Physical left and right in both languages: in RTL the
-            // horizontal row lays out from the right, so the fitted
-            // column is added first to land on the right and the
+            // Right column scrolls at natural card heights,
+            // the initial landscape road (user order
+            // 2026-12-25): fill-viewport stretches the column
+            // to the body height when the cards fit, so the
+            // weighted status and traffic cards flex and
+            // country and footer keep the bottom; when the
+            // minimums exceed the little landscape height,
+            // the column stands taller and scrolls, power
+            // key fixed beside it. Physical left and right
+            // in both languages: in RTL the horizontal row
+            // lays out from the right, so the scroll column
+            // is added first to land on the right and the
             // power key second to land on the left.
+            val rightScroll = ScrollView(this).apply {
+                isFillViewport = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                clipChildren = false
+                clipToPadding = false
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                addView(
+                    rightColumn,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
             if (L10n.isFa) {
                 body.addView(
-                    rightColumn,
+                    rightScroll,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f)
                         .apply { marginEnd = layoutDp(16) },
                 )
@@ -2078,15 +2018,15 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f),
                 )
                 body.addView(
-                    rightColumn,
+                    rightScroll,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f)
                         .apply { marginStart = layoutDp(16) },
                 )
             }
             // Cards stand over the hero glow overflow in
             // both languages: sibling order flipped with
-            // RTL and the field washed over the cards.
-            rightColumn.bringToFront()
+            // RTL and the glow washed over the cards.
+            rightScroll.bringToFront()
             root.addView(
                 body,
                 LinearLayout.LayoutParams(
@@ -2395,8 +2335,6 @@ class MainActivity : Activity() {
         pendingScanTarget = null
         pulseAnimator?.cancel()
         burstAnimator?.cancel()
-        fieldAnimators.forEach { it.cancel() }
-        fieldAnimators.clear()
         dotAnimator?.cancel()
         glowAnimator?.cancel()
         pingAnimator?.cancel()
@@ -2416,7 +2354,6 @@ class MainActivity : Activity() {
         pulseAnimator = null
         burstAnimator?.cancel()
         burstAnimator = null
-        stopField()
         dotAnimator?.cancel()
         dotAnimator = null
         // Nothing animates while the activity is paused: the key's
@@ -2446,10 +2383,9 @@ class MainActivity : Activity() {
      * proven) is the only state the pulse and burst run in:
      * entering it fires the one-shot burst once, then the
      * heartbeat pulse owns the state, on the same 2.6 s
-     * double-beat cycle as the key itself. The landscape field
-     * additionally orbits while connecting and carries the
-     * heartbeat outward while connected. Everything animates
-     * view properties only (rotation, scale and alpha,
+     * double-beat cycle as the key itself, the initial gentle
+     * animation approved on device 2026-12-17. Everything
+     * animates view properties only (scale and alpha,
      * composited), so the cost is the compositor's, not the
      * app's, and nothing redraws or lays out per frame.
      */
@@ -2460,15 +2396,9 @@ class MainActivity : Activity() {
         if (!::pulseRing.isInitialized) return
         val phase = displayPhase
         val entering = phase == Engine.Phase.CONNECTED && lastRingPhase != Engine.Phase.CONNECTED
-        val fieldTarget = when (phase) {
-            Engine.Phase.CONNECTED -> FieldMode.CONNECTED
-            Engine.Phase.ENTRY, Engine.Phase.LIST,
-            Engine.Phase.TESTING, Engine.Phase.PROVING -> FieldMode.CONNECTING
-            else -> FieldMode.OFF
-        }
         // Ambient level re-read on every refresh: battery
         // saver or low RAM toggled mid-session stands the
-        // pulse, field and hero still (or wakes them) at
+        // pulse and hero still (or wakes them) at
         // once, not at the next phase change.
         val ambient = ambientLevel()
         val ambientChanged = ambient != lastAmbientLevel
@@ -2481,7 +2411,7 @@ class MainActivity : Activity() {
             }
         }
         if (!force && !entering && !ambientChanged &&
-            phase == lastRingPhase && fieldTarget == fieldMode
+            phase == lastRingPhase
         ) return
         lastRingPhase = phase
         if (phase != Engine.Phase.CONNECTED) {
@@ -2499,161 +2429,6 @@ class MainActivity : Activity() {
             }
             startPulse()
         }
-        if (force || ambientChanged || fieldTarget != fieldMode) {
-            startField(fieldTarget)
-        }
-    }
-
-    /**
-     * The landscape field of broken arc lines. Connecting: the
-     * four diameters counter-rotate at different periods, inner
-     * fastest, each breathing in alpha and scale on the key's
-     * own 2.4 s orbit cycle, staggered outward so the motion
-     * ripples away from the key. Connected: rotation settles
-     * where it landed and the 2.6 s double heartbeat travels
-     * outward ring by ring, each diameter swelling and brightening
-     * a beat after the one inside it. RTL mirrors every orbit
-     * direction, like the key's own connecting arcs. Reduced
-     * motion stands the field still at rest alpha. Portrait has
-     * no field rings at all, so this is a no-op there.
-     */
-    private fun startField(mode: FieldMode) {
-        fieldAnimators.forEach { it.cancel() }
-        fieldAnimators.clear()
-        fieldMode = mode
-        if (fieldRings.isEmpty()) return
-        if (mode == FieldMode.OFF) {
-            for (ring in fieldRings) {
-                ring.visibility = View.GONE
-                ring.setLayerType(View.LAYER_TYPE_NONE, null)
-            }
-            return
-        }
-        val connecting = mode == FieldMode.CONNECTING
-        val color = if (connecting) palette.secondary else palette.primary
-        // Diameter of each ring as a fraction of the fitted outer
-        // diameter, and its rest alpha, inner first.
-        val diameters = floatArrayOf(0.54f, 0.70f, 0.86f, 1.00f)
-        val restAlphas = if (connecting) {
-            floatArrayOf(0.55f, 0.42f, 0.32f, 0.24f)
-        } else {
-            floatArrayOf(0.40f, 0.30f, 0.22f, 0.16f)
-        }
-        val rtl = L10n.isFa
-        for ((index, ring) in fieldRings.withIndex()) {
-            val diameter = diameters[index] * fieldFitScale
-            ring.ringColor = color
-            ring.visibility = View.VISIBLE
-            // One recorded hardware layer per ring; the GPU
-            // transforms it, the app never redraws it per frame.
-            ring.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            ring.scaleX = diameter
-            ring.scaleY = diameter
-            ring.alpha = restAlphas[index]
-            if (!ValueAnimator.areAnimatorsEnabled() ||
-                ambientLevel() != AdaptivePolicy.Ambient.FULL
-            ) {
-                // Reduced motion, battery saver, low RAM, low
-                // density or sub-60Hz: the dashed field stands still,
-                // arcs staggered so it still reads as orbit tracks.
-                ring.rotation = index * 37f
-                continue
-            }
-            if (connecting) {
-                // Counter-rotating orbits, inner fastest. Periods
-                // are long on purpose: the field is ambience
-                // behind a live connect attempt, never a spinner
-                // demanding frames, and the compositor carries it.
-                val periods = longArrayOf(9000, 14000, 20000, 28000)
-                val direction = (if (index % 2 == 0) 1f else -1f) *
-                    (if (rtl) -1f else 1f)
-                val from = ring.rotation
-                fieldAnimators += ObjectAnimator.ofFloat(
-                    ring, View.ROTATION, from, from + direction * 360f,
-                ).apply {
-                    duration = periods[index]
-                    interpolator = LinearInterpolator()
-                    repeatCount = ObjectAnimator.INFINITE
-                    repeatMode = ObjectAnimator.RESTART
-                    start()
-                }
-                // Alpha and scale breathe on the key's 2.4 s orbit
-                // cycle, each ring a step later than the last.
-                val breathMs = 2400L
-                fieldAnimators += ObjectAnimator.ofPropertyValuesHolder(
-                    ring,
-                    PropertyValuesHolder.ofKeyframe(
-                        View.ALPHA,
-                        Keyframe.ofFloat(0f, restAlphas[index]),
-                        Keyframe.ofFloat(0.5f, restAlphas[index] + 0.28f),
-                        Keyframe.ofFloat(1f, restAlphas[index]),
-                    ),
-                    PropertyValuesHolder.ofKeyframe(
-                        View.SCALE_X,
-                        Keyframe.ofFloat(0f, diameter),
-                        Keyframe.ofFloat(0.5f, diameter * 1.035f),
-                        Keyframe.ofFloat(1f, diameter),
-                    ),
-                    PropertyValuesHolder.ofKeyframe(
-                        View.SCALE_Y,
-                        Keyframe.ofFloat(0f, diameter),
-                        Keyframe.ofFloat(0.5f, diameter * 1.035f),
-                        Keyframe.ofFloat(1f, diameter),
-                    ),
-                ).apply {
-                    duration = breathMs
-                    startDelay = index * 300L
-                    // Linear time: the keyframes carry the
-                    // breath shape, and a decelerate curve
-                    // pulled the field off the hero's clock.
-                    interpolator = LinearInterpolator()
-                    repeatCount = ObjectAnimator.INFINITE
-                    repeatMode = ObjectAnimator.RESTART
-                    start()
-                }
-            } else {
-                // The double heartbeat travels outward: the same
-                // lub-dub fractions as the key and pulse, each
-                // ring peaking a step after the one inside it.
-                val shift = index * 0.045f
-                fun beatHolder(
-                    property: android.util.Property<View, Float>,
-                    rest: Float,
-                    first: Float,
-                    second: Float,
-                ) = PropertyValuesHolder.ofKeyframe(
-                    property,
-                    Keyframe.ofFloat(0f, rest),
-                    Keyframe.ofFloat(0.11f + shift, first),
-                    Keyframe.ofFloat(0.23f + shift, rest + (first - rest) * 0.25f),
-                    Keyframe.ofFloat(0.33f + shift, second),
-                    Keyframe.ofFloat(0.58f + shift, rest),
-                    Keyframe.ofFloat(1f, rest),
-                )
-                fieldAnimators += ObjectAnimator.ofPropertyValuesHolder(
-                    ring,
-                    beatHolder(View.SCALE_X, diameter, diameter * 1.045f, diameter * 1.028f),
-                    beatHolder(View.SCALE_Y, diameter, diameter * 1.045f, diameter * 1.028f),
-                    beatHolder(
-                        View.ALPHA,
-                        restAlphas[index],
-                        restAlphas[index] + 0.30f,
-                        restAlphas[index] + 0.18f,
-                    ),
-                ).apply {
-                    duration = 2600
-                    interpolator = LinearInterpolator()
-                    repeatCount = ObjectAnimator.INFINITE
-                    repeatMode = ObjectAnimator.RESTART
-                    start()
-                }
-            }
-        }
-    }
-
-    private fun stopField() {
-        if (fieldMode == FieldMode.OFF && fieldAnimators.isEmpty()) return
-        startField(FieldMode.OFF)
     }
 
     private fun startPulse() {
@@ -2692,7 +2467,7 @@ class MainActivity : Activity() {
             beatHolder(View.ALPHA, 0.30f, 0.90f, 0.62f),
         ).apply {
             duration = 2600
-            interpolator = LinearInterpolator()
+            interpolator = DecelerateInterpolator()
             repeatCount = ObjectAnimator.INFINITE
             repeatMode = ObjectAnimator.RESTART
             start()
@@ -3511,16 +3286,36 @@ class MainActivity : Activity() {
         val connecting = displayPhase == Engine.Phase.ENTRY || displayPhase == Engine.Phase.LIST ||
             displayPhase == Engine.Phase.TESTING || displayPhase == Engine.Phase.PROVING
         val failed = displayPhase == Engine.Phase.FAILED
-        // The status line narrates the engine's current action at all
-        // times; while Off it stands invisible in its reserved
-        // row, never gone: collapsing the row in one phase and
-        // restoring it in the next resized the weighted hero,
-        // status and traffic sections and shrank the power key
-        // on reconnect (user screenshot, 2026-12-25). Every
-        // phase, apparent and engine alike, therefore keeps
-        // the identical stack geometry. Apparent connecting
-        // over the old session still tearing down reads plain
-        // Connecting, never the old exit's line.
+        // Original disconnected layout (user order
+        // 2026-12-25): while Off only header, key, country
+        // card and footer stand. The status row, status card
+        // and traffic card collapse whole, and in portrait
+        // the key section takes all freed weight so the
+        // button fills at proper size instead of sitting
+        // small over an empty middle; in two columns the
+        // right column bottom-aligns country and footer.
+        // Connecting, connected and failed restore the
+        // cards and the standing weights. Apparent
+        // connecting over the old session still tearing
+        // down reads plain Connecting, never the old line.
+        val disconnected = displayPhase == Engine.Phase.OFF
+        if (::statusCard.isInitialized) {
+            setVisibilityIfChanged(
+                statusCard,
+                if (disconnected) View.GONE else View.VISIBLE,
+            )
+        }
+        if (!mainTwoColumn && ::mainKeySection.isInitialized) {
+            val keyParams =
+                mainKeySection.layoutParams as? LinearLayout.LayoutParams
+            val wantedWeight = if (disconnected) 5.7f else 2.6f
+            if (keyParams != null && keyParams.weight != wantedWeight) {
+                keyParams.weight = wantedWeight
+                mainKeySection.layoutParams = keyParams
+            }
+        }
+        mainRightColumn?.gravity =
+            if (disconnected) Gravity.BOTTOM else Gravity.TOP
         setTextIfChanged(
             statusView,
             if (optimisticPhase == Engine.Phase.ENTRY &&
@@ -3533,7 +3328,7 @@ class MainActivity : Activity() {
         )
         setVisibilityIfChanged(
             statusRow,
-            if (displayPhase == Engine.Phase.OFF) View.INVISIBLE else View.VISIBLE,
+            if (disconnected) View.GONE else View.VISIBLE,
         )
         statusRow.importantForAccessibility =
             if (displayPhase == Engine.Phase.OFF) {
@@ -3541,16 +3336,20 @@ class MainActivity : Activity() {
             } else {
                 View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             }
-        // The traffic widget stands in every phase, reconnecting
-        // included: connected it carries the live samples,
-        // every other phase it reads zero
-        // with a cleared graph and keeps its weighted share, so
-        // the stack fills the screen identically in both states
-        // and nothing jumps or empties on connect. Sampling
-        // stops with the service stats thread on disconnect;
-        // here a fresh sample sequence adds exactly one point.
+        // The traffic widget stands while connecting,
+        // connected, reconnecting and failed; disconnected
+        // it collapses with the status card, leaving only
+        // the country card under the key. Connected it
+        // carries the live samples; other standing phases
+        // read zero with a cleared graph, never stale
+        // totals. Sampling stops with the service stats
+        // thread on disconnect; here a fresh sample
+        // sequence adds exactly one point.
         if (::trafficCard.isInitialized) {
-            setVisibilityIfChanged(trafficCard, View.VISIBLE)
+            setVisibilityIfChanged(
+                trafficCard,
+                if (disconnected) View.GONE else View.VISIBLE,
+            )
             if (connected) {
                 if (Engine.trafficDownRate.isNotEmpty()) {
                     // One sign per line: the rectangle carries the
@@ -3611,19 +3410,18 @@ class MainActivity : Activity() {
         }
         if (::notifNote.isInitialized) {
             val held = failed && Engine.blockingHold
-            // Fixed slot while the banner can stand: the
-            // fit budget already paid for it, so collapsing
-            // it while Off and restoring it on connect
-            // resized every weighted section. Granted or
-            // dismissed reclaims the slot once, by the
-            // user's own action.
+            // No banner on the disconnected screen: only
+            // header, key, country and footer stand there.
+            // It returns while connecting, connected or
+            // held after a failure, unless granted or
+            // dismissed for this connection.
             setVisibilityIfChanged(
                 notifNote,
                 when {
                     notificationsGranted() || notifNoteDismissed ->
                         View.GONE
                     connecting || connected || held -> View.VISIBLE
-                    else -> View.INVISIBLE
+                    else -> View.GONE
                 },
             )
             notifNote.importantForAccessibility =

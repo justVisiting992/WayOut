@@ -86,12 +86,14 @@ class FlagWashPolicyTest {
                     FlagWashPolicy.STOP_POSITIONS[i - 1],
             )
         }
-        // Top and bottom edges melt too, body full.
-        assertTrue(FlagWashPolicy.VERTICAL_ALPHAS.first() < 0.5f)
-        assertTrue(FlagWashPolicy.VERTICAL_ALPHAS.last() < 0.5f)
-        assertEquals(
-            1f, FlagWashPolicy.VERTICAL_ALPHAS[1], 0.001f,
+        // Text side only: no vertical melt stands in the
+        // policy or the view, top and bottom stay full.
+        val policyCandidates = listOf(
+            File("src/main/java/app/wayout/FlagWashPolicy.kt"),
+            File("app/src/main/java/app/wayout/FlagWashPolicy.kt"),
         )
+        val policy = policyCandidates.first { it.exists() }.readText()
+        assertFalse(policy.contains("VERTICAL_"))
     }
 
     @Test
@@ -168,14 +170,12 @@ class FlagWashPolicyTest {
         val view = viewCandidates.first { it.exists() }.readText()
         assertFalse(view.contains("darkMode"))
         assertTrue(view.contains("drawBitmap(bitmap, null, dest"))
-        // Chevron exact vertical center: fixed square chip
-        // centered in the centered row, vector centered in
-        // the chip, never a baseline-riding text glyph.
-        assertTrue(cardBlock.contains("Gravity.END or Gravity.CENTER_VERTICAL"))
-        assertTrue(cardBlock.contains("layoutDp(36)"))
-        assertTrue(cardBlock.contains("Gravity.CENTER,"))
-        assertFalse(cardBlock.contains("\"›\""))
-        assertFalse(cardBlock.contains("\"‹\""))
+        // No chevron, chip or spacer over the flag at all
+        // (user order 2026-12-25).
+        assertFalse(cardBlock.contains("countryChevronChip"))
+        assertFalse(cardBlock.contains("countrySpacer"))
+        assertFalse(cardBlock.contains("ic_chevron"))
+        assertFalse(view.contains("VERTICAL_"))
     }
 
     @Test

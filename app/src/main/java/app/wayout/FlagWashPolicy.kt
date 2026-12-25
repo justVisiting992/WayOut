@@ -23,7 +23,9 @@ import kotlin.math.min
  * Singapore). The flag therefore fits inside the card
  * height at its own aspect, anchored to the trailing end,
  * and melts toward the text through a gradient mask
- * across its own width. Text sits in the start 62% of
+ * across its own width, text side only: top, bottom
+ * and trailing edges stand full (user order
+ * 2026-12-25). Text sits in the start 62% of
  * the card, clear of the fitted flag on phone widths,
  * under at least 60% dark scrim, so normal text keeps
  * its contrast even over a white flag (Japan, Canada).
@@ -60,19 +62,6 @@ object FlagWashPolicy {
      * always spans the flag the user sees.
      */
     val STOP_POSITIONS = floatArrayOf(0f, 0.16f, 0.38f, 0.65f, 1f)
-
-    /**
-     * Vertical melt stops across the fitted flag height,
-     * top to bottom. The flag normally fills the card
-     * height and its top and bottom stripes would meet
-     * the card edge as a hard line; on a tall narrow card
-     * the width cap leaves the flag floating with hard
-     * top and bottom rectangle edges. Both melt here.
-     */
-    val VERTICAL_STOP_POSITIONS = floatArrayOf(0f, 0.12f, 0.88f, 1f)
-
-    /** Flag alpha at [VERTICAL_STOP_POSITIONS]. */
-    val VERTICAL_ALPHAS = floatArrayOf(0.30f, 1f, 1f, 0.30f)
 
     /**
      * Flag alpha at [STOP_POSITIONS], scaled down on

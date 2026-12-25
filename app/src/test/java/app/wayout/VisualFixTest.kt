@@ -26,22 +26,46 @@ class VisualFixTest {
     @Test
     fun mainScreenGeometryStands() {
         val main = source("MainActivity.kt")
-        // Banner slot reserved in the fit and held
-        // invisible while it can stand.
-        assertTrue(main.contains("bannerVisible = !notificationsGranted()"))
-        assertTrue(main.contains("else -> View.INVISIBLE"))
+        // Banner slot reserved in the fit only while it
+        // can stand; disconnected layout collapses it.
+        assertTrue(main.contains("bannerVisible = !notificationsGranted() &&"))
+        assertTrue(main.contains("notificationsGranted() || notifNoteDismissed ->"))
         // Fixed slots never collapse.
-        assertTrue(main.contains("starView, View.INVISIBLE"))
-        assertTrue(main.contains("liveDot, View.INVISIBLE"))
+        assertTrue(main.contains("setVisibilityIfChanged(starView, View.INVISIBLE)"))
+        assertTrue(main.contains("setVisibilityIfChanged(liveDot, View.INVISIBLE)"))
         assertFalse(main.contains("liveDot, View.GONE"))
         // Scroll fallback wraps at the content budget.
         assertTrue(main.contains("mainFit.contentBudgetDp("))
         assertTrue(main.contains("root.minimumHeight = layoutDp("))
-        // Cards over the hero field in both languages.
+        // Cards over the hero glow in both languages.
         assertTrue(main.contains("rightColumn.bringToFront()"))
         // dp lengths round, hairlines never vanish.
         assertTrue(main.contains("coerceAtLeast(1)"))
         assertFalse(main.contains("(value * metrics.density).toInt()"))
+    }
+
+    @Test
+    fun initialGentleHeartbeatStands() {
+        val main = source("MainActivity.kt")
+        val ring = source("PulseRingView.kt")
+        val hero = source("HeroKeyView.kt")
+        // Initial gentle heartbeat approved 2026-12-17:
+        // 2.6 s double beat, decelerate easing, plain ring.
+        assertTrue(main.contains("beatHolder(View.SCALE_X, 1.04f, 1.095f, 1.072f)"))
+        assertTrue(main.contains("beatHolder(View.ALPHA, 0.30f, 0.90f, 0.62f)"))
+        val pulse = main.substringAfter("private fun startPulse()")
+            .substringBefore("private fun stopPulse()")
+        assertTrue(pulse.contains("duration = 2600"))
+        assertTrue(pulse.contains("interpolator = DecelerateInterpolator()"))
+        assertFalse(pulse.contains("LinearInterpolator"))
+        assertTrue(hero.contains("beat(0.11f, 0.07f, 1f)"))
+        assertTrue(hero.contains("beat(0.33f, 0.09f, 0.55f)"))
+        // No landscape arc field around the key, either shape.
+        assertFalse(main.contains("fieldRings"))
+        assertFalse(main.contains("startField"))
+        assertFalse(main.contains("FieldMode"))
+        assertFalse(ring.contains("segments"))
+        assertTrue(ring.contains("canvas.drawCircle(cx, cy, discR + 3f * unit, ringPaint)"))
     }
 
     @Test

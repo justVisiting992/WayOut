@@ -281,28 +281,6 @@ class FlagWashView(
             )
         }
         canvas.drawRect(cardRect, maskPaint)
-        // Vertical melt over the same layer: DST_IN again,
-        // so the two masks multiply and every edge of the
-        // fitted rect, text side, top and bottom, fades
-        // into the card instead of ending on a hard line.
-        // The trailing edge stands at the card border
-        // under the chevron chip and keeps full strength.
-        val verticalColors = IntArray(
-            FlagWashPolicy.VERTICAL_ALPHAS.size,
-        ) {
-            Color.argb(
-                (FlagWashPolicy.VERTICAL_ALPHAS[it] * 255)
-                    .roundToInt(),
-                0, 0, 0,
-            )
-        }
-        maskPaint.shader = LinearGradient(
-            0f, dest.top, 0f, dest.bottom,
-            verticalColors,
-            FlagWashPolicy.VERTICAL_STOP_POSITIONS,
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawRect(cardRect, maskPaint)
         canvas.restoreToCount(layer)
     }
 

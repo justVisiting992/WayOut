@@ -10,9 +10,10 @@ import org.junit.Test
 /**
  * No visible scroll bars anywhere (user order 2026-12-20,
  * screenshot: a big bar down the left of the main screen on
- * open). The main page no longer scrolls at all (user order
- * 2026-12-25, fit tiers); only the sub-micro scroll fallback
- * scroller stands there, beside SheetScrollView behind every
+ * open). Portrait fits one screen and landscape scrolls at
+ * natural heights (user orders 2026-12-25): the main
+ * single-column scroller and the landscape right-column
+ * scroller stand there, beside SheetScrollView behind every
  * sheet (country, log history, saved, subscriptions).
  * Settings and center panels already disabled theirs.
  * The contract is two
@@ -53,19 +54,20 @@ class NoScrollBarsTest {
     @Test
     fun everyScrollViewSitePinsBarsOff() {
         val main = source("java/app/wayout/MainActivity.kt")
-        // Six sites: main sub-micro scroll fallback,
-        // SheetScrollView init (every sheet), settings
-        // scroll, center panel scroll, first-run and
-        // always-on dialogue scroll, announcement body
-        // scroll. Every site pins both bars. A new
-        // ScrollView site must raise this count with its
-        // own pin, or the theme alone carries it.
+        // Seven sites: main single-column scroller,
+        // landscape right-column scroller, SheetScrollView
+        // init (every sheet), settings scroll, center
+        // panel scroll, first-run and always-on dialogue
+        // scroll, announcement body scroll. Every site
+        // pins both bars. A new ScrollView site must raise
+        // this count with its own pin, or the theme alone
+        // carries it.
         assertEquals(
-            6,
+            7,
             Regex("isVerticalScrollBarEnabled = false").findAll(main).count(),
         )
         assertEquals(
-            6,
+            7,
             Regex("isHorizontalScrollBarEnabled = false").findAll(main).count(),
         )
         // No site turns a bar back on.

@@ -106,8 +106,12 @@ object AdaptivePolicy {
 
     /**
      * Main screen fit tiers (Android window size classes:
-     * compact height under 480dp, medium under 900dp). The
-     * main page never scrolls. Logical height budget, shrink
+     * compact height under 480dp, medium under 900dp).
+     * Portrait fits one screen by these tiers (user order
+     * 2026-12-25); landscape does not shrink to fit its
+     * little vertical space, it stands at the natural tier
+     * and scrolls (user order 2026-12-25, the initial
+     * landscape road). Logical height budget, shrink
      * order (user order 2026-12-25): spare comes first from
      * the traffic card (its graph and rectangles carry the
      * most vertical spare), then hero, gaps and padding, and
@@ -207,6 +211,7 @@ object AdaptivePolicy {
         twoColumn: Boolean,
         reservedDp: Float = 0f,
         bannerVisible: Boolean = false,
+        landscapeScroll: Boolean = false,
     ): Fit {
         // Anchor tiers by logical budget, not round
         // thresholds. Between anchors every field
@@ -239,6 +244,12 @@ object AdaptivePolicy {
             // Tall phone keeps the exact current design.
             Fit(56, 184, 120, 208, 72, 96, 64, 12, 12, 12, 48, 24, 28),
         )
+        // Landscape stands natural and scrolls: the tall
+        // anchor whole, full targets, graph and cards at
+        // design height, whatever the window height, font
+        // scale or split shape. The scroller, not a shrink
+        // tier, absorbs a short landscape window.
+        if (landscapeScroll) return tiers.last()
         val availableDp = windowHeightDp - reservedDp
         // Large font reserve grows with the scale itself,
         // not in whole tier steps: text rows grow roughly
