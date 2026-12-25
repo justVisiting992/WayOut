@@ -503,9 +503,10 @@ object Announcements {
         ) return null
         val rawLink = optText(entry, "link_url").trim()
         val link = rawLink.takeIf { isHttps(it) }.orEmpty()
-        // A present but unusable link is a broken entry,
-        // not an announcement silently missing its link.
-        if (rawLink.isNotEmpty() && link.isEmpty()) return null
+        // A present but unusable link is stripped, never
+        // fatal: the body still stands, only the unsafe
+        // link and its labels go (established contract,
+        // capsAndLinkValidation).
         val rawExpiry = optText(entry, "expires_at").trim()
         val expiresAtMs = parseExpiry(rawExpiry)
         if (rawExpiry.isNotEmpty() && expiresAtMs == null) return null

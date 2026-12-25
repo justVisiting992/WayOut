@@ -399,7 +399,19 @@ class ManualRoutingTest {
         val query = DnsTest.buildQuery("example.com", 0x1234)
         assertEquals(0x12, query[0].toInt() and 0xFF)
         assertEquals(0x34, query[1].toInt() and 0xFF)
-        val response = query.copyOf()
+        // Header claim alone is not an answer: ANCOUNT 2
+        // with no records walks off the packet, refused.
+        val headerOnly = query.copyOf()
+        headerOnly[2] = 0x81.toByte(); headerOnly[3] = 0x80.toByte()
+        headerOnly[6] = 0; headerOnly[7] = 2
+        assertEquals(-1, DnsTest.parseAnswers(headerOnly, 0x1234))
+        // Real response: question echoed, two A records
+        // with compressed names standing in the packet.
+        fun aRecord(last: Int): ByteArray = byteArrayOf(
+            0xC0.toByte(), 0x0C, 0, 1, 0, 1, 0, 0, 0, 60,
+            0, 4, 93, 184.toByte(), 216.toByte(), last.toByte(),
+        )
+        val response = query + aRecord(34) + aRecord(35)
         response[2] = 0x81.toByte(); response[3] = 0x80.toByte()
         response[6] = 0; response[7] = 2
         assertEquals(2, DnsTest.parseAnswers(response, 0x1234))
@@ -426,7 +438,10 @@ class ManualRoutingTest {
         assertEquals(
             listOf(
                 "domain:localhost", "full:localhost",
-                "domain:local", "domain:internal",
+                "domain:local", "domain:internal", "domain:home.arpa",
+                "domain:lan", "domain:home", "domain:corp",
+                "domain:intranet", "domain:localdomain",
+                "domain:onion", "domain:exit",
             ),
             privateOff["domains"]!!.jsonArray.map { it.jsonPrimitive.content },
         )
