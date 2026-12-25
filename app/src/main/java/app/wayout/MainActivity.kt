@@ -933,6 +933,7 @@ class MainActivity : Activity() {
             ScrollView(this).apply {
                 isFillViewport = true
                 isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
                 addView(
                     root,
                     FrameLayout.LayoutParams(
