@@ -86,6 +86,26 @@ class FlagWashView(
     }
 
     /**
+     * The wash is a background, never a sizing voice. A
+     * plain View measured AT_MOST reports the whole
+     * available size (getDefaultSize), so inside the
+     * wrap-content country card this view demanded the
+     * full body height and the card ballooned to half the
+     * screen, squeezing hero, status and traffic out and
+     * pushing the footer off (user screenshots
+     * 2026-12-25). Desired size is zero: the card's text
+     * row and minimum height size the card, and
+     * MATCH_PARENT layout then stretches the wash to
+     * exactly that compact card, flag inside only.
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(
+            resolveSize(0, widthMeasureSpec),
+            resolveSize(0, heightMeasureSpec),
+        )
+    }
+
+    /**
      * Stand [code]'s flag, or none for null. Repeated calls
      * with the standing code cost nothing, so the render
      * tick may call this every pass.

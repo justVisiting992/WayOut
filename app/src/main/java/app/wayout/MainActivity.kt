@@ -1768,11 +1768,18 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
         }
+        // The text row sizes the card (wrap height, centered
+        // in the card minimum): a MATCH_PARENT row inside a
+        // wrap-content FrameLayout is measured AT_MOST the
+        // whole body and ballooned the card to half the
+        // screen with the flag wash (2026-12-25). Only the
+        // wash stretches MATCH_PARENT, and it measures zero.
         countryCard.addView(
             countryRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL,
             ),
         )
         val countryTexts = LinearLayout(this).apply {
@@ -1844,7 +1851,7 @@ class MainActivity : Activity() {
         countryRow.addView(
             countrySpacer,
             LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT,
+                0, LinearLayout.LayoutParams.WRAP_CONTENT,
                 1f - FlagWashPolicy.TEXT_WIDTH_FRACTION,
             ),
         )

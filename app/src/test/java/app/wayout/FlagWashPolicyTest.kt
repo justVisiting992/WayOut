@@ -104,6 +104,42 @@ class FlagWashPolicyTest {
     }
 
     @Test
+    fun washNeverSizesTheCard() {
+        // Regression 2026-12-25: a plain View measured
+        // AT_MOST reports the whole available size, so the
+        // wash inside the wrap-content country card
+        // demanded the full body height, the card took
+        // half the screen, hero/status/traffic squeezed
+        // out and the footer fell off. The wash must
+        // measure zero and only stretch at layout; the
+        // text row wraps and sizes the compact card.
+        val viewCandidates = listOf(
+            File("src/main/java/app/wayout/FlagWashView.kt"),
+            File("app/src/main/java/app/wayout/FlagWashView.kt"),
+        )
+        val view = viewCandidates.first { it.exists() }.readText()
+        assertTrue(view.contains("override fun onMeasure"))
+        assertTrue(view.contains("resolveSize(0, widthMeasureSpec)"))
+        assertTrue(view.contains("resolveSize(0, heightMeasureSpec)"))
+        val mainCandidates = listOf(
+            File("src/main/java/app/wayout/MainActivity.kt"),
+            File("app/src/main/java/app/wayout/MainActivity.kt"),
+        )
+        val main = mainCandidates.first { it.exists() }.readText()
+        assertTrue(main.contains("minimumHeight = layoutDp(mainFit.countryDp)"))
+        // Country row wraps; no MATCH_PARENT height row or
+        // spacer stands inside the country card again.
+        val cardBlock = main.substringAfter("val countryCard = FrameLayout")
+            .substringBefore("countryCard.setOnClickListener")
+        assertTrue(cardBlock.contains("FrameLayout.LayoutParams.WRAP_CONTENT"))
+        assertEquals(
+            1,
+            Regex("MATCH_PARENT,\\s*\\n\\s*FrameLayout\\.LayoutParams\\.MATCH_PARENT")
+                .findAll(cardBlock).count(),
+        )
+    }
+
+    @Test
     fun stopsAreOrderedAndCoverTheCard() {
         val positions = FlagWashPolicy.STOP_POSITIONS
         assertEquals(1f, positions.last(), 0.001f)
