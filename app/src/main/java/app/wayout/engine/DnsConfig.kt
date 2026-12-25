@@ -94,7 +94,33 @@ import kotlinx.serialization.json.put
  * stricter validation (invalid lines named, +local
  * refused). The status line and test button are WayOut
  * additions with no PattNG counterpart. Serve-stale and
- * parallel query stay PattNG's defaults, off.
+ * parallel query were PattNG's defaults, off, until the
+ * stall log of 2026-12-25 (build 40b4a2fa, Dyn selected):
+ * with fakedns skipFallback the selected resolver really
+ * answers foreign names, and Xray's TCP DNS client dials
+ * a fresh chained connection per query with no reuse and
+ * no retry (nameserver_tcp.go sendQuery), so a plain
+ * preset pair queried sequentially stalls a lookup up to
+ * the 4 second server timeout twice when the exit or the
+ * resolver closes a dial without answering (core log
+ * bursts of app/dns failed to read response length EOF
+ * at 17:05, 17:11 and 17:13 Tehran while established
+ * traffic flowed and the watcher ping replied). The
+ * v0.9.19 road never paid this: unskipped fakedns
+ * answered instantly and the exit resolved the domain.
+ * Named adaptation: a multi-server remote or domestic
+ * list races in parallel (Xray grouping races adjacent
+ * servers with identical properties, which the preset
+ * pairs are), every remote and non-localhost domestic
+ * server carries a 3 second timeout instead of the 4
+ * second default, and optimistic cache serves an expired
+ * answer immediately while refreshing in the background,
+ * bounded to 600 seconds past expiry so a stale address
+ * cannot stand indefinitely. A single-server remote
+ * (Auto, Google, Cloudflare, Quad9 DoH) keeps the
+ * sequential PattNG shape; parallel would have nothing
+ * to race. The cache lives in the core instance, so a
+ * serving rebuild on exit switch or handover clears it.
  *
  * Named limits and adaptations:
  * - The port-53 hijack covers the internal SOCKS inbound
@@ -165,6 +191,19 @@ object DnsConfig {
 
     /** PattNG's domestic DNS default: the single entry "localhost". */
     private const val DOMESTIC_DNS = "localhost"
+
+    /**
+     * Per-server DNS timeout, under Xray's 4 second default:
+     * the chained road answers in well under this on a
+     * healthy exit (watcher delay 288 to 428 ms in the
+     * stall log), and a dead dial must fail the lookup
+     * fast enough for the parallel peer or the app retry
+     * to land instead of reading as a stall.
+     */
+    private const val DNS_TIMEOUT_MS = 3000
+
+    /** Optimistic-cache bound past expiry, seconds (class doc). */
+    private const val SERVE_EXPIRED_TTL_SECONDS = 600
 
     /**
      * The "dns" section. Server construction order is PattNG's: the
@@ -309,6 +348,15 @@ object DnsConfig {
                                     put("finalQuery", true)
                                 }
                                 put("tag", "domestic-dns")
+                                // Direct road, same bound as
+                                // remote: a dead domestic
+                                // resolver must not stall a
+                                // direct name for the 4
+                                // second default. Localhost
+                                // ignores timeoutMs in Xray.
+                                if (server != DOMESTIC_DNS) {
+                                    put("timeoutMs", DNS_TIMEOUT_MS)
+                                }
                             },
                         )
                     }
@@ -329,14 +377,37 @@ object DnsConfig {
                     },
                 )
                 for (server in remote) {
-                    add(JsonPrimitive(server))
+                    // Object shape, not a bare string, so
+                    // every remote server carries the
+                    // bounded timeout (class doc). Adjacent
+                    // objects with identical properties
+                    // form one parallel race group in
+                    // Xray; address is not a grouping
+                    // field, so a preset pair races.
+                    add(
+                        buildJsonObject {
+                            put("address", server)
+                            put("timeoutMs", DNS_TIMEOUT_MS)
+                        },
+                    )
                 }
             },
         )
         put("hosts", hosts())
         put("disableFallbackIfMatch", true)
-        put("serveStale", false)
-        put("enableParallelQuery", false)
+        // Optimistic cache (class doc): expired answers
+        // serve immediately, refresh in background,
+        // bounded past expiry.
+        put("serveStale", true)
+        put("serveExpiredTTL", SERVE_EXPIRED_TTL_SECONDS)
+        // Race only where a list can race (class doc):
+        // a multi-server remote pair, or a multi-server
+        // domestic list standing in the fakedns scope.
+        put(
+            "enableParallelQuery",
+            remote.size > 1 ||
+                (fakednsDomains.isNotEmpty() && domestic.size > 1),
+        )
         put("tag", "dns-module")
     }
 

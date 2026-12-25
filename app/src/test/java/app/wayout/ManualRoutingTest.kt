@@ -435,8 +435,11 @@ class ManualRoutingTest {
 
     private fun serversOf(section: JsonObject): JsonArray = section["servers"]!!.jsonArray
 
+    // Scoped servers only (fakedns, domestic, private):
+    // remote servers are timeout objects with no domains.
     private fun serverObjects(section: JsonObject): List<JsonObject> =
         serversOf(section).filterIsInstance<JsonObject>()
+            .filter { it["domains"] != null }
 
     @Test
     fun dnsSectionDefaultsStayBackwardCompatible() {
@@ -459,10 +462,22 @@ class ManualRoutingTest {
         assertEquals("true", privateOff["skipFallback"]!!.jsonPrimitive.content)
         assertEquals("true", privateOff["finalQuery"]!!.jsonPrimitive.content)
         assertEquals("domestic-dns", privateOff["tag"]!!.jsonPrimitive.content)
+        // Remote servers ride as objects carrying the
+        // bounded timeout, never bare strings.
+        val remoteOff = serversOf(off)[1].jsonObject
         assertEquals(
             ManualRouting.AUTO_DNS,
-            (serversOf(off)[1] as JsonPrimitive).content,
+            remoteOff["address"]!!.jsonPrimitive.content,
         )
+        assertEquals("3000", remoteOff["timeoutMs"]!!.jsonPrimitive.content)
+        // Single-server Auto keeps the sequential shape;
+        // optimistic cache stands bounded in both states.
+        assertEquals(
+            "false",
+            off["enableParallelQuery"]!!.jsonPrimitive.content,
+        )
+        assertEquals("true", off["serveStale"]!!.jsonPrimitive.content)
+        assertEquals("600", off["serveExpiredTTL"]!!.jsonPrimitive.content)
         val on = DnsConfig.buildDnsSection(routingActive = true)
         val fakedns = serverObjects(on).first { it["address"]!!.jsonPrimitive.content == "fakedns" }
         assertTrue(
@@ -525,9 +540,28 @@ class ManualRoutingTest {
             privateScope["domains"]!!.jsonArray
                 .map { it.jsonPrimitive.content }.contains("domain:example.com"),
         )
-        // Remote servers replace the single default, in order.
-        val remotes = serversOf(section).filterIsInstance<JsonPrimitive>().map { it.content }
-        assertEquals(listOf("https://1.1.1.1/dns-query", "9.9.9.9"), remotes)
+        // Remote servers replace the single default, in
+        // order, as timeout-bounded objects. A pair races
+        // in parallel: sequential failover over the chained
+        // road stalls a lookup up to two server timeouts
+        // when a dial closes unanswered (stall log
+        // 2026-12-25, Dyn pair, app/dns EOF bursts).
+        val remotes = serversOf(section).filterIsInstance<JsonObject>()
+            .filter { it["timeoutMs"] != null && it["domains"] == null }
+        assertEquals(
+            listOf("https://1.1.1.1/dns-query", "9.9.9.9"),
+            remotes.map { it["address"]!!.jsonPrimitive.content },
+        )
+        assertTrue(
+            remotes.all {
+                it["timeoutMs"]!!.jsonPrimitive.content == "3000"
+            },
+        )
+        assertEquals(
+            "true",
+            section["enableParallelQuery"]!!.jsonPrimitive.content,
+        )
+        assertEquals("true", section["serveStale"]!!.jsonPrimitive.content)
         // The domestic direct rule stands routing-off with manual
         // domains, and the resolver module still rides the proxy.
         val rules = DnsConfig.buildRules(routingActive = false, hasManualDirect = true)
