@@ -42,7 +42,9 @@ class SubscriptionsDetailTest {
     fun detailMasksEndpointAndNeverCarriesRaw() {
         val rows = Subscriptions.configRows(listOf(first, second))
         assertEquals("VLESS · example.*** : 443", rows[0].detail)
-        assertEquals("TROJAN · 203.0.113.*** : 8443", rows[1].detail)
+        // Stronger mask: only the first label or octet
+        // stands, the rest of the endpoint is masked whole.
+        assertEquals("TROJAN · 203.*** : 8443", rows[1].detail)
         for (row in rows) {
             assertFalse(row.detail.contains("secret"))
             assertFalse(row.name.contains("://"))
@@ -71,6 +73,8 @@ class SubscriptionsDetailTest {
         val raw = "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443"
         val rows = Subscriptions.configRows(listOf(raw))
         assertEquals(1, rows.size)
-        assertEquals("vless example.com", rows[0].name)
+        // The default name carries the masked endpoint,
+        // never the whole server.
+        assertEquals("vless example.*** : 443", rows[0].name)
     }
 }
