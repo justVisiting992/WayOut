@@ -149,15 +149,30 @@ object AdaptivePolicy {
         val statusLine3Dp: Int,
         /** True when even sub-micro cannot budget under the window. */
         val scrollFallback: Boolean = false,
+        /**
+         * Persian line boxes: Vazirmatn measures 1.5625em
+         * against the Latin assumption, about a third
+         * taller per line. Budget terms below grow so
+         * Persian rows are paid for in the tier instead
+         * of stolen from weighted sections, which clipped
+         * glyphs on device (2026-12-25).
+         */
+        val persian: Boolean = false,
     ) {
+        val headerFloorDp: Int get() = if (persian) 60 else 52
+        val footerDp: Int get() = if (persian) 22 else 18
         /** Status card content: touch row, two lines, padding. */
         val statusContentDp: Int
             get() = touchDp + statusLine2Dp + 4 + statusLine3Dp + 6 +
-                2 * cardPadDp
+                2 * cardPadDp + if (persian) 8 else 0
 
         /** Country card content: label plus value, or the chip. */
         val countryContentDp: Int
-            get() = maxOf(countryDp, 40 + 2 * cardPadDp, 36 + 2 * cardPadDp)
+            get() = maxOf(
+                countryDp,
+                (if (persian) 48 else 40) + 2 * cardPadDp,
+                36 + 2 * cardPadDp,
+            )
 
         /** Banner slot: close target, vertical padding, one gap. */
         val bannerDp: Int
@@ -177,10 +192,10 @@ object AdaptivePolicy {
          * squeezed, so the tier must budget under its window.
          */
         val portraitBudgetDp: Int
-            get() = 2 * rootPadDp + 4 + maxOf(headerDp, 52) + keyDp +
+            get() = 2 * rootPadDp + 4 + maxOf(headerDp, headerFloorDp) + keyDp +
                 touchDp + maxOf(statusCardDp, statusContentDp) +
                 maxOf(trafficCardDp, trafficContentDp) + countryContentDp +
-                18 + 7 * gapDp
+                footerDp + 7 * gapDp
 
         /** The budget for the shape standing, banner slot included. */
         fun budgetDp(twoColumn: Boolean, banner: Boolean = false): Int =
@@ -199,10 +214,10 @@ object AdaptivePolicy {
 
         /** Landscape right column budget, key column aside. */
         val rightColumnBudgetDp: Int
-            get() = 2 * rootPadDp + 4 + maxOf(headerDp, 52) + gapDp +
+            get() = 2 * rootPadDp + 4 + maxOf(headerDp, headerFloorDp) + gapDp +
                 touchDp + maxOf(statusCardDp, statusContentDp) +
                 maxOf(trafficCardDp, trafficContentDp) + countryContentDp +
-                18 + 5 * gapDp
+                footerDp + 5 * gapDp
     }
 
     fun fit(
@@ -212,6 +227,7 @@ object AdaptivePolicy {
         reservedDp: Float = 0f,
         bannerVisible: Boolean = false,
         landscapeScroll: Boolean = false,
+        persian: Boolean = false,
     ): Fit {
         // Anchor tiers by logical budget, not round
         // thresholds. Between anchors every field
@@ -249,7 +265,8 @@ object AdaptivePolicy {
         // design height, whatever the window height, font
         // scale or split shape. The scroller, not a shrink
         // tier, absorbs a short landscape window.
-        if (landscapeScroll) return tiers.last()
+        val standing = tiers.map { it.copy(persian = persian) }
+        if (landscapeScroll) return standing.last()
         val availableDp = windowHeightDp - reservedDp
         // Large font reserve grows with the scale itself,
         // not in whole tier steps: text rows grow roughly
@@ -261,13 +278,13 @@ object AdaptivePolicy {
         val fontReserveDp = (holderScale(fontScale) - 1f) * 260f
         val effectiveDp = availableDp - fontReserveDp
         fun budget(tier: Fit): Int = tier.budgetDp(twoColumn, bannerVisible)
-        if (effectiveDp < budget(tiers.first())) {
-            return tiers.first().copy(scrollFallback = true)
+        if (effectiveDp < budget(standing.first())) {
+            return standing.first().copy(scrollFallback = true)
         }
-        val index = tiers.indexOfLast { budget(it) <= effectiveDp }
-        if (index >= tiers.lastIndex) return tiers.last()
-        val low = tiers[index]
-        val high = tiers[index + 1]
+        val index = standing.indexOfLast { budget(it) <= effectiveDp }
+        if (index >= standing.lastIndex) return standing.last()
+        val low = standing[index]
+        val high = standing[index + 1]
         val span = (budget(high) - budget(low)).toFloat()
         val fraction = if (span <= 0f) 0f else
             ((effectiveDp - budget(low)) / span).coerceIn(0f, 1f)
@@ -290,6 +307,7 @@ object AdaptivePolicy {
             touchDp = lerp(low.touchDp, high.touchDp),
             statusLine2Dp = lerp(low.statusLine2Dp, high.statusLine2Dp),
             statusLine3Dp = lerp(low.statusLine3Dp, high.statusLine3Dp),
+            persian = persian,
         )
         // Rounding and the graph margin can push the
         // interpolated budget a few dp past the window;

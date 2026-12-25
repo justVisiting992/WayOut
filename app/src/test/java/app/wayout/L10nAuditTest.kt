@@ -197,8 +197,8 @@ class L10nAuditTest {
     @Test
     fun percentAndCounterKeepTheirSign() {
         assertEquals("-5%", L10n.percent(-5, L10n.ENGLISH))
-        assertEquals("\u066a\u06f5", L10n.percent(5, L10n.PERSIAN))
-        assertEquals("-\u066a\u06f5", L10n.percent(-5, L10n.PERSIAN))
+        assertEquals("\u06f5\u066a", L10n.percent(5, L10n.PERSIAN))
+        assertEquals("-\u06f5\u066a", L10n.percent(-5, L10n.PERSIAN))
         assertEquals(
             "\u2066-\u06f1\u066b\u06f5 MB\u2069",
             L10n.counter("-1.5 MB", L10n.PERSIAN),

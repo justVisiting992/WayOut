@@ -244,7 +244,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Paragraph direction follows the app language on every
+     * Paragraph direction follows the app language, never the phone system locale (the locale text-direction constant reads the system default locale, which the app deliberately never mutates, so Persian app on an English phone got LTR paragraphs inside an RTL layout: settings labels hugged the chevron, 2026-12-25), on every
      * window root (main, sheets, center panels), never the
      * first strong character of the text. Without this a
      * Persian sentence opening with a Latin jargon word
@@ -257,8 +257,11 @@ class MainActivity : Activity() {
      * Children inherit, so one call per window root covers
      * every row, icon label and mixed sentence inside.
      */
+    private fun appTextDirection(): Int =
+        if (L10n.isFa) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
+
     private fun localeTextDirection(root: View) {
-        root.textDirection = View.TEXT_DIRECTION_LOCALE
+        root.textDirection = appTextDirection()
     }
     private var darkMode: Boolean = false
     private lateinit var heroKey: HeroKeyView
@@ -938,7 +941,19 @@ class MainActivity : Activity() {
                 WindowInsets.Type.systemBars() or
                     WindowInsets.Type.displayCutout(),
             )
-            bars.top + bars.bottom
+            // Pre-attach currentWindowMetrics can report
+            // zero insets; zero is not a measurement, fall
+            // through to the dimen road below instead of
+            // budgeting as if the bars cost nothing and
+            // leaving the footer under the pill at rest.
+            (bars.top + bars.bottom).takeIf { it > 0 }
+                ?: run {
+                    fun dimen(name: String): Int {
+                        val id = resources.getIdentifier(name, "dimen", "android")
+                        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+                    }
+                    dimen("status_bar_height") + dimen("navigation_bar_height")
+                }
         } else if (lastBarInsetsPx[1] + lastBarInsetsPx[3] > 0) {
             lastBarInsetsPx[1] + lastBarInsetsPx[3]
         } else {
@@ -965,6 +980,7 @@ class MainActivity : Activity() {
             bannerVisible = !notificationsGranted() &&
                 !notifNoteDismissed,
             landscapeScroll = mainLandscape,
+            persian = L10n.isFa,
         )
     }
 
@@ -1720,9 +1736,12 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
         percentView = TextView(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
             textSize = ts(DesignTokens.Type.Detail)
-            fitText(ts(DesignTokens.Type.Detail))
+            // Fixed floor from the widest percent form so
+            // the gauge beside it never jitters as digits
+            // arrive; autosize in a wrap width did nothing.
+            minWidth = layoutDp(44)
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             runCatching { fontFeatureSettings = "tnum" }
@@ -1733,7 +1752,6 @@ class MainActivity : Activity() {
             textSize = ts(DesignTokens.Type.Detail)
             fitText(ts(DesignTokens.Type.Detail))
             setTextColor(palette.onSurfaceVariant)
-            setPaddingRelative(layoutDp(8), 0, 0, 0)
             // Capped share: a long level word shrinks
             // instead of squeezing the gauge to nothing.
             maxWidth = (windowWidthPx() * 0.34f).roundToInt()
@@ -1895,6 +1913,13 @@ class MainActivity : Activity() {
         }
         val trafficRects = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            // The traffic widget is an LTR island by design
+            // (SPEED left, TOTAL right, vertical word at each
+            // rect's left, signed rows already LTR, graph is
+            // an LTR time plot). Inheriting Persian RTL
+            // swapped the rects and put labels at the inner
+            // right edge with values far left (2026-12-25).
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         val (speedRect, speedValues) = trafficRectangle("SPEED", trafficDownColor)
         trafficDownView = speedValues.first
@@ -1981,6 +2006,10 @@ class MainActivity : Activity() {
         val countryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            // weightSum makes the 0.62 text weight a real
+            // 62 percent column; without it the sole weighted
+            // child took the full width over the flag melt.
+            weightSum = 1f
             setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
         }
         // The text row sizes the card (wrap height, centered
@@ -2003,6 +2032,7 @@ class MainActivity : Activity() {
         countryTexts.addView(
             TextView(this).apply {
                 text = L10n.t("EXIT COUNTRY")
+                gravity = Gravity.START
                 textSize = ts(DesignTokens.Type.Label)
                 fitText(ts(DesignTokens.Type.Label))
                 typeface = rajdhaniBold
@@ -2014,6 +2044,7 @@ class MainActivity : Activity() {
             ),
         )
         countryValueView = TextView(this).apply {
+            gravity = Gravity.START
             textSize = ts(DesignTokens.Type.Body)
             fitText(ts(DesignTokens.Type.Body))
             setTextColor(countryPalette.onSurface)
@@ -2062,7 +2093,7 @@ class MainActivity : Activity() {
             text = footerText
             textSize = ts(DesignTokens.Type.Small)
             gravity = Gravity.CENTER
-            textDirection = View.TEXT_DIRECTION_LOCALE
+            textDirection = appTextDirection()
             textAlignment = View.TEXT_ALIGNMENT_CENTER
             maxLines = 2
             ellipsize = null
@@ -2159,7 +2190,7 @@ class MainActivity : Activity() {
                     mainFit.contentBudgetDp(
                         true,
                         !notificationsGranted() && !notifNoteDismissed,
-                    ) - maxOf(mainFit.headerDp, 52) - mainFit.gapDp,
+                    ) - maxOf(mainFit.headerDp, mainFit.headerFloorDp) - mainFit.gapDp,
                 ) + layoutDp(mainFit.rootPadDp + 4)
             }
             mainRightColumn = rightColumn
@@ -2446,6 +2477,7 @@ class MainActivity : Activity() {
 
         localeTextDirection(mainOuter)
         setContentView(mainOuter)
+        mainOuter.requestApplyInsets()
         // A blocking announcement fetched in an earlier
         // session stands ready from the persisted cache
         // before this screen can be tapped: power reads the
@@ -4186,8 +4218,13 @@ class MainActivity : Activity() {
     }
 
     /** Line 2 while connected: the exit IP and the latency as currently displayed (it tweens). */
-    private fun composeLine2(exitIp: String): String =
-        if (pingShown > 0) "$exitIp · $pingShown ms" else exitIp
+    private fun composeLine2(exitIp: String): String {
+        val raw = if (pingShown > 0) "$exitIp · $pingShown ms" else exitIp
+        // Persian: isolate IP and latency as separate Latin
+        // units so the RTL paragraph keeps IP at the start
+        // beside the live dot instead of reversing blocks.
+        return if (L10n.isFa) BidiPolicy.isolateLatinRuns(raw) else raw
+    }
 
     /**
      * Line 2 and 3 while connecting: the connect percent, and the
@@ -4638,8 +4675,17 @@ class MainActivity : Activity() {
             // instead of sliding under them in landscape.
             root.setOnApplyWindowInsetsListener { _, insets ->
                 val bars = barInsets(insets)
-                barInsetsPx = bars
-                insetBottomPx = bars[3]
+                // The dialog decor can consume insets and
+                // report bottom zero; never let that erase
+                // the seeded navigation inset, or the sheet
+                // footer slides under the pill (2026-12-25).
+                barInsetsPx = intArrayOf(
+                    maxOf(bars[0], lastBarInsetsPx[0]),
+                    maxOf(bars[1], lastBarInsetsPx[1]),
+                    maxOf(bars[2], lastBarInsetsPx[2]),
+                    maxOf(bars[3], lastBarInsetsPx[3]),
+                )
+                insetBottomPx = barInsetsPx[3]
                 imeBottomPx = imeBottom(insets)
                 // Reapply at the live lift: a docked fullscreen
                 // sheet keeps its zero margins and takes the
@@ -9021,7 +9067,7 @@ class MainActivity : Activity() {
                 textSize = DesignTokens.Type.Detail
                 typeface = bodyFont
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                textDirection = View.TEXT_DIRECTION_LOCALE
+                textDirection = appTextDirection()
                 setSingleLine(true)
                 setTextColor(palette.onSurface)
                 setHintTextColor(palette.onSurfaceVariant)
@@ -9977,7 +10023,7 @@ class MainActivity : Activity() {
                 }
                 typeface = bodyFont
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                textDirection = View.TEXT_DIRECTION_LOCALE
+                textDirection = appTextDirection()
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -11370,7 +11416,7 @@ class MainActivity : Activity() {
         TextView(this).apply {
             text = label
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            textDirection = View.TEXT_DIRECTION_LOCALE
+            textDirection = appTextDirection()
             textAlignment = View.TEXT_ALIGNMENT_VIEW_START
             textSize = DesignTokens.Type.Body
             setTextColor(palette.onSurface)
@@ -12927,7 +12973,7 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Detail
             typeface = bodyFont
             gravity = Gravity.TOP or Gravity.START
-            textDirection = View.TEXT_DIRECTION_LOCALE
+            textDirection = appTextDirection()
             setTextColor(palette.onSurface)
             setHintTextColor(palette.onSurfaceVariant)
             background = rounded(palette.surfaceContainer, DesignTokens.Radius.Chip, palette.outlineVariant)
@@ -13915,16 +13961,30 @@ class MainActivity : Activity() {
         // the exit is not in, a config named UAE exiting in
         // the Netherlands, so it stands on its own Config row
         // and never poses as the exit itself.
+        // Each dynamic part is its own bidi unit, the
+        // serverParts road: flag plus country one unit, IP
+        // its own, config name one unit so its flag stays
+        // glued before the Latin name in Persian instead
+        // of jumping beside the label (2026-12-25).
         fun exitIdentity(): String = when {
             Engine.exitCountry.isNotEmpty() && Engine.exitIp.isNotEmpty() ->
-                "${Countries.flagOf(Engine.exitCountry)} " +
-                    "${Countries.nameOf(Engine.exitCountry)} · ${Engine.exitIp}".trim()
-            Engine.exitIp.isNotEmpty() -> Engine.exitIp
-            Engine.activeName.isNotEmpty() -> Engine.activeName
-            else -> "Current exit"
+                L10n.isolate(
+                    "${Countries.flagOf(Engine.exitCountry)} " +
+                        L10n.countryName(
+                            Engine.exitCountry,
+                            Countries.nameOf(Engine.exitCountry),
+                        ),
+                ) + " · " + L10n.isolate(Engine.exitIp)
+            Engine.exitIp.isNotEmpty() -> L10n.isolate(Engine.exitIp)
+            Engine.activeName.isNotEmpty() -> L10n.isolate(Engine.activeName)
+            else -> L10n.t("Current exit")
         }
         fun configIdentity(): String =
-            Engine.activeName.ifEmpty { "Current exit" }
+            if (Engine.activeName.isEmpty()) {
+                L10n.t("Current exit")
+            } else {
+                L10n.isolate(Engine.activeName)
+            }
         fun speedExitMismatch(snapshot: SpeedTest.Snapshot): Boolean {
             val nameDiffers = snapshot.exitName.isNotEmpty() &&
                 Engine.activeName.isNotEmpty() &&
@@ -14096,7 +14156,15 @@ class MainActivity : Activity() {
             "Download" to downloadColor,
             "Upload" to uploadColor,
         )) {
-            legend.addView(View(this).apply {
+            // Dot and label are one centered pair per third:
+            // weighted label cells separated the pairs and
+            // left the first dot flush at the card edge in
+            // Persian (2026-12-25).
+            val pair = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            pair.addView(View(this).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(color)
@@ -14105,14 +14173,16 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(dp(10), dp(10)).apply {
                 marginEnd = dp(DesignTokens.Space.S1 / 2)
             })
-            legend.addView(
+            pair.addView(
                 TextView(this).apply {
                     text = L10n.t(label)
                     textSize = DesignTokens.Type.Detail
                     fitText(DesignTokens.Type.Detail)
                     setTextColor(palette.onSurfaceVariant)
-                    setPaddingRelative(0, 0, dp(DesignTokens.Space.S2), 0)
                 },
+            )
+            legend.addView(
+                pair,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
         }
@@ -14563,7 +14633,7 @@ class MainActivity : Activity() {
             text = L10n.t("Totals count traffic since connect. Connections stay in memory only.")
             textSize = DesignTokens.Type.Detail
             gravity = Gravity.CENTER
-            textDirection = View.TEXT_DIRECTION_LOCALE
+            textDirection = appTextDirection()
             textAlignment = View.TEXT_ALIGNMENT_CENTER
             setTextColor(palette.onSurfaceVariant)
         }
@@ -14813,7 +14883,7 @@ class MainActivity : Activity() {
                     // LTR isolate around a Persian or mixed
                     // name, logical start alignment only.
                     text = identity.second
-                    textDirection = View.TEXT_DIRECTION_LOCALE
+                    textDirection = appTextDirection()
                     textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     textSize = DesignTokens.Type.Body
@@ -14828,7 +14898,7 @@ class MainActivity : Activity() {
                         "${L10n.t("Active")} ${L10n.count(group.activeCount)}",
                     )
                     textSize = DesignTokens.Type.Detail
-                    textDirection = View.TEXT_DIRECTION_LOCALE
+                    textDirection = appTextDirection()
                     textAlignment = View.TEXT_ALIGNMENT_VIEW_END
                     gravity = Gravity.END or Gravity.CENTER_VERTICAL
                     maxWidth = (windowWidthPx() * 0.30f).roundToInt()
@@ -14910,7 +14980,7 @@ class MainActivity : Activity() {
                 ): LinearLayout {
                     val totalView = TextView(this).apply {
                         text = L10n.isolateRtl("$labelText ${bytesText(total)} $arrow")
-                        textDirection = View.TEXT_DIRECTION_LOCALE
+                        textDirection = appTextDirection()
                         textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                         gravity = Gravity.START
                         textSize = DesignTokens.Type.Detail
@@ -14924,7 +14994,7 @@ class MainActivity : Activity() {
                         // the rate block on the opposite edge
                         // of its column in Persian.
                         text = L10n.isolateRtl("${ratePair.first} ${ratePair.second} $arrow")
-                        textDirection = View.TEXT_DIRECTION_LOCALE
+                        textDirection = appTextDirection()
                         textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                         gravity = Gravity.START
                         textSize = DesignTokens.Type.Detail
@@ -15044,7 +15114,7 @@ class MainActivity : Activity() {
                             text = if (entry.closed) L10n.t("Closed")
                             else relativeTime(entry.firstSeenMs)
                             textSize = DesignTokens.Type.Detail
-                            textDirection = View.TEXT_DIRECTION_LOCALE
+                            textDirection = appTextDirection()
                             textAlignment = View.TEXT_ALIGNMENT_VIEW_END
                             gravity = Gravity.END or Gravity.CENTER_VERTICAL
                             maxWidth = (windowWidthPx() * 0.26f).roundToInt()
@@ -15092,7 +15162,7 @@ class MainActivity : Activity() {
                         ): LinearLayout {
                             val totalView = TextView(this).apply {
                                 text = L10n.isolateRtl("${bytesText(total)} $arrow")
-                                textDirection = View.TEXT_DIRECTION_LOCALE
+                                textDirection = appTextDirection()
                                 textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                                 gravity = Gravity.START
                                 textSize = DesignTokens.Type.Detail
@@ -15105,7 +15175,7 @@ class MainActivity : Activity() {
                                     "${ratePair.first} " +
                                         "${ratePair.second} $arrow",
                                 )
-                                textDirection = View.TEXT_DIRECTION_LOCALE
+                                textDirection = appTextDirection()
                                 textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                                 gravity = Gravity.START
                                 textSize = DesignTokens.Type.Detail
@@ -15182,7 +15252,7 @@ class MainActivity : Activity() {
                                 // never an LTR isolate flipping
                                 // flag, country and name order.
                                 text = L10n.isolateRtl(exitChip)
-                                textDirection = View.TEXT_DIRECTION_LOCALE
+                                textDirection = appTextDirection()
                                 textSize = DesignTokens.Type.Detail
                                 fitText(DesignTokens.Type.Detail)
                                 setTextColor(palette.onSurfaceVariant)
@@ -15210,7 +15280,7 @@ class MainActivity : Activity() {
                             typeface = rajdhaniBold
                             setTextColor(palette.primary)
                             minimumHeight = dp(DesignTokens.Component.MinTouchDp)
-                            textDirection = View.TEXT_DIRECTION_LOCALE
+                            textDirection = appTextDirection()
                             textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                             gravity = Gravity.START or Gravity.CENTER_VERTICAL
                             setPaddingRelative(pctW(0.04f), pctH(0.008f), 0, 0)
@@ -16113,14 +16183,22 @@ class MainActivity : Activity() {
         addCheckGroups(content, risk)
         content.addView(infoCard(risk), topMarginParams())
         // Bettbox's IpRiskSource: right aligned, small, quiet.
-        content.addView(TextView(this).apply {
-            text = L10n.t("Source: Scamalytics")
-            textSize = DesignTokens.Type.Small
-            gravity = Gravity.END
-            setTextColor(palette.onSurfaceVariant)
-            alpha = 0.8f
-            setPaddingRelative(0, pctH(0.012f), pctW(0.01f), 0)
-        })
+        content.addView(
+            TextView(this).apply {
+                text = L10n.t("Source: Scamalytics")
+                textSize = DesignTokens.Type.Small
+                gravity = Gravity.END
+                setTextColor(palette.onSurfaceVariant)
+                alpha = 0.8f
+                setPaddingRelative(0, pctH(0.012f), pctW(0.01f), pctH(0.012f))
+            },
+            // MATCH_PARENT so END gravity is real placement,
+            // not a wrap-width no-op (2026-12-25).
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         }
         cleannessSheetSync = {
             if (session.isDismissed) {
@@ -16242,7 +16320,16 @@ class MainActivity : Activity() {
         kind: OverlayKind? = null,
         footer: View? = null,
     ): ScrollView {
-        val scroll = SheetScrollView(session).apply { addView(content) }
+        val scroll = SheetScrollView(session).apply {
+            // End padding inside the scrolled content, no
+            // clip dam: the last row rests clear and scrolls
+            // to the sheet edge instead of hard-clipping
+            // above a dead band, worst for taller Persian
+            // rows (2026-12-25).
+            clipToPadding = false
+            setPadding(0, 0, 0, dp(DesignTokens.Space.S2))
+            addView(content)
+        }
         session.sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         if (footer != null) {
             session.sheet.addView(
@@ -16529,6 +16616,10 @@ class MainActivity : Activity() {
         val numberRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
+            // The score fraction is one Latin technical
+            // unit; RTL child order read it backwards in
+            // Persian (2026-12-25).
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         val number = TextView(this).apply {
             text = safety.toString()
@@ -16829,7 +16920,10 @@ class MainActivity : Activity() {
         }
         val countryLabel = when {
             risk.countryName != null && risk.countryCode != null ->
-                "${Countries.flagOf(risk.countryCode)} ${risk.countryName}"
+                L10n.isolate(
+                    "${Countries.flagOf(risk.countryCode)} " +
+                        L10n.countryName(risk.countryCode, risk.countryName),
+                )
             risk.countryName != null -> risk.countryName
             risk.countryCode != null -> "${Countries.flagOf(risk.countryCode)} ${Countries.nameOf(risk.countryCode)}"
             else -> null

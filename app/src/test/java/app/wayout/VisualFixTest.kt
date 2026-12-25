@@ -195,7 +195,20 @@ class VisualFixTest {
         // 2026-12-25, Latin labels beside the radio).
         val helper = main.substringAfter("private fun selectorLabel(")
             .substringBefore("private fun selectedCheckSlot(")
-        assertTrue(helper.contains("textDirection = View.TEXT_DIRECTION_LOCALE"))
+        assertTrue(helper.contains("textDirection = appTextDirection()"))
+        // Paragraph direction follows the app language,
+        // never the phone system locale: the locale
+        // constant reads the system default, which the
+        // app deliberately never mutates (2026-12-25).
+        assertFalse(main.contains("TEXT_DIRECTION_LOCALE"))
+        assertTrue(main.contains("if (L10n.isFa) View.TEXT_DIRECTION_RTL"))
+        // Persian family pins: traffic LTR island, country
+        // text real 62 percent, score fraction LTR, legend
+        // pairs, dialog inset never erased by zero.
+        assertTrue(main.contains("layoutDirection = View.LAYOUT_DIRECTION_LTR"))
+        assertTrue(main.contains("weightSum = 1f"))
+        assertTrue(main.contains("val pair = LinearLayout(this)"))
+        assertTrue(main.contains("maxOf(bars[3], lastBarInsetsPx[3])"))
         assertTrue(helper.contains("textAlignment = View.TEXT_ALIGNMENT_VIEW_START"))
         assertTrue(helper.contains("gravity = Gravity.START"))
         // Language, theme, accent, mode, routing source,

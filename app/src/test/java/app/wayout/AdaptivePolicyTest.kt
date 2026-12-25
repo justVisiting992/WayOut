@@ -283,4 +283,27 @@ class AdaptivePolicyTest {
         val hero = heroCandidates.first { it.exists() }.readText()
         assertTrue(hero.contains("measureText(labelText)"))
     }
+
+    @Test
+    fun persianBudgetPaysForVazirmatnLineHeights() {
+        // Vazirmatn line box 1.5625em: 13sp footer 20.3dp,
+        // country label plus value about 45dp before
+        // padding. Persian budget terms must cover them.
+        val fa = AdaptivePolicy.fit(900f, 1f, false, persian = true)
+        val en = AdaptivePolicy.fit(900f, 1f, false)
+        assertTrue(fa.footerDp >= 21)
+        assertTrue(fa.headerFloorDp >= 60)
+        assertTrue(fa.countryContentDp > en.countryContentDp)
+        assertTrue(fa.statusContentDp > en.statusContentDp)
+        assertTrue(fa.portraitBudgetDp > en.portraitBudgetDp)
+        // Same window, Persian never budgets over it.
+        for (height in 410..900 step 10) {
+            val fit = AdaptivePolicy.fit(
+                height.toFloat(), 1f, false, persian = true,
+            )
+            assertTrue(
+                fit.scrollFallback || fit.portraitBudgetDp <= height,
+            )
+        }
+    }
 }

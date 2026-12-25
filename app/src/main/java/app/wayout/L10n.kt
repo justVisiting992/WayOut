@@ -271,10 +271,13 @@ object L10n {
 
     internal fun percent(n: Int, lang: String): String =
         if (resolveLanguage(lang, null) == PERSIAN) {
+            // Logical order digits then sign (CLDR fa):
+            // sign-first logical rendered the sign at the
+            // far side of the digits in an RTL paragraph.
             if (n < 0) {
-                "-\u066a" + faNum(n.toString().drop(1))
+                "-" + faNum(n.toString().drop(1)) + "\u066a"
             } else {
-                "\u066a" + faNum(n.toString())
+                faNum(n.toString()) + "\u066a"
             }
         } else {
             "$n%"
@@ -816,7 +819,7 @@ object L10n {
         "Current exit" to "خروجی فعلی",
         "Close" to "بستن",
         "Close sheet" to "بستن منو",
-        "Clear" to "پاک کردن",
+        "Clear" to "پاک",
         "Add" to "افزودن",
         "Remove?" to "حذف شود؟",
         "Undo" to "برگردان",
@@ -1212,7 +1215,7 @@ object L10n {
         "■  Stop" to "■  توقف",
         "Exit Node" to "گره خروجی",
         "Route" to "مسیر",
-        "Chained via Aether" to "زنجیرشده از Aether",
+        "Chained via Aether" to "زنجیرشده از طریق Aether",
         "Test Server" to "سرور تست",
         "Delay" to "تأخیر",
         "Jitter" to "جیتر",
@@ -1258,6 +1261,11 @@ object L10n {
         "Residential" to "مسکونی",
         "Residential Proxy" to "پروکسی مسکونی",
         "Premium Residential IP" to "IP مسکونی ویژه",
+        "Anonymizing VPN" to "VPN ناشناس‌کننده",
+        "Tor Exit Node" to "گره خروجی Tor",
+        "Public Proxy" to "پروکسی عمومی",
+        "Web Proxy" to "پروکسی وب",
+        "Search Engine Robot" to "ربات موتور جستجو",
         "Hosting or proxy" to "هاستینگ یا پروکسی",
         "blacklist" to "لیست سیاه",
         "Blacklist flags" to "پرچم‌های لیست سیاه",
@@ -1449,7 +1457,7 @@ object L10n {
         "Current exit" to "当前出口",
         "Close" to "关闭",
         "Close sheet" to "关闭面板",
-        "Clear" to "清除",
+        "Clear" to "干净",
         "Add" to "添加",
         "Remove?" to "要移除吗？",
         "Undo" to "撤销",
@@ -1830,6 +1838,11 @@ object L10n {
         "Residential" to "住宅",
         "Residential Proxy" to "住宅代理",
         "Premium Residential IP" to "优质住宅 IP",
+        "Anonymizing VPN" to "匿名 VPN",
+        "Tor Exit Node" to "Tor 出口节点",
+        "Public Proxy" to "公共代理",
+        "Web Proxy" to "Web 代理",
+        "Search Engine Robot" to "搜索引擎机器人",
         "Hosting or proxy" to "托管或代理",
         "blacklist" to "黑名单",
         "Blacklist flags" to "黑名单标记",
@@ -2009,7 +2022,7 @@ object L10n {
         "Current exit" to "Текущий выход",
         "Close" to "Закрыть",
         "Close sheet" to "Закрыть панель",
-        "Clear" to "Очистить",
+        "Clear" to "Чисто",
         "Add" to "Добавить",
         "Remove?" to "Удалить?",
         "Undo" to "Отменить",
@@ -2390,6 +2403,11 @@ object L10n {
         "Residential" to "Домашний",
         "Residential Proxy" to "Домашний прокси",
         "Premium Residential IP" to "Премиальный домашний IP",
+        "Anonymizing VPN" to "Анонимизирующий VPN",
+        "Tor Exit Node" to "Выходной узел Tor",
+        "Public Proxy" to "Публичный прокси",
+        "Web Proxy" to "Веб-прокси",
+        "Search Engine Robot" to "Поисковый робот",
         "Hosting or proxy" to "Хостинг или прокси",
         "blacklist" to "чёрный список",
         "Blacklist flags" to "Метки чёрного списка",
