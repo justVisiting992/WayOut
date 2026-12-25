@@ -1409,10 +1409,37 @@ class MainActivity : Activity() {
         // cleanness gauge as a bar, Bettbox style, with the percent and
         // the level word. The whole rectangle opens the cleanness
         // sheet, as the old cleanness card did.
+        // Vertically centered contents, optically (user
+        // 2026-12-25): the first row is a touch-height box
+        // with small text centered in it, the last row is
+        // shorter, so centering the row group alone left
+        // the glyphs sitting low in the card. The three
+        // rows below share any extra card height equally
+        // (wrap height plus equal weight, so natural
+        // heights and touch targets never shrink), and
+        // the card padding shifts the group up by half
+        // the first-to-last internal whitespace difference.
+        // Total vertical padding is unchanged, so the fit
+        // budget stands in every tier, phase and language:
+        // top and bottom are physical, RTL never mirrors
+        // them, and the card is gone while disconnected.
+        val statusOpticalShiftDp =
+            ((mainFit.touchDp - mainFit.statusLine3Dp - 8) / 2)
+                .coerceAtLeast(0)
+        val statusTopPadDp =
+            (mainFit.cardPadDp - statusOpticalShiftDp / 2)
+                .coerceAtLeast(2)
+        val statusBottomPadDp =
+            2 * mainFit.cardPadDp - statusTopPadDp
         statusCard = filledCard().apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = layoutDp(mainFit.statusCardDp)
-            setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
+            setPadding(
+                layoutDp(16),
+                layoutDp(statusTopPadDp),
+                layoutDp(16),
+                layoutDp(statusBottomPadDp),
+            )
         }
         statusCard.contentDescription = L10n.t("Connection status. Tap for full IP information.")
         line1View = TextView(this).apply {
@@ -1420,7 +1447,7 @@ class MainActivity : Activity() {
             // at the right and its flag emoji, first in the
             // string, stands right of the name under the RTL
             // paragraph direction.
-            gravity = Gravity.START
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
             textSize = ts(DesignTokens.Type.Status)
             fitText(ts(DesignTokens.Type.Status))
             typeface = rajdhaniBold
@@ -1435,6 +1462,7 @@ class MainActivity : Activity() {
         val line1Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = mainBox()
         }
         // Unicolor vector signs, tinted by state. Never emoji.
         starView = ImageView(this).apply {
@@ -1473,14 +1501,20 @@ class MainActivity : Activity() {
         )
         line1Row.addView(starView, LinearLayout.LayoutParams(mainBox(), mainBox()))
         line1Row.addView(pinView, LinearLayout.LayoutParams(mainBox(), mainBox()))
-        statusCard.addView(line1Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        statusCard.addView(
+            line1Row,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            ),
+        )
         // Line 2 rides in a row with the live dot: the dot sits beside
         // the latency and pulses once per heartbeat update while
         // connected, so the line reads as alive, not static text.
         val line2Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, layoutDp(4), 0, 0)
         }
         liveDot = View(this).apply {
             background = GradientDrawable().apply {
@@ -1494,6 +1528,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(layoutDp(8), layoutDp(8)).apply { marginEnd = layoutDp(8) },
         )
         line2View = TextView(this).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
             textSize = ts(DesignTokens.Type.Detail)
             fitText(ts(DesignTokens.Type.Detail))
             setTextColor(palette.onSurfaceVariant)
@@ -1505,15 +1540,22 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         line2Row.minimumHeight = layoutDp(mainFit.statusLine2Dp)
-        statusCard.addView(line2Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        statusCard.addView(
+            line2Row,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            ).apply { setMargins(0, layoutDp(4), 0, 0) },
+        )
         line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(0, layoutDp(6), 0, 0)
         }
         percentView = TextView(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
             textSize = ts(DesignTokens.Type.Detail)
             fitText(ts(DesignTokens.Type.Detail))
             typeface = rajdhaniBold
@@ -1522,6 +1564,7 @@ class MainActivity : Activity() {
         }
         line3Row.addView(percentView)
         levelView = TextView(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
             textSize = ts(DesignTokens.Type.Detail)
             fitText(ts(DesignTokens.Type.Detail))
             setTextColor(palette.onSurfaceVariant)
@@ -1547,7 +1590,14 @@ class MainActivity : Activity() {
             },
         )
         line3Row.minimumHeight = layoutDp(mainFit.statusLine3Dp)
-        statusCard.addView(line3Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        statusCard.addView(
+            line3Row,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f,
+            ).apply { setMargins(0, layoutDp(6), 0, 0) },
+        )
         statusCard.setHapticClickListener { showCleannessSheet() }
 
         // Traffic widget (user redesign, 2026-12-13): only two
@@ -7540,6 +7590,8 @@ class MainActivity : Activity() {
                 textSize = DesignTokens.Type.Detail
                 typeface = rajdhaniBold
                 setTextColor(palette.onPrimaryContainer)
+                gravity = Gravity.CENTER
+                textAlignment = View.TEXT_ALIGNMENT_CENTER
                 background = rounded(palette.primaryContainer, DesignTokens.Radius.Full)
                 setPadding(dp(12), dp(4), dp(12), dp(4))
                 // A version number reads left to right even
@@ -14443,7 +14495,11 @@ class MainActivity : Activity() {
                                     alphaOf(palette.primary, 0.14f),
                                     DesignTokens.Radius.Chip + 4,
                                 )
-                                gravity = Gravity.START
+                                // Full width chip bar: words
+                                // exact center, equal padding,
+                                // same in RTL.
+                                gravity = Gravity.CENTER
+                                textAlignment = View.TEXT_ALIGNMENT_CENTER
                                 setPadding(pctW(0.03f), pctH(0.005f), pctW(0.03f), pctH(0.005f))
                             }, topMarginParams())
                         }
@@ -15708,6 +15764,16 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Detail
             typeface = rajdhaniBold
             setTextColor(tone)
+            // Centered in the pill itself (user screenshot
+            // 2026-12-25): the column stretches the pill to
+            // the wider fraud line under it, and default
+            // start gravity left the words hugging the
+            // start edge with the spare width at the end.
+            // Center gravity is physical, so Persian
+            // mirrors the column and the words stay exact
+            // center either way.
+            gravity = Gravity.CENTER
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
             setPadding(dp(DesignTokens.Space.S1 + 4), dp(6), dp(DesignTokens.Space.S1 + 4), dp(6))
             background = rounded(alphaOf(scoreColor, 0.16f), DesignTokens.Radius.Full, alphaOf(scoreColor, 0.5f))
         })
@@ -15902,8 +15968,12 @@ class MainActivity : Activity() {
         }
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPaddingRelative(dp(9), dp(6), dp(11), dp(6))
+            // Icon and label as one group, exact center
+            // with symmetric start and end padding: the
+            // old 9/11 split sat the group off center,
+            // mirrored wrong in Persian.
+            gravity = Gravity.CENTER
+            setPaddingRelative(dp(11), dp(6), dp(11), dp(6))
             background = rounded(fill, DesignTokens.Radius.Full, stroke)
         }
         if (hit == null && !home) {

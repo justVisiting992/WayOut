@@ -46,6 +46,71 @@ class VisualFixTest {
     }
 
     @Test
+    fun statusCardContentsVerticallyCentered() {
+        val main = source("MainActivity.kt")
+        val card = main.substringAfter("val statusOpticalShiftDp =")
+            .substringBefore("// Traffic widget")
+        // Optical balance: total vertical padding stands,
+        // the group shifts up by the first-to-last row
+        // internal whitespace difference. Physical top and
+        // bottom, so RTL and themes cannot unbalance it.
+        assertTrue(card.contains("2 * mainFit.cardPadDp - statusTopPadDp"))
+        assertTrue(card.contains("gravity = Gravity.CENTER_VERTICAL"))
+        // Extra card height splits equally across the
+        // three rows in every standing phase: wrap height
+        // plus equal weight never shrinks a natural row
+        // or a touch target, and no row is ever gone, so
+        // connecting, connected and failed share geometry.
+        assertTrue(card.split("LinearLayout.LayoutParams.WRAP_CONTENT,\n                1f,").size == 4)
+        assertTrue(card.contains("minimumHeight = mainBox()"))
+        assertFalse(card.contains("line3Row.visibility"))
+        // Inter-row spacing is margin between row boxes,
+        // never top padding inside a row pushing its
+        // glyphs below the row center.
+        assertTrue(card.contains("setMargins(0, layoutDp(4), 0, 0)"))
+        assertTrue(card.contains("setMargins(0, layoutDp(6), 0, 0)"))
+        assertFalse(card.contains("setPadding(0, layoutDp(4), 0, 0)"))
+        assertFalse(card.contains("setPadding(0, layoutDp(6), 0, 0)"))
+        // Every line centers its own glyphs vertically;
+        // start alignment keeps Persian at the right.
+        assertTrue(card.contains("Gravity.START or Gravity.CENTER_VERTICAL"))
+    }
+
+    @Test
+    fun chipTextCenteredExact() {
+        val main = source("MainActivity.kt")
+        // Risk pill: the column stretches it to the wider
+        // fraud line, so center gravity plus equal padding
+        // is what centers the words (user screenshot
+        // 2026-12-25). Physical center: RTL mirrors the
+        // column, never the centering.
+        val pill = main.substringAfter("Cleanness.Level.VERY_HIGH")
+            .substringBefore("Fraud score")
+        assertTrue(pill.contains("gravity = Gravity.CENTER"))
+        assertTrue(pill.contains("textAlignment = View.TEXT_ALIGNMENT_CENTER"))
+        assertTrue(pill.contains(
+            "setPadding(dp(DesignTokens.Space.S1 + 4), dp(6), " +
+                "dp(DesignTokens.Space.S1 + 4), dp(6))",
+        ))
+        // Version chip and the full width connections exit
+        // chip bar center the same way.
+        val version = main.substringAfter("text = \"v\${info.version}\"")
+            .substringBefore("content.addView(titleRow)")
+        assertTrue(version.contains("gravity = Gravity.CENTER"))
+        val exitChip = main.substringAfter("if (exitChip.isNotEmpty())")
+            .substringBefore("body.addView(row)")
+        assertTrue(exitChip.contains("gravity = Gravity.CENTER"))
+        assertFalse(exitChip.contains("gravity = Gravity.START"))
+        // Check chips: icon and label one centered group,
+        // symmetric relative padding, mirrored in Persian.
+        val check = main.substringAfter("private fun checkChip(")
+            .substringBefore("private fun infoCard(")
+        assertTrue(check.contains("gravity = Gravity.CENTER"))
+        assertTrue(check.contains("setPaddingRelative(dp(11), dp(6), dp(11), dp(6))"))
+        assertFalse(check.contains("dp(9), dp(6), dp(11)"))
+    }
+
+    @Test
     fun initialGentleHeartbeatStands() {
         val main = source("MainActivity.kt")
         val ring = source("PulseRingView.kt")
