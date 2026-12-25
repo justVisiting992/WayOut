@@ -65,9 +65,15 @@ internal fun SharedPreferences.safeFloat(key: String, default: Float): Float =
     }
 
 /**
- * Bounded string read for stored text that must never be
- * held or split whole: an oversized value reads as the
- * default and the key drops, the wrong-type road.
+ * Bounded string read for stored text that must not be
+ * split or retained whole downstream: an oversized value
+ * reads as the default and the key drops, the wrong-type
+ * road. Named limit: SharedPreferences has already
+ * materialized the stored string before this cap can
+ * judge it, so the cap bounds what callers hold and
+ * process, not the platform's own first read. The drop
+ * is an apply, so a process kill can leave the oversized
+ * value to be dropped again on the next read.
  */
 internal fun SharedPreferences.safeStringCapped(
     key: String,

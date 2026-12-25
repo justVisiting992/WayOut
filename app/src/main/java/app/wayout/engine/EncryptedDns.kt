@@ -4,8 +4,12 @@ package app.wayout.engine
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -29,23 +33,36 @@ import java.util.concurrent.atomic.AtomicLong
  * and the GPL-3.0 text in licenses/. GPL-3.0 data inside
  * an AGPL-3.0 app is the combination both licenses name.
  *
- * Update shape: the bundled snapshot is the floor. A
- * refreshed pair lands in filesDir/encrypted-dns/ only
- * whole, only from the pinned raw.githubusercontent.com
- * paths through the tunnel SOCKS (never direct, never
- * beside live traffic: Engine starts the refresh once per
- * session on the proven road, staggered), only when both
- * halves parse inside sane bounds and the domain header
- * version is newer than the standing one, and it applies
- * at the next serving rebuild, exactly like geo. A failed
- * or stale refresh keeps the standing list; nothing here
- * can empty the block. Refresh is due when the standing
- * list is the bundled snapshot or a week old.
+ * Update shape: the bundled snapshot is the floor, and
+ * a downloaded pair older than the bundle never stands
+ * over it after an app update. A refreshed pair lands in
+ * filesDir/encrypted-dns/ only whole, only from the
+ * pinned raw.githubusercontent.com paths through the
+ * Aether entry SOCKS, the geo download road: never
+ * direct, and never through the serving SOCKS, where a
+ * manual bypass entry naming the host would carry the
+ * refresh direct and a preset rule could refuse it.
+ * Engine starts the refresh once per session on the
+ * proven road, staggered. Both halves must parse inside
+ * sane bounds, the header entry count must match the
+ * distinct domain count, and the header version,
+ * compared numerically, must be newer than the standing
+ * one. The pair lands with a manifest naming version,
+ * counts and hashes, fsynced, manifest renamed last as
+ * the commit marker: a crash mid-apply leaves a pair
+ * whose manifest does not match, and load ignores it
+ * whole for the bundle. It applies at the next serving
+ * rebuild, exactly like geo. A failed or stale refresh
+ * keeps the standing list; nothing here can empty the
+ * block. Refresh is due when the standing list is the
+ * bundled snapshot, a week old, or stamped in the
+ * future, which no honest clock produces.
  *
  * Counters: the Connections tap sees every internal
  * destination before Xray's block rule answers it, so it
  * counts attempts here by shape only: port 853 any
- * destination, port 443 to a listed domain or address.
+ * destination, and a listed domain or address on any
+ * port but 53, which the hijack answers instead.
  * No destination, domain or app is stored or logged; the
  * counts clear with the session and the first attempt of
  * each kind leaves one lean log line so an exported log
@@ -66,11 +83,12 @@ object EncryptedDns {
         val ips: List<String>,
     )
 
-    enum class Attempt { NONE, DOT_853, DOH_443 }
+    enum class Attempt { NONE, DOT_853, DOH_LISTED }
 
     private const val DOMAINS_ASSET = "encrypted-dns-domains.txt"
     private const val IPS_ASSET = "encrypted-dns-ips.txt"
     private const val REFRESH_DIR = "encrypted-dns"
+    private const val MANIFEST = "manifest.txt"
     private const val HOST = "raw.githubusercontent.com"
     private const val DOMAINS_PATH =
         "/hagezi/dns-blocklists/main/wildcard/doh-onlydomains.txt"
@@ -83,7 +101,16 @@ object EncryptedDns {
     internal const val MAX_DOMAINS = 20_000
     internal const val MIN_IPS = 500
     internal const val MAX_IPS = 10_000
+    // Body caps before parsing: the bundled bodies are
+    // tens of kilobytes, so a body past these is not this
+    // list and never reaches the line walk.
+    private const val MAX_DOMAINS_CHARS = 2_000_000
+    private const val MAX_IPS_CHARS = 1_000_000
     private const val REFRESH_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    // A downloaded stamp further than this ahead of the
+    // clock is a future stamp, treated as due, never as
+    // a week of freshness still to run.
+    private const val FUTURE_SKEW_MS = 60_000L
 
     @Volatile
     private var standing: Lists? = null
@@ -145,103 +172,247 @@ object EncryptedDns {
 
     /** Xray domain: rules, seed and list union. */
     fun ruleDomains(): List<String> =
-        (SEED_DOMAINS + domains()).distinct().map { "domain:$it" }
+        (SEED_DOMAINS + domains()).distinct()
+            .take(MAX_DOMAINS + SEED_DOMAINS.size)
+            .map { "domain:$it" }
 
     /** Xray ip rules, seed and list union. */
     fun ruleIps(): List<String> = (SEED_IPS + ips()).distinct()
+        .take(MAX_IPS + SEED_IPS.size)
 
     /**
-     * Load once at core init: a validated refreshed pair
-     * in filesDir wins over the bundled snapshot, the
-     * snapshot wins over nothing, and any failure leaves
-     * the DnsConfig hand seed standing alone. Never
-     * throws into the connect road.
+     * Load once at core init: the newer of a validated
+     * downloaded pair and the bundled snapshot stands, so
+     * an app update carrying a fresher bundle is never
+     * shadowed by an older download, and any failure
+     * leaves the hand seed standing alone. A downloaded
+     * pair whose manifest does not match its files is a
+     * torn apply and is ignored whole. Never throws into
+     * the connect road.
      */
     @Synchronized
     fun load(context: Context) {
         if (standing != null) return
         val appCtx = context.applicationContext
-        val refreshed = runCatching {
+        var downloadedAtMs = 0L
+        val downloaded = runCatching {
             val dir = File(appCtx.filesDir, REFRESH_DIR)
             val domainsFile = File(dir, DOMAINS_ASSET)
             val ipsFile = File(dir, IPS_ASSET)
             if (!domainsFile.isFile || !ipsFile.isFile) {
                 null
             } else {
-                parse(
-                    domainsFile.readText(),
-                    ipsFile.readText(),
-                )?.also {
-                    standingDownloadedAtMs =
-                        minOf(domainsFile.lastModified(), ipsFile.lastModified())
+                val domainsText = domainsFile.readText()
+                val ipsText = ipsFile.readText()
+                val parsed = parse(domainsText, ipsText)
+                val manifestFile = File(dir, MANIFEST)
+                val manifestOk = if (manifestFile.isFile) {
+                    parsed != null && manifestMatches(
+                        manifestFile.readText(), parsed,
+                        domainsText, ipsText,
+                    )
+                } else {
+                    // A pair landed before manifests existed:
+                    // it parses whole or not at all, and the
+                    // version comparison below still keeps
+                    // an older pair under a fresher bundle.
+                    true
+                }
+                if (parsed == null || !manifestOk) {
+                    LivingLog.log(
+                        "APP",
+                        "encrypted dns downloaded pair refused, bundle stands",
+                        mapOf(
+                            "reason" to if (parsed == null) {
+                                parseReason(domainsText, ipsText)
+                            } else {
+                                "manifest"
+                            },
+                        ),
+                    )
+                    null
+                } else {
+                    downloadedAtMs = listOf(
+                        domainsFile.lastModified(),
+                        ipsFile.lastModified(),
+                        if (manifestFile.isFile) {
+                            manifestFile.lastModified()
+                        } else {
+                            Long.MAX_VALUE
+                        },
+                    ).min()
+                    parsed
                 }
             }
         }.getOrNull()
-        val bundled = if (refreshed == null) {
-            runCatching {
-                parse(
-                    appCtx.assets.open(DOMAINS_ASSET)
-                        .bufferedReader().readText(),
-                    appCtx.assets.open(IPS_ASSET)
-                        .bufferedReader().readText(),
-                )
-            }.getOrNull()
+        val bundled = runCatching {
+            parse(
+                appCtx.assets.open(DOMAINS_ASSET)
+                    .bufferedReader().readText(),
+                appCtx.assets.open(IPS_ASSET)
+                    .bufferedReader().readText(),
+            )
+        }.getOrNull()
+        val downloadedWins = downloaded != null &&
+            (bundled == null ||
+                compareVersions(downloaded.version, bundled.version) > 0)
+        standing = if (downloadedWins) downloaded else bundled ?: downloaded
+        standingDownloadedAtMs = if (downloadedWins) {
+            val now = System.currentTimeMillis()
+            if (downloadedAtMs > now + FUTURE_SKEW_MS) 0L else downloadedAtMs
         } else {
-            null
+            0L
         }
-        standing = refreshed ?: bundled
         LivingLog.log(
             "APP", "encrypted dns list standing",
             mapOf(
                 "version" to version(),
                 "domains" to domainCount().toString(),
                 "ips" to ipCount().toString(),
-                "source" to if (refreshed != null) "downloaded" else "bundled",
+                "source" to if (downloadedWins) "downloaded" else "bundled",
             ),
         )
     }
 
     /**
-     * Parse one pair in HaGeZi's published shape. Returns
-     * null whole on any doubt: missing version header,
-     * counts outside bounds, a malformed domain or
-     * address. A partial list never stands.
+     * Numeric version comparison: dotted components as
+     * numbers, missing components zero, so 2026.9 stands
+     * under 2026.10 where a string compare would invert
+     * them. A component that is not a number makes the
+     * whole version the oldest, never the newest.
      */
-    internal fun parse(domainsText: String, ipsText: String): Lists? {
+    internal fun compareVersions(a: String, b: String): Int {
+        fun parts(version: String): List<Long>? {
+            val split = version.trim().split('.')
+            if (split.isEmpty() || split.size > 8) return null
+            return split.map { it.toLongOrNull() ?: return null }
+        }
+        val left = parts(a)
+        val right = parts(b)
+        if (left == null || right == null) {
+            return when {
+                left == null && right == null -> 0
+                left == null -> -1
+                else -> 1
+            }
+        }
+        for (i in 0 until maxOf(left.size, right.size)) {
+            val l = left.getOrElse(i) { 0L }
+            val r = right.getOrElse(i) { 0L }
+            if (l != r) return if (l < r) -1 else 1
+        }
+        return 0
+    }
+
+    private fun sha256(text: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun manifestText(
+        lists: Lists, domainsText: String, ipsText: String,
+    ): String = listOf(
+        "version=" + lists.version,
+        "domains=" + lists.domains.size,
+        "ips=" + lists.ips.size,
+        "domainsSha256=" + sha256(domainsText),
+        "ipsSha256=" + sha256(ipsText),
+    ).joinToString("\n") + "\n"
+
+    private fun manifestMatches(
+        manifest: String, lists: Lists,
+        domainsText: String, ipsText: String,
+    ): Boolean = manifest == manifestText(lists, domainsText, ipsText)
+
+    /** One parse outcome: the pair, or the reason it refused. */
+    internal data class ParseOutcome(val lists: Lists?, val reason: String)
+
+    /**
+     * Parse one pair in HaGeZi's published shape. Refuses
+     * whole on any doubt, with a stable reason code:
+     * missing or non-numeric version header, a header
+     * entry count that does not match the distinct domain
+     * count, distinct counts outside bounds, a malformed
+     * domain or address, an oversized body. Bounds and
+     * the header count read distinct entries, so duplicate
+     * padding can neither meet the floor with a handful
+     * of real entries nor push a valid list past the cap.
+     * A partial list never stands.
+     */
+    internal fun parseWithReason(
+        domainsText: String, ipsText: String,
+    ): ParseOutcome {
+        if (domainsText.length > MAX_DOMAINS_CHARS ||
+            ipsText.length > MAX_IPS_CHARS
+        ) {
+            return ParseOutcome(null, "size")
+        }
         var version: String? = null
-        val domains = ArrayList<String>()
+        var headerCount: Int? = null
+        val domains = LinkedHashSet<String>()
+        var rawDomains = 0
         for (raw in domainsText.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
             if (line.startsWith("#")) {
-                if (line.startsWith("# Version:")) {
-                    version = line.removePrefix("# Version:").trim()
+                when {
+                    line.startsWith("# Version:") ->
+                        version = line.removePrefix("# Version:").trim()
+                    line.startsWith("# Number of entries:") ->
+                        headerCount = line
+                            .removePrefix("# Number of entries:")
+                            .trim().toIntOrNull()
                 }
                 continue
             }
             val domain = line.lowercase()
-            if (!isDomain(domain)) return null
+            if (!isDomain(domain)) return ParseOutcome(null, "domain")
+            rawDomains++
+            if (rawDomains > MAX_DOMAINS * 2) {
+                return ParseOutcome(null, "bounds")
+            }
             domains.add(domain)
-            if (domains.size > MAX_DOMAINS) return null
+            if (domains.size > MAX_DOMAINS) {
+                return ParseOutcome(null, "bounds")
+            }
         }
-        if (version.isNullOrEmpty() || domains.size < MIN_DOMAINS) {
-            return null
+        val standingVersion = version
+            ?: return ParseOutcome(null, "version")
+        if (standingVersion.isEmpty() ||
+            compareVersions(standingVersion, "0") <= 0 ||
+            standingVersion.any { !it.isDigit() && it != '.' }
+        ) {
+            return ParseOutcome(null, "version")
         }
-        val ips = ArrayList<String>()
+        if (domains.size < MIN_DOMAINS) {
+            return ParseOutcome(null, "bounds")
+        }
+        if (headerCount == null || headerCount != domains.size) {
+            return ParseOutcome(null, "header-count")
+        }
+        val ips = LinkedHashSet<String>()
+        var rawIps = 0
         for (raw in ipsText.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
-            if (!isIpv4(line)) return null
+            if (!isIpv4(line)) return ParseOutcome(null, "ip")
+            rawIps++
+            if (rawIps > MAX_IPS * 2) return ParseOutcome(null, "bounds")
             ips.add(line)
-            if (ips.size > MAX_IPS) return null
+            if (ips.size > MAX_IPS) return ParseOutcome(null, "bounds")
         }
-        if (ips.size < MIN_IPS) return null
-        return Lists(
-            version,
-            domains.distinct(),
-            ips.distinct(),
+        if (ips.size < MIN_IPS) return ParseOutcome(null, "bounds")
+        return ParseOutcome(
+            Lists(standingVersion, domains.toList(), ips.toList()),
+            "ok",
         )
     }
+
+    internal fun parse(domainsText: String, ipsText: String): Lists? =
+        parseWithReason(domainsText, ipsText).lists
+
+    private fun parseReason(domainsText: String, ipsText: String): String =
+        parseWithReason(domainsText, ipsText).reason
 
     private fun isDomain(value: String): Boolean {
         if (value.length !in 4..253 || !value.contains('.')) return false
@@ -265,40 +436,85 @@ object EncryptedDns {
         }
     }
 
-    /** Refresh due: bundled snapshot, or a week old. */
+    /**
+     * Refresh due: bundled snapshot standing, a week old,
+     * or a stamp in the future past clock skew, which is
+     * due at once instead of fresh for a week that has
+     * not happened.
+     */
     internal fun refreshDue(nowMs: Long): Boolean =
         standingDownloadedAtMs == 0L ||
+            standingDownloadedAtMs > nowMs + FUTURE_SKEW_MS ||
             nowMs - standingDownloadedAtMs >= REFRESH_AGE_MS
 
+    private fun writeFsynced(file: File, text: String) {
+        FileOutputStream(file).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.flush()
+            out.channel.force(true)
+        }
+    }
+
+    private fun fsyncDir(dir: File) {
+        // Best effort: some filesystems refuse a directory
+        // channel, and the manifest check on load is the
+        // guard that stands either way.
+        runCatching {
+            FileOutputStream(dir).use { it.channel.force(true) }
+        }
+    }
+
     /**
-     * One refresh round through the tunnel. Blocking;
-     * Engine calls it on its own staggered thread once
-     * per session. Applies at the next serving rebuild:
-     * the standing lists swap only after both halves land
-     * on disk whole, so a rebuild mid-refresh reads one
-     * generation or the other, never a torn pair.
+     * One refresh round through the Aether entry road,
+     * the geo download shape, never the serving SOCKS
+     * where a manual bypass could carry it direct.
+     * Blocking; Engine calls it on its own staggered
+     * thread once per session. Applies at the next
+     * serving rebuild: both halves and the manifest land
+     * fsynced in temp files, rename whole, manifest last
+     * as the commit marker, and the standing lists swap
+     * only after the pair is on disk, so a rebuild or a
+     * crash mid-refresh reads one generation or the
+     * other, never a torn pair.
      */
     fun refresh(context: Context): Boolean {
         if (!refreshDue(System.currentTimeMillis())) return false
         val domainsResponse = runCatching {
             SocksHttp.get(
-                CoreManager.SOCKS_PORT, HOST, DOMAINS_PATH, 30_000,
+                AetherSupervisor.PORT, HOST, DOMAINS_PATH, 30_000,
                 userAgent = "WayOut", connectTimeoutMs = 10_000,
             )
         }.getOrNull() ?: return false
         val ipsResponse = runCatching {
             SocksHttp.get(
-                CoreManager.SOCKS_PORT, HOST, IPS_PATH, 30_000,
+                AetherSupervisor.PORT, HOST, IPS_PATH, 30_000,
                 userAgent = "WayOut", connectTimeoutMs = 10_000,
             )
         }.getOrNull() ?: return false
         if (domainsResponse.status != 200 || ipsResponse.status != 200) {
+            LivingLog.log(
+                "APP", "encrypted dns refresh refused",
+                mapOf(
+                    "reason" to "status",
+                    "domainsStatus" to domainsResponse.status.toString(),
+                    "ipsStatus" to ipsResponse.status.toString(),
+                ),
+            )
             return false
         }
-        val parsed = parse(domainsResponse.body, ipsResponse.body)
-            ?: return false
+        val outcome = parseWithReason(domainsResponse.body, ipsResponse.body)
+        val parsed = outcome.lists
+        if (parsed == null) {
+            LivingLog.log(
+                "APP", "encrypted dns refresh refused",
+                mapOf("reason" to outcome.reason),
+            )
+            return false
+        }
         val current = standing
-        if (current != null && parsed.version <= current.version) {
+        if (current != null &&
+            compareVersions(parsed.version, current.version) <= 0
+        ) {
             // Not newer: stamp the check so a fresh bundle
             // is not re-fetched every session.
             standingDownloadedAtMs = System.currentTimeMillis()
@@ -309,23 +525,27 @@ object EncryptedDns {
             dir.mkdirs()
             val domainsTemp = File(dir, "$DOMAINS_ASSET.download")
             val ipsTemp = File(dir, "$IPS_ASSET.download")
-            domainsTemp.writeText(domainsResponse.body)
-            ipsTemp.writeText(ipsResponse.body)
-            val domainsFile = File(dir, DOMAINS_ASSET)
-            val ipsFile = File(dir, IPS_ASSET)
-            // Rename is the apply: each file swaps whole.
-            // A crash between the two renames leaves a
-            // mixed pair whose header version and counts
-            // still parse and still block; the next
-            // refresh heals it.
-            check(domainsTemp.renameTo(domainsFile))
-            check(ipsTemp.renameTo(ipsFile))
+            val manifestTemp = File(dir, "$MANIFEST.download")
+            writeFsynced(domainsTemp, domainsResponse.body)
+            writeFsynced(ipsTemp, ipsResponse.body)
+            writeFsynced(
+                manifestTemp,
+                manifestText(parsed, domainsResponse.body, ipsResponse.body),
+            )
+            check(domainsTemp.renameTo(File(dir, DOMAINS_ASSET)))
+            check(ipsTemp.renameTo(File(dir, IPS_ASSET)))
+            // The manifest rename is the commit: before it,
+            // load sees a manifest that does not match the
+            // pair and ignores the pair whole.
+            check(manifestTemp.renameTo(File(dir, MANIFEST)))
+            fsyncDir(dir)
             true
         }.getOrDefault(false)
         if (!landed) return false
         synchronized(this) {
             standing = parsed
             standingDownloadedAtMs = System.currentTimeMillis()
+            cachedSets = null
         }
         LivingLog.log(
             "APP",
@@ -340,49 +560,161 @@ object EncryptedDns {
     }
 
     /**
+     * Canonical address spelling for the counter: IPv6
+     * expanded, uppercase and IPv4-mapped forms read as
+     * the one address the block rule matches, so the
+     * count and the block name the same attempt however
+     * the tap spelled it. A hostname returns null here
+     * and takes the suffix road in [classify].
+     */
+    internal fun canonicalIp(host: String): String? {
+        val bare = host.trim().removeSurrounding("[", "]").lowercase()
+        if (isIpv4(bare)) return bare
+        if (':' !in bare) return null
+        // Reuse the manual parser's strict IPv6 reading by
+        // way of its destination parse: a bare address is
+        // its own destination host, normalized there only
+        // for shape, so the groups are read here directly.
+        var body = bare
+        var tail: List<Int> = emptyList()
+        if ('.' in body) {
+            val lastColon = body.lastIndexOf(':')
+            if (lastColon < 0) return null
+            val v4 = body.substring(lastColon + 1)
+            if (!isIpv4(v4)) return null
+            val parts = v4.split('.').map { it.toInt() }
+            tail = listOf(
+                (parts[0] shl 8) or parts[1],
+                (parts[2] shl 8) or parts[3],
+            )
+            body = body.substring(0, lastColon)
+            if (body.endsWith(":")) body += ":"
+        }
+        val halves = body.split("::")
+        if (halves.size > 2) return null
+        fun side(part: String): List<Int>? {
+            if (part.isEmpty()) return emptyList()
+            val groups = ArrayList<Int>()
+            for (piece in part.split(':')) {
+                if (piece.isEmpty() || piece.length > 4 ||
+                    !piece.all { it.isDigit() || it in 'a'..'f' }
+                ) {
+                    return null
+                }
+                groups.add(piece.toInt(16))
+            }
+            return groups
+        }
+        val head = side(halves[0]) ?: return null
+        val groups: List<Int> = if (halves.size == 2) {
+            val rest = side(halves[1]) ?: return null
+            val zeros = 8 - head.size - rest.size - tail.size
+            if (zeros < 1) return null
+            head + List(zeros) { 0 } + rest + tail
+        } else {
+            if (head.size + tail.size != 8) return null
+            head + tail
+        }
+        // IPv4-mapped reads as the embedded IPv4 address,
+        // the same unwrapping Xray routing does.
+        if (groups.subList(0, 5).all { it == 0 } && groups[5] == 0xFFFF) {
+            return listOf(
+                groups[6] shr 8, groups[6] and 0xFF,
+                groups[7] shr 8, groups[7] and 0xFF,
+            ).joinToString(".")
+        }
+        var bestStart = -1
+        var bestLength = 0
+        var i = 0
+        while (i < 8) {
+            if (groups[i] == 0) {
+                var j = i
+                while (j < 8 && groups[j] == 0) j++
+                if (j - i > bestLength) {
+                    bestStart = i
+                    bestLength = j - i
+                }
+                i = j
+            } else {
+                i++
+            }
+        }
+        if (bestLength < 2) bestStart = -1
+        val out = StringBuilder()
+        i = 0
+        while (i < 8) {
+            if (i == bestStart) {
+                if (out.isEmpty() || out.last() != ':') out.append(':')
+                out.append(':')
+                i += bestLength
+                if (i >= 8) break
+                continue
+            }
+            if (out.isNotEmpty() && out.last() != ':') out.append(':')
+            out.append(groups[i].toString(16))
+            i++
+        }
+        return if (out.isEmpty()) "::" else out.toString()
+    }
+
+    /**
      * Classify one internal destination by shape. Host is
      * a domain or an IP literal exactly as the tap read
-     * it; suffix match mirrors Xray's domain: rule, so
+     * it; suffix match mirrors Xray's domain: rule and
+     * the address match reads the canonical spelling, so
      * the count and the block name the same attempts.
+     * Port 853 is its own kind on any destination; a
+     * listed endpoint counts on every other port but 53,
+     * which the hijack answers with the selected
+     * resolver instead of blocking.
      */
     internal fun classify(host: String, port: Int): Attempt {
         if (port == 853) return Attempt.DOT_853
-        if (port != 443) return Attempt.NONE
-        val lower = host.lowercase().trimEnd('.')
-        if (lower in SEED_IPS || lower in ips()) {
-            return Attempt.DOH_443
+        if (port == 53) return Attempt.NONE
+        val (domainSet, ipSet) = sets()
+        canonicalIp(host)?.let { address ->
+            return if (address in ipSet) {
+                Attempt.DOH_LISTED
+            } else {
+                Attempt.NONE
+            }
         }
+        val lower = host.trim().lowercase().removeSuffix(".")
+        if (lower.isEmpty() || lower.endsWith(".")) return Attempt.NONE
         // Suffix walk: the host itself, then each parent.
         // Bounded by label count, set lookup per label.
-        val domainSet = domainSet()
         var candidate = lower
         while (true) {
-            if (candidate in domainSet) return Attempt.DOH_443
+            if (candidate in domainSet) return Attempt.DOH_LISTED
             val dot = candidate.indexOf('.')
             if (dot < 0) return Attempt.NONE
             candidate = candidate.substring(dot + 1)
-            if (!candidate.contains('.')) {
-                return if (candidate in domainSet) {
-                    Attempt.DOH_443
-                } else {
-                    Attempt.NONE
-                }
-            }
+            if (candidate.isEmpty()) return Attempt.NONE
         }
     }
 
+    // Domain and address sets cached against the standing
+    // list object itself, not its version string: a pair
+    // with the same version and different content can
+    // never serve a stale set, and the tap's per
+    // connection classify is two set lookups, never a
+    // list scan.
     @Volatile
-    private var cachedDomainSet: Pair<String, Set<String>>? = null
+    private var cachedSets: Triple<Lists?, Set<String>, Set<String>>? = null
 
-    private fun domainSet(): Set<String> {
-        val lists = standing ?: return SEED_DOMAINS.toHashSet()
-        val cached = cachedDomainSet
-        if (cached != null && cached.first == lists.version) {
-            return cached.second
+    private fun sets(): Pair<Set<String>, Set<String>> {
+        val lists = standing
+        val cached = cachedSets
+        if (cached != null && cached.first === lists) {
+            return cached.second to cached.third
         }
-        val built = (SEED_DOMAINS + lists.domains).toHashSet()
-        cachedDomainSet = lists.version to built
-        return built
+        val domainSet = (SEED_DOMAINS + (lists?.domains ?: emptyList()))
+            .toHashSet()
+        val ipSet = (SEED_IPS + (lists?.ips ?: emptyList()))
+            .mapNotNull { canonicalIp(it) }
+            .toHashSet()
+        cachedSets = Triple(lists, domainSet, ipSet)
+        return domainSet to ipSet
     }
 
     /**
@@ -400,7 +732,7 @@ object EncryptedDns {
                     )
                 }
             }
-            Attempt.DOH_443 -> {
+            Attempt.DOH_LISTED -> {
                 if (blockedDoh.incrementAndGet() == 1L) {
                     LivingLog.log(
                         "APP",
@@ -411,7 +743,7 @@ object EncryptedDns {
         }
     }
 
-    /** Session counts: port 853 attempts, known DoH attempts. */
+    /** Session counts: port 853 attempts, known endpoint attempts. */
     fun counts(): Pair<Long, Long> = blocked853.get() to blockedDoh.get()
 
     /** Disconnect clears the counts with the session. */
@@ -422,7 +754,7 @@ object EncryptedDns {
                 "APP", "encrypted dns attempts blocked this session",
                 mapOf(
                     "port853" to dot.toString(),
-                    "doh443" to doh.toString(),
+                    "dohListed" to doh.toString(),
                 ),
             )
         }
@@ -431,44 +763,106 @@ object EncryptedDns {
     }
 
     /**
-     * Android Private DNS in strict hostname mode on an
-     * underlying network: system lookups ride DoT to that
-     * host through the TUN, the 853 block breaks them
-     * instead of falling back, and the user must hear
-     * that from the DNS status line, not discover it as
-     * dead pages. Automatic mode names no host and falls
-     * back cleanly, so it never warns. The hostname
-     * itself is the user's setting and is neither shown
-     * nor logged here.
+     * Android Private DNS in strict hostname mode on the
+     * network traffic actually rides: system lookups ride
+     * DoT to that host through the TUN, the 853 block
+     * breaks them instead of falling back, and the user
+     * must hear that from the DNS status line, not
+     * discover it as dead pages. A strict hostname on a
+     * network standing by, a second SIM or a WiFi the
+     * phone is not using, breaks nothing and does not
+     * warn. Automatic mode names no host and falls back
+     * cleanly, so it never warns; a configured strict
+     * hostname warns whether or not it is active this
+     * moment, because inactive strict is the broken
+     * state itself. The hostname is the user's setting
+     * and is neither shown nor logged here.
      */
     // allNetworks is deprecated but is the only road to
-    // the underlying networks beside the VPN itself.
+    // the underlying networks beside the VPN itself on
+    // the Android 10 floor.
     @Suppress("DEPRECATION")
     fun privateDnsStrict(context: Context): Boolean = runCatching {
         val manager = context.applicationContext
             .getSystemService(ConnectivityManager::class.java)
             ?: return false
-        manager.allNetworks.any { network ->
-            val capabilities = manager.getNetworkCapabilities(network)
-            val isVpn = capabilities?.hasTransport(
+        fun caps(network: Network): NetworkCapabilities? =
+            manager.getNetworkCapabilities(network)
+        fun isVpn(network: Network): Boolean =
+            caps(network)?.hasTransport(
                 NetworkCapabilities.TRANSPORT_VPN,
             ) == true
-            if (isVpn) {
-                false
-            } else {
-                val link = manager.getLinkProperties(network)
-                link != null && link.isPrivateDnsActive &&
-                    !link.privateDnsServerName.isNullOrEmpty()
-            }
+        val active = manager.activeNetwork
+        val relevant: List<Network> = when {
+            active != null && !isVpn(active) -> listOf(active)
+            // No public road names the VPN underlying
+            // networks on the Android 10 floor, so the
+            // ranked best underlying network stands.
+            active != null -> bestUnderlying(manager)
+            else -> bestUnderlying(manager)
+        }
+        relevant.any { network ->
+            val link = manager.getLinkProperties(network)
+            !link?.privateDnsServerName.isNullOrEmpty()
         }
     }.getOrDefault(false)
+
+    /**
+     * The non-VPN internet network traffic most plausibly
+     * rides when no active or underlying network names
+     * it: validated first, WiFi and Ethernet over
+     * cellular, the ranking Engine's network key already
+     * stands. One network, never every network.
+     */
+    @Suppress("DEPRECATION")
+    private fun bestUnderlying(
+        manager: ConnectivityManager,
+    ): List<Network> {
+        val candidates = manager.allNetworks.filter { network ->
+            val caps = manager.getNetworkCapabilities(network)
+            caps != null &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                )
+        }
+        val best = candidates.maxWithOrNull(
+            compareBy<Network> { network ->
+                val caps = manager.getNetworkCapabilities(network)
+                when {
+                    caps?.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL,
+                    ) == true -> 0
+                    caps?.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+                    ) == true -> 3
+                    else -> 2
+                }
+            }.thenBy { network ->
+                val caps = manager.getNetworkCapabilities(network)
+                when {
+                    caps?.hasTransport(
+                        NetworkCapabilities.TRANSPORT_WIFI,
+                    ) == true -> 3
+                    caps?.hasTransport(
+                        NetworkCapabilities.TRANSPORT_ETHERNET,
+                    ) == true -> 3
+                    caps?.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR,
+                    ) == true -> 1
+                    else -> 0
+                }
+            },
+        )
+        return listOfNotNull(best)
+    }
 
     /** Test seam: install a parsed pair without assets. */
     internal fun installForTest(lists: Lists?) {
         synchronized(this) {
             standing = lists
             standingDownloadedAtMs = 0L
-            cachedDomainSet = null
+            cachedSets = null
         }
         blocked853.set(0)
         blockedDoh.set(0)

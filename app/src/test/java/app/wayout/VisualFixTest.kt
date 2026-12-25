@@ -184,4 +184,127 @@ class VisualFixTest {
         assertTrue(tokens.contains("0xFF0369A1"))
         assertFalse(tokens.contains("0xFF059669"))
     }
+
+    @Test
+    fun selectorLabelsLogicalStartAndFooterClearsNavigation() {
+        val main = source("MainActivity.kt")
+        // Every selector label rides the one helper:
+        // locale text direction and view-start alignment
+        // pin Persian and Latin labels to the same logical
+        // start edge, radio trailing (device report
+        // 2026-12-25, Latin labels beside the radio).
+        val helper = main.substringAfter("private fun selectorLabel(")
+            .substringBefore("private fun selectedCheckSlot(")
+        assertTrue(helper.contains("textDirection = View.TEXT_DIRECTION_LOCALE"))
+        assertTrue(helper.contains("textAlignment = View.TEXT_ALIGNMENT_VIEW_START"))
+        assertTrue(helper.contains("gravity = Gravity.START"))
+        // Language, theme, accent, mode, routing source,
+        // DNS header and DNS choices: seven call sites
+        // beside the definition.
+        assertTrue(main.split("selectorLabel(").size == 9)
+        // Footer clears the navigation area in portrait
+        // and landscape: gesture insets join the bar
+        // insets, and both main scrollers clip to their
+        // inset padding or column bounds instead of
+        // drawing the footer under the navigation bar.
+        assertTrue(main.contains("WindowInsets.Type.mandatorySystemGestures()"))
+        assertTrue(main.split("mandatorySystemGestures").size == 3)
+        val outer = main.substringAfter("val mainOuter: View =")
+            .substringBefore("mainOuter.background")
+        assertTrue(outer.contains("clipToPadding = true"))
+        val right = main.substringAfter("val rightScroll = ScrollView(this).apply {")
+            .substringBefore("if (L10n.isFa)")
+        assertTrue(right.contains("clipChildren = true"))
+        assertTrue(right.contains("clipToPadding = true"))
+    }
+
+    @Test
+    fun batchDServiceRoadsStand() {
+        val service = source("WayOutVpnService.kt")
+        // Stale retry and repost never strand a foreground
+        // zombie or flip desired power; both record startId,
+        // and so does a refused always-on stop.
+        assertTrue(service.contains("stale retry with no session, service stopping"))
+        assertTrue(service.contains("sessionStartId = startId"))
+        assertTrue(service.contains("Judge the hold before claiming desired power"))
+        assertTrue(service.contains("private fun stalePowerIntent("))
+        // Retry keeps the held session snapshot.
+        assertTrue(service.contains("it keeps the mode and kill switch snapshot"))
+        // Duplicate stats thread: claim beside generation.
+        assertTrue(service.contains("claim == statsClaimSeq.get()"))
+        // Notification dedupe key: language, dark, always-on.
+        assertTrue(service.contains("L10n.language, darkNow.toString()"))
+        assertTrue(service.contains("Engine.alwaysOnActive.toString()"))
+    }
+
+    @Test
+    fun batchDUiRoadsStand() {
+        val main = source("MainActivity.kt")
+        val hero = source("HeroKeyView.kt")
+        val flag = source("FlagWashView.kt")
+        val policy = source("AdaptivePolicy.kt")
+        // API 29 window from decor or configuration, clamped.
+        assertTrue(main.contains("window.decorView.height"))
+        assertTrue(main.contains("minOf(decor, display)"))
+        // Sheet handle tap dismisses non-modal; drag clamps.
+        assertTrue(main.contains("event.eventTime - event.downTime < 400L"))
+        assertTrue(main.contains("-dismissTravelPx.toFloat(), maxLiftPx"))
+        // Focusable clickable surfaces, background haptic gate.
+        assertTrue(main.contains("isFocusable = true"))
+        assertTrue(main.contains("if (!activityStarted) return"))
+        // Refresh snapshot and generation guard.
+        assertTrue(main.contains("val refreshSessionGen = Engine.sessionGeneration()"))
+        assertTrue(main.contains("Engine.exitIp != exitIpSnapshot"))
+        // Traffic stale session zeroes; raw dynamic text.
+        assertTrue(main.contains("trafficSessionGen != refreshSessionGen"))
+        assertTrue(main.contains("private fun setRawTextIfChanged("))
+        // Cleanness gauge clears without a matching IP, and
+        // the sheet poll matches the score IP itself.
+        assertTrue(main.contains("Engine.exitRisk?.ip == exitIp"))
+        assertTrue(main.contains("Engine.exitRisk?.ip == polledIp"))
+        // Ping and dot snap on stop.
+        assertTrue(main.contains("if (pingTarget > 0) pingShown = pingTarget"))
+        // Traffic description localized by parts; graph fill
+        // spans the data alone.
+        assertTrue(main.contains("L10n.t(\"Download\")"))
+        assertTrue(main.contains("if (n == 1) w - pxPerSecond else xOf(0)"))
+        // Panel width inside insets; landscape top clears
+        // the top inset on panel and sheet.
+        assertTrue(main.contains("windowWidthPx() - 2 * sideMargin"))
+        assertTrue(main.contains("maxOf(bars[1], bars[3]) + dp(8)"))
+        assertTrue(main.contains("dp(8) + lastBarInsetsPx[1]"))
+        // Share snapshots hash credentials; share log
+        // snapshot carries language and accent, set sorted.
+        assertTrue(main.contains("password.hashCode(), password.length"))
+        assertTrue(main.contains("stagedLanguage, stagedRoutingEnabled"))
+        assertTrue(main.contains("perAppSet.sorted()"))
+        // GPS reconcile off the main thread.
+        assertTrue(main.contains("private fun reconcileGpsNoSessionAsync()"))
+        // Hero snaps on detach and while paused.
+        assertTrue(hero.contains("snapToTargets()"))
+        assertTrue(hero.contains("!animate || !motionEnabled"))
+        // Announcement re-offers on overlay close.
+        assertTrue(main.contains("pendingPlainAnnouncement = entry"))
+        assertTrue(main.contains("Re-offer on overlay close"))
+        // Flag decode coalesces and caches current only.
+        assertTrue(flag.contains("clean != latestRequestedCode"))
+        assertTrue(flag.contains("clean == latestRequestedCode"))
+        // Autosize comment matches the floor road.
+        assertTrue(policy.contains("four fifths"))
+        assertTrue(policy.contains("11sp readable floor"))
+        // About provenance rows carry no dead click.
+        assertFalse(main.contains("\"Different signing identity\"\n                },\n            ) { }"))
+    }
+
+    @Test
+    fun sniffedDomainsRouteOnlyNeverExitResolved() {
+        val core = source("engine/CoreManager.kt")
+        // Both serving inbounds route sniffed names only:
+        // the exit receives the IP the selected resolver
+        // answered and cannot re-resolve the domain with
+        // its own resolver. Fakedns still reverts in the
+        // core dispatcher, so direct names stand.
+        assertTrue(core.split("put(\"routeOnly\", true)").size == 3)
+        assertFalse(core.contains("put(\"routeOnly\", false)"))
+    }
 }

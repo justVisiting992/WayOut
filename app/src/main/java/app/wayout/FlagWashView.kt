@@ -116,6 +116,10 @@ class FlagWashView(
         val clean = FlagWashPolicy.normalize(code)
         if (clean == shownCode) return
         shownCode = clean
+        // Latest request wins for the shared decode queue:
+        // queued decodes for a country already left behind
+        // skip their work instead of decoding in turn.
+        latestRequestedCode = clean
         val gen = ++generation
         if (clean != unavailableCode) unavailableCode = null
         if (clean == null) {
@@ -127,14 +131,23 @@ class FlagWashView(
             return
         }
         decodeExecutor.execute {
-            val bitmap = try {
+            // Coalesce: superseded before the single decode
+            // thread reached it, or already cached by the
+            // twin request a detach and reattach queued.
+            if (clean != latestRequestedCode) return@execute
+            val bitmap = cachedBitmap(clean) ?: try {
                 context.assets.open(FlagWashPolicy.assetName(clean)!!).use {
                     BitmapFactory.decodeStream(it)
                 }
             } catch (e: Exception) {
                 null
             }
-            if (bitmap != null) cacheBitmap(clean, bitmap)
+            // Cache the current flag only: a decode that
+            // finished after the country moved on must not
+            // evict the standing flag from the one slot.
+            if (bitmap != null && clean == latestRequestedCode) {
+                cacheBitmap(clean, bitmap)
+            }
             post {
                 // A newer country, or a detached card, wins:
                 // a late decode never paints over either.
@@ -357,6 +370,10 @@ class FlagWashView(
         // recycled under a view that may still draw it.
         private var cachedCode: String? = null
         private var cached: Bitmap? = null
+
+        /** Newest code any wash asked for; stale decodes stand down. */
+        @Volatile
+        private var latestRequestedCode: String? = null
 
         @Synchronized
         private fun cachedBitmap(code: String): Bitmap? =

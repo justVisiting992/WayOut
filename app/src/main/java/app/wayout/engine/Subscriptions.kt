@@ -162,6 +162,12 @@ object Subscriptions {
 
     private const val FILE_NAME = "subscriptions.json"
     private const val MAX_FILE_BYTES = 64L * 1024 * 1024
+    // Hard load bound for a grandfathered store: a file past
+    // the write cap still loads whole up to here and persists
+    // at or below its loaded size. Past the hard bound the
+    // load refuses by name instead of holding an unbounded
+    // credential file in memory.
+    private const val HARD_MAX_FILE_BYTES = 128L * 1024 * 1024
     private const val MAX_ENTRIES = 256
     private const val MAX_TOTAL_CONFIGS = 25_000
     private const val MAX_URLS_PER_ADD = 20
@@ -1036,18 +1042,33 @@ object Subscriptions {
     }
 
     private fun defaultSingleName(candidate: ProxyCandidate): String =
-        "${candidate.protocol.name.lowercase(Locale.ROOT)} ${candidate.server}"
+        // The default name carries the masked endpoint, never
+        // the whole server: a nameless config must not print
+        // its endpoint in the list the mask exists to guard.
+        "${candidate.protocol.name.lowercase(Locale.ROOT)} " +
+            maskedEndpoint(candidate)
 
-    /** PattNG AngConfigManager.generateDescription masking, copied for the single detail line. */
-    private fun maskedEndpoint(candidate: ProxyCandidate): String {
-        val server = candidate.server
-        val addrPart = if (server.contains(":")) {
-            server.split(":").take(2).joinToString(":", postfix = ":***")
-        } else {
-            server.split('.').dropLast(1).joinToString(".", postfix = ".***")
+    /**
+     * Endpoint masking for the single detail line, stronger
+     * than PattNG's generateDescription shape: only the first
+     * label or group stands, the rest is masked whole. The
+     * old drop-last-label road printed nearly the whole
+     * hostname and three of four IPv4 octets.
+     */
+    internal fun maskedEndpoint(server: String, port: Int): String {
+        val addrPart = when {
+            server.isEmpty() -> "***"
+            server.contains(":") ->
+                server.substringBefore(":").ifEmpty { "***" } + ":***"
+            server.contains('.') ->
+                server.substringBefore('.').ifEmpty { "***" } + ".***"
+            else -> "***"
         }
-        return "$addrPart : ${candidate.port}"
+        return "$addrPart : $port"
     }
+
+    private fun maskedEndpoint(candidate: ProxyCandidate): String =
+        maskedEndpoint(candidate.server, candidate.port)
 
     private fun hostOf(url: String): String? =
         runCatching { URL(url).host }.getOrNull()?.lowercase(Locale.ROOT)?.ifEmpty { null }
@@ -1129,6 +1150,7 @@ object Subscriptions {
         if (loadFailed && fileSignature(file, backup) == loadFailedSignature) return
         try {
             if (!file.isFile && !backup.isFile) {
+                pruneCredentialLeftovers(dir)
                 loaded = true
                 loadFailed = false
                 loadFailedSignature = null
@@ -1139,6 +1161,7 @@ object Subscriptions {
                 mainKnownGood = main.second == 0
                 grandfatherBytes = file.length()
                 entries = main.first
+                pruneCredentialLeftovers(dir)
                 probeBackupVersion(backup)
                 if (main.second > 0) {
                     backupCorrupt(file, "partial, ${main.second} items skipped or trimmed")
@@ -1168,6 +1191,7 @@ object Subscriptions {
                 mainKnownGood = false
                 grandfatherBytes = backup.length()
                 entries = recovered.first
+                pruneCredentialLeftovers(dir)
                 if (recovered.second > 0) {
                     backupCorrupt(
                         backup,
@@ -1274,16 +1298,16 @@ object Subscriptions {
                 newerVersionFiles.remove(name)
                 continue
             }
-            // A newer store past the copy cap would preserve
+            // A newer store past the hard bound would preserve
             // truncated: refuse instead of downgrading it.
-            if (source.length() > MAX_FILE_BYTES) return false
+            if (source.length() > HARD_MAX_FILE_BYTES) return false
             var preserved = File(dir, "$FILE_NAME.newer")
             var suffix = 1
             while (preserved.exists()) {
                 suffix++
                 preserved = File(dir, "$FILE_NAME.newer-$suffix")
             }
-            if (!StoredFileGuard.copyCapped(source, preserved, MAX_FILE_BYTES)) {
+            if (!StoredFileGuard.copyCapped(source, preserved, HARD_MAX_FILE_BYTES)) {
                 LivingLog.log(
                     "SUB",
                     "subscriptions persist refused, newer-version store not preserved",
@@ -1303,10 +1327,22 @@ object Subscriptions {
 
     /** Entries plus loss count, or null when the file cannot be read whole. */
     private fun parseStoredFile(file: File): Pair<MutableList<Stored>, Int>? {
-        if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
+        if (!file.isFile) return null
+        if (file.length() > HARD_MAX_FILE_BYTES) {
+            LivingLog.log(
+                "SUB",
+                "subscriptions load refused, stored file past hard bound",
+                mapOf(
+                    "file" to file.name,
+                    "bytes" to file.length().toString(),
+                    "hardBound" to HARD_MAX_FILE_BYTES.toString(),
+                ),
+            )
+            return null
+        }
         return runCatching {
             val root = JSONObject(
-                StoredFileGuard.readTextCapped(file, MAX_FILE_BYTES)
+                StoredFileGuard.readTextCapped(file, HARD_MAX_FILE_BYTES)
                     ?: return@runCatching null,
             )
             // Root shape is the migration contract: every build
@@ -1343,15 +1379,47 @@ object Subscriptions {
                 // bind new adds, never trim stored history.
                 // Line length stays bound by ProxyLink.parse
                 // itself; the file byte cap bounds the read.
-                if (item == null || id.isEmpty() || kind == null || !seenIds.add(id)) {
+                // Id cap: identity is a UUID this app minted;
+                // an unbounded stored id is corruption, not
+                // history to grandfather into every lookup.
+                if (item == null || id.isEmpty() || id.length > 128 ||
+                    kind == null || !seenIds.add(id)
+                ) {
                     skipped++
                     continue
                 }
+                // Type corruption counts as loss wherever it
+                // stands, even when the entry itself survives:
+                // a field of the wrong JSON type silently
+                // defaulting hid the damage from the partial
+                // backup road.
+                fun wrongType(key: String, ok: (Any) -> Boolean) {
+                    val value = item.opt(key)
+                    if (value != null && value != JSONObject.NULL && !ok(value)) {
+                        skipped++
+                    }
+                }
+                wrongType("configs") { it is JSONArray }
+                wrongType("raw") { it is String }
+                wrongType("url") { it is String }
+                wrongType("name") { it is String }
+                wrongType("fetchedAt") { it is Number }
+                wrongType("addedAt") { it is Number }
+                wrongType("autoUpdate") { it is Boolean }
+                wrongType("updateIntervalMinutes") { it is Number }
                 val configsArray = item.optJSONArray("configs") ?: JSONArray()
                 val configs = ArrayList<String>()
                 val seenConfigs = HashSet<String>()
                 for (j in 0 until configsArray.length()) {
-                    val storedConfig = (configsArray.opt(j) as? String).orEmpty()
+                    val rawElement = configsArray.opt(j)
+                    if (rawElement !is String) {
+                        // A non-string config element is type
+                        // corruption and counts, even though
+                        // it reads as empty text.
+                        skipped++
+                        continue
+                    }
+                    val storedConfig = rawElement
                     val config = storedConfig.trim()
                     if (config != storedConfig) skipped++
                     if (config.isEmpty() || config.length > MAX_LINE_CHARS ||
@@ -1378,7 +1446,11 @@ object Subscriptions {
                     continue
                 }
                 val storedName = optText(item, "name")
-                val name = cleanName(storedName, capChars = Int.MAX_VALUE) ?: "Subscription"
+                // Name hard cap: grandfathering covers names
+                // past the display cap, not an unbounded
+                // stored string held and rendered whole.
+                val name = cleanName(storedName, capChars = 1024)
+                    ?: "Subscription"
                 if (name != storedName) skipped++
                 val fetchedStored = item.optLong("fetchedAt", 0L)
                 val fetchedAt = fetchedStored.coerceIn(0L, System.currentTimeMillis())
@@ -1427,7 +1499,7 @@ object Subscriptions {
         // clearing the pending flag let the next persist
         // overwrite the original with only its head kept.
         // Rename preserves every byte at no extra disk cost.
-        val copied = if (file.length() > MAX_FILE_BYTES) {
+        val copied = if (file.length() > HARD_MAX_FILE_BYTES) {
             runCatching {
                 val moved = file.renameTo(backup)
                 // Rename keeps the old mtime; without this
@@ -1437,7 +1509,7 @@ object Subscriptions {
                 moved
             }.getOrDefault(false)
         } else {
-            StoredFileGuard.copyCapped(file, backup, MAX_FILE_BYTES)
+            StoredFileGuard.copyCapped(file, backup, HARD_MAX_FILE_BYTES)
         }
         if (copied) {
             StoredFileGuard.pruneCorruptBackups(file.parentFile, FILE_NAME)
@@ -1451,6 +1523,48 @@ object Subscriptions {
             "SUB", "subscriptions file corrupt, backed up",
             mapOf("reason" to reason, "backup" to if (copied) backup.name else "failed"),
         )
+    }
+
+    /**
+     * Pure leftover verdict, unit-tested: names past the
+     * newest [keep], oldest first, for credential-bearing
+     * preserved files that must not accumulate unbounded.
+     */
+    internal fun leftoverNamesToPrune(
+        namesWithModified: List<Pair<String, Long>>,
+        keep: Int,
+    ): List<String> = namesWithModified
+        .sortedByDescending { it.second }
+        .drop(keep.coerceAtLeast(0))
+        .map { it.first }
+
+    /**
+     * Credential leftovers bound: a crash-left .tmp and
+     * preserved newer-version stores hold subscription URLs
+     * and whole config links. The tmp of a settled load is
+     * deleted, newer stores keep only the newest two.
+     * Called only after a load settled, never while both
+     * stores are unreadable and a leftover may be the only
+     * rescue copy.
+     */
+    private fun pruneCredentialLeftovers(dir: File) {
+        runCatching {
+            File(dir, "$FILE_NAME.tmp").delete()
+            val newer = dir.listFiles()?.filter {
+                it.isFile && it.name.startsWith("$FILE_NAME.newer")
+            }.orEmpty()
+            val doomed = leftoverNamesToPrune(
+                newer.map { it.name to it.lastModified() }, keep = 2,
+            ).toSet()
+            for (file in newer) {
+                if (file.name in doomed && file.delete()) {
+                    LivingLog.log(
+                        "SUB", "subscriptions newer leftover pruned",
+                        mapOf("file" to file.name),
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -1571,8 +1685,19 @@ object Subscriptions {
      */
     private fun fetchSubscription(url: String, allowDirect: Boolean): Fetched {
         val roads = ArrayList<Pair<String, Int?>>()
-        if (AetherSupervisor.isRunning()) roads.add("aether" to AetherSupervisor.PORT)
-        if (CoreManager.isServingRunning()) roads.add("serving" to CoreManager.SOCKS_PORT)
+        // A private or local host the user pasted is their
+        // own panel: it must never ride the tunnel, where
+        // the same address names the exit network's private
+        // space instead, an SSRF road into a network the
+        // user never named. Private hosts take the direct
+        // road only, under its engine-off rule, or refuse.
+        val privateHost = parseUrl(url)?.host?.let { isPrivateHost(it) } == true
+        if (!privateHost && AetherSupervisor.isRunning()) {
+            roads.add("aether" to AetherSupervisor.PORT)
+        }
+        if (!privateHost && CoreManager.isServingRunning()) {
+            roads.add("serving" to CoreManager.SOCKS_PORT)
+        }
         if (roads.isEmpty()) {
             val live = Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED
             if (!allowDirect || live) {
@@ -1680,9 +1805,18 @@ object Subscriptions {
                     throw IOException("HTTPS to HTTP redirect refused")
                 }
                 // A public link may not redirect the fetch into
-                // the phone's own network: a private or loopback
-                // target stands only when the user pasted it.
-                if (isPrivateHost(next.host) && !isPrivateHost(original.host)) {
+                // the phone's own network, and a private panel
+                // may not redirect it to a different private
+                // host either: a private target stands only
+                // when it is the exact host the user pasted.
+                // Named residual on the tunnel roads: the core
+                // resolves a public name at the exit, so its
+                // answer cannot be screened or pinned here the
+                // way the direct road screens it; literal
+                // private targets are refused above, a public
+                // name answering private at the exit is the
+                // residual this road cannot close.
+                if (isPrivateHost(next.host) && next.host != original.host) {
                     throw IOException("redirect to a private address refused")
                 }
                 current = next
@@ -1893,6 +2027,34 @@ object Subscriptions {
         }.getOrDefault(str)
     }
 
+    /**
+     * Pure SNI verdict, unit-tested: the host as an SNI name,
+     * or null when no SNI may be sent. IP literals and every
+     * inet_aton spelling (2130706433, 0177.0.0.1) are not DNS
+     * names, and an underscore panel host, which URL parsing
+     * accepts here, is refused by SNIHostName construction:
+     * sending it crashed the fetch instead of fetching
+     * without SNI. Hostname verification still names the
+     * original host through the endpoint algorithm.
+     */
+    internal fun sniHostOrNull(host: String): String? {
+        val h = host.lowercase(Locale.ROOT).removeSuffix(".")
+        if (h.isEmpty() || h.length > 253 || h.contains(':') ||
+            h.contains('_') || parseInetAton(h) != null ||
+            Cleanness.isValidIpLiteral(h)
+        ) {
+            return null
+        }
+        val labels = h.split('.')
+        val valid = labels.all { label ->
+            label.length in 1..63 &&
+                label.first().isLetterOrDigit() &&
+                label.last().isLetterOrDigit() &&
+                label.all { it.isLetterOrDigit() || it == '-' }
+        }
+        return if (valid) h else null
+    }
+
     /** The direct road stands only while the engine is off or failed and no tunnel runs. */
     private fun checkDirectRoad() {
         if (Engine.phase != Engine.Phase.OFF && Engine.phase != Engine.Phase.FAILED) {
@@ -1973,8 +2135,8 @@ object Subscriptions {
                     val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(raw, host, url.effectivePort, true) as SSLSocket
                     val params: SSLParameters = ssl.sslParameters
-                    if (!Cleanness.isValidIpLiteral(host) && parseInetAton(host) == null) {
-                        params.serverNames = listOf(SNIHostName(host))
+                    sniHostOrNull(host)?.let {
+                        params.serverNames = listOf(SNIHostName(it))
                     }
                     params.endpointIdentificationAlgorithm = "HTTPS"
                     ssl.sslParameters = params
@@ -2113,7 +2275,10 @@ object Subscriptions {
             }
             if (direct) checkDirectRoad()
             val bodyBytes = ByteArrayOutputStream()
-            val complete = writeBody(socket, input, head.second, bodyBytes, deadline)
+            val complete = writeBody(
+                socket, input, head.second, bodyBytes, deadline,
+                direct = direct,
+            )
             if (!complete) throw IOException("response body incomplete or exceeds size cap")
             val raw = bodyBytes.toByteArray()
             val body = if (head.second["content-encoding"]?.contains("gzip", ignoreCase = true) == true) {
@@ -2175,8 +2340,8 @@ object Subscriptions {
             val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                 .createSocket(raw, host, port, true) as SSLSocket
             val params: SSLParameters = ssl.sslParameters
-            if (!Cleanness.isValidIpLiteral(host)) {
-                params.serverNames = listOf(SNIHostName(host))
+            sniHostOrNull(host)?.let {
+                params.serverNames = listOf(SNIHostName(it))
             }
             params.endpointIdentificationAlgorithm = "HTTPS"
             ssl.sslParameters = params
@@ -2242,6 +2407,7 @@ object Subscriptions {
         headers: Map<String, String>,
         output: OutputStream,
         deadline: Deadline,
+        direct: Boolean = false,
     ): Boolean {
         // Transfer codings as a token list: identity alone
         // frames by length or close, chunked must stand
@@ -2256,7 +2422,9 @@ object Subscriptions {
                 transferEncoding.dropLast(1).all { it == "identity" }
             when {
                 chunkedLast ->
-                    return writeChunked(socket, input, output, deadline)
+                    return writeChunked(
+                        socket, input, output, deadline, direct = direct,
+                    )
                 transferEncoding.all { it == "identity" } -> Unit
                 else -> return false
             }
@@ -2264,11 +2432,17 @@ object Subscriptions {
         val length = headers["content-length"]?.toLongOrNull()
         if (length != null) {
             if (length < 0 || length > MAX_BODY_BYTES) return false
-            return copyExactly(socket, input, output, length, deadline)
+            return copyExactly(
+                socket, input, output, length, deadline, direct = direct,
+            )
         }
         val buffer = ByteArray(16 * 1024)
         var total = 0L
         while (true) {
+            // Direct road re-asked per chunk: a connect
+            // starting mid-body stops the fetch here, not
+            // only at the head and after the body.
+            if (direct) checkDirectRoad()
             deadline.arm(socket)
             val n = input.read(buffer)
             if (n < 0) return true
@@ -2285,9 +2459,11 @@ object Subscriptions {
         input: InputStream,
         output: OutputStream,
         deadline: Deadline,
+        direct: Boolean = false,
     ): Boolean {
         var total = 0L
         while (true) {
+            if (direct) checkDirectRoad()
             val sizeLine = readLine(socket, input, deadline) ?: return false
             val size = sizeLine.trim().substringBefore(';').toIntOrNull(16) ?: return false
             if (size < 0) return false
@@ -2301,7 +2477,13 @@ object Subscriptions {
             }
             total += size
             if (total > MAX_BODY_BYTES) return false
-            if (!copyExactly(socket, input, output, size.toLong(), deadline)) return false
+            if (!copyExactly(
+                    socket, input, output, size.toLong(), deadline,
+                    direct = direct,
+                )
+            ) {
+                return false
+            }
             val end = readLine(socket, input, deadline) ?: return false
             if (end.isNotEmpty()) return false
         }
@@ -2313,10 +2495,12 @@ object Subscriptions {
         output: OutputStream,
         count: Long,
         deadline: Deadline,
+        direct: Boolean = false,
     ): Boolean {
         var remaining = count
         val buffer = ByteArray(16 * 1024)
         while (remaining > 0) {
+            if (direct) checkDirectRoad()
             deadline.arm(socket)
             val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
             if (n < 0) return false

@@ -340,6 +340,9 @@ class WayOutVpnService : VpnService() {
     @Volatile
     private var statsThread: Thread? = null
 
+    /** Stats claim sequence: only the newest stats thread may sample. */
+    private val statsClaimSeq = AtomicInteger(0)
+
     /**
      * Upstream selection state, all under networkLock. Candidates
      * are every non-VPN internet network the callback has seen,
@@ -465,6 +468,21 @@ class WayOutVpnService : VpnService() {
     // system always-on, sticky restart. Foreground is ensured
     // before any branch returns, then the action claims,
     // records pending, retries the hold, or stops, atomically.
+    /**
+     * True when this intent's power generation already lost
+     * to a newer push with the opposite desired state: the
+     * standing intent is the only one that executes, so a
+     * delayed start, stop or retry from an earlier push
+     * never resurrects or kills against it. Intents with
+     * no generation (notification, system, sticky) claim
+     * fresh and are never stale.
+     */
+    private fun stalePowerIntent(intent: Intent?, desired: Boolean): Boolean {
+        val gen = intent?.getIntExtra(EXTRA_POWER_GENERATION, 0) ?: 0
+        return gen > 0 && gen < Engine.powerIntentGeneration() &&
+            Engine.powerDesiredActive != desired
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // PattNG's ensureForeground, copied: every start command
         // enters or re-enters foreground before any branch can
@@ -491,9 +509,28 @@ class WayOutVpnService : VpnService() {
         if (intent?.action == ACTION_REPOST_NOTIFICATION) {
             // Windscribe's blocking notification reposts itself
             // when dismissed: the hold must stay visible with
-            // its Retry and Disconnect roads.
+            // its Retry and Disconnect roads. A stale repost
+            // after stop must not strand the foreground shell
+            // ensureForeground just posted, and a live repost
+            // records its startId so a later stopSelf names
+            // the newest intent, never an older one Android
+            // would refuse to stop for.
+            var liveGen = 0
+            var guardSeq = 0
+            synchronized(lifecycleLock) {
+                guardSeq = claimSeq.incrementAndGet()
+                if (working && !destroyed) {
+                    sessionStartId = startId
+                    liveGen = serviceGen.get()
+                }
+            }
+            if (liveGen == 0) {
+                stopForegroundAndClear(guardSeq)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
             synchronized(notifyLock) { lastShownKey = null }
-            if (working && !destroyed) refreshNotification(serviceGen.get())
+            refreshNotification(liveGen)
             return START_STICKY
         }
         if (intent?.action == ACTION_GPS_RECONCILE) {
@@ -526,24 +563,40 @@ class WayOutVpnService : VpnService() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_RETRY) {
-            Engine.claimPowerIntent(
-                true,
-                intent.getIntExtra(EXTRA_POWER_GENERATION, 0).takeIf { it > 0 },
-            )
+            // Judge the hold before claiming desired power: a
+            // stale retry tapped after a stop must not flip
+            // the standing intent back to active, and with no
+            // session standing it must not strand the
+            // foreground shell ensureForeground posted.
             var retryGen = 0
+            var live = false
+            var guardSeq = 0
+            val staleRetry = stalePowerIntent(intent, desired = true)
             synchronized(lifecycleLock) {
-                claimSeq.incrementAndGet()
-                if (working && !destroyed && blockingGen == serviceGen.get() &&
-                    retryClaimGen == 0
-                ) {
-                    retryClaimGen = serviceGen.get()
+                guardSeq = claimSeq.incrementAndGet()
+                if (working && !destroyed) {
+                    live = true
                     sessionStartId = startId
-                    retryGen = serviceGen.get()
-                } else if (working && !destroyed) {
-                    sessionStartId = startId
+                    if (!staleRetry &&
+                        blockingGen == serviceGen.get() &&
+                        retryClaimGen == 0
+                    ) {
+                        retryClaimGen = serviceGen.get()
+                        retryGen = serviceGen.get()
+                    }
                 }
             }
+            if (!live) {
+                LivingLog.log("APP", "stale retry with no session, service stopping")
+                stopForegroundAndClear(guardSeq)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
             if (retryGen != 0) {
+                Engine.claimPowerIntent(
+                    true,
+                    intent.getIntExtra(EXTRA_POWER_GENERATION, 0).takeIf { it > 0 },
+                )
                 LivingLog.log("APP", "retry from kill switch blocking hold")
                 beginSession(retryGen, retry = true)
             } else {
@@ -552,6 +605,34 @@ class WayOutVpnService : VpnService() {
             return START_STICKY
         }
         if (intent?.action == ACTION_STOP) {
+            if (stalePowerIntent(intent, desired = false)) {
+                // A newer push already chose active: this
+                // delayed stop executes nothing. It records
+                // its startId beside the live session, and
+                // never cancels a pending start.
+                var liveGen = 0
+                var guardSeq = 0
+                var shell = false
+                synchronized(lifecycleLock) {
+                    guardSeq = claimSeq.incrementAndGet()
+                    when {
+                        working && !destroyed -> {
+                            sessionStartId = startId
+                            liveGen = serviceGen.get()
+                        }
+                        teardownPending || pendingStartId != 0 -> Unit
+                        else -> shell = true
+                    }
+                }
+                LivingLog.log("APP", "stale stop ignored, newer power intent stands")
+                if (shell) {
+                    stopForegroundAndClear(guardSeq)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (liveGen != 0) refreshNotification(liveGen)
+                return START_STICKY
+            }
             // Always-on is Android's switch: a stop here would
             // only be restarted by the system, so refuse it
             // plainly and point at VPN settings instead of
@@ -561,6 +642,14 @@ class WayOutVpnService : VpnService() {
             if (alwaysOnNow && working && !destroyed) {
                 // The refused stop never stood: the standing
                 // intent stays connected, newest generation.
+                // Record its startId all the same: it is the
+                // newest intent Android holds, and a later
+                // stopSelf naming an older one would not stop
+                // the service once always-on turns off.
+                synchronized(lifecycleLock) {
+                    claimSeq.incrementAndGet()
+                    if (working && !destroyed) sessionStartId = startId
+                }
                 Engine.claimPowerIntent(true)
                 Engine.alwaysOnActive = true
                 LivingLog.log(
@@ -666,6 +755,25 @@ class WayOutVpnService : VpnService() {
             stopForegroundAndClear(guardSeq)
             stopSelf(startId)
             return START_NOT_STICKY
+        }
+        if (stalePowerIntent(intent, desired = true)) {
+            // A newer push already chose inactive: this
+            // delayed start claims no session and records
+            // no pending start behind the teardown.
+            var guardSeq = 0
+            var shell = false
+            synchronized(lifecycleLock) {
+                guardSeq = claimSeq.incrementAndGet()
+                shell = !working && !teardownPending &&
+                    pendingStartId == 0
+            }
+            LivingLog.log("APP", "stale start ignored, newer power intent stands")
+            if (shell) {
+                stopForegroundAndClear(guardSeq)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            return START_STICKY
         }
         Engine.claimPowerIntent(
             true,
@@ -1026,11 +1134,17 @@ class WayOutVpnService : VpnService() {
             if (!isCurrent(gen)) return false
             Engine.alwaysOnActive = alwaysOn
             Engine.lockdownActive = lockdown
-            sessionVpnMode = desiredVpnMode || sessionSystemStart || alwaysOn
-            sessionKillSwitch = sessionVpnMode && Engine.killSwitch(this)
             if (retry) {
+                // A retry is the same session on the same TUN:
+                // it keeps the mode and kill switch snapshot
+                // the hold was entered with. Settings changed
+                // during the hold apply to the next connection,
+                // never reshape the held session under its TUN.
                 blockingGen = 0
                 Engine.clearBlockingHold()
+            } else {
+                sessionVpnMode = desiredVpnMode || sessionSystemStart || alwaysOn
+                sessionKillSwitch = sessionVpnMode && Engine.killSwitch(this)
             }
         }
         persistDesiredVpnMode(sessionVpnMode)
@@ -2721,11 +2835,19 @@ class WayOutVpnService : VpnService() {
      * session ending stops it.
      */
     private fun startStatsThread(gen: Int) {
+        // Claimed inside the lock below, before start: a
+        // stale call that never starts must not bump the
+        // sequence and kill the live thread beside it.
+        var claim = 0
         val thread = Thread({
             var tick = 0
             var failureLogged = false
             try {
-                while (isCurrent(gen)) {
+                // Claim judged beside generation: a retry runs
+                // the same generation, so generation alone let
+                // the replaced thread keep sampling beside its
+                // successor after the interrupt woke it.
+                while (isCurrent(gen) && claim == statsClaimSeq.get()) {
                     // Measured cadence: serving phases sample
                     // every second screen-on as founded (the
                     // graph, speeds and RX proof ride it).
@@ -2750,10 +2872,12 @@ class WayOutVpnService : VpnService() {
                     try {
                         synchronized(statsWakeLock) { statsWakeLock.wait(intervalMs) }
                     } catch (e: InterruptedException) {
-                        if (!isCurrent(gen)) return@Thread
+                        if (!isCurrent(gen) || claim != statsClaimSeq.get()) {
+                            return@Thread
+                        }
                         // A wake nudge, not a stop: keep sampling.
                     }
-                    if (!isCurrent(gen)) break
+                    if (!isCurrent(gen) || claim != statsClaimSeq.get()) break
                     try {
                         pollSpeeds(gen, forceSample = true)
                         tick++
@@ -2783,6 +2907,7 @@ class WayOutVpnService : VpnService() {
         thread.isDaemon = true
         synchronized(lifecycleLock) {
             if (!isCurrent(gen)) return
+            claim = statsClaimSeq.incrementAndGet()
             // Claim, replace and start atomically: the old thread
             // is interrupted only once the new one owns the slot,
             // so two stats threads can never both publish.
@@ -2998,6 +3123,19 @@ class WayOutVpnService : VpnService() {
         // landing over a newer one.
         val mySeq = refreshSeq.incrementAndGet()
         val phase = Engine.phase
+        // The dedupe key carries every display input the
+        // builder reads below: language (action labels and
+        // country name), dark (accent color) and always-on
+        // (which actions stand), in every phase. A key
+        // without them kept the old language, color or Stop
+        // action standing after the fact changed.
+        val darkNow = (resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val displaySuffix = listOf(
+            L10n.language, darkNow.toString(),
+            Engine.alwaysOnActive.toString(),
+        ).joinToString("|")
         val title: String
         val text: String
         val sub: String?
@@ -3015,7 +3153,7 @@ class WayOutVpnService : VpnService() {
                 connectedAt = Engine.connectedAtMs
                 key = listOf(
                     phase.name, title, sub ?: "", speeds.first, speeds.second,
-                    connectedAt.toString(), Engine.alwaysOnActive.toString(),
+                    connectedAt.toString(), displaySuffix,
                 ).joinToString("|")
             }
             Engine.Phase.FAILED -> {
@@ -3034,7 +3172,7 @@ class WayOutVpnService : VpnService() {
                 connectedAt = 0L
                 key = listOf(
                     phase.name, text, Engine.blockingHold.toString(),
-                    Engine.alwaysOnActive.toString(),
+                    displaySuffix,
                 ).joinToString("|")
             }
             else -> {
@@ -3045,7 +3183,8 @@ class WayOutVpnService : VpnService() {
                 sub = null
                 bigText = null
                 connectedAt = 0L
-                key = listOf(phase.name, text).joinToString("|")
+                key = listOf(phase.name, text, displaySuffix)
+                    .joinToString("|")
             }
         }
         // Dedupe before build, and only once foreground stands:
@@ -3055,9 +3194,7 @@ class WayOutVpnService : VpnService() {
         synchronized(notifyLock) {
             if (key == lastShownKey && foregroundStarted) return
         }
-        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        val palette = DesignTokens.palette(dark)
+        val palette = DesignTokens.palette(darkNow)
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_power)
             .setContentIntent(openAppIntent())
@@ -3311,6 +3448,7 @@ class WayOutVpnService : VpnService() {
     /** Retry from the blocking hold: same session, same TUN, fresh search. */
     private fun retryAction(): Notification.Action {
         val intent = Intent(this, WayOutVpnService::class.java).setAction(ACTION_RETRY)
+            .putExtra(EXTRA_POWER_GENERATION, Engine.powerIntentGeneration())
         val pending = PendingIntent.getService(
             this, REQ_RETRY, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

@@ -63,6 +63,12 @@ object SavedExits {
 
     private const val FILE_NAME = "saved_exits.json"
     private const val MAX_FILE_BYTES = 8 * 1024 * 1024
+    // Hard load bound for a grandfathered store: a file past
+    // the write cap still loads whole up to here and persists
+    // at or below its loaded size. Past the hard bound the
+    // load refuses by name instead of holding an unbounded
+    // credential file in memory.
+    private const val HARD_MAX_FILE_BYTES = 32L * 1024 * 1024
     private const val MAX_ENTRIES = 512
     private const val MAX_RAW_CHARS = 8_192
     private const val MAX_NAME_CHARS = 256
@@ -120,6 +126,7 @@ object SavedExits {
         if (loadFailed && fileSignature(file, backup) == loadFailedSignature) return
         try {
             if (!file.isFile && !backup.isFile) {
+                pruneCredentialLeftovers(dir)
                 loaded = true
                 loadFailed = false
                 loadFailedSignature = null
@@ -130,6 +137,7 @@ object SavedExits {
                 mainKnownGood = main.skipped == 0
                 grandfatherBytes = file.length()
                 commit(main)
+                pruneCredentialLeftovers(dir)
                 probeBackupVersion(backup)
                 if (main.skipped > 0) {
                     backupCorrupt(file, "partial, ${main.skipped} items skipped or trimmed")
@@ -147,6 +155,7 @@ object SavedExits {
                 mainKnownGood = false
                 grandfatherBytes = backup.length()
                 commit(recovered)
+                pruneCredentialLeftovers(dir)
                 if (recovered.skipped > 0) {
                     backupCorrupt(
                         backup,
@@ -268,16 +277,16 @@ object SavedExits {
                 newerVersionFiles.remove(name)
                 continue
             }
-            // A newer store past the copy cap would preserve
+            // A newer store past the hard bound would preserve
             // truncated: refuse instead of downgrading it.
-            if (source.length() > MAX_FILE_BYTES.toLong()) return false
+            if (source.length() > HARD_MAX_FILE_BYTES) return false
             var preserved = File(dir, "$FILE_NAME.newer")
             var suffix = 1
             while (preserved.exists()) {
                 suffix++
                 preserved = File(dir, "$FILE_NAME.newer-$suffix")
             }
-            if (!StoredFileGuard.copyCapped(source, preserved, MAX_FILE_BYTES.toLong())) {
+            if (!StoredFileGuard.copyCapped(source, preserved, HARD_MAX_FILE_BYTES)) {
                 LivingLog.log(
                     "APP",
                     "saved exits persist refused, newer-version store not preserved",
@@ -296,10 +305,22 @@ object SavedExits {
     }
 
     private fun parseStoredFile(file: File): LoadedState? {
-        if (!file.isFile || file.length() > MAX_FILE_BYTES) return null
+        if (!file.isFile) return null
+        if (file.length() > HARD_MAX_FILE_BYTES) {
+            LivingLog.log(
+                "APP",
+                "saved exits load refused, stored file past hard bound",
+                mapOf(
+                    "file" to file.name,
+                    "bytes" to file.length().toString(),
+                    "hardBound" to HARD_MAX_FILE_BYTES.toString(),
+                ),
+            )
+            return null
+        }
         return runCatching {
             val root = JSONObject(
-                StoredFileGuard.readTextCapped(file, MAX_FILE_BYTES.toLong())
+                StoredFileGuard.readTextCapped(file, HARD_MAX_FILE_BYTES)
                     ?: return@runCatching null,
             )
             var skipped = 0
@@ -386,7 +407,7 @@ object SavedExits {
         // Rename preserves every byte at no extra disk cost.
         // A file inside the cap copies whole as before, and
         // only the newest few corrupt backups survive.
-        val copied = if (file.length() > MAX_FILE_BYTES.toLong()) {
+        val copied = if (file.length() > HARD_MAX_FILE_BYTES) {
             runCatching {
                 val moved = file.renameTo(backup)
                 // Rename keeps the old mtime; without this
@@ -397,7 +418,7 @@ object SavedExits {
             }.getOrDefault(false)
         } else {
             StoredFileGuard.copyCapped(
-                file, backup, MAX_FILE_BYTES.toLong(),
+                file, backup, HARD_MAX_FILE_BYTES,
             )
         }
         if (copied) {
@@ -413,6 +434,47 @@ object SavedExits {
             "saved exits file corrupt, backed up",
             mapOf("reason" to reason, "backup" to if (copied) backup.name else "failed"),
         )
+    }
+
+    /**
+     * Pure leftover verdict, unit-tested: names past the
+     * newest [keep], oldest first, for credential-bearing
+     * preserved files that must not accumulate unbounded.
+     */
+    internal fun leftoverNamesToPrune(
+        namesWithModified: List<Pair<String, Long>>,
+        keep: Int,
+    ): List<String> = namesWithModified
+        .sortedByDescending { it.second }
+        .drop(keep.coerceAtLeast(0))
+        .map { it.first }
+
+    /**
+     * Credential leftovers bound: a crash-left .tmp and
+     * preserved newer-version stores hold whole config
+     * links. The tmp of a settled load is deleted, newer
+     * stores keep only the newest two. Called only after a
+     * load settled, never while both stores are unreadable
+     * and a leftover may be the only rescue copy.
+     */
+    private fun pruneCredentialLeftovers(dir: File) {
+        runCatching {
+            File(dir, "$FILE_NAME.tmp").delete()
+            val newer = dir.listFiles()?.filter {
+                it.isFile && it.name.startsWith("$FILE_NAME.newer")
+            }.orEmpty()
+            val doomed = leftoverNamesToPrune(
+                newer.map { it.name to it.lastModified() }, keep = 2,
+            ).toSet()
+            for (file in newer) {
+                if (file.name in doomed && file.delete()) {
+                    LivingLog.log(
+                        "APP", "saved exits newer leftover pruned",
+                        mapOf("file" to file.name),
+                    )
+                }
+            }
+        }
     }
 
     /**

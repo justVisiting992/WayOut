@@ -114,7 +114,65 @@ object NextExitPolicy {
         return null
     }
 
-    /** Uniform random winner among already-proven candidates. */
+    /**
+     * Uniform random winner among already-proven candidates,
+     * with the same recency tiers as [choose]: duplicate raws
+     * are one exit, the current and recent exits stand down
+     * while a fresh proven candidate exists, and every tier
+     * relaxes for a tiny pool. A caller that carries the
+     * data center key road passes it too, and the tiers
+     * then mirror [choose] whole: recent data centers
+     * stand down, and a different data center than current
+     * is preferred while [differentDataCenter] stands.
+     * Without that road the data center reads blank,
+     * unknown, and neither preference can bite.
+     */
+    fun <T> chooseProven(
+        proven: List<T>,
+        rawOf: (T) -> String,
+        recent: RecentExits,
+        currentRaw: String?,
+        random: Random,
+        dataCenterOf: ((T) -> String)? = null,
+        currentDataCenter: String? = null,
+        differentDataCenter: Boolean = false,
+    ): T? {
+        if (proven.isEmpty()) return null
+        val distinct = proven.distinctBy { rawOf(it) }
+        val recentRaws = recent.raws()
+        val recentDcs = recent.dataCenters()
+        fun dcOf(c: T): String = dataCenterOf?.invoke(c) ?: ""
+        fun notCurrent(c: T) = rawOf(c) != currentRaw
+        fun freshRaw(c: T) = rawOf(c) !in recentRaws
+        // A blank data center is unknown, not a place:
+        // it neither matches a recent one nor counts as
+        // the same center as a blank current.
+        fun freshDc(c: T) = dcOf(c).isBlank() || dcOf(c) !in recentDcs
+        fun otherDc(c: T) = !differentDataCenter ||
+            dcOf(c).isBlank() ||
+            currentDataCenter.isNullOrBlank() ||
+            dcOf(c) != currentDataCenter
+        val tiers: List<(T) -> Boolean> = listOf(
+            { c -> notCurrent(c) && freshRaw(c) && freshDc(c) && otherDc(c) },
+            { c -> notCurrent(c) && freshRaw(c) && otherDc(c) },
+            { c -> notCurrent(c) && freshRaw(c) },
+            { c -> notCurrent(c) && otherDc(c) },
+            { c -> notCurrent(c) },
+            { true },
+        )
+        for (tier in tiers) {
+            val pool = distinct.filter(tier)
+            if (pool.isNotEmpty()) return pool[random.nextInt(pool.size)]
+        }
+        return null
+    }
+
+    /**
+     * Legacy shape for callers that carry no raw road: exact
+     * duplicates collapse, but recency and raw identity
+     * cannot be judged from the value alone. New callers use
+     * the raw-aware overload above.
+     */
     fun <T> chooseProven(proven: List<T>, random: Random): T? {
         val distinct = proven.distinct()
         return if (distinct.isEmpty()) {

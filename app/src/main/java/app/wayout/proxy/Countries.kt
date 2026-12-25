@@ -6,6 +6,10 @@ import android.content.Context
 import app.wayout.L10n
 import app.wayout.engine.StoredFileGuard
 import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import java.text.Collator
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -34,12 +38,7 @@ object Countries {
         /** Shown name: Persian from platform locale data in Persian mode. */
         val name: String get() = L10n.countryName(code, englishName)
         val flag: String
-            get() = buildString {
-                for (letter in code) {
-                    val indicator = 0x1F1E6 + (letter - 'A')
-                    append(Character.toChars(indicator))
-                }
-            }
+            get() = flagOf(code)
     }
 
     val ALL: List<Country> = listOf(
@@ -63,7 +62,7 @@ object Countries {
         Country("IT", "Italy"),
         Country("AT", "Austria"),
         Country("LV", "Latvia"),
-        Country("AE", "UAE"),
+        Country("AE", "United Arab Emirates"),
         Country("NO", "Norway"),
         Country("IE", "Ireland"),
     )
@@ -119,16 +118,23 @@ object Countries {
         countries: List<Pair<Country, Int>>,
         selected: Country?,
     ): List<Pair<Country, Int>> {
-        val selectedCode = selected?.code?.uppercase()
-            ?.takeIf { code -> code.length == 2 && code.all { it in 'A'..'Z' } && code != "EU" }
+        val selectedCode = selected?.code?.let { normalizeCode(it) }
+            ?.takeIf { code -> code != "EU" }
         val shown = countries.filter { (country, count) ->
-            country.code == selectedCode ||
-                (country.code in MANUAL_CODES && count >= MIN_SELECTABLE_CONFIGS)
+            val code = normalizeCode(country.code)
+            code == selectedCode ||
+                (code != null && code in MANUAL_CODES &&
+                    count >= MIN_SELECTABLE_CONFIGS)
         }
         if (selected == null || selectedCode == null) return shown
-        if (countries.any { it.first.code == selectedCode }) return shown
+        if (countries.any { normalizeCode(it.first.code) == selectedCode }) {
+            return shown
+        }
         val resurrected = selected.copy(code = selectedCode) to 0
-        val insertAt = shown.indexOfFirst { it.first.name > resurrected.first.name }
+        val order = countryOrder()
+        val insertAt = shown.indexOfFirst {
+            order.compare(it.first, resurrected.first) > 0
+        }
         return if (insertAt < 0) {
             shown + resurrected
         } else {
@@ -149,10 +155,50 @@ object Countries {
         selectedCode: String?,
     ): List<Pair<Country, Int>> = visible(countries, selectedCode?.let { of(it) })
 
-    fun of(code: String?): Country? = code?.let {
-        val upper = it.uppercase()
-        byCode[upper] ?: CountryNames.nameOf(upper)?.let { name -> Country(upper, name) }
+    /**
+     * One selectable country by code, or null. The code is
+     * trimmed and case-folded in the root locale, and UK,
+     * the reserved alias config names and traces do carry,
+     * reads as GB. EU is null here on purpose: Europe is a
+     * display name for a proven exit ([nameOf] still names
+     * it), never a selectable country, because no trace
+     * proves EU and the pick could never pass the gate.
+     */
+    fun of(code: String?): Country? {
+        val normalized = code?.let { normalizeCode(it) } ?: return null
+        if (normalized == "EU") return null
+        return byCode[normalized]
+            ?: CountryNames.nameOf(normalized)?.let { name ->
+                Country(normalized, name)
+            }
     }
+
+    /** Trimmed, root-case-folded two letter code, UK as GB, or null. */
+    internal fun normalizeCode(code: String): String? {
+        val upper = code.trim().uppercase(Locale.ROOT)
+        if (upper.length != 2 || !upper.all { it in 'A'..'Z' }) return null
+        return if (upper == "UK") "GB" else upper
+    }
+
+    /**
+     * Menu order in the standing app language: a collator
+     * for that language, not raw code point order, which
+     * sorted Persian and accented names by Unicode block
+     * instead of by the alphabet the reader sees. Code
+     * breaks ties so the order is total and stable.
+     */
+    internal fun countryOrder(): Comparator<Country> {
+        val collator = Collator.getInstance(L10n.localeFor(L10n.language))
+        return Comparator { a, b ->
+            val byCollation = collator.compare(a.name, b.name)
+            if (byCollation != 0) byCollation else a.code.compareTo(b.code)
+        }
+    }
+
+    internal fun sortedCountries(
+        countries: List<Pair<Country, Int>>,
+    ): List<Pair<Country, Int>> =
+        countries.sortedWith(compareBy(countryOrder()) { it.first })
 
     /**
      * Selectable countries, dynamic from the cached mixed list:
@@ -179,30 +225,70 @@ object Countries {
     // second to open): counting countries means reading the whole
     // cached list and parsing every config in it, which ran on the
     // main thread on every menu open. The count now runs on one
-    // background thread, keyed by the cache file stamp (length and
-    // modified time), and the menu reads the last computed list at
+    // background thread, keyed by the cache file stamp (length,
+    // modified time and a head and tail content hash, so a
+    // same-length replacement with a preserved modified time
+    // still invalidates), and the menu reads the last computed list at
     // once. A changed list invalidates by stamp and recomputes in
     // the background; Engine also prewarms right after storing a
     // fresh list, and MainActivity prewarms at start, so the first
     // open already has counts. Decor first, counting behind it.
     private val countLock = Any()
-    private var countedStamp: Pair<Long, Long>? = null
+    private var countedStamp: CountStamp? = null
     private var counted: List<Pair<Country, Int>>? = null
-    private var countingStamp: Pair<Long, Long>? = null
+    private var countingStamp: CountStamp? = null
     // A failed count retries on a later open, with a backoff so
     // a persistently unreadable cache is not reparsed on every
     // menu open.
-    private var failedStamp: Pair<Long, Long>? = null
+    private var failedStamp: CountStamp? = null
     private var failedAtMs = 0L
     private const val COUNT_RETRY_MS = 30_000L
     private val countExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "wayout-countries").apply { isDaemon = true }
     }
 
-    private fun cacheStamp(context: Context): Pair<Long, Long> {
-        val cache = File(context.applicationContext.filesDir, "mixed_cache.txt")
-        return if (cache.isFile) cache.length() to cache.lastModified() else 0L to 0L
+    /**
+     * Identity of the counted cache file. Length and modified
+     * time alone call a restored or rewritten file with the
+     * same size and a preserved timestamp the same list, and
+     * the menu would serve the old counts forever. The hash
+     * covers the length and the first and last 4 KiB: enough
+     * to catch a replacement, cheap enough to read on the
+     * menu road, where hashing a whole 16 MiB cache on the
+     * main thread would bring back the slow open this cache
+     * exists to remove. An unreadable file hashes empty and
+     * the count itself fails and retries by the road below.
+     */
+    internal data class CountStamp(
+        val length: Long,
+        val modifiedMs: Long,
+        val sampleHash: String,
+    )
+
+    internal fun stampOf(cache: File): CountStamp {
+        if (!cache.isFile) return CountStamp(0L, 0L, "")
+        val length = cache.length()
+        val sampleHash = runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(length.toString().toByteArray(Charsets.US_ASCII))
+            RandomAccessFile(cache, "r").use { file ->
+                val head = ByteArray(minOf(length, 4096L).toInt())
+                file.readFully(head)
+                digest.update(head)
+                if (length > head.size) {
+                    val tail = ByteArray(4096)
+                    file.seek(length - tail.size)
+                    file.readFully(tail)
+                    digest.update(tail)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }.getOrDefault("")
+        return CountStamp(length, cache.lastModified(), sampleHash)
     }
+
+    private fun cacheStamp(context: Context): CountStamp =
+        stampOf(File(context.applicationContext.filesDir, "mixed_cache.txt"))
 
     /** Start the background count now, so a later menu open is instant. */
     fun prewarm(context: Context) {
@@ -210,13 +296,16 @@ object Countries {
     }
 
     private val defaultSorted: List<Pair<Country, Int>> =
-        ALL.map { it to 0 }.sortedBy { it.first.name }
+        sortedCountries(ALL.map { it to 0 })
 
     fun selectable(context: Context): List<Pair<Country, Int>> {
         val appContext = context.applicationContext
         val stamp = cacheStamp(appContext)
         synchronized(countLock) {
-            if (countedStamp == stamp) counted?.let { return it }
+            // Resort on serve: the standing language may have
+            // changed since the count landed, and menu order
+            // follows the language the reader sees now.
+            if (countedStamp == stamp) counted?.let { return sortedCountries(it) }
             val failedRecently = failedStamp == stamp &&
                 System.currentTimeMillis() - failedAtMs < COUNT_RETRY_MS
             if (countingStamp != stamp && !failedRecently) {
@@ -250,7 +339,7 @@ object Countries {
                     }
                 }
             }
-            return (counted ?: defaultSorted).sortedBy { it.first.name }
+            return sortedCountries(counted ?: defaultSorted)
         }
     }
 
@@ -305,7 +394,10 @@ object Countries {
             ListSeed.read(context)?.let { ProxyLink.parseAll(it) }.orEmpty()
         }
         for (candidate in candidates) {
-            val code = ProxyLink.countryCodeOf(candidate.name) ?: continue
+            // UK in a config name counts for GB, the country
+            // it names, instead of dropping as an unknown code.
+            val code = ProxyLink.countryCodeOf(candidate.name)
+                ?.let { normalizeCode(it) } ?: continue
             // EU is a display name for a proven exit, never a
             // selectable country: no trace ever proves EU, so
             // the pick could never pass the country gate.
@@ -322,7 +414,7 @@ object Countries {
                 merged[code] = country to count
             }
         }
-        return merged.values.sortedBy { it.first.name }
+        return sortedCountries(merged.values.toList())
     }
 
     /**
@@ -333,9 +425,15 @@ object Countries {
      * current list makes selectable.
      */
     fun nameOf(code: String): String {
-        val upper = code.uppercase()
-        val english = byCode[upper]?.englishName ?: CountryNames.nameOf(upper) ?: return code
-        return L10n.countryName(upper, english)
+        // Case, padding and the UK alias read the same here
+        // as in of; an unknown code comes back normalized,
+        // never in whatever case the trace handed over.
+        val normalized = normalizeCode(code)
+            ?: return code.trim().uppercase(Locale.ROOT)
+        val english = byCode[normalized]?.englishName
+            ?: CountryNames.nameOf(normalized)
+            ?: return normalized
+        return L10n.countryName(normalized, english)
     }
 
     /**
@@ -344,10 +442,13 @@ object Countries {
      * Estonian exit renders its flag instead of an empty string.
      */
     fun flagOf(code: String): String {
-        val upper = code.uppercase()
-        if (upper.length != 2 || !upper.all { it in 'A'..'Z' }) return ""
+        // Lowercase and padded codes flag the same country;
+        // UK flags GB, since the UK regional pair is no flag
+        // at all. Anything not a two letter code flags empty
+        // instead of arithmetic on whatever letters arrived.
+        val normalized = normalizeCode(code) ?: return ""
         return buildString {
-            for (letter in upper) {
+            for (letter in normalized) {
                 append(Character.toChars(0x1F1E6 + (letter - 'A')))
             }
         }

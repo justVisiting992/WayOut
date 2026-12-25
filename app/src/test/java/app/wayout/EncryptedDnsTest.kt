@@ -16,8 +16,9 @@ import java.io.File
  * Encrypted-DNS list pins: the bundled HaGeZi snapshot
  * parses whole inside bounds, the parser refuses a torn
  * or foreign body whole, classification mirrors the
- * Xray block rules (853 any destination, 443 listed
- * domain suffix or address, seed included), and the
+ * Xray block rules (853 any destination, listed domain
+ * suffix or address on any port but 53, seed included),
+ * and the
  * TUN advertises private DNS in both families.
  */
 class EncryptedDnsTest {
@@ -107,28 +108,50 @@ class EncryptedDnsTest {
         )
         // Listed domain and its subdomains on 443.
         assertEquals(
-            EncryptedDns.Attempt.DOH_443,
+            EncryptedDns.Attempt.DOH_LISTED,
             EncryptedDns.classify("dns.google", 443),
         )
         assertEquals(
-            EncryptedDns.Attempt.DOH_443,
+            EncryptedDns.Attempt.DOH_LISTED,
             EncryptedDns.classify("mozilla.cloudflare-dns.com", 443),
         )
         // Listed address on 443, IPv4 and seed IPv6.
         assertEquals(
-            EncryptedDns.Attempt.DOH_443,
+            EncryptedDns.Attempt.DOH_LISTED,
             EncryptedDns.classify("8.8.8.8", 443),
         )
         assertEquals(
-            EncryptedDns.Attempt.DOH_443,
+            EncryptedDns.Attempt.DOH_LISTED,
             EncryptedDns.classify("2606:4700::6810:f8f9", 443),
         )
         // Seed-only domain the list misses.
         assertEquals(
-            EncryptedDns.Attempt.DOH_443,
+            EncryptedDns.Attempt.DOH_LISTED,
             EncryptedDns.classify("cloudflare-ech.com", 443),
         )
-        // Ordinary traffic stands.
+        // Alternate ports are the same bypass, counted
+        // the same; trailing dot and canonical address
+        // spellings read as the one endpoint.
+        assertEquals(
+            EncryptedDns.Attempt.DOH_LISTED,
+            EncryptedDns.classify("dns.google", 8443),
+        )
+        assertEquals(
+            EncryptedDns.Attempt.DOH_LISTED,
+            EncryptedDns.classify("dns.google.", 443),
+        )
+        assertEquals(
+            EncryptedDns.Attempt.DOH_LISTED,
+            EncryptedDns.classify(
+                "2606:4700:0000:0000:0000:0000:6810:F8F9", 443,
+            ),
+        )
+        assertEquals(
+            EncryptedDns.Attempt.DOH_LISTED,
+            EncryptedDns.classify("::ffff:8.8.8.8", 443),
+        )
+        // Ordinary traffic stands, and port 53 to a listed
+        // endpoint is the hijack answering, not a block.
         assertEquals(
             EncryptedDns.Attempt.NONE,
             EncryptedDns.classify("example.com", 443),
@@ -170,5 +193,55 @@ class EncryptedDnsTest {
         // Never a known provider address as TUN DNS.
         assertFalse(source.contains("addDnsServer(\"1.1.1.1\")"))
         assertFalse(source.contains("addDnsServer(\"8.8.8.8\")"))
+    }
+
+    @Test
+    fun parserCountsDistinctAndHeader() {
+        val domains = asset("encrypted-dns-domains.txt")
+        val ips = asset("encrypted-dns-ips.txt")
+        // Duplicate padding cannot meet the floor: a
+        // handful of distinct domains repeated past the
+        // minimum still refuses, on bounds or header count.
+        val lines = domains.lineSequence().toList()
+        val header = lines.filter { it.startsWith("#") }
+        val entries = lines.filter {
+            it.isNotEmpty() && !it.startsWith("#")
+        }.take(10)
+        val padded = (header + List(200) { entries }.flatten())
+            .joinToString("\n")
+        assertNull(EncryptedDns.parse(padded, ips))
+        // Header count that does not match the distinct
+        // count refuses whole, with its reason named.
+        val wrongCount = domains.replace(
+            Regex("# Number of entries: \\d+"),
+            "# Number of entries: 1",
+        )
+        val outcome = EncryptedDns.parseWithReason(wrongCount, ips)
+        assertNull(outcome.lists)
+        assertEquals("header-count", outcome.reason)
+        // No header count at all refuses the same way.
+        val noCount = domains.lineSequence()
+            .filter { !it.startsWith("# Number of entries:") }
+            .joinToString("\n")
+        assertEquals(
+            "header-count",
+            EncryptedDns.parseWithReason(noCount, ips).reason,
+        )
+        // Duplicate addresses do not inflate the count.
+        val dupIps = ips + "\n" + ips
+        val parsed = EncryptedDns.parse(domains, dupIps)
+        assertNotNull(parsed)
+        assertEquals(parsed!!.ips.size, parsed.ips.distinct().size)
+    }
+
+    @Test
+    fun versionCompareIsNumeric() {
+        assertTrue(EncryptedDns.compareVersions("2026.10", "2026.9") > 0)
+        assertTrue(EncryptedDns.compareVersions("2026.9", "2026.10") < 0)
+        assertEquals(0, EncryptedDns.compareVersions("2026.09", "2026.9"))
+        assertTrue(
+            EncryptedDns.compareVersions("2026.1225.0802.16", "2026.1225.0802.9") > 0,
+        )
+        assertTrue(EncryptedDns.compareVersions("not-a-version", "2026.1") < 0)
     }
 }

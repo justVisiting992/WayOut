@@ -289,9 +289,20 @@ class GpsSpoofTest {
             GpsSpoofPolicy.Source.FOLLOW_EXIT,
             GpsSpoofPolicy.sourceOf("follow"),
         )
+        // Garbage is corruption or a newer build's value:
+        // it reads back UNKNOWN, never a guessed
+        // follow-exit, and the reconcile stands down by
+        // name instead of claiming a point nobody chose.
         assertEquals(
-            GpsSpoofPolicy.Source.FOLLOW_EXIT,
+            GpsSpoofPolicy.Source.UNKNOWN,
             GpsSpoofPolicy.sourceOf("garbage"),
+        )
+        assertEquals(
+            GpsSpoofPolicy.Standing.INVALID_SOURCE,
+            GpsSpoofPolicy.decide(
+                follow.copy(source = GpsSpoofPolicy.sourceOf("garbage")),
+                facts(),
+            ).standing,
         )
         assertEquals(
             GpsSpoofPolicy.Source.FOLLOW_EXIT,

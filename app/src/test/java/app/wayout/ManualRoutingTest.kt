@@ -338,8 +338,10 @@ class ManualRoutingTest {
             listOf("https://9.9.9.9/dns-query"),
             ManualRouting.dnsPresetServers("quad9", ""),
         )
+        // AdGuard unfiltered is DoH, pinned in DnsConfig
+        // hosts, so the exit cannot redirect it.
         assertEquals(
-            listOf("tcp://94.140.14.140", "tcp://94.140.14.141"),
+            listOf("https://unfiltered.adguard-dns.com/dns-query"),
             ManualRouting.dnsPresetServers("adguard", ""),
         )
         assertEquals(
@@ -350,12 +352,14 @@ class ManualRoutingTest {
             listOf("tcp://216.146.35.35", "tcp://216.146.36.36"),
             ManualRouting.dnsPresetServers("dyn", ""),
         )
-        // Unknown or stale mode, empty custom and all-invalid
-        // custom all fall back to auto, never to no resolver.
+        // Unknown or stale mode reads as auto. Empty and
+        // all-invalid custom fail closed with no server:
+        // silently answering from Google while the status
+        // says Manual is a resolver nobody chose.
         assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("stale-mode", ""))
-        assertEquals(listOf(ManualRouting.AUTO_DNS), ManualRouting.dnsPresetServers("custom", ""))
+        assertEquals(emptyList<String>(), ManualRouting.dnsPresetServers("custom", ""))
         assertEquals(
-            listOf(ManualRouting.AUTO_DNS),
+            emptyList<String>(),
             ManualRouting.dnsPresetServers("custom", "tls://dns.example.com"),
         )
         // Some valid custom servers stand; refused ones are the
@@ -400,9 +404,15 @@ class ManualRoutingTest {
             listOf("https://common.dot.dns.yandex.net/dns-query", "77.88.8.8", "77.88.8.1"),
             ManualRouting.domesticDnsServers("yandex", ""),
         )
-        // Manual and stale modes never fall to the remote road.
+        // Manual never falls to the remote road, and an
+        // empty manual list fails closed instead of
+        // silently system.
         assertEquals(listOf("1.1.1.1"), ManualRouting.domesticDnsServers("custom", "1.1.1.1"))
-        assertEquals(listOf("localhost"), ManualRouting.domesticDnsServers("custom", ""))
+        assertEquals(emptyList<String>(), ManualRouting.domesticDnsServers("custom", ""))
+        assertEquals(
+            emptyList<String>(),
+            ManualRouting.domesticDnsServers("custom", "tls://dns.example.com"),
+        )
         assertEquals(listOf("localhost"), ManualRouting.domesticDnsServers("stale", ""))
     }
 
@@ -452,11 +462,15 @@ class ManualRoutingTest {
         assertEquals("localhost", privateOff["address"]!!.jsonPrimitive.content)
         assertEquals(
             listOf(
-                "domain:localhost", "full:localhost",
-                "domain:local", "domain:internal", "domain:home.arpa",
+                "full:localhost", "regexp:^[^.]+\\.?$",
+                "domain:localhost", "domain:local",
+                "domain:internal", "domain:home.arpa",
                 "domain:lan", "domain:home", "domain:corp",
                 "domain:intranet", "domain:localdomain",
                 "domain:onion", "domain:exit",
+                "domain:in-addr.arpa", "domain:ip6.arpa",
+                "domain:invalid", "domain:test",
+                "domain:example", "domain:alt",
             ),
             privateOff["domains"]!!.jsonArray.map { it.jsonPrimitive.content },
         )
@@ -478,7 +492,7 @@ class ManualRoutingTest {
             off["enableParallelQuery"]!!.jsonPrimitive.content,
         )
         assertEquals("true", off["serveStale"]!!.jsonPrimitive.content)
-        assertEquals("600", off["serveExpiredTTL"]!!.jsonPrimitive.content)
+        assertEquals("120", off["serveExpiredTTL"]!!.jsonPrimitive.content)
         val on = DnsConfig.buildDnsSection(routingActive = true)
         val fakedns = serverObjects(on).first { it["address"]!!.jsonPrimitive.content == "fakedns" }
         assertTrue(
@@ -499,13 +513,15 @@ class ManualRoutingTest {
         assertTrue(
             DnsConfig.buildRules(routingActive = false).any {
                 it.jsonObject["inboundTag"]?.jsonArray
-                    ?.map { tag -> tag.jsonPrimitive.content } == listOf("domestic-dns")
+                    ?.map { tag -> tag.jsonPrimitive.content }
+                        ?.contains("domestic-dns") == true
             },
         )
         assertTrue(
             DnsConfig.buildRules(routingActive = true).any {
                 it.jsonObject["inboundTag"]?.jsonArray
-                    ?.map { tag -> tag.jsonPrimitive.content } == listOf("domestic-dns")
+                    ?.map { tag -> tag.jsonPrimitive.content }
+                        ?.contains("domestic-dns") == true
             },
         )
     }
@@ -558,8 +574,47 @@ class ManualRoutingTest {
                 it["timeoutMs"]!!.jsonPrimitive.content == "3000"
             },
         )
+        // Per-shape tags: encrypted shapes ride the exit
+        // under their shape tag, plain shapes carry a
+        // plain tag on the Aether-only road, and unlike
+        // shapes can never race in one parallel group.
+        // Verisign and Dyn publish no encrypted endpoint,
+        // and plain DNS through the exit can be redirected
+        // to the exit's own resolver (latest10 leak test).
         assertEquals(
-            "true",
+            "dns-module-https",
+            remotes[0]["tag"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "plain-dns-udp",
+            remotes[1]["tag"]!!.jsonPrimitive.content,
+        )
+        val verisign = DnsConfig.buildDnsSection(
+            routingActive = false,
+            remoteServers = ManualRouting.dnsPresetServers("verisign", ""),
+        )
+        val verisignServers = serversOf(verisign)
+            .filterIsInstance<JsonObject>()
+            .filter { it["timeoutMs"] != null && it["domains"] == null }
+        assertEquals(
+            listOf("tcp://64.6.64.6", "tcp://64.6.65.6"),
+            verisignServers.map { it["address"]!!.jsonPrimitive.content },
+        )
+        assertTrue(
+            verisignServers.all {
+                it["tag"]!!.jsonPrimitive.content == DnsConfig.PLAIN_DNS_TAG
+            },
+        )
+        val hosts = verisign["hosts"]!!.jsonObject
+        assertTrue(
+            hosts["unfiltered.adguard-dns.com"]!!.jsonArray
+                .map { it.jsonPrimitive.content }
+                .containsAll(listOf("94.140.14.140", "94.140.14.141")),
+        )
+        // Unlike shapes never race: an https server beside
+        // a bare address keeps the sequential shape.
+        assertEquals(
+            "false",
             section["enableParallelQuery"]!!.jsonPrimitive.content,
         )
         assertEquals("true", section["serveStale"]!!.jsonPrimitive.content)
@@ -571,24 +626,80 @@ class ManualRoutingTest {
             val inbound = obj["inboundTag"]?.jsonArray?.map { it.jsonPrimitive.content }
             inbound to obj["outboundTag"]!!.jsonPrimitive.content
         }
-        assertTrue(byInbound.contains(listOf("domestic-dns") to "direct"))
-        assertTrue(byInbound.contains(listOf("dns-module") to "proxy"))
+        assertTrue(
+            byInbound.any { (inbound, outbound) ->
+                outbound == "direct" &&
+                    inbound?.contains("domestic-dns") == true &&
+                    inbound.contains("domestic-dns-https")
+            },
+        )
+        assertTrue(
+            byInbound.any { (inbound, outbound) ->
+                outbound == "proxy" &&
+                    inbound?.contains("dns-module-https") == true
+            },
+        )
+        // Plain remote servers ride Aether alone, never
+        // the exit that could redirect them.
+        assertTrue(
+            byInbound.any { (inbound, outbound) ->
+                outbound == DnsConfig.AETHER_TAG &&
+                    inbound?.contains(DnsConfig.PLAIN_DNS_TAG) == true &&
+                    inbound.contains("plain-dns-udp")
+            },
+        )
         assertTrue(byInbound.contains(listOf("socks") to "dns-out"))
         assertTrue(byInbound.contains(listOf("socks-lan") to "proxy"))
-        // DNS test inbound: port 53 chains to the exit so a
-        // plain preset can be proven, the rest is blocked.
+        // DNS test inbound, the dedicated road for every
+        // remote leg: private destinations block first,
+        // exact preset destinations ride their serving
+        // road, a narrow standard-port fallback carries a
+        // staged custom server, and the rest blocks. No
+        // test rule goes direct.
         val testRules = rules.map { it.jsonObject }
             .filter {
                 it["inboundTag"]?.jsonArray
                     ?.map { tag -> tag.jsonPrimitive.content } ==
                     listOf(DnsConfig.DNS_TEST_TAG)
             }
-        assertEquals(2, testRules.size)
-        assertEquals("53", testRules[0]["port"]!!.jsonPrimitive.content)
-        assertEquals("proxy", testRules[0]["outboundTag"]!!.jsonPrimitive.content)
+        assertTrue(testRules.size > 4)
+        assertEquals("block", testRules[0]["outboundTag"]!!.jsonPrimitive.content)
+        assertTrue(
+            testRules[0]["ip"]!!.jsonArray
+                .map { it.jsonPrimitive.content }
+                .contains("192.168.0.0/16"),
+        )
         assertEquals("block", testRules[1]["outboundTag"]!!.jsonPrimitive.content)
+        assertTrue(testRules.none {
+            it["outboundTag"]!!.jsonPrimitive.content == "direct"
+        })
+        // Exact DoH preset to the exit, exact plain preset
+        // to Aether, each on its own port and address.
+        assertTrue(testRules.any { rule ->
+            rule["outboundTag"]!!.jsonPrimitive.content == "proxy" &&
+                rule["port"]?.jsonPrimitive?.content == "443" &&
+                rule["ip"]?.jsonArray
+                    ?.map { it.jsonPrimitive.content } == listOf("8.8.8.8/32")
+        })
+        assertTrue(testRules.any { rule ->
+            rule["outboundTag"]!!.jsonPrimitive.content ==
+                DnsConfig.AETHER_TAG &&
+                rule["port"]?.jsonPrimitive?.content == "53" &&
+                rule["ip"]?.jsonArray
+                    ?.map { it.jsonPrimitive.content } ==
+                listOf("216.146.35.35/32")
+        })
+        // Fallback and final block close the road.
+        assertEquals(
+            "block",
+            testRules.last()["outboundTag"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "0-65535",
+            testRules.last()["port"]!!.jsonPrimitive.content,
+        )
         // Encrypted-DNS bypass block: all of 853 and known
-        // DoH endpoints on 443 blocked on the internal
+        // endpoints on every port blocked on the internal
         // inbound only, by domain and by address, so
         // browser Secure DNS and opportunistic Private DNS
         // fall back to the hijack. The core upstream tags
@@ -604,8 +715,10 @@ class ManualRoutingTest {
         assertEquals("853", bypassBlocks[0]["port"]!!.jsonPrimitive.content)
         assertFalse(bypassBlocks[0].containsKey("domain"))
         assertFalse(bypassBlocks[0].containsKey("ip"))
-        assertEquals("443", bypassBlocks[1]["port"]!!.jsonPrimitive.content)
-        assertEquals("443", bypassBlocks[2]["port"]!!.jsonPrimitive.content)
+        // No port condition on the listed rules: an
+        // alternate-port endpoint is the same bypass.
+        assertFalse(bypassBlocks[1].containsKey("port"))
+        assertFalse(bypassBlocks[2].containsKey("port"))
         val blockedDomains = bypassBlocks[1]["domain"]!!.jsonArray
             .map { it.jsonPrimitive.content }
         assertTrue(blockedDomains.contains("domain:dns.google"))
@@ -730,7 +843,6 @@ class ManualRoutingTest {
             "regexp:(?d)example$",
             "regexp:example{1001}",
             "regexp:example{0,1001}",
-            """regexp:[\b]example""",
             "regexp:example++",
             "regexp:example*+",
             """regexp:(example)\1""",
@@ -755,6 +867,9 @@ class ManualRoutingTest {
             regexp:[[:ALPHA:]]+EXAMPLE
             regexp:\p{LU}+OTHER
             regexp:(?:WWW\.)?EXAMPLE\.COM
+            regexp:\pL+EXAMPLE
+            regexp:\PL+OTHER
+            regexp:[\b]EXAMPLE
             """.trimIndent(),
         )
         assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
@@ -771,6 +886,9 @@ class ManualRoutingTest {
                 "regexp:[[:alpha:]]+example",
                 """regexp:\p{Lu}+other""",
                 """regexp:(?:www\.)?example\.com""",
+                """regexp:\pL+example""",
+                """regexp:\PL+other""",
+                """regexp:[\b]example""",
             ),
             parsed.domainRules,
         )
@@ -850,36 +968,34 @@ class ManualRoutingTest {
             assertEquals(entry, listOf("dns"), dnsReasons(entry))
             assertTrue(entry, ManualRouting.parseDns(entry).servers.isEmpty())
         }
-        // A loopback resolver stays a user choice, not refused.
+        // A loopback resolver stays a domestic user
+        // choice; the remote road refuses it as private.
         assertEquals(listOf("127.0.0.1"), ManualRouting.parseDns("127.0.0.1").servers)
+        assertEquals(
+            listOf("private"),
+            ManualRouting.parseDns("127.0.0.1", forRemote = true)
+                .invalid.map { it.reason },
+        )
     }
 
     @Test
-    fun dnsTestPlainPresetsRideTestInboundUdpTcp() {
-        // Plain and port-53 legs ride the DNS test inbound,
-        // whose road chains to the named server; DoH and
-        // non-53 legs ride the main inbound. No preset is
-        // cannot-test anymore.
+    fun dnsTestEveryRemoteLegRidesTestInbound() {
+        // Every remote shape rides the dedicated test
+        // inbound, mirroring its serving road: a DoH
+        // preset never meets the encrypted-DNS block, a
+        // plain leg never meets the hijack, and no leg
+        // can prove a manual or preset direct road.
         for (server in listOf(
             "216.146.35.35", "94.140.14.140", "64.6.64.6",
             "tcp://8.8.8.8", "tcp://dns.example.com:53",
             "https://8.8.8.8:53/dns-query",
+            "https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query",
+            "https://9.9.9.9/dns-query", "tcp://8.8.8.8:5353",
+            "https://unfiltered.adguard-dns.com/dns-query",
         )) {
-            assertTrue(server, DnsTest.remoteRoadIsHijacked(server))
             assertEquals(
                 server,
                 app.wayout.engine.CoreManager.DNS_TEST_PORT,
-                DnsTest.remoteTestSocksPort(server),
-            )
-        }
-        for (server in listOf(
-            "https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query",
-            "https://9.9.9.9/dns-query", "tcp://8.8.8.8:5353",
-        )) {
-            assertFalse(server, DnsTest.remoteRoadIsHijacked(server))
-            assertEquals(
-                server,
-                app.wayout.engine.CoreManager.SOCKS_PORT,
                 DnsTest.remoteTestSocksPort(server),
             )
         }
@@ -891,12 +1007,10 @@ class ManualRoutingTest {
         )) {
             for (server in ManualRouting.dnsPresetServers(mode, "")) {
                 assertFalse(server, server.startsWith("quic://"))
-                assertTrue(
+                assertEquals(
                     server,
-                    DnsTest.remoteTestSocksPort(server) in setOf(
-                        app.wayout.engine.CoreManager.SOCKS_PORT,
-                        app.wayout.engine.CoreManager.DNS_TEST_PORT,
-                    ),
+                    app.wayout.engine.CoreManager.DNS_TEST_PORT,
+                    DnsTest.remoteTestSocksPort(server),
                 )
             }
         }
@@ -907,5 +1021,354 @@ class ManualRoutingTest {
                 assertFalse(server, server.startsWith("quic://"))
             }
         }
+        // A non-public remote literal and an unpinned
+        // domestic hostname report unsupported, never a
+        // false no-answer on the wrong road.
+        assertTrue(DnsTest.testRemote("192.168.1.1").unsupported)
+        assertTrue(
+            DnsTest.testDomestic("https://dns.example.com/dns-query")
+                .unsupported,
+        )
+    }
+
+    @Test
+    fun textCapDropsPartialLineWhole() {
+        // A line straddling the character cap is refused
+        // whole as limit, never parsed as the truncated
+        // valid entry its head spells.
+        val head = "example.com\n"
+        val filler = "#".repeat(
+            ManualRouting.MAX_TEXT_CHARS - head.length - 10,
+        )
+        val text = head + filler + "\npartial.example.com\n"
+        val parsed = ManualRouting.parse(text)
+        assertEquals(listOf("domain:example.com"), parsed.domainRules)
+        assertEquals(1, parsed.invalid.size)
+        assertEquals("limit", parsed.invalid[0].reason)
+        // One huge line with no newline keeps nothing.
+        val huge = ManualRouting.parse("a".repeat(70_000) + ".example.com")
+        assertEquals(0, huge.entries)
+        assertEquals(listOf("limit"), huge.invalid.map { it.reason })
+    }
+
+    @Test
+    fun invalidCapIsExact() {
+        fun invalidText(count: Int): String =
+            (0 until count).joinToString("\n") { "bad_host$it.example.com" }
+        val exact = ManualRouting.parse(invalidText(ManualRouting.MAX_INVALID))
+        assertEquals(ManualRouting.MAX_INVALID, exact.invalid.size)
+        assertTrue(exact.invalid.none { it.reason == "limit" })
+        val over = ManualRouting.parse(
+            invalidText(ManualRouting.MAX_INVALID + 50),
+        )
+        assertEquals(ManualRouting.MAX_INVALID, over.invalid.size)
+        assertEquals("limit", over.invalid.last().reason)
+        assertEquals(
+            ManualRouting.MAX_INVALID + 1,
+            over.invalid.last().line,
+        )
+    }
+
+    @Test
+    fun privateScopesSingleLabelReverseSpecialTrailingDot() {
+        val parsed = ManualRouting.parse(
+            "domain:printer\nfull:nas\n" +
+                "domain:1.168.192.in-addr.arpa\n" +
+                "domain:printer.local.\n" +
+                "domain:host.invalid\ndomain:host.test\n" +
+                "example.com",
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(
+            listOf("domain:example.com"),
+            ManualRouting.directDomainScopes(parsed, includeGeo = true),
+        )
+        assertEquals(6, ManualRouting.privateDomainScopes(parsed, true).size)
+        assertTrue(ManualRouting.isPrivateDomainScope("domain:printer.local."))
+        assertTrue(ManualRouting.isPrivateDomainScope("full:nas."))
+        assertFalse(ManualRouting.isPrivateDomainScope("domain:example.com."))
+        // A bare public TLD keeps its public scope, the
+        // Iran preset first among them.
+        assertFalse(ManualRouting.isPrivateDomainScope("domain:ir"))
+        assertTrue(ManualRouting.isPrivateDomainScope("full:ir"))
+    }
+
+    @Test
+    fun remoteCustomRefusesNonPublicDomesticAllows() {
+        for (entry in listOf(
+            "192.168.1.1", "10.0.0.1", "172.16.0.1", "127.0.0.1",
+            "169.254.1.1", "100.64.0.1", "198.18.0.1",
+            "192.0.2.1", "203.0.113.1", "240.0.0.1",
+            "https://192.168.1.1/dns-query", "tcp://[::1]",
+            "tcp://[fd00::1]", "tcp://[fe80::1]",
+            "::ffff:192.168.1.1", "64:ff9b::c0a8:101",
+        )) {
+            val remote = ManualRouting.parseDns(entry, forRemote = true)
+            assertTrue(entry, remote.servers.isEmpty())
+            assertEquals(entry, listOf("private"), remote.invalid.map { it.reason })
+            assertEquals(
+                emptyList<String>(),
+                ManualRouting.dnsPresetServers("custom", entry),
+            )
+        }
+        // The domestic road dials direct on the phone's
+        // network, where a private resolver is legitimate.
+        assertEquals(
+            listOf("10.202.10.10"),
+            ManualRouting.domesticDnsServers("custom", "10.202.10.10"),
+        )
+        assertEquals(
+            listOf("192.168.1.1"),
+            ManualRouting.parseDns("192.168.1.1").servers,
+        )
+    }
+
+    @Test
+    fun broadAndUnknownGeoWarningsRideValidation() {
+        val parsed = ManualRouting.parse(
+            "domain:ir\n0.0.0.0/0\nkeyword:ab\n" +
+                "geosite:some-unknown-category\ngeoip:ir\n" +
+                "example.com\ngeosite:google",
+        )
+        assertEquals(emptyList<ManualRouting.Invalid>(), parsed.invalid)
+        assertEquals(
+            listOf("broad", "broad", "broad", "geo-unknown", "broad"),
+            parsed.warnings.map { it.reason },
+        )
+        assertEquals(
+            listOf(1, 2, 3, 4, 5),
+            parsed.warnings.map { it.line },
+        )
+    }
+
+    @Test
+    fun dnsAnswerOwnerCnameAndPublicValidation() {
+        val query = DnsTest.buildQuery("example.com", 0x1234)
+        fun nameBytes(name: String): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            for (label in name.split('.')) {
+                out.write(label.length)
+                out.write(label.toByteArray(Charsets.US_ASCII))
+            }
+            out.write(0)
+            return out.toByteArray()
+        }
+        fun record(
+            owner: ByteArray, type: Int, rdata: ByteArray,
+        ): ByteArray = owner + byteArrayOf(
+            0, type.toByte(), 0, 1, 0, 0, 0, 60,
+            (rdata.size shr 8).toByte(), rdata.size.toByte(),
+        ) + rdata
+        fun response(records: List<ByteArray>): ByteArray {
+            val bytes = query + records.fold(ByteArray(0)) { a, b -> a + b }
+            bytes[2] = 0x81.toByte(); bytes[3] = 0x80.toByte()
+            bytes[6] = (records.size shr 8).toByte()
+            bytes[7] = records.size.toByte()
+            return bytes
+        }
+        val pointer = byteArrayOf(0xC0.toByte(), 0x0C)
+        val publicA = byteArrayOf(93, 184.toByte(), 216.toByte(), 34)
+        // Owner is another name: not this answer.
+        assertEquals(
+            0,
+            DnsTest.parseAnswers(
+                response(
+                    listOf(record(nameBytes("other.example.org"), 1, publicA)),
+                ),
+                0x1234,
+            ),
+        )
+        // Private address for the public test name: refused.
+        assertEquals(
+            -1,
+            DnsTest.parseAnswers(
+                response(
+                    listOf(
+                        record(
+                            pointer, 1,
+                            byteArrayOf(192.toByte(), 168.toByte(), 1, 1),
+                        ),
+                    ),
+                ),
+                0x1234,
+            ),
+        )
+        // CNAME chain to a public target, A for the target.
+        assertEquals(
+            1,
+            DnsTest.parseAnswers(
+                response(
+                    listOf(
+                        record(pointer, 5, nameBytes("cdn.example.net")),
+                        record(nameBytes("cdn.example.net"), 1, publicA),
+                    ),
+                ),
+                0x1234,
+            ),
+        )
+        // CNAME to a private name: refused whole.
+        assertEquals(
+            -1,
+            DnsTest.parseAnswers(
+                response(
+                    listOf(
+                        record(pointer, 5, nameBytes("nas.local")),
+                        record(nameBytes("nas.local"), 1, publicA),
+                    ),
+                ),
+                0x1234,
+            ),
+        )
+        // Count clamps.
+        val many = response(
+            List(40) { record(pointer, 1, publicA) },
+        )
+        assertEquals(DnsTest.MAX_ANSWERS, DnsTest.parseAnswers(many, 0x1234))
+        // Trailing bytes refuse the packet.
+        assertEquals(
+            -1,
+            DnsTest.parseAnswers(
+                response(listOf(record(pointer, 1, publicA))) + byteArrayOf(0),
+                0x1234,
+            ),
+        )
+    }
+
+    @Test
+    fun parallelOnlySameShapePairs() {
+        // AliDNS: DoH first under its shape tag, the plain
+        // pair behind it races, the DoH server cannot race
+        // a plain answer.
+        val section = DnsConfig.buildDnsSection(
+            routingActive = false,
+            manualDomains = listOf("domain:example.com"),
+            domesticServers = ManualRouting.domesticDnsServers("alidns", ""),
+        )
+        assertEquals(
+            "true",
+            section["enableParallelQuery"]!!.jsonPrimitive.content,
+        )
+        val domestic = serverObjects(section).filter {
+            it["address"]!!.jsonPrimitive.content != "fakedns" &&
+                it["domains"]!!.jsonArray
+                .map { d -> d.jsonPrimitive.content } ==
+                listOf("domain:example.com")
+        }
+        assertEquals(
+            listOf("domestic-dns-https", "domestic-dns", "domestic-dns"),
+            domestic.map { it["tag"]!!.jsonPrimitive.content },
+        )
+        // A lone https beside a lone plain server, no
+        // same-shape pair anywhere: sequential.
+        val unlike = DnsConfig.buildDnsSection(
+            routingActive = false,
+            manualDomains = listOf("domain:example.com"),
+            domesticServers = listOf(
+                "https://dns.alidns.com/dns-query", "223.5.5.5",
+            ),
+            remoteServers = listOf("https://1.1.1.1/dns-query", "9.9.9.9"),
+        )
+        assertEquals(
+            "false",
+            unlike["enableParallelQuery"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun failClosedDnsSectionShapes() {
+        // No remote server stands for an empty list, and a
+        // non-public remote literal drops at the section.
+        val noRemote = DnsConfig.buildDnsSection(
+            routingActive = false,
+            remoteServers = emptyList(),
+        )
+        assertEquals(1, serversOf(noRemote).size)
+        val privateRemote = DnsConfig.buildDnsSection(
+            routingActive = false,
+            remoteServers = listOf("192.168.1.1"),
+        )
+        assertEquals(1, serversOf(privateRemote).size)
+        // Empty domestic with a direct scope: a refused
+        // finalQuery server, never localhost, never remote.
+        val noDomestic = DnsConfig.buildDnsSection(
+            routingActive = false,
+            manualDomains = listOf("domain:example.com"),
+            domesticServers = emptyList(),
+        )
+        val scoped = serverObjects(noDomestic).filter {
+            it["domains"]!!.jsonArray
+                .map { d -> d.jsonPrimitive.content } ==
+                listOf("domain:example.com")
+        }
+        assertEquals(2, scoped.size)
+        assertEquals(
+            "tcp://127.0.0.1:9",
+            scoped[1]["address"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "true",
+            scoped[1]["finalQuery"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun rebindingGuardOrderAndLanFakeBlock() {
+        val rules = RoutingRules.buildRules().map { it.jsonObject }
+        fun indexOf(predicate: (JsonObject) -> Boolean): Int =
+            rules.indexOfFirst(predicate)
+        val guard = indexOf { rule ->
+            rule["outboundTag"]!!.jsonPrimitive.content == "block" &&
+                rule["domain"]?.jsonArray
+                    ?.map { it.jsonPrimitive.content } == listOf("regexp:.+")
+        }
+        assertTrue(guard >= 0)
+        val guardIps = rules[guard]["ip"]!!.jsonArray
+            .map { it.jsonPrimitive.content }
+        assertTrue(guardIps.contains("192.168.0.0/16"))
+        assertTrue(guardIps.contains("127.0.0.0/8"))
+        assertTrue(guardIps.contains("198.18.0.0/15"))
+        assertTrue(guardIps.contains("fc00::/7"))
+        // Private and Iran domain exemptions stand ahead
+        // of the guard; the LAN-IP and bittorrent direct
+        // rules stand behind it. Manual rules ride ahead
+        // of the whole preset in CoreManager.
+        val iran = indexOf { rule ->
+            rule["domain"]?.jsonArray
+                ?.map { it.jsonPrimitive.content }
+                ?.contains("domain:ir") == true
+        }
+        val privateScope = indexOf { rule ->
+            rule["domain"]?.jsonArray
+                ?.map { it.jsonPrimitive.content }
+                ?.contains("domain:local") == true
+        }
+        val lanIp = indexOf { rule ->
+            rule["ip"]?.jsonArray
+                ?.map { it.jsonPrimitive.content }
+                ?.contains("ext:geoip-only-cn-private.dat:private") == true
+        }
+        assertTrue(privateScope in 0 until guard)
+        assertTrue(iran in 0 until guard)
+        assertTrue(lanIp > guard)
+        // The private scope never joins the fakedns scope.
+        assertFalse(
+            RoutingRules.directDomains().contains("domain:local"),
+        )
+        // LAN guard blocks the fake pools and the
+        // translated and special ranges.
+        val lan = RoutingRules.lanGuardRules().map { it.jsonObject }
+        val lanIps = lan[0]["ip"]!!.jsonArray
+            .map { it.jsonPrimitive.content }
+        for (cidr in listOf(
+            "198.18.0.0/15", "fc00::/18", "192.12.109.0/24",
+            "2001:3::/32", "3fff::/20",
+            "::ffff:0:7f00:0/104", "64:ff9b::c612:0/111",
+            "2002:c612::/31",
+        )) {
+            assertTrue(cidr, lanIps.contains(cidr))
+        }
+        // Private LAN space itself still chains, ordered.
+        assertFalse(lanIps.contains("192.168.0.0/16"))
+        assertFalse(lanIps.contains("fc00::/7"))
     }
 }

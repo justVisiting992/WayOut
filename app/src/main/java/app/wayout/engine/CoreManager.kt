@@ -47,10 +47,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * a dns section with fakedns first while routing is active, a dns-out
  * outbound behind a port-53 hijack rule, and the resolver's upstream
  * queries through the active exit. Routing off omits the fakedns
- * server and its sniffing destOverride, PattNG's fakeDNS-off shape,
- * unless manual bypass domains stand (ManualRouting), which join
- * the fakedns scope and bring their own domestic server and direct
- * rules in either routing state, internal inbound only.
+ * server and the internal inbound's sniffing destOverride,
+ * PattNG's fakeDNS-off shape, unless manual bypass domains stand
+ * (ManualRouting), which join the fakedns scope and bring their
+ * own domestic server and direct rules in either routing state,
+ * internal inbound only. The LAN inbound never carries the
+ * fakedns destOverride in any state: a fake address is an
+ * internal token, and a guest dialing one meets the LAN guard's
+ * fakedns-pool block instead of reverting to its domain.
  * Its one direct outbound is
  * the routing preset's, present only when routing is on (see
  * servingConfig).
@@ -305,9 +309,27 @@ object CoreManager {
      * pool membership changes alone never restart this instance (the
      * Engine's awake-set callback holds that rule).
      */
-    fun startServing(
+    /**
+     * What one serving start really landed: the fallback shapes
+     * can drop LAN sharing, the manual DNS choice, the manual
+     * bypass list, its geo entries, or the routing preset, and
+     * the caller narrates exactly those drops instead of the
+     * settings the user asked for. Internal only.
+     */
+    internal data class ServingStartResult(
+        val started: Boolean,
+        val lanIncluded: Boolean = false,
+        val routingActive: Boolean = false,
+        val droppedLan: Boolean = false,
+        val droppedManualDns: Boolean = false,
+        val droppedManualBypass: Boolean = false,
+        val droppedManualGeo: Boolean = false,
+        val droppedRouting: Boolean = false,
+    )
+
+    internal fun startServing(
         awake: List<ProxyCandidate>, routingEnabled: Boolean, reason: String = "unspecified",
-    ): Boolean {
+    ): ServingStartResult {
         lifecycleLock.lock()
         try {
             return startServingLocked(awake, routingEnabled, reason)
@@ -318,7 +340,7 @@ object CoreManager {
 
     private fun startServingLocked(
         awake: List<ProxyCandidate>, routingEnabled: Boolean, reason: String,
-    ): Boolean {
+    ): ServingStartResult {
         val callerFn = LivingLog.callerName(1)
         // Snapshot first: the caller's list can move under us,
         // and no awake.first() below may throw on a list that
@@ -329,7 +351,7 @@ object CoreManager {
                 "CHAIN", "serving start refused, no candidate",
                 mapOf("reason" to reason, "callerFn" to callerFn),
             )
-            return false
+            return ServingStartResult(false)
         }
         LivingLog.log(
             "CHAIN", "serving start requested",
@@ -348,7 +370,7 @@ object CoreManager {
                 "CHAIN", "serving start refused, abandoned start still hung",
                 mapOf("reason" to reason, "callerFn" to callerFn),
             )
-            return false
+            return ServingStartResult(false)
         }
         // Build first, stop after: a config that cannot build must
         // never destroy the exit already serving (audit H2/H7).
@@ -387,9 +409,13 @@ object CoreManager {
                 "CHAIN", "serving config build failed",
                 mapOf("reason" to reason, "callerFn" to callerFn),
             )
-            return false
+            return ServingStartResult(false)
         }
         logConfigShape("serving", firstBuild.text)
+        // The shape the user asked for, before any fallback
+        // drops a piece of it: the started result reports the
+        // difference, never the request as if it landed.
+        val wantedBuild = firstBuild
         val previousConfig = lastGoodConfig
         val previousName = lastGoodName
         if (!stopServingLocked("serving restart: $reason", callerFn)) {
@@ -400,7 +426,7 @@ object CoreManager {
                 "CHAIN", "serving restart aborted, previous core did not stop",
                 mapOf("reason" to reason, "callerFn" to callerFn) + controllerFields(),
             )
-            return false
+            return ServingStartResult(false)
         }
         // LAN port collision, detected by the port itself and
         // not by error wording: with the old core stopped, a
@@ -520,7 +546,17 @@ object CoreManager {
                         "reason" to reason, "callerFn" to callerFn,
                     ) + controllerFields(),
                 )
-                return true
+                return ServingStartResult(
+                    started = true,
+                    lanIncluded = build.lanIncluded,
+                    routingActive = shape.routing,
+                    droppedLan = wantedBuild.lanWanted && !build.lanIncluded,
+                    droppedManualDns = wantedBuild.hasManualDns && !build.hasManualDns,
+                    droppedManualBypass = wantedBuild.hasManualBypass &&
+                        !build.hasManualBypass,
+                    droppedManualGeo = wantedBuild.hasManualGeo && !build.hasManualGeo,
+                    droppedRouting = routingEnabled && !shape.routing,
+                )
             }
             if (outcome == StartOutcome.TIMED_OUT || outcome == StartOutcome.INTERRUPTED) {
                 // No fallback shape and no rollback: both would
@@ -534,7 +570,7 @@ object CoreManager {
                         "reason" to reason, "callerFn" to callerFn,
                     ),
                 )
-                return false
+                return ServingStartResult(false)
             }
             LivingLog.log(
                 "CHAIN", "serving shape failed",
@@ -690,7 +726,7 @@ object CoreManager {
                 }
             }
         }
-        return false
+        return ServingStartResult(false)
     }
 
     private enum class StartOutcome { STARTED, BIND_FAILED, FAILED, TIMED_OUT, INTERRUPTED }
@@ -1379,6 +1415,9 @@ object CoreManager {
     // cap native dials at PattNG concurrency; a caller that cannot
     // take a permit reports no reply instead of spawning another dial
     // on a bad connection. Late results are discarded by generation.
+    /** Controller generation, for binding a watcher ping to the core it measured. */
+    internal fun controllerSeq(): Int = controllerId
+
     fun isServingRunning(): Boolean {
         val ctrl = controller ?: return false
         return runCatching { ctrl.isRunning }.getOrDefault(false)
@@ -1535,8 +1574,12 @@ object CoreManager {
      * against the primary delay test URL. The candidate outbound
      * dials the Aether SOCKS port, so its own server is reached
      * only through the chain, never directly. Returns round-trip
-     * milliseconds, or -1 when the test fails or its batch was
-     * cancelled.
+     * milliseconds, -1 only when the native measure ran and no
+     * reply landed (batch cancel included), and -3 when the
+     * candidate was never tested: config rejected, permit wait
+     * spent or interrupted, worker could not start or threw,
+     * or the caller was interrupted. Callers count -3 as not
+     * tested, never as a dead candidate.
      */
     fun measureCandidateDelay(candidate: ProxyCandidate, batch: String): Long {
         val probeStart = System.currentTimeMillis()
@@ -1550,7 +1593,7 @@ object CoreManager {
         LivingLog.log("PROBE", "candidate measure start", candidateFields())
         val config = speedtestConfig(candidate) ?: run {
             LivingLog.log("PROBE", "candidate measure end, config rejected", candidateFields())
-            return -1L
+            return -3L
         }
         // Timeout wrapper (slice 2, item 5), named adaptation:
         // PattNG's batch cancel ends a measurement, but a native
@@ -1568,12 +1611,14 @@ object CoreManager {
         // limiter queues; the wait is bounded by its test
         // budget, after which the candidate honestly fails.
         val permitWaitStart = System.currentTimeMillis()
+        var permitInterrupted = false
         val acquired = try {
             candidateMeasurePermits.tryAcquire(
                 MEASURE_BUDGET_MS, java.util.concurrent.TimeUnit.MILLISECONDS,
             )
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
+            permitInterrupted = true
             false
         }
         LivingLog.log(
@@ -1585,10 +1630,15 @@ object CoreManager {
         )
         if (!acquired) {
             LivingLog.log(
-                "CHAIN", "candidate measure permit wait exceeded PattNG test budget",
+                "CHAIN",
+                if (permitInterrupted) {
+                    "candidate measure permit wait interrupted, not tested"
+                } else {
+                    "candidate measure permit wait exceeded PattNG test budget, not tested"
+                },
                 candidateFields(),
             )
-            return -1L
+            return -3L
         }
         val result = java.util.concurrent.atomic.AtomicLong(-1L)
         val worker = Thread({
@@ -1603,7 +1653,7 @@ object CoreManager {
                                 "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
                             ),
                         )
-                        -1L
+                        -3L
                     },
                 )
             } finally {
@@ -1625,14 +1675,14 @@ object CoreManager {
                     "error" to LivingLog.redact((e.message ?: e.javaClass.simpleName).take(512)),
                 ),
             )
-            return -1L
+            return -3L
         }
         try {
             worker.join(MEASURE_BUDGET_MS)
         } catch (e: InterruptedException) {
-            LivingLog.log("PROBE", "candidate measure end, caller interrupted", candidateFields())
+            LivingLog.log("PROBE", "candidate measure end, caller interrupted, not tested", candidateFields())
             Thread.currentThread().interrupt()
-            return -1L
+            return -3L
         }
         if (worker.isAlive) {
             LivingLog.log(
@@ -1842,6 +1892,14 @@ object CoreManager {
     /** One witness leg, compact: kind:outcome:elapsedMs/shareMs. */
     data class WitnessLeg(val text: String, val answered: Boolean)
 
+    /** Exit IP redaction, same shape as Engine: first octet or group only. */
+    private fun redactedIp(ip: String): String = when {
+        ip.isEmpty() -> "none"
+        ip.contains('.') -> ip.substringBefore('.') + ".x.x.x"
+        ip.contains(':') -> ip.substringBefore(':') + ":x"
+        else -> "present"
+    }
+
     private fun errorKind(e: Exception): String {
         val msg = (e.message ?: "").lowercase()
         return when {
@@ -1911,19 +1969,38 @@ object CoreManager {
      * its port, the trace fetch through that port proves
      * where the candidate chain exits, closeExit ends it.
      * Each successful open is followed by close, however the
-     * fetch ends. Null when the exit does not open, the trace
-     * does not land, or a previous proof's native call is
-     * still hung; the caller rejects the candidate for a
-     * chosen country and continues its batch.
+     * fetch ends. [timeoutMs] is one deadline for open, trace
+     * and close together, never a fresh budget per phase.
+     * A previous proof still holding the exit gate is its own
+     * outcome, gateBusy, never a country rejection: this
+     * candidate was not judged at all.
      */
-    fun proveCandidateExit(candidate: ProxyCandidate, timeoutMs: Int): ExitProof? {
+    internal data class CandidateExitProof(
+        val proof: ExitProof?,
+        val gateBusy: Boolean = false,
+    )
+
+    fun proveCandidateExit(candidate: ProxyCandidate, timeoutMs: Int): ExitProof? =
+        proveCandidateExitDetailed(candidate, timeoutMs).proof
+
+    internal fun proveCandidateExitDetailed(
+        candidate: ProxyCandidate, timeoutMs: Int,
+    ): CandidateExitProof {
+        val deadlineNanos = System.nanoTime() +
+            timeoutMs.coerceAtLeast(0) * 1_000_000L
+        fun remainingMs(): Long =
+            ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+        // Close keeps a reserve inside the one deadline, so a
+        // slow open or trace cannot spend the close's share
+        // and leave the exit instance standing past the bound.
+        val closeReserveMs = minOf(3_000L, timeoutMs.coerceAtLeast(0) / 6L)
         val built = OutboundBuilder.buildOutboundChecked(candidate, tag = "exit-node", includeMux = false)
         val outbound = built.outbound ?: run {
             LivingLog.log(
                 "CHAIN", "candidate country proof rejected, outbound not built",
                 mapOf("name" to candidate.name, "reason" to (built.rejectReason ?: "unknown")),
             )
-            return null
+            return CandidateExitProof(null)
         }
         val json = buildJsonObject {
             put("remarks", candidate.name)
@@ -1951,7 +2028,7 @@ object CoreManager {
                 "CHAIN", "candidate country proof refused, previous exit call still running",
                 mapOf("name" to candidate.name),
             )
-            return null
+            return CandidateExitProof(null, gateBusy = true)
         }
         val startedAt = System.currentTimeMillis()
         // openExit on a bounded worker. Attempted is set before
@@ -1999,11 +2076,16 @@ object CoreManager {
                 "CHAIN", "candidate exit open worker could not start",
                 mapOf("name" to candidate.name),
             )
-            return null
+            return CandidateExitProof(null)
         }
         var interrupted = false
+        // Open gets what the deadline leaves after reserving
+        // half for the trace and the close reserve: one bound
+        // for the whole proof, phases never stack budgets.
+        val openJoinMs = (remainingMs() - timeoutMs.coerceAtLeast(0) / 2L -
+            closeReserveMs).coerceAtLeast(1L)
         try {
-            openWorker.join(MEASURE_BUDGET_MS)
+            openWorker.join(openJoinMs)
         } catch (e: InterruptedException) {
             interrupted = true
         }
@@ -2024,7 +2106,7 @@ object CoreManager {
                 ),
             )
             if (interrupted) Thread.currentThread().interrupt()
-            return null
+            return CandidateExitProof(null)
         }
         val port = synchronized(openStateLock) { openPort }
         val error = synchronized(openStateLock) { openError }
@@ -2039,14 +2121,14 @@ object CoreManager {
                         "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
                     ),
                 )
-                return null
+                return CandidateExitProof(null)
             }
             if (port !in 1..65535) {
                 LivingLog.log(
                     "CHAIN", "candidate exit opened on an impossible port",
                     mapOf("name" to candidate.name, "port" to port.toString()),
                 )
-                return null
+                return CandidateExitProof(null)
             }
             LivingLog.log(
                 "CHAIN", "candidate exit opened for country proof",
@@ -2060,19 +2142,20 @@ object CoreManager {
                     "CHAIN", "candidate country proof interrupted after open, closing",
                     mapOf("name" to candidate.name),
                 )
-                return null
+                return CandidateExitProof(null)
             }
-            proof = fetchTrace(port, timeoutMs)
+            val traceMs = (remainingMs() - closeReserveMs).coerceAtLeast(0L)
+            proof = if (traceMs > 0L) fetchTrace(port, traceMs.toInt()) else null
             LivingLog.log(
                 "CHAIN", "candidate country proof finished",
                 mapOf(
                     "name" to candidate.name,
                     "loc" to (proof?.country ?: "none"),
-                    "ip" to (proof?.ip ?: "none"),
+                    "ip" to redactedIp(proof?.ip ?: ""),
                     "elapsedMs" to (System.currentTimeMillis() - startedAt).toString(),
                 ),
             )
-            return proof
+            return CandidateExitProof(proof)
         } finally {
             // closeExit on its own bounded worker, attempted
             // however the open and fetch ended. A hung close
@@ -2097,8 +2180,13 @@ object CoreManager {
             try {
                 closeWorker.start()
                 var closeInterrupted = false
+                val closeJoinMs = remainingMs()
                 try {
-                    closeWorker.join(3_000L)
+                    // join(0) waits forever; a spent deadline
+                    // leaves the gate with the close worker,
+                    // which releases it when the native call
+                    // returns, exactly as a hung close does.
+                    if (closeJoinMs > 0L) closeWorker.join(closeJoinMs)
                 } catch (e: InterruptedException) {
                     closeInterrupted = true
                 }
@@ -2232,6 +2320,10 @@ object CoreManager {
         // retry dropping each before the preset gives way.
         val hasManualDns: Boolean = false,
         val hasManualBypass: Boolean = false,
+        // Sharing was asked for in this build, landed or not,
+        // so a refused or dropped LAN inbound is reported as
+        // a drop instead of reading as sharing off by choice.
+        val lanWanted: Boolean = false,
     )
 
     /**
@@ -2261,9 +2353,11 @@ object CoreManager {
      * and the DNS rules at the top of the rule list (the port-53
      * hijack, the domestic resolver's direct rule when routing is
      * active, and the resolver module's upstream queries through the
-     * active exit). The fakedns server and the "fakedns" sniffing
-     * destOverride ride only while routing is active, PattNG's
-     * fakeDNS-off shape when it is not (DnsConfig class doc).
+     * active exit). The fakedns server and the internal
+     * inbound's "fakedns" sniffing destOverride ride while
+     * routing is active, or while manual bypass domains stand
+     * routing-off, PattNG's fakeDNS-off shape otherwise
+     * (DnsConfig class doc). The LAN inbound never carries it.
      * Without the hijack, app
      * DNS queries would fall through to the exit outbound and out the exit
      * config as raw UDP, which an exit server may not relay at all.
@@ -2368,7 +2462,7 @@ object CoreManager {
             ""
         }
         val manualDnsInvalid = if (manualDnsMode == "custom") {
-            ManualRouting.parseDns(manualDnsCustom).invalid.size
+            ManualRouting.parseDns(manualDnsCustom, forRemote = true).invalid.size
         } else {
             0
         }
@@ -2389,7 +2483,7 @@ object CoreManager {
             ""
         }
         val domesticDnsInvalid = if (domesticDnsMode == "custom") {
-            ManualRouting.parseDns(domesticDnsCustom).invalid.size
+            ManualRouting.parseDns(domesticDnsCustom, forRemote = false).invalid.size
         } else {
             0
         }
@@ -2426,6 +2520,7 @@ object CoreManager {
         }
         var lanIncluded = false
         var lanPortUsed = 0
+        var lanWanted = false
         val json = buildJsonObject {
             put("remarks", active.name)
             put("stats", buildJsonObject { })
@@ -2510,7 +2605,29 @@ object CoreManager {
                                             }
                                         },
                                     )
-                                    put("routeOnly", false)
+                                    // Sniffed http, tls and quic
+                                    // names route only: the
+                                    // destination stays the IP
+                                    // the selected resolver
+                                    // answered, so the exit
+                                    // never receives the domain
+                                    // and cannot re-resolve it
+                                    // with its own resolver.
+                                    // Xray's dispatcher exempts
+                                    // fakedns and fake IPs from
+                                    // routeOnly, so scoped
+                                    // direct and manual names
+                                    // still revert to domains.
+                                    // Latest10 Verisign leak
+                                    // test, 2026-12-25: Chrome
+                                    // BrowserLeaks showed
+                                    // Google and Tiggee IPv6
+                                    // from the Singapore exit
+                                    // while Verisign stood
+                                    // selected, the second
+                                    // resolution routeOnly
+                                    // removes.
+                                    put("routeOnly", true)
                                 },
                             )
                         },
@@ -2589,13 +2706,30 @@ object CoreManager {
                         )
                         var prefs = readLanPrefs()
                         var snapshotTries = 0
+                        var snapshotStable = false
                         while (snapshotTries < 3) {
                             val again = readLanPrefs()
-                            if (again == prefs) break
+                            if (again == prefs) {
+                                snapshotStable = true
+                                break
+                            }
                             prefs = again
                             snapshotTries++
                         }
-                        if (prefs.sharing) {
+                        if (prefs.sharing) lanWanted = true
+                        if (prefs.sharing && !snapshotStable) {
+                            // Settings kept moving through every
+                            // re-read: no snapshot here is one
+                            // generation, and a mixed inbound
+                            // could pair a new port with old
+                            // credentials. Sharing refuses this
+                            // build; the next rebuild reads the
+                            // settled settings whole.
+                            LivingLog.log(
+                                "CHAIN",
+                                "LAN sharing refused, settings snapshot never settled",
+                            )
+                        } else if (prefs.sharing) {
                             val lanPort = prefs.port
                             val user = prefs.user.trim()
                             val pass = prefs.pass.trim()
@@ -2690,15 +2824,36 @@ object CoreManager {
                                                             add(JsonPrimitive("http"))
                                                             add(JsonPrimitive("tls"))
                                                             add(JsonPrimitive("quic"))
-                                                            // Routing only, never
-                                                            // manual: a guest is
-                                                            // never manual-direct
-                                                            // and never in the
-                                                            // manual fakedns scope.
-                                                            if (routingActive) add(JsonPrimitive("fakedns"))
+                                                            // No "fakedns" here,
+                                                            // ever: a fake
+                                                            // address is an
+                                                            // internal token
+                                                            // the core handed
+                                                            // the phone's own
+                                                            // apps, never a
+                                                            // guest destination.
+                                                            // Without the
+                                                            // destOverride a
+                                                            // guest fake
+                                                            // address never
+                                                            // reverts to its
+                                                            // domain, so the
+                                                            // LAN guard's
+                                                            // fakedns-pool rule
+                                                            // blocks it whole
+                                                            // (RoutingRules).
+                                                            // The internal
+                                                            // inbound above
+                                                            // keeps its own.
                                                         },
                                                     )
-                                                    put("routeOnly", false)
+                                                    // Guest names route
+                                                    // only too, same
+                                                    // no-second-
+                                                    // resolution rule
+                                                    // as the internal
+                                                    // inbound.
+                                                    put("routeOnly", true)
                                                 },
                                             )
                                         },
@@ -2773,6 +2928,7 @@ object CoreManager {
             hasManualDns = includeManualDns &&
                 (manualDnsMode != "auto" || domesticDnsMode != "system"),
             hasManualBypass = includeManualBypass && manualParsed.entries > 0,
+            lanWanted = lanWanted,
         )
     }
 

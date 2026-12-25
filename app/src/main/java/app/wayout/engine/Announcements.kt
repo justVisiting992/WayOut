@@ -113,7 +113,8 @@ import java.time.ZoneOffset
  * Announcements.check and eligibility, the pure parse and
  * bodyBlocks roads, then AnnouncementPrefs dismissal and
  * throttle storage. Invariants: check is blocking and
- * single-flight on its lock and returns at most one entry. A
+ * single-flight on its fetch lock, with the fetch outside
+ * the cache lock, and returns at most one entry. A
  * throttled check, or a fetch the server refused, still offers
  * the in-memory queue so dismissing one entry can surface the
  * next without a refetch; a fetch that throws returns null
@@ -266,7 +267,13 @@ object Announcements {
         return fetched + bundled.filter { it.id !in fetchedIds }
     }
 
+    // checkLock guards only the cached snapshot swap.
+    // fetchLock serializes check() callers against each
+    // other while the network fetch runs outside checkLock,
+    // so nextBlocking, the power gate road, never waits
+    // behind a twenty second fetch.
     private val checkLock = Any()
+    private val fetchLock = Any()
 
     // The merged list this process stands on: the bundled
     // seed under the last fetched or persisted file, so a
@@ -277,18 +284,21 @@ object Announcements {
     @Volatile
     private var cached: List<Announcement>? = null
 
-    private fun standingEntries(context: Context): List<Announcement> =
-        // One lock for cache read, merge and assignment:
-        // an unsynchronized first read racing a fetch
-        // could overwrite the fetched list with the stale
-        // persisted merge it started from. The lock is
-        // reentrant, so check may call this inside its own.
-        synchronized(checkLock) {
+    private fun standingEntries(context: Context): List<Announcement> {
+        // Snapshot fast path: the volatile cached list is
+        // immutable once published, so nextBlocking reads it
+        // with no lock at all. Only the first load, and the
+        // fetched-list swap in check, take checkLock, and a
+        // first load rechecks inside it so it cannot
+        // overwrite a fetched list with a stale merge.
+        cached?.let { return it }
+        return synchronized(checkLock) {
             cached ?: mergeEntries(
                 bundledEntries,
                 parse(AnnouncementPrefs.cachedBody(context)),
             ).also { cached = it }
         }
+    }
 
     /**
      * Blocking. Run on a background thread after connecting.
@@ -302,13 +312,17 @@ object Announcements {
      * them. Never throws.
      */
     fun check(context: Context, currentVersion: String): Announcement? =
-        synchronized(checkLock) {
+        synchronized(fetchLock) {
             runCatching {
                 if (!CoreManager.isServingRunning()) return null
                 val now = System.currentTimeMillis()
                 if (now < AnnouncementPrefs.nextCheckMs(context)) {
                     return nextEligible(context, currentVersion, now)
                 }
+                // The fetch runs under fetchLock only. The
+                // cached snapshot and nextBlocking stay
+                // readable beside it; only the swap below
+                // takes checkLock, briefly.
                 val response = SocksHttp.get(
                     CoreManager.SOCKS_PORT, HOST, PATH, 20_000,
                     userAgent = "WayOut", connectTimeoutMs = 10_000,
@@ -345,7 +359,9 @@ object Announcements {
                 val persisted = AnnouncementPrefs.saveCachedBody(
                     context, response.body,
                 )
-                cached = mergeEntries(bundledEntries, fetched)
+                synchronized(checkLock) {
+                    cached = mergeEntries(bundledEntries, fetched)
+                }
                 // A persist that failed must not spend the
                 // full check interval claiming the blocking
                 // entry stands ready at next launch when it
@@ -378,9 +394,7 @@ object Announcements {
      * list, no fetch: the after-connect queue drain.
      */
     fun nextFromCache(context: Context, currentVersion: String): Announcement? =
-        synchronized(checkLock) {
-            nextEligible(context, currentVersion, System.currentTimeMillis())
-        }
+        nextEligible(context, currentVersion, System.currentTimeMillis())
 
     /**
      * The next blocking action announcement standing ready,
@@ -394,15 +408,15 @@ object Announcements {
     fun nextBlocking(
         context: Context,
         currentVersion: String,
-    ): Announcement? = synchronized(checkLock) {
-        eligible(
-            standingEntries(context),
-            AnnouncementPrefs.dismissed(context),
-            currentVersion, System.currentTimeMillis(),
-            AnnouncementPrefs.successfulConnections(context),
-            blocking = true,
-        )
-    }
+    ): Announcement? = eligible(
+        // Snapshot read: no lock stands between the power
+        // gate and this answer while a fetch runs.
+        standingEntries(context),
+        AnnouncementPrefs.dismissed(context),
+        currentVersion, System.currentTimeMillis(),
+        AnnouncementPrefs.successfulConnections(context),
+        blocking = true,
+    )
 
     private fun nextEligible(
         context: Context,
@@ -695,8 +709,28 @@ object Announcements {
      * a shape no Persian reader wrote. Every other format control
      * (bidi overrides, zero-width space, BOM) still goes.
      */
-    private fun clean(text: String, cap: Int): String =
-        text.replace(Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), "").trim().take(cap)
+    private fun clean(text: String, cap: Int): String {
+        val capped = text.replace(
+            Regex("[\\p{Cf}&&[^\\u200c\\u200d]]"), "",
+        ).trim().take(cap)
+        // A cap landing inside a surrogate pair must not
+        // leave a lone high surrogate for the dialogue.
+        return if (capped.isNotEmpty() && capped.last().isHighSurrogate()) {
+            capped.dropLast(1).trimEnd()
+        } else {
+            capped
+        }
+    }
+
+    /** Pure cap verdict, unit-tested through clean's shape. */
+    internal fun capWithoutSplittingSurrogate(text: String, cap: Int): String {
+        val capped = text.take(cap)
+        return if (capped.isNotEmpty() && capped.last().isHighSurrogate()) {
+            capped.dropLast(1)
+        } else {
+            capped
+        }
+    }
 
     private fun versionShape(version: String): Boolean =
         version.matches(
@@ -788,11 +822,26 @@ object AnnouncementPrefs {
 
     fun dismissed(context: Context): Set<String> {
         val stored = prefs(context).safeString(KEY_DISMISSED, "").orEmpty()
-        // Bounded before splitting: only the tail that can
-        // hold the kept ids is ever cut into lines, however
-        // large the stored value arrived.
+        return dismissedFromStored(stored)
+    }
+
+    /**
+     * Pure dismissed-tail verdict, unit-tested. Bounded
+     * before splitting: only the tail that can hold the
+     * kept ids is cut into lines, however large the stored
+     * value arrived. A truncated tail starts mid-id, so its
+     * first fragment is dropped whole: a fragment in id
+     * shape must never dismiss an announcement nobody
+     * dismissed.
+     */
+    internal fun dismissedFromStored(stored: String): Set<String> {
         val tail = stored.takeLast(MAX_DISMISSED * 129)
-        return tail.split("\n")
+        val wholeLines = if (tail.length < stored.length) {
+            tail.substringAfter("\n", "")
+        } else {
+            tail
+        }
+        return wholeLines.split("\n")
             .filter { it.isNotEmpty() && it.length <= 128 }
             .takeLast(MAX_DISMISSED).toSet()
     }
@@ -802,7 +851,10 @@ object AnnouncementPrefs {
         // must never dismiss ids nobody dismissed.
         if (!id.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}"))) return
         synchronized(dismissedLock) {
-            val kept = (dismissed(context) + id).toList()
+            // Re-dismissing refreshes recency: the id moves
+            // to the tail instead of keeping its old seat
+            // and falling off the cap first.
+            val kept = (dismissed(context) - id + id).toList()
                 .takeLast(MAX_DISMISSED)
             // commit, not apply: a dismissal must survive
             // the process being killed right after it, or
@@ -838,10 +890,17 @@ object AnnouncementPrefs {
                 lastCountedSessionGen = sessionGen
                 return current
             }
-            val saved = prefs(context).edit()
+            // Latch the generation before commit, and count
+            // the step whatever commit returns: a failed
+            // commit still applied the value in memory, so
+            // a retry reading that value and stepping again
+            // counted one session twice. The disk copy may
+            // lag a kill, which undercounts by one, never
+            // double counts.
+            lastCountedSessionGen = sessionGen
+            prefs(context).edit()
                 .putInt(KEY_SUCCESSFUL_CONNECTIONS, next).commit()
-            if (saved) lastCountedSessionGen = sessionGen
-            if (saved) next else current
+            next
         }.getOrElse { 0 }
     }
 

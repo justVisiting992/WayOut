@@ -63,21 +63,164 @@ object RoutingRules {
         val domain: List<String>? = null,
         val ip: List<String>? = null,
         val inboundTag: List<String>? = null,
+        // Whether this rule's domains join the fakedns and
+        // domestic DNS scopes. The private-scope rule is
+        // the one direct rule whose names must never be
+        // faked or sent to a chosen domestic resolver.
+        val inDnsScope: Boolean = true,
     )
 
+    // Blocked for LAN guests. RFC 1918 (10/8, 172.16/12,
+    // 192.168/16) and unique-local fc00::/7 are absent on
+    // purpose: private LAN destinations chain to the exit,
+    // user ordered. The fakedns pools (198.18.0.0/15 and
+    // fc00::/18, the core's default fake ranges) are
+    // present: a fake address is an internal token the
+    // core handed the phone's own apps, never a guest
+    // destination, and a guest dialing one is probing the
+    // internal scope or replaying a leaked token. The LAN
+    // inbound carries no fakedns destOverride (CoreManager;
+    // the internal inbound keeps its own), so a guest fake
+    // address never reverts to its domain before this IP
+    // rule matches: the token road is closed whole here.
+    // Everything below is loopback, link-local, CGNAT,
+    // multicast, documentation, benchmarking, reserved,
+    // special-purpose, or a transition or translated form
+    // embedding one of those.
+    internal val LAN_BLOCKED_CIDRS = listOf(
+        "0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+        "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
+        "192.12.109.0/24", "192.31.196.0/24", "192.52.193.0/24",
+        "192.88.99.0/24", "192.175.48.0/24", "198.18.0.0/15",
+        "198.51.100.0/24", "203.0.113.0/24",
+        "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
+        // No ::ffff:0:0/96 entry: Xray's ParseAddress unwraps
+        // IPv4-mapped IPv6 to the embedded IPv4 address before
+        // ParseIPRules checks the prefix, so that spelling is
+        // an IPv4 rule with prefix 96 and the core refuses the
+        // whole config ("CIDR prefix length 96 exceeds max
+        // 32", device log 2026-12-12, Core failed on every
+        // connect). It is also redundant: a mapped destination
+        // reaches routing as its embedded IPv4 address, which
+        // the IPv4 ranges above already block or chain exactly
+        // as the plain address would.
+        "::/96", "64:ff9b:1::/48", "fc00::/18",
+        "100::/64", "2001::/32", "2001:1::1/128", "2001:1::2/128",
+        "2001:2::/48", "2001:3::/32", "2001:4:112::/48",
+        "2001:db8::/32", "2001:10::/28", "2001:20::/28",
+        "2620:4f:8000::/48", "3fff::/20", "5f00::/16",
+        "fec0::/10", "fe80::/10", "ff00::/8",
+        // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4
+        // address in its last 32 bits. The embeddings of the
+        // blocked IPv4 ranges above are blocked; embeddings of
+        // private LAN addresses chain like the addresses
+        // themselves. 64:ff9b:1::/48, the local-use NAT64
+        // prefix, is blocked whole above because its embedding
+        // position varies with prefix length.
+        "64:ff9b::/104", "64:ff9b::6440:0/106",
+        "64:ff9b::7f00:0/104", "64:ff9b::a9fe:0/112",
+        "64:ff9b::c000:0/120", "64:ff9b::c000:200/120",
+        "64:ff9b::c00c:6d00/120", "64:ff9b::c01f:c400/120",
+        "64:ff9b::c034:c100/120", "64:ff9b::c058:6300/120",
+        "64:ff9b::c0af:3000/120", "64:ff9b::c612:0/111",
+        "64:ff9b::c633:6400/120", "64:ff9b::cb00:7100/120",
+        "64:ff9b::e000:0/100", "64:ff9b::f000:0/100",
+        "64:ff9b::ffff:ffff/128",
+        // IPv4-translated ::ffff:0:0:0/96 (SIIT) embeds an
+        // IPv4 address in its last 32 bits the same way, and
+        // is not the mapped form Xray unwraps: without these
+        // entries a guest could name a blocked IPv4 range in
+        // translated spelling and chain past the guard.
+        "::ffff:0:0:0/104", "::ffff:0:6440:0/106",
+        "::ffff:0:7f00:0/104", "::ffff:0:a9fe:0/112",
+        "::ffff:0:c000:0/120", "::ffff:0:c000:200/120",
+        "::ffff:0:c00c:6d00/120", "::ffff:0:c01f:c400/120",
+        "::ffff:0:c034:c100/120", "::ffff:0:c058:6300/120",
+        "::ffff:0:c0af:3000/120", "::ffff:0:c612:0/111",
+        "::ffff:0:c633:6400/120", "::ffff:0:cb00:7100/120",
+        "::ffff:0:e000:0/100", "::ffff:0:f000:0/100",
+        "::ffff:0:ffff:ffff/128",
+        // Teredo 2001::/32 is blocked whole above: it embeds a
+        // server IPv4 and an XOR-obfuscated client IPv4, so no
+        // CIDR can name only its private embeddings. 6to4
+        // 2002::/16 embeds an IPv4 address in bits 16 to 48;
+        // the blocked embeddings follow the same rule as NAT64.
+        "2002:0000::/24", "2002:6440::/26", "2002:7f00::/24",
+        "2002:a9fe::/32", "2002:c000:0000::/40",
+        "2002:c000:0200::/40", "2002:c00c:6d00::/40",
+        "2002:c01f:c400::/40", "2002:c034:c100::/40",
+        "2002:c058:6300::/40", "2002:c0af:3000::/40",
+        "2002:c612::/31", "2002:c633:6400::/40",
+        "2002:cb00:7100::/40", "2002:e000::/20",
+        "2002:f000::/20", "2002:ffff:ffff::/48",
+    )
+
+    // Rebinding guard addresses: the LAN-blocked set plus
+    // the private ranges a public name must never resolve
+    // to on the direct road. A sniffed public name dialing
+    // one of these is blocked in the preset below, after
+    // the private, Iran and (in CoreManager's order,
+    // ahead of the preset) manual exemptions have had
+    // their direct road.
+    internal val REBINDING_CIDRS = LAN_BLOCKED_CIDRS + listOf(
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "fc00::/7",
+    )
+
+    // PattNG's preset rules, with two named adaptations in
+    // order and one added guard. The private-scope and
+    // Iran domain direct rules stand ahead of the
+    // rebinding guard, and the guard stands ahead of the
+    // bittorrent and LAN-IP direct rules: Xray field rules
+    // match every named condition together, so a rule
+    // naming a sniffed domain and a private destination
+    // address together is exactly the rebinding shape, a
+    // public name whose answer landed in private space.
+    // Manual rules ride ahead of this preset in
+    // CoreManager, so a manual name or address is exempt
+    // by order; private and Iran names are exempt by the
+    // direct rules above the guard; a bare private address
+    // with no sniffed name does not match the guard's
+    // domain condition and keeps its LAN direct road.
+    // Named residual: a private destination dialed with
+    // no sniffable name (ECH, a literal-IP URL with no
+    // Host the sniffer reads) is indistinguishable from
+    // legitimate LAN access by address and stays direct.
     private val PRESET = listOf(
-        // "Bypass bittorrent"
-        Rule(outboundTag = "direct", protocol = listOf("bittorrent"), inboundTag = listOf("socks")),
         // "Block udp443"
         Rule(outboundTag = "block", port = "443", network = "udp"),
         // "Block ads"
         Rule(outboundTag = "block", domain = listOf("geosite:category-ads-all")),
-        // "Direct LAN IP"
-        Rule(outboundTag = "direct", ip = listOf("geoip:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
+        // Private-scope names direct: the reserved local
+        // suffixes and single labels, the same scope the
+        // localhost DNS server answers, so a local name
+        // resolving to a LAN address is exempt from the
+        // guard below by name, not by geo category alone.
+        Rule(
+            outboundTag = "direct",
+            domain = ManualRouting.privateDomainRuleScopes(),
+            source = listOf("127.0.0.1/32"), inboundTag = listOf("socks"),
+            inDnsScope = false,
+        ),
         // "Direct LAN domains"
         Rule(outboundTag = "direct", domain = listOf("geosite:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
         // "Bypass Iran domains"
         Rule(outboundTag = "direct", domain = listOf("domain:ir", "geosite:category-ir"), inboundTag = listOf("socks")),
+        // Rebinding guard: any sniffed name left, dialing
+        // a private or reserved address, blocked. The
+        // domain condition is any name at all; the
+        // exemptions already matched above, and manual
+        // matched ahead of the preset.
+        Rule(
+            outboundTag = "block",
+            domain = listOf("regexp:.+"),
+            ip = REBINDING_CIDRS,
+            inboundTag = listOf("socks"),
+        ),
+        // "Bypass bittorrent"
+        Rule(outboundTag = "direct", protocol = listOf("bittorrent"), inboundTag = listOf("socks")),
+        // "Direct LAN IP"
+        Rule(outboundTag = "direct", ip = listOf("geoip:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
         // "Bypass Iran IP"
         Rule(outboundTag = "direct", ip = listOf("geoip:ir"), inboundTag = listOf("socks")),
     )
@@ -118,9 +261,10 @@ object RoutingRules {
      * no direct rule names the LAN inbound, so the catch-all
      * carries them to the exit and they never leave the phone
      * directly or reach the phone's own LAN services. Loopback,
-     * link-local, CGNAT, multicast, documentation and reserved
-     * destinations, including the private addresses embedded in
-     * NAT64, Teredo and 6to4 transition forms, stay blocked.
+     * link-local, CGNAT, multicast, documentation, reserved
+     * and fakedns-pool destinations, including the blocked
+     * addresses embedded in NAT64, translated, Teredo and
+     * 6to4 forms, stay blocked.
      * Explicit CIDRs, not geoip:private, so the guard needs no
      * geo file and still holds in the routing-off and
      * geo-refused shapes where the preset is absent. The domain
@@ -142,7 +286,7 @@ object RoutingRules {
         add(
             buildJsonObject {
                 put("type", "field")
-                put("ip", strings(PRIVATE_CIDRS))
+                put("ip", strings(LAN_BLOCKED_CIDRS))
                 put("inboundTag", strings(listOf("socks-lan")))
                 put("outboundTag", "block")
             },
@@ -162,63 +306,6 @@ object RoutingRules {
         )
     }
 
-    // Blocked for LAN guests. RFC 1918 (10/8, 172.16/12,
-    // 192.168/16) and unique-local fc00::/7 are absent on
-    // purpose: private LAN destinations chain to the exit.
-    // The fakedns pools (198.18.0.0/15, fc00::/18) are likewise
-    // absent, so a fake address the core handed a guest chains
-    // with its sniffed domain. Everything below is loopback,
-    // link-local, CGNAT, multicast, documentation, reserved,
-    // or a transition form embedding one of those.
-    private val PRIVATE_CIDRS = listOf(
-        "0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-        "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
-        "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24",
-        "192.175.48.0/24", "198.51.100.0/24", "203.0.113.0/24",
-        "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32",
-        // No ::ffff:0:0/96 entry: Xray's ParseAddress unwraps
-        // IPv4-mapped IPv6 to the embedded IPv4 address before
-        // ParseIPRules checks the prefix, so that spelling is
-        // an IPv4 rule with prefix 96 and the core refuses the
-        // whole config ("CIDR prefix length 96 exceeds max
-        // 32", device log 2026-12-12, Core failed on every
-        // connect). It is also redundant: a mapped destination
-        // reaches routing as its embedded IPv4 address, which
-        // the IPv4 ranges above already block or chain exactly
-        // as the plain address would.
-        "::/96", "64:ff9b:1::/48",
-        "100::/64", "2001::/32", "2001:2::/48", "2001:db8::/32",
-        "2001:10::/28", "2001:20::/28", "5f00::/16",
-        "fec0::/10", "fe80::/10", "ff00::/8",
-        // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4
-        // address in its last 32 bits. The embeddings of the
-        // blocked IPv4 ranges above are blocked; embeddings of
-        // private LAN addresses chain like the addresses
-        // themselves. 64:ff9b:1::/48, the local-use NAT64
-        // prefix, is blocked whole above because its embedding
-        // position varies with prefix length.
-        "64:ff9b::/104", "64:ff9b::6440:0/106",
-        "64:ff9b::7f00:0/104", "64:ff9b::a9fe:0/112",
-        "64:ff9b::c000:0/120", "64:ff9b::c000:200/120",
-        "64:ff9b::c01f:c400/120", "64:ff9b::c034:c100/120",
-        "64:ff9b::c058:6300/120", "64:ff9b::c0af:3000/120",
-        "64:ff9b::c633:6400/120", "64:ff9b::cb00:7100/120",
-        "64:ff9b::e000:0/100", "64:ff9b::f000:0/100",
-        "64:ff9b::ffff:ffff/128",
-        // Teredo 2001::/32 is blocked whole above: it embeds a
-        // server IPv4 and an XOR-obfuscated client IPv4, so no
-        // CIDR can name only its private embeddings. 6to4
-        // 2002::/16 embeds an IPv4 address in bits 16 to 48;
-        // the blocked embeddings follow the same rule as NAT64.
-        "2002:0000::/24", "2002:6440::/26", "2002:7f00::/24",
-        "2002:a9fe::/32", "2002:c000:0000::/40",
-        "2002:c000:0200::/40", "2002:c01f:c400::/40",
-        "2002:c034:c100::/40", "2002:c058:6300::/40",
-        "2002:c0af:3000::/40", "2002:c633:6400::/40",
-        "2002:cb00:7100::/40", "2002:e000::/20",
-        "2002:f000::/20", "2002:ffff:ffff::/48",
-    )
-
     /**
      * The preset's non-blocked domain rules, in preset order and
      * distinct: the domain entries of every rule that goes direct.
@@ -226,7 +313,7 @@ object RoutingRules {
      * these domains, taken from here so the strings live in one place.
      */
     private val directDomainList: List<String> by lazy {
-        PRESET.filter { it.outboundTag == "direct" }.flatMap { it.domain.orEmpty() }.distinct()
+        PRESET.filter { it.outboundTag == "direct" && it.inDnsScope }.flatMap { it.domain.orEmpty() }.distinct()
     }
 
     /** Contract: distinct direct domain scopes, preset order; DnsConfig is the consumer. */

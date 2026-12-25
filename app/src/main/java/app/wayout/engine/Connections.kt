@@ -119,6 +119,8 @@ object Connections {
     private const val TAP_PORT = 11078
     private const val MAX_HISTORY = 200
     private const val UDP_IDLE_CLOSE_MS = 60_000L
+    private const val HALF_CLOSE_GRACE_MS = 30_000L
+    private const val HALF_CLOSE_POLL_MS = 5_000
     // Resource bounds for the tap itself. The bridge is the
     // only intended client; a local process flooding the
     // loopback listener must not mint unbounded threads,
@@ -350,17 +352,34 @@ object Connections {
      * listening, Xray directly when it could not bind. Starts
      * the tap once, process-lifetime; an idle loopback listener
      * is the same exposure class as the Xray inbound beside it.
+     * Named skip: that loopback exposure itself stands, as
+     * ordered; the session gate in acceptLoop is what keeps
+     * a local process from relaying outside a session.
      */
     @Synchronized
     fun bridgePort(): Int {
         if (!tapStarted) {
             tapStarted = runCatching {
                 val server = ServerSocket()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), TAP_PORT))
-                Thread({ acceptLoop(server) }, "connections-tap").apply {
-                    isDaemon = true
-                    start()
+                try {
+                    server.reuseAddress = true
+                    server.bind(
+                        InetSocketAddress(
+                            InetAddress.getByName("127.0.0.1"), TAP_PORT,
+                        ),
+                    )
+                    Thread({ acceptLoop(server) }, "connections-tap").apply {
+                        isDaemon = true
+                        start()
+                    }
+                } catch (e: Exception) {
+                    // A bind that landed with a thread that
+                    // did not start leaked the bound socket:
+                    // the port stayed occupied, every retry
+                    // failed, and the tap was dead for the
+                    // process. Close before reporting failure.
+                    runCatching { server.close() }
+                    throw e
                 }
                 true
             }.getOrDefault(false)
@@ -461,7 +480,20 @@ object Connections {
 
     private fun acceptLoop(server: ServerSocket) {
         while (true) {
-            val client = runCatching { server.accept() }.getOrNull() ?: return
+            val client = runCatching { server.accept() }.getOrNull()
+            if (client == null) {
+                // Accept failure ends the tap honestly: the
+                // started flag falls and the server closes,
+                // so bridgePort retries the bind instead of
+                // handing the bridge a dead port forever.
+                tapStarted = false
+                runCatching { server.close() }
+                LivingLog.log(
+                    "TUN",
+                    "connections tap accept failed, bridge dials xray directly",
+                )
+                return
+            }
             // Tap gate: the listener stands for the process,
             // the relay does not. With no session standing a
             // local process gets a closed socket, never a
@@ -578,7 +610,15 @@ object Connections {
                         (udp.localPort shr 8).toByte(), udp.localPort.toByte()),
                 )
                 cout.flush()
-                udpRelay(udp, InetSocketAddress(relayHost, relayPort))
+                udpRelay(udp, InetSocketAddress(relayHost, relayPort)) {
+                    // Upstream UDP death ends the association:
+                    // closing the control legs unblocks the
+                    // drain below instead of blackholing
+                    // datagrams under a live-looking control
+                    // connection.
+                    runCatching { client.close() }
+                    runCatching { up.close() }
+                }
                 // The association lives while the TCP control
                 // connection does; drain it until close.
                 val buf = ByteArray(1024)
@@ -588,8 +628,12 @@ object Connections {
 
             cout.write(reply); cout.flush()
             if (!succeeded || cmd != 1) return
-            client.soTimeout = 0
-            up.soTimeout = 0
+            // Relay legs poll on a short socket timeout so a
+            // half-close can be judged by progress inside the
+            // copy itself, with no watchdog thread per flow.
+            // A timeout with both legs standing just re-reads.
+            client.soTimeout = HALF_CLOSE_POLL_MS
+            up.soTimeout = HALF_CLOSE_POLL_MS
             val liveEntry = Live(
                 "tcp/${seq.incrementAndGet()}", "tcp", host, port, System.currentTimeMillis(),
             )
@@ -610,16 +654,28 @@ object Connections {
                     }
                 }
             }
+            val downDone = java.util.concurrent.atomic.AtomicBoolean(false)
+            val upDone = java.util.concurrent.atomic.AtomicBoolean(false)
+            val downDoneAt = AtomicLong(0)
+            val upDoneAt = AtomicLong(0)
             val downThread = Thread({
                 copyCounted(
                     uin, cout, liveEntry.downBytes, liveEntry,
                     dnsInspector = if (port == 53) TcpDnsInspector() else null,
+                    otherDone = upDone, otherDoneAt = upDoneAt,
                 )
+                downDoneAt.set(System.currentTimeMillis())
+                downDone.set(true)
                 runCatching { client.shutdownOutput() }
             }, "connections-tap-down").apply { isDaemon = true; start() }
-            copyCounted(cin, uout, liveEntry.upBytes, liveEntry)
+            copyCounted(
+                cin, uout, liveEntry.upBytes, liveEntry,
+                otherDone = downDone, otherDoneAt = downDoneAt,
+            )
+            upDoneAt.set(System.currentTimeMillis())
+            upDone.set(true)
             runCatching { up.shutdownOutput() }
-            downThread.join(30_000)
+            downThread.join()
         } catch (_: Exception) {
             // A relay leg dying closes this connection only;
             // the tunnel and every other row stand.
@@ -627,6 +683,16 @@ object Connections {
             entry?.let {
                 it.closed = true
                 it.lastSeenMs = System.currentTimeMillis()
+                // Flush the closed row into history and
+                // totals now, not at the next snapshot: a
+                // disconnect clear between close and snapshot
+                // must not be the only fold this row gets,
+                // and live rows must not pile up closed.
+                synchronized(this) {
+                    if (sessionActive) {
+                        pruneLiveLocked(System.currentTimeMillis())
+                    }
+                }
             }
             udpSocket?.let { activeUdpSockets.remove(it) }
             runCatching { udpSocket?.close() }
@@ -638,7 +704,11 @@ object Connections {
         }
     }
 
-    private fun udpRelay(udp: DatagramSocket, relay: InetSocketAddress) {
+    private fun udpRelay(
+        udp: DatagramSocket,
+        relay: InetSocketAddress,
+        onUpstreamDeath: () -> Unit,
+    ) {
         val clientAddr = AtomicReference<InetSocketAddress?>(null)
         // Judge the relay by resolved address and port, not
         // InetSocketAddress equality: the SOCKS reply may
@@ -653,7 +723,15 @@ object Connections {
             while (!udp.isClosed) {
                 val packet = DatagramPacket(buf, buf.size)
                 val ok = runCatching { udp.receive(packet) }.isSuccess
-                if (!ok) break
+                if (!ok) {
+                    // Receive failure on a standing socket is
+                    // upstream death (ICMP refusal, relay
+                    // gone), not a quiet end: name it to the
+                    // association so it closes whole. A socket
+                    // closed by teardown is not death.
+                    if (!udp.isClosed) onUpstreamDeath()
+                    break
+                }
                 if (!sessionActive) break
                 val from = packet.socketAddress as? InetSocketAddress ?: continue
                 val fromRelay = from.port == relay.port &&
@@ -666,7 +744,13 @@ object Connections {
                         // domains. Copy before the buffer is
                         // reused; parse off the relay thread.
                         if (parsed.port == 53) observeDns(buf, parsed.payloadOffset, packet.length)
-                        countUdp(dest, parsed.host, parsed.port, down = packet.length.toLong())
+                        // Payload bytes only: the SOCKS UDP
+                        // header is tap framing, not traffic.
+                        countUdp(
+                            dest, parsed.host, parsed.port,
+                            down = (packet.length - parsed.payloadOffset)
+                                .coerceAtLeast(0).toLong(),
+                        )
                     }
                     runCatching {
                         udp.send(DatagramPacket(buf, packet.length, dest))
@@ -685,7 +769,11 @@ object Connections {
                     val parsed = udpDest(buf, packet.length)
                     if (parsed != null) {
                         EncryptedDns.noteAttempt(parsed.host, parsed.port)
-                        countUdp(from, parsed.host, parsed.port, up = packet.length.toLong())
+                        countUdp(
+                            from, parsed.host, parsed.port,
+                            up = (packet.length - parsed.payloadOffset)
+                                .coerceAtLeast(0).toLong(),
+                        )
                     }
                     runCatching {
                         udp.send(DatagramPacket(buf, packet.length, relay))
@@ -694,6 +782,9 @@ object Connections {
             }
         }, "connections-tap-udp").apply { isDaemon = true; start() }
     }
+
+    @Volatile
+    private var lastUdpPruneMs = 0L
 
     private fun countUdp(
         client: InetSocketAddress,
@@ -713,6 +804,13 @@ object Connections {
         // resurrect its row and totals.
         synchronized(this) {
             if (!sessionActive) return
+            // Throttled prune on the datagram road itself:
+            // idle UDP rows fold out even when no snapshot
+            // and no new destination arrives to trigger it.
+            if (now - lastUdpPruneMs >= 5_000L) {
+                lastUdpPruneMs = now
+                pruneLiveLocked(now)
+            }
             val existing = live[id]
             if (existing == null) {
                 pruneLiveLocked(now)
@@ -832,24 +930,65 @@ object Connections {
         else -> "?"
     }
 
+    /**
+     * Pure half-close verdict, unit-tested: expired when
+     * exactly one leg is done and the other leg has made
+     * no progress for the grace bound since the later of
+     * the done moment and its last progress.
+     */
+    internal fun halfCloseExpired(
+        downDone: Boolean,
+        upDone: Boolean,
+        downDoneAtMs: Long,
+        upDoneAtMs: Long,
+        lastDownProgressAtMs: Long,
+        lastUpProgressAtMs: Long,
+        nowMs: Long,
+        graceMs: Long = HALF_CLOSE_GRACE_MS,
+    ): Boolean {
+        if (downDone == upDone) return false
+        val since = if (downDone) {
+            maxOf(downDoneAtMs, lastUpProgressAtMs)
+        } else {
+            maxOf(upDoneAtMs, lastDownProgressAtMs)
+        }
+        return nowMs - since >= graceMs
+    }
+
     private fun copyCounted(
         input: InputStream,
         output: OutputStream,
         counter: AtomicLong,
         entry: Live,
         dnsInspector: TcpDnsInspector? = null,
+        otherDone: java.util.concurrent.atomic.AtomicBoolean? = null,
+        otherDoneAt: AtomicLong? = null,
     ) {
         val buf = ByteArray(32_768)
+        var lastProgressAt = System.currentTimeMillis()
         try {
             while (true) {
-                val read = input.read(buf)
+                val read = try {
+                    input.read(buf)
+                } catch (_: java.net.SocketTimeoutException) {
+                    // Poll tick: both legs standing means a
+                    // merely idle flow, re-read. One leg done
+                    // means this leg stands on progress grace.
+                    val now = System.currentTimeMillis()
+                    val expired = otherDone?.get() == true &&
+                        now - maxOf(
+                            otherDoneAt?.get() ?: 0L, lastProgressAt,
+                        ) >= HALF_CLOSE_GRACE_MS
+                    if (expired) break else continue
+                }
                 if (read < 0) break
                 if (read == 0) continue
                 output.write(buf, 0, read)
                 output.flush()
                 dnsInspector?.let { runCatching { it.feed(buf, read) } }
                 counter.addAndGet(read.toLong())
-                entry.lastSeenMs = System.currentTimeMillis()
+                lastProgressAt = System.currentTimeMillis()
+                entry.lastSeenMs = lastProgressAt
             }
         } catch (_: Exception) {
             // Peer closed; the caller half-closes the other leg.

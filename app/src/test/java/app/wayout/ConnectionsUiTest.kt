@@ -187,17 +187,23 @@ class ConnectionsUiTest {
         // rates are not in it, so a one-second tick cannot
         // remove and re-inflate the whole list on the main
         // thread and destroy the header under the finger.
-        assertTrue(main.contains("val baseStructure = buildString"))
+        assertTrue(main.contains("val baseStructure = listOf<Any?>("))
         assertTrue(main.contains("valueUpdaters"))
         assertTrue(main.contains("setTextIfChanged"))
         assertTrue(main.contains("tapExpandedSync = true"))
         assertFalse(main.contains("append(e.upTotal)"))
         assertFalse(main.contains("append(g.sentBytes)"))
-        // Rank swaps are not structure: the signature sorts
-        // by identity, so totals moving groups past each
-        // other update in place instead of rebuilding.
-        assertTrue(main.contains("shown.sortedBy { it.id }"))
-        assertTrue(main.contains("snapshot.groups.sortedBy { it.uid }"))
+        // Rank swaps are not structure: the signature is
+        // an order-independent membership hash with field
+        // separators inside each entry hash, so totals
+        // moving groups past each other update in place
+        // instead of rebuilding, and no sort or giant
+        // concatenated string runs per tick.
+        assertTrue(main.contains("entrySum += h"))
+        assertTrue(main.contains("entryXor = entryXor xor (h * 31L)"))
+        assertTrue(main.contains("groupXor = groupXor xor (h * 31L)"))
+        assertFalse(main.contains("shown.sortedBy { it.id }"))
+        assertFalse(main.contains("snapshot.groups.sortedBy { it.uid }"))
         // Chip style lands before the animation guard, so a
         // chip tapped mid-expand never reads stale.
         val styleAt = main.indexOf("styleFilters(protoCount(active), protoCount(closed))")
@@ -232,7 +238,9 @@ class ConnectionsUiTest {
         assertFalse(main.contains("wrapper.performHapticFeedback("))
         assertEquals(4, main.split("setOnClickListener {").size - 1)
         assertTrue(main.split("setHapticClickListener {").size - 1 >= 70)
-        assertEquals(4, main.split("playMainHaptic()").size - 1)
+        // Helper definition, click road, two switch roads
+        // and the sheet handle tap road.
+        assertEquals(5, main.split("playMainHaptic()").size - 1)
         assertTrue(main.contains("suppressHapticOnce = checkNow"))
         // Every window, fullscreen sheet and panel alike,
         // carries light bar icons exactly in light theme.
@@ -247,5 +255,86 @@ class ConnectionsUiTest {
         val decorAt = main.indexOf("val decor = target.decorView")
         val controllerAt = main.indexOf("val controller = target.insetsController")
         assertTrue(decorAt in 0 until controllerAt)
+    }
+
+    @Test
+    fun appLabelsFollowStandingLanguage() {
+        val main = source("java/app/wayout/MainActivity.kt")
+        // PackageManager labels can stay cached in the
+        // previous app locale across recreation: Persian
+        // app names stood in Connections after switching
+        // back to English (device report 2026-12-25).
+        // The label resource reads through a package
+        // context pinned to the standing locale.
+        val helper = main.substringAfter("private fun localizedAppLabel(")
+            .substringBefore("private fun localeTextDirection(")
+        assertTrue(helper.contains("L10n.localeFor(L10n.language)"))
+        assertTrue(helper.contains("config.setLocale(locale)"))
+        assertTrue(helper.contains("createPackageContext(info.packageName, 0)"))
+        assertTrue(helper.contains(".resources.getString(info.labelRes)"))
+        assertTrue(helper.contains("info.nonLocalizedLabel"))
+        // Connections and the per-app picker both ride
+        // the helper; no raw platform label stands.
+        assertTrue(main.split("localizedAppLabel(").size == 4)
+        assertFalse(main.contains("label = pm.getApplicationLabel(info)"))
+        // The identity cache key carries the language, so
+        // a Persian label can never serve English.
+        assertTrue(main.contains(
+            "val identityKey = L10n.language + \"\\u0000\" + group.packageName",
+        ))
+        assertTrue(main.contains("appIdentityCache.getOrPut(identityKey)"))
+    }
+
+    @Test
+    fun expandedPreservedOnTapAndTickStopsHidden() {
+        val main = source("java/app/wayout/MainActivity.kt")
+        val page = main.substringAfter("private fun buildConnectionsPage(")
+            .substringBefore("private inner class SpeedGaugeView")
+        // Expanded choice preserved at the tap, not at the
+        // next tick render the animation guard delays.
+        val tap = page.substringAfter("header.setHapticClickListener {")
+        assertTrue(tap.contains("preservedConnectionsExpanded.addAll(expandedApps)"))
+        // Tick stops hidden or stopped, restarts on tab
+        // select and on activity return.
+        assertTrue(page.contains("if (!activityStarted || !page.isShown) return@Runnable"))
+        assertTrue(page.contains("connectionsTickRestart = restart"))
+        assertTrue(main.contains("connectionsTickRestart?.invoke()"))
+        // Speed gauge animators stop on the hidden tab.
+        val gauge = main.substringAfter("private inner class SpeedGaugeView(")
+        assertTrue(gauge.contains("private var chainVisible = true"))
+        assertTrue(gauge.contains("override fun onVisibilityChanged("))
+        assertTrue(gauge.contains("override fun onWindowVisibilityChanged("))
+    }
+
+    @Test
+    fun persianAlignmentsLogicalAndDataIsolated() {
+        val main = source("java/app/wayout/MainActivity.kt")
+        val page = main.substringAfter("private fun buildConnectionsPage(")
+            .substringBefore("private inner class SpeedGaugeView")
+        // Totals and rates share one RTL isolate and the
+        // logical start anchor in both columns, first
+        // paint and tick updater alike: no LTR isolate
+        // stands anywhere on the page.
+        assertFalse(page.contains("L10n.isolate("))
+        assertTrue(page.split("TEXT_ALIGNMENT_VIEW_START").size >= 8)
+        assertTrue(page.contains("gravity = Gravity.START"))
+        // LTR data (package, destination, remote host)
+        // keeps LTR paragraph order anchored at the
+        // logical start; age and active count anchor at
+        // the logical end in the locale paragraph.
+        assertTrue(page.split("TEXT_DIRECTION_LTR").size == 4)
+        assertTrue(page.split("TEXT_ALIGNMENT_VIEW_END").size == 3)
+        assertTrue(page.contains("Gravity.END or Gravity.CENTER_VERTICAL"))
+        // App names carry no isolate; exit chip is one
+        // RTL unit centered in the locale paragraph.
+        assertTrue(page.contains("text = identity.second"))
+        assertTrue(page.contains("text = L10n.isolateRtl(exitChip)"))
+        // Footer mirrors as one centered row in Persian,
+        // label centered in the locale paragraph.
+        val footer = main.substringAfter("val footerText =")
+            .substringBefore("footer.addOnLayoutChangeListener")
+        assertTrue(footer.contains("View.LAYOUT_DIRECTION_RTL"))
+        assertTrue(footer.contains("TEXT_ALIGNMENT_CENTER"))
+        assertTrue(footer.contains("marginStart = layoutDp(6)"))
     }
 }

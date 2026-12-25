@@ -82,8 +82,22 @@
         android:resizeableActivity="true"
         android:extractNativeLibs="true"
         android:usesCleartextTraffic="false">
+        <!-- No android:localeConfig: it needs a
+             res/xml/locales_config.xml resource beside it,
+             and on its own it would offer WayOut in the
+             system per-app language picker while the in-app
+             choice in preferences still decides, so the
+             system pick would silently do nothing after
+             first launch. The in-app picker is the one
+             language road until both halves land together. -->
+        <!-- singleTop: a launcher tap or tile long-press
+             while MainActivity is already on top reuses it
+             instead of stacking a second main window. No
+             intent extras are read, so the reused instance
+             needs no onNewIntent handling. -->
         <activity
             android:name=".MainActivity"
+            android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:icon="@mipmap/ic_launcher"

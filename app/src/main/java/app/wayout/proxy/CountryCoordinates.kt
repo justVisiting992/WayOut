@@ -4,26 +4,34 @@ package app.wayout.proxy
 
 import app.wayout.engine.GpsSpoofPolicy
 import app.wayout.engine.GpsSpoofPolicy.Point
+import java.util.Locale
 
 /**
  * Country code to the point GPS spoofing claims for that
- * country: the capital city, rounded to four decimals, a
- * fixed public fact per code. WayOut proves an exit
- * country only, never a city it can trust, so the capital
- * is the honest country level point and the settings text
- * says exactly that. No jitter: a point that wanders is a
- * new design decision with a fingerprinting trade off,
- * not something copied from the studied reference, which
- * pushes one fixed point. Coverage is judged against
- * CountryNames: every code with a capital stands here;
- * codes with no capital and no standing population point
- * (Antarctica, Bouvet Island, Heard Island, the French
- * Southern Territories, the US Minor Outlying Islands)
- * and EU, which no trace proves, read back null and the
- * reconcile stands down by name. A guessed point, or the
- * selected pool point, is never substituted. Lookup is
- * case-insensitive like CountryNames; an unknown code is
- * null, never a guessed place.
+ * country. The point is the capital where a country has
+ * one settled capital, and otherwise its seat of
+ * government, administrative centre or principal
+ * settlement: Switzerland and Bolivia have no single
+ * capital in law, South Africa has three, and several
+ * territories here have an administrative centre rather
+ * than a capital at all. Coordinates are rounded to four
+ * decimals and are a country level claim, not a surveyed
+ * address. WayOut proves an exit country only, never a
+ * city it can trust, so this is the honest country level
+ * point and the settings text says exactly that. No
+ * jitter: a point that wanders is a new design decision
+ * with a fingerprinting trade off, not something copied
+ * from the studied reference, which pushes one fixed
+ * point. Coverage is judged against CountryNames: every
+ * code with a capital or standing settlement point stands
+ * here; codes with neither (Antarctica, Bouvet Island,
+ * Heard Island, the French Southern Territories, the US
+ * Minor Outlying Islands) and EU, which no trace proves,
+ * read back null and the reconcile stands down by name. A
+ * guessed point, or the selected pool point, is never
+ * substituted. Lookup trims, folds case in the root
+ * locale and reads the UK alias as GB, like Countries;
+ * an unknown code is null, never a guessed place.
  */
 object CountryCoordinates {
 
@@ -275,9 +283,12 @@ object CountryCoordinates {
         "ZW" to Point(-17.8252, 31.0535),
     )
 
-    /** The capital point for a code, or null when the table carries none. */
+    /** The country point for a code, or null when the table carries none. */
     fun pointOf(code: String): GpsSpoofPolicy.Point? =
-        POINTS[code.trim().uppercase()]
+        POINTS[
+            code.trim().uppercase(Locale.ROOT)
+                .let { if (it == "UK") "GB" else it },
+        ]
 
     /** Every code the table carries, for the preset picker and coverage tests. */
     fun codes(): Set<String> = POINTS.keys

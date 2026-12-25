@@ -56,6 +56,14 @@ object L10n {
     var language: String = ENGLISH
         private set
 
+    // load and save race in real life: the activity wraps its
+    // base context while the VPN service loads for its
+    // notification, and a first-launch load persisting its
+    // system result must never overwrite a manual save that
+    // landed between its read and its write. One lock makes
+    // read, resolve, persist and the standing value atomic.
+    private val languageLock = Any()
+
     val isFa: Boolean get() = language == PERSIAN
 
     /** Display font road: Persian Vazirmatn, Chinese and Russian platform sans. */
@@ -69,50 +77,68 @@ object L10n {
     /**
      * Pure resolution, unit-tested: a saved manual choice always
      * wins; with none saved, the primary system locale decides.
+     * Tags are read the way platforms actually hand them over:
+     * any case, underscore or hyphen separators, a region or
+     * extension after the language, and the ISO 639-2/3 codes
+     * (fas and per, rus, zho and chi, eng) beside the two
+     * letter forms, so a saved "FA", "fa_IR" or "fas" is the
+     * Persian choice it plainly is instead of English.
      * Persian in any variant opens Persian, Russian opens
-     * Russian, Simplified Chinese (zh-Hans, or zh in CN, SG or
-     * MY) opens Chinese. Traditional Chinese (zh-Hant, TW, HK,
-     * MO) and everything else open English: the app ships
-     * Simplified only and never claims a script it does not
-     * carry. A bare zh with no script or region is Simplified,
-     * the common Android default for that tag.
+     * Russian. For Chinese the script subtag decides first:
+     * zh-Hans opens Chinese even in a Traditional region, and
+     * zh-Hant opens English even in a Simplified one, because
+     * the app ships Simplified only and never claims a script
+     * it does not carry. With no script subtag, zh in TW, HK
+     * or MO is Traditional and opens English; zh anywhere
+     * else, and a bare zh, the common Android default for
+     * that tag, open Chinese. A blank saved value is no
+     * choice at all and falls through to the system tag; a
+     * saved choice this app does not carry opens English and
+     * still wins over the system.
      */
     fun resolveLanguage(saved: String?, systemLanguage: String?): String {
-        if (saved != null) {
-            return if (saved in SUPPORTED) saved else ENGLISH
+        val savedTag = normalizeTag(saved)
+        if (savedTag.isNotEmpty()) {
+            return languageOfTag(savedTag) ?: ENGLISH
         }
-        val tag = systemLanguage?.lowercase(Locale.ROOT)
-            ?.replace('_', '-')?.trim().orEmpty()
-        val primary = tag.substringBefore('-')
-        return when {
-            primary == PERSIAN || primary == "fas" -> PERSIAN
-            primary == RUSSIAN -> RUSSIAN
-            primary == CHINESE -> {
-                val parts = tag.split('-')
-                when {
-                    "hant" in parts -> ENGLISH
-                    parts.any { it in setOf("tw", "hk", "mo") } -> ENGLISH
-                    else -> CHINESE
-                }
+        return languageOfTag(normalizeTag(systemLanguage)) ?: ENGLISH
+    }
+
+    private fun normalizeTag(raw: String?): String =
+        raw?.trim()?.lowercase(Locale.ROOT)
+            ?.replace('_', '-')?.replace(" ", "").orEmpty()
+
+    /** The app language one normalized tag names, or null. */
+    private fun languageOfTag(tag: String): String? {
+        val parts = tag.split('-').filter { it.isNotEmpty() }
+        return when (parts.firstOrNull()) {
+            PERSIAN, "fas", "per" -> PERSIAN
+            RUSSIAN, "rus" -> RUSSIAN
+            ENGLISH, "eng" -> ENGLISH
+            CHINESE, "zho", "chi" -> when {
+                "hans" in parts -> CHINESE
+                "hant" in parts -> ENGLISH
+                parts.any { it in setOf("tw", "hk", "mo") } -> ENGLISH
+                else -> CHINESE
             }
-            else -> ENGLISH
+            else -> null
         }
     }
 
     /** The platform locale one app language wears. */
-    fun localeFor(lang: String): Locale = when (lang) {
+    fun localeFor(lang: String): Locale = when (resolveLanguage(lang, null)) {
         PERSIAN -> Locale(PERSIAN)
         CHINESE -> Locale.SIMPLIFIED_CHINESE
         RUSSIAN -> Locale(RUSSIAN)
         else -> Locale(ENGLISH)
     }
 
-    fun load(context: Context): String {
+    fun load(context: Context): String = synchronized(languageLock) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val saved = prefs.safeString(KEY_LANGUAGE, null)
-        if (saved != null) {
+        if (!saved.isNullOrBlank()) {
             language = resolveLanguage(saved, null)
-            return language
+            return@synchronized language
         }
         // First launch, no manual choice yet: the standard
         // platform road is the primary locale of the system
@@ -120,29 +146,39 @@ object L10n {
         // API 24 and up; the app floor is API 29). The result is
         // persisted so the first-launch language is stable, and
         // save() overwrites it the moment the user chooses.
+        // The whole read, resolve and persist runs under the
+        // lock above, so a concurrent save cannot be undone
+        // by a first-launch result resolved from a stale read.
         val locales = context.resources.configuration.locales
         val systemLanguage = if (locales.isEmpty) null else locales[0].toLanguageTag()
         language = resolveLanguage(null, systemLanguage)
         prefs.edit().putString(KEY_LANGUAGE, language).apply()
-        return language
+        language
     }
 
     fun save(context: Context, lang: String) {
-        language = if (lang in SUPPORTED) lang else ENGLISH
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_LANGUAGE, language).apply()
+        synchronized(languageLock) {
+            language = resolveLanguage(lang, null)
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LANGUAGE, language).apply()
+        }
     }
 
     /**
      * Wrap a base context in the chosen locale, so layout
      * direction, resource qualifiers (values-fa theme with the
      * Vazirmatn font family) and platform country names follow
-     * the in-app choice instead of the phone's language.
+     * the in-app choice instead of the phone's language. The
+     * process default locale is deliberately not mutated:
+     * that global belongs to the phone, every WayOut road
+     * that needs the app language names it explicitly
+     * (localeFor, the tables below), and a silent setDefault
+     * here changed formatting and casing in code that never
+     * asked for the app language.
      */
     fun wrap(base: Context): Context {
         load(base)
         val locale = localeFor(language)
-        Locale.setDefault(locale)
         val config = Configuration(base.resources.configuration)
         config.setLocale(locale)
         config.setLayoutDirection(locale)
@@ -157,20 +193,34 @@ object L10n {
      */
     fun countryName(code: String, english: String): String {
         if (language == ENGLISH) return english
-        val name = Locale("", code.uppercase())
-            .getDisplayCountry(localeFor(language))
-        return if (name.isNullOrBlank() ||
-            name.equals(code, ignoreCase = true)
-        ) english else name
+        return countryNameIn(code, language, english)
     }
 
-    /** Country name in a named language, for pattern builders. */
-    private fun countryNameIn(code: String, lang: String): String {
-        val name = Locale("", code.uppercase())
+    /**
+     * Country name in a named language, for pattern builders:
+     * the named language decides, never the standing one, so
+     * a Persian sentence built while another language stands
+     * still names its countries in Persian. The code is
+     * trimmed, case-folded in the root locale and the UK
+     * alias reads as GB, the code the platform data carries.
+     * An unknown code falls back to [fallback], by default
+     * the normalized code itself.
+     */
+    internal fun countryNameIn(
+        code: String,
+        lang: String,
+        fallback: String = code.trim().uppercase(Locale.ROOT),
+    ): String {
+        val normalized = code.trim().uppercase(Locale.ROOT)
+            .let { if (it == "UK") "GB" else it }
+        if (normalized.length != 2 || !normalized.all { it in 'A'..'Z' }) {
+            return fallback
+        }
+        val name = Locale("", normalized)
             .getDisplayCountry(localeFor(lang))
         return if (name.isNullOrBlank() ||
-            name.equals(code, ignoreCase = true)
-        ) code else name
+            name.equals(normalized, ignoreCase = true)
+        ) fallback else name
     }
 
     /** Persian digits for counts in prose; technical values keep Latin digits. */
@@ -183,52 +233,101 @@ object L10n {
      * sign, then Persian number, then English unit). The
      * LTR isolate keeps that visual order inside the RTL
      * paragraph; without it bidi puts the unit before the
-     * number. English mode passes the string through.
+     * number. A Unicode minus is read as the sign it is and
+     * a thousands comma between digits takes the Persian
+     * separator, so a signed or grouped value localizes the
+     * same way a plain one does. Other languages pass the
+     * string through.
      */
-    fun counter(text: String): String {
-        if (!isFa) return text
-        return "\u2066" + faNum(text).replace('.', '٫') + "\u2069"
+    fun counter(text: String): String = counter(text, language)
+
+    internal fun counter(text: String, lang: String): String {
+        if (resolveLanguage(lang, null) != PERSIAN) return text
+        val grouped = text.replace('\u2212', '-')
+            .replace(Regex("""(?<=\d),(?=\d)"""), "\u066c")
+        return "\u2066" + faNum(grouped).replace('.', '\u066b') + "\u2069"
     }
 
     /** A count in prose digits: Persian digits in Persian. */
-    fun count(n: Int): String =
-        if (isFa) faNum(n.toString()) else n.toString()
+    fun count(n: Int): String = count(n, language)
+
+    internal fun count(n: Int, lang: String): String =
+        if (resolveLanguage(lang, null) == PERSIAN) {
+            faNum(n.toString())
+        } else {
+            n.toString()
+        }
 
     /**
      * A gauge percent as one localized unit. Persian
      * reads the percent sign first with Persian digits;
      * the raw Latin form stood unlocalized on line 3 in
      * every language and its sign jumped sides in RTL.
+     * A negative percent keeps its sign at the very front,
+     * before the percent sign, instead of stranding it
+     * between the sign and the digits.
      */
-    fun percent(n: Int): String = when (language) {
-        PERSIAN -> "\u066a" + faNum(n.toString())
-        else -> "$n%"
-    }
+    fun percent(n: Int): String = percent(n, language)
+
+    internal fun percent(n: Int, lang: String): String =
+        if (resolveLanguage(lang, null) == PERSIAN) {
+            if (n < 0) {
+                "-\u066a" + faNum(n.toString().drop(1))
+            } else {
+                "\u066a" + faNum(n.toString())
+            }
+        } else {
+            "$n%"
+        }
 
     /** A canvas gauge number: localized digits, no isolate. */
-    fun gaugeNumber(text: String): String =
-        if (isFa) faNum(text).replace('.', '\u066b') else text
+    fun gaugeNumber(text: String): String = gaugeNumber(text, language)
 
-    /** A short age: 5s, 3m, 2h in the standing language. */
-    fun ago(seconds: Long): String = when {
-        seconds < 5 -> t("Just now")
-        seconds < 60 -> when (language) {
-            PERSIAN -> faNum(seconds.toString()) + " \u062b\u0627\u0646\u06cc\u0647"
-            CHINESE -> "$seconds \u79d2"
-            RUSSIAN -> "$seconds \u0441"
-            else -> "${seconds}s"
+    internal fun gaugeNumber(text: String, lang: String): String =
+        if (resolveLanguage(lang, null) == PERSIAN) {
+            val grouped = text.replace('\u2212', '-')
+                .replace(Regex("""(?<=\d),(?=\d)"""), "\u066c")
+            faNum(grouped).replace('.', '\u066b')
+        } else {
+            text
         }
-        seconds < 3600 -> when (language) {
-            PERSIAN -> faNum((seconds / 60).toString()) + " \u062f\u0642\u06cc\u0642\u0647"
-            CHINESE -> "${seconds / 60} \u5206\u949f"
-            RUSSIAN -> "${seconds / 60} \u043c\u0438\u043d"
-            else -> "${seconds / 60}m"
-        }
-        else -> when (language) {
-            PERSIAN -> faNum((seconds / 3600).toString()) + " \u0633\u0627\u0639\u062a"
-            CHINESE -> "${seconds / 3600} \u5c0f\u65f6"
-            RUSSIAN -> "${seconds / 3600} \u0447"
-            else -> "${seconds / 3600}h"
+
+    /**
+     * A short age in the standing language: 5s, 3m, 2h, then
+     * whole days, so a three day old stamp never reads as
+     * 72h. A negative age is clock skew, not a duration, and
+     * reads as just now like any age under five seconds.
+     */
+    fun ago(seconds: Long): String = ago(seconds, language)
+
+    internal fun ago(seconds: Long, lang: String): String {
+        val standing = resolveLanguage(lang, null)
+        return when {
+            seconds < 5 -> translate("Just now", standing)
+            seconds < 60 -> when (standing) {
+                PERSIAN -> faNum(seconds.toString()) + " \u062b\u0627\u0646\u06cc\u0647"
+                CHINESE -> "$seconds \u79d2"
+                RUSSIAN -> "$seconds \u0441"
+                else -> "${seconds}s"
+            }
+            seconds < 3600 -> when (standing) {
+                PERSIAN -> faNum((seconds / 60).toString()) + " \u062f\u0642\u06cc\u0642\u0647"
+                CHINESE -> "${seconds / 60} \u5206\u949f"
+                RUSSIAN -> "${seconds / 60} \u043c\u0438\u043d"
+                else -> "${seconds / 60}m"
+            }
+            seconds < 86_400 -> when (standing) {
+                PERSIAN -> faNum((seconds / 3600).toString()) + " \u0633\u0627\u0639\u062a"
+                CHINESE -> "${seconds / 3600} \u5c0f\u65f6"
+                RUSSIAN -> "${seconds / 3600} \u0447"
+                else -> "${seconds / 3600}h"
+            }
+            else -> when (standing) {
+                PERSIAN -> faNum((seconds / 86_400).toString()) + " \u0631\u0648\u0632"
+                CHINESE -> "${seconds / 86_400} \u5929"
+                RUSSIAN -> "${seconds / 86_400} \u0434"
+                else -> "${seconds / 86_400}d"
+            }
         }
     }
 
@@ -255,14 +354,19 @@ object L10n {
      * table's keys, so a new string cannot ship translated
      * in one language and English in another.
      */
-    internal fun tableKeys(lang: String): Set<String> = when (lang) {
-        PERSIAN -> FA.keys
-        CHINESE -> ZH.keys
-        RUSSIAN -> RU.keys
-        else -> emptySet()
-    }
+    internal fun tableKeys(lang: String): Set<String> = table(lang).keys
 
-    internal fun translate(text: String, lang: String): String {
+    /** The fixed table itself, for the completeness test. */
+    internal fun table(lang: String): Map<String, String> =
+        when (resolveLanguage(lang, null)) {
+            PERSIAN -> FA
+            CHINESE -> ZH
+            RUSSIAN -> RU
+            else -> emptyMap()
+        }
+
+    internal fun translate(text: String, rawLang: String): String {
+        val lang = resolveLanguage(rawLang, null)
         if (lang == ENGLISH || text.isEmpty()) return text
         val table = when (lang) {
             PERSIAN -> FA
@@ -327,6 +431,10 @@ object L10n {
             "خط‌های نامعتبر: ${m.groupValues[1]} و ${faNum(m.groupValues[2])} تای دیگر"
         },
         Regex("""Invalid lines: (.+)""") to { m -> "خط‌های نامعتبر: ${m.groupValues[1]}" },
+        Regex("""Warning lines: (.+) and (\d+) more""") to { m ->
+            "خط‌های دارای هشدار: ${m.groupValues[1]} و ${faNum(m.groupValues[2])} تای دیگر"
+        },
+        Regex("""Warning lines: (.+)""") to { m -> "خط‌های دارای هشدار: ${m.groupValues[1]}" },
         Regex("""\+(\d+) more""") to { m -> "+${faNum(m.groupValues[1])} مورد دیگر" },
         Regex("""1 valid entry""") to { "۱ مورد معتبر" },
         Regex("""(\d+) valid entries""") to { m -> "${faNum(m.groupValues[1])} مورد معتبر" },
@@ -334,10 +442,10 @@ object L10n {
         Regex("""(\d+) configs in list""") to { m -> "${faNum(m.groupValues[1])} کانفیگ در فهرست" },
         Regex("""(\d+) configs""") to { m -> "${faNum(m.groupValues[1])} کانفیگ" },
         Regex("""1 config""") to { "۱ کانفیگ" },
-        Regex("""Show more apps \((\d+) more\)""") to { m -> "نمایش برنامه‌های بیشتر (${m.groupValues[1]} تای دیگر)" },
-        Regex("""Show more countries \((\d+) more\)""") to { m -> "نمایش کشورهای بیشتر (${m.groupValues[1]} تای دیگر)" },
-        Regex("""Fraud score (\d+)""") to { m -> "امتیاز تقلب ${m.groupValues[1]}" },
-        Regex("""(\d+) flagged""") to { m -> "${m.groupValues[1]} مورد علامت خورده" },
+        Regex("""Show more apps \((\d+) more\)""") to { m -> "نمایش برنامه‌های بیشتر (${faNum(m.groupValues[1])} تای دیگر)" },
+        Regex("""Show more countries \((\d+) more\)""") to { m -> "نمایش کشورهای بیشتر (${faNum(m.groupValues[1])} تای دیگر)" },
+        Regex("""Fraud score (\d+)""") to { m -> "امتیاز تقلب ${faNum(m.groupValues[1])}" },
+        Regex("""(\d+) flagged""") to { m -> "${faNum(m.groupValues[1])} مورد علامت خورده" },
         Regex("""Port must be 1 to 65535, not (\d+) or (\d+)""") to { m ->
             "پورت باید بین 1 تا 65535 باشد، به‌جز ${m.groupValues[1]} و ${m.groupValues[2]}"
         },
@@ -388,34 +496,34 @@ object L10n {
         // Engine narration and status lines with values inside.
         Regex("""Downloading routing data: (.+)""") to { m -> "در حال دانلود داده‌های مسیریابی: ${m.groupValues[1]}" },
         Regex("""Exit is in ([A-Z]{2}), not ([A-Z]{2})""") to { m ->
-            "خروجی در ${countryName(m.groupValues[1], m.groupValues[1])} است، نه ${countryName(m.groupValues[2], m.groupValues[2])}"
+            "خروجی در ${countryNameIn(m.groupValues[1], PERSIAN)} است، نه ${countryNameIn(m.groupValues[2], PERSIAN)}"
         },
         Regex("""Exit is in ([A-Z]{2}), not ([A-Z]{2}), checking next""") to { m ->
-            "خروجی در ${countryName(m.groupValues[1], m.groupValues[1])} است، نه ${countryName(m.groupValues[2], m.groupValues[2])}؛ بعدی بررسی می‌شود"
+            "خروجی در ${countryNameIn(m.groupValues[1], PERSIAN)} است، نه ${countryNameIn(m.groupValues[2], PERSIAN)}؛ بعدی بررسی می‌شود"
         },
         Regex("""Config named ([A-Z]{2}), exit is in ([A-Z]{2})""") to { m ->
-            "اسم کانفیگ ${countryName(m.groupValues[1], m.groupValues[1])} است، ولی خروجی در ${countryName(m.groupValues[2], m.groupValues[2])} است"
+            "اسم کانفیگ ${countryNameIn(m.groupValues[1], PERSIAN)} است، ولی خروجی در ${countryNameIn(m.groupValues[2], PERSIAN)} است"
         },
         // Subscription add/update results.
         Regex("""Already added: (.+) \((\d+) configs\)""") to { m ->
-            "«${m.groupValues[1]}» از قبل هست (${m.groupValues[2]} کانفیگ)"
+            "«${m.groupValues[1]}» از قبل هست (${faNum(m.groupValues[2])} کانفیگ)"
         },
         Regex("""Already added: (.+)""") to { m -> "«${m.groupValues[1]}» از قبل هست" },
         Regex("""Config added: (.+)""") to { m -> "کانفیگ اضافه شد: ${m.groupValues[1]}" },
-        Regex("""List added: (\d+) configs""") to { m -> "فهرست اضافه شد: ${m.groupValues[1]} کانفیگ" },
+        Regex("""List added: (\d+) configs""") to { m -> "فهرست اضافه شد: ${faNum(m.groupValues[1])} کانفیگ" },
         Regex("""Subscription added: (.+) \((\d+) configs\)""") to { m ->
-            "اشتراک «${m.groupValues[1]}» اضافه شد (${m.groupValues[2]} کانفیگ)"
+            "اشتراک «${m.groupValues[1]}» اضافه شد (${faNum(m.groupValues[2])} کانفیگ)"
         },
         Regex("""Subscription updated: (.+) \((\d+) configs\)""") to { m ->
-            "اشتراک «${m.groupValues[1]}» به‌روز شد (${m.groupValues[2]} کانفیگ)"
+            "اشتراک «${m.groupValues[1]}» به‌روز شد (${faNum(m.groupValues[2])} کانفیگ)"
         },
         Regex("""Update failed, cache kept: (.+) \((\d+) configs\)""") to { m ->
-            "اشتراک «${m.groupValues[1]}» به‌روز نشد، نسخه ذخیره‌شده ماند (${m.groupValues[2]} کانفیگ)"
+            "اشتراک «${m.groupValues[1]}» به‌روز نشد، نسخه ذخیره‌شده ماند (${faNum(m.groupValues[2])} کانفیگ)"
         },
         Regex("""Could not fetch subscription: (.+)""") to { m -> "اشتراک گرفته نشد: ${m.groupValues[1]}" },
         Regex("""One link failed: (.+)""") to { m -> "یک لینک نشد: ${m.groupValues[1]}" },
         Regex("""Only the first (\d+) links were added""") to { m ->
-            "فقط ${m.groupValues[1]} لینک اول اضافه شد"
+            "فقط ${faNum(m.groupValues[1])} لینک اول اضافه شد"
         },
     )
 
@@ -426,6 +534,10 @@ object L10n {
             "无效行：${m.groupValues[1]}，还有 ${m.groupValues[2]} 行"
         },
         Regex("""Invalid lines: (.+)""") to { m -> "无效行：${m.groupValues[1]}" },
+        Regex("""Warning lines: (.+) and (\d+) more""") to { m ->
+            "警告行：${m.groupValues[1]}，还有 ${m.groupValues[2]} 行"
+        },
+        Regex("""Warning lines: (.+)""") to { m -> "警告行：${m.groupValues[1]}" },
         Regex("""\+(\d+) more""") to { m -> "还有 ${m.groupValues[1]} 个" },
         Regex("""1 valid entry""") to { "1 条有效" },
         Regex("""(\d+) valid entries""") to { m -> "${m.groupValues[1]} 条有效" },
@@ -515,10 +627,22 @@ object L10n {
         },
     )
 
-    /** Russian count word: 1 конфиг, 3 конфига, 12 конфигов. */
-    private fun ruCount(n: Int, one: String, few: String, many: String): String {
-        val mod100 = n % 100
-        val mod10 = n % 10
+    /**
+     * Russian count word: 1 конфиг, 3 конфига, 12 конфигов.
+     * The count arrives as the digit string the pattern
+     * matched, which user data can make longer than an Int
+     * holds; parsing it whole crashed translation on a huge
+     * count. Plural agreement only ever reads the last two
+     * digits, so those are all that is parsed.
+     */
+    private fun ruCount(
+        digits: String,
+        one: String,
+        few: String,
+        many: String,
+    ): String {
+        val mod100 = digits.takeLast(2).toIntOrNull() ?: 0
+        val mod10 = digits.takeLast(1).toIntOrNull() ?: 0
         return when {
             mod100 in 11..14 -> many
             mod10 == 1 -> one
@@ -528,7 +652,7 @@ object L10n {
     }
 
     private fun ruConfigs(n: String): String =
-        "$n ${ruCount(n.toIntOrNull() ?: 0, "конфиг", "конфига", "конфигов")}"
+        "$n ${ruCount(n, "конфиг", "конфига", "конфигов")}"
 
     // Russian dynamic sentences, rebuilt in Russian word
     // order with real plural agreement on every count.
@@ -537,15 +661,21 @@ object L10n {
             "Неверные строки: ${m.groupValues[1]} и ещё ${m.groupValues[2]}"
         },
         Regex("""Invalid lines: (.+)""") to { m -> "Неверные строки: ${m.groupValues[1]}" },
+        Regex("""Warning lines: (.+) and (\d+) more""") to { m ->
+            "Строки с предупреждением: ${m.groupValues[1]} и ещё ${m.groupValues[2]}"
+        },
+        Regex("""Warning lines: (.+)""") to { m ->
+            "Строки с предупреждением: ${m.groupValues[1]}"
+        },
         Regex("""\+(\d+) more""") to { m -> "ещё ${m.groupValues[1]}" },
         Regex("""1 valid entry""") to { "1 верная запись" },
         Regex("""(\d+) valid entries""") to { m ->
             val n = m.groupValues[1]
-            "$n ${ruCount(n.toInt(), "верная запись", "верные записи", "верных записей")}"
+            "$n ${ruCount(n, "верная запись", "верные записи", "верных записей")}"
         },
         Regex("""(\d+) selected""") to { m ->
             val n = m.groupValues[1]
-            "Выбрано: $n ${ruCount(n.toInt(), "приложение", "приложения", "приложений")}"
+            "Выбрано: $n ${ruCount(n, "приложение", "приложения", "приложений")}"
         },
         Regex("""(\d+) configs in list""") to { m -> "В списке ${ruConfigs(m.groupValues[1])}" },
         Regex("""(\d+) configs""") to { m -> ruConfigs(m.groupValues[1]) },
@@ -555,7 +685,7 @@ object L10n {
         Regex("""Fraud score (\d+)""") to { m -> "Оценка мошенничества: ${m.groupValues[1]}" },
         Regex("""(\d+) flagged""") to { m ->
             val n = m.groupValues[1]
-            "$n ${ruCount(n.toInt(), "отметка", "отметки", "отметок")}"
+            "$n ${ruCount(n, "отметка", "отметки", "отметок")}"
         },
         Regex("""Port must be 1 to 65535, not (\d+) or (\d+)""") to { m ->
             "Порт должен быть от 1 до 65535, кроме ${m.groupValues[1]} и ${m.groupValues[2]}"
@@ -633,7 +763,7 @@ object L10n {
         Regex("""One link failed: (.+)""") to { m -> "Одна ссылка не сработала: ${m.groupValues[1]}" },
         Regex("""Only the first (\d+) links were added""") to { m ->
             val n = m.groupValues[1]
-            "Добавлены только первые $n ${ruCount(n.toInt(), "ссылка", "ссылки", "ссылок")}"
+            "Добавлены только первые $n ${ruCount(n, "ссылка", "ссылки", "ссылок")}"
         },
     )
 
@@ -2399,57 +2529,54 @@ object L10n {
         "Fresh list unavailable, using built-in list" to "Свежий список недоступен, беру встроенный",
         "List fetch failed, retrying" to "Не удалось получить список, пробую ещё раз",
     )
-    // Long explanations with interpolated ports, matched by shape.
+    // Long explanations with interpolated ports, matched
+    // whole and exact, ports captured. The old prefix shape
+    // matched any text starting with these sentences, then
+    // silently dropped whatever followed and printed blank
+    // ports when the port sentence was absent. Anchored
+    // whole, a wording change, an added sentence or a
+    // missing port makes the pattern not match at all, and
+    // the English source stands complete instead of a stale
+    // translation with pieces missing.
+    // Persian long explanations, exact shape above.
     private val LONG_PATTERNS: List<Pair<Regex, (MatchResult) -> String>> = listOf(
-        Regex("""Iranian and local sites and addresses open directly.*""", RegexOption.DOT_MATCHES_ALL) to { m ->
-            val ports = Regex("""ports on this phone, (\d+) for the full connection and (\d+)""")
-                .find(m.value)
-            val full = ports?.groupValues?.get(1) ?: ""
-            val entry = ports?.groupValues?.get(2) ?: ""
-            "سایت‌ها و نشانی‌های ایرانی و محلی مستقیم باز می‌شوند و ترافیک BitTorrent هم همین‌طور. تبلیغات بسته‌اند و UDP روی پورت 443 هم بسته است. اسم سایت‌های مستقیم را DNS خود گوشی مستقیم حل می‌کند و اسم‌های دیگر از داخل اتصال حل می‌شوند. بقیه از اتصال شما می‌رود. تغییرات از اتصال بعدی یا تعویض خروجی بعدی اعمال می‌شوند. محدودیت: WayOut روی این گوشی دو پورت SOCKS محلی دارد، $full برای اتصال کامل و $entry فقط برای ورودی، هر دو بدون رمز. برنامهٔ دیگری که پورت را بداند می‌تواند مستقیم به آن وصل شود و از مسیریابی رد شود؛ پورت ورودی از کانفیگ خروجی شما هم رد می‌شود."
+        Regex(
+            """Iranian and local sites and addresses open directly, and so does BitTorrent traffic\. Ads are blocked, and UDP to port 443 is blocked\. Names for the direct sites are resolved by this phone's own DNS, directly; other names are resolved through your connection\. The rest goes through your connection\. Changes apply on the next connection or exit switch\. Limit: WayOut listens on two local SOCKS ports on this phone, (\d+) for the full connection and (\d+) for the entry alone, both with no password\. Another app that knows a port can dial it directly and skip routing, and the entry port also skips your exit config\.""",
+        ) to { m ->
+            "سایت‌ها و نشانی‌های ایرانی و محلی مستقیم باز می‌شوند و ترافیک BitTorrent هم همین‌طور. تبلیغات بسته‌اند و UDP روی پورت 443 هم بسته است. اسم سایت‌های مستقیم را DNS خود گوشی مستقیم حل می‌کند و اسم‌های دیگر از داخل اتصال حل می‌شوند. بقیه از اتصال شما می‌رود. تغییرات از اتصال بعدی یا تعویض خروجی بعدی اعمال می‌شوند. محدودیت: WayOut روی این گوشی دو پورت SOCKS محلی دارد، ${m.groupValues[1]} برای اتصال کامل و ${m.groupValues[2]} فقط برای ورودی، هر دو بدون رمز. برنامهٔ دیگری که پورت را بداند می‌تواند مستقیم به آن وصل شود و از مسیریابی رد شود؛ پورت ورودی از کانفیگ خروجی شما هم رد می‌شود."
         },
-        Regex("""Choose which apps use WayOut\..*""", RegexOption.DOT_MATCHES_ALL) to { m ->
-            val ports = Regex("""ports on this phone, (\d+) for the full connection and (\d+)""")
-                .find(m.value)
-            val full = ports?.groupValues?.get(1) ?: ""
-            val entry = ports?.groupValues?.get(2) ?: ""
-            "انتخاب کنید کدام برنامه‌ها از WayOut استفاده کنند. تغییرات از اتصال بعدی اعمال می‌شوند. محدودیت: WayOut روی این گوشی دو پورت SOCKS محلی دارد، $full برای اتصال کامل و $entry فقط برای ورودی، هر دو بدون رمز. برنامهٔ دیگری که پورت را بداند می‌تواند مستقیم از آن استفاده کند و از این انتخاب‌ها رد شود؛ پورت ورودی از کانفیگ خروجی شما هم رد می‌شود."
+        Regex(
+            """Choose which apps use WayOut\. Changes apply on the next connection\. Limit: WayOut listens on two local SOCKS ports on this phone, (\d+) for the full connection and (\d+) for the entry alone, both with no password\. Another app that knows a port can use it directly and skip these choices, and the entry port also skips your exit config\.""",
+        ) to { m ->
+            "انتخاب کنید کدام برنامه‌ها از WayOut استفاده کنند. تغییرات از اتصال بعدی اعمال می‌شوند. محدودیت: WayOut روی این گوشی دو پورت SOCKS محلی دارد، ${m.groupValues[1]} برای اتصال کامل و ${m.groupValues[2]} فقط برای ورودی، هر دو بدون رمز. برنامهٔ دیگری که پورت را بداند می‌تواند مستقیم از آن استفاده کند و از این انتخاب‌ها رد شود؛ پورت ورودی از کانفیگ خروجی شما هم رد می‌شود."
         },
     )
 
-    // Long explanations in Chinese, same two shapes.
+    // Chinese long explanations, same exact shapes.
     private val LONG_PATTERNS_ZH: List<Pair<Regex, (MatchResult) -> String>> = listOf(
-        Regex("""Iranian and local sites and addresses open directly.*""", RegexOption.DOT_MATCHES_ALL) to { m ->
-            val ports = Regex("""ports on this phone, (\d+) for the full connection and (\d+)""")
-                .find(m.value)
-            val full = ports?.groupValues?.get(1) ?: ""
-            val entry = ports?.groupValues?.get(2) ?: ""
-            "伊朗和本地的网站与地址会直连，BitTorrent 流量也是。广告会被拦下，443 端口的 UDP 也会被拦。直连网站的域名由手机自己的 DNS 直接解析，其他域名在连接内解析。其余流量走你的连接。改动会在下次连接或下次切换出口时生效。限制：WayOut 在这台手机上开了两个本地 SOCKS 端口，$full 是完整连接，$entry 只有入口，两个都没有密码。知道端口的其他应用可以直接连上，绕过分流规则；入口端口还会跳过你的出口配置。"
+        Regex(
+            """Iranian and local sites and addresses open directly, and so does BitTorrent traffic\. Ads are blocked, and UDP to port 443 is blocked\. Names for the direct sites are resolved by this phone's own DNS, directly; other names are resolved through your connection\. The rest goes through your connection\. Changes apply on the next connection or exit switch\. Limit: WayOut listens on two local SOCKS ports on this phone, (\d+) for the full connection and (\d+) for the entry alone, both with no password\. Another app that knows a port can dial it directly and skip routing, and the entry port also skips your exit config\.""",
+        ) to { m ->
+            "伊朗和本地的网站与地址会直连，BitTorrent 流量也是。广告会被拦下，443 端口的 UDP 也会被拦。直连网站的域名由手机自己的 DNS 直接解析，其他域名在连接内解析。其余流量走你的连接。改动会在下次连接或下次切换出口时生效。限制：WayOut 在这台手机上开了两个本地 SOCKS 端口，${m.groupValues[1]} 是完整连接，${m.groupValues[2]} 只有入口，两个都没有密码。知道端口的其他应用可以直接连上，绕过分流规则；入口端口还会跳过你的出口配置。"
         },
-        Regex("""Choose which apps use WayOut\..*""", RegexOption.DOT_MATCHES_ALL) to { m ->
-            val ports = Regex("""ports on this phone, (\d+) for the full connection and (\d+)""")
-                .find(m.value)
-            val full = ports?.groupValues?.get(1) ?: ""
-            val entry = ports?.groupValues?.get(2) ?: ""
-            "选择哪些应用走 WayOut。改动会在下次连接时生效。限制：WayOut 在这台手机上开了两个本地 SOCKS 端口，$full 是完整连接，$entry 只有入口，两个都没有密码。知道端口的其他应用可以直接用它，绕过这里的选择；入口端口还会跳过你的出口配置。"
+        Regex(
+            """Choose which apps use WayOut\. Changes apply on the next connection\. Limit: WayOut listens on two local SOCKS ports on this phone, (\d+) for the full connection and (\d+) for the entry alone, both with no password\. Another app that knows a port can use it directly and skip these choices, and the entry port also skips your exit config\.""",
+        ) to { m ->
+            "选择哪些应用走 WayOut。改动会在下次连接时生效。限制：WayOut 在这台手机上开了两个本地 SOCKS 端口，${m.groupValues[1]} 是完整连接，${m.groupValues[2]} 只有入口，两个都没有密码。知道端口的其他应用可以直接用它，绕过这里的选择；入口端口还会跳过你的出口配置。"
         },
     )
 
-    // Long explanations in Russian, same two shapes.
+    // Russian long explanations, same exact shapes.
     private val LONG_PATTERNS_RU: List<Pair<Regex, (MatchResult) -> String>> = listOf(
-        Regex("""Iranian and local sites and addresses open directly.*""", RegexOption.DOT_MATCHES_ALL) to { m ->
-            val ports = Regex("""ports on this phone, (\d+) for the full connection and (\d+)""")
-                .find(m.value)
-            val full = ports?.groupValues?.get(1) ?: ""
-            val entry = ports?.groupValues?.get(2) ?: ""
-            "Иранские и локальные сайты и адреса открываются напрямую, трафик BitTorrent тоже. Реклама блокируется, UDP на порту 443 тоже. Имена прямых сайтов разрешает DNS самого телефона напрямую, остальные разрешаются внутри соединения. Всё прочее идёт через ваше соединение. Изменения применятся при следующем подключении или следующей смене выхода. Ограничение: у WayOut на этом телефоне два локальных SOCKS-порта, $full для полного соединения и $entry только для входа, оба без пароля. Другое приложение, зная порт, может подключиться напрямую и обойти маршрутизацию; входной порт обходит ещё и ваш выходной конфиг."
+        Regex(
+            """Iranian and local sites and addresses open directly, and so does BitTorrent traffic\. Ads are blocked, and UDP to port 443 is blocked\. Names for the direct sites are resolved by this phone's own DNS, directly; other names are resolved through your connection\. The rest goes through your connection\. Changes apply on the next connection or exit switch\. Limit: WayOut listens on two local SOCKS ports on this phone, (\d+) for the full connection and (\d+) for the entry alone, both with no password\. Another app that knows a port can dial it directly and skip routing, and the entry port also skips your exit config\.""",
+        ) to { m ->
+            "Иранские и локальные сайты и адреса открываются напрямую, трафик BitTorrent тоже. Реклама блокируется, UDP на порту 443 тоже. Имена прямых сайтов разрешает DNS самого телефона напрямую, остальные разрешаются внутри соединения. Всё прочее идёт через ваше соединение. Изменения применятся при следующем подключении или следующей смене выхода. Ограничение: у WayOut на этом телефоне два локальных SOCKS-порта, ${m.groupValues[1]} для полного соединения и ${m.groupValues[2]} только для входа, оба без пароля. Другое приложение, зная порт, может подключиться напрямую и обойти маршрутизацию; входной порт обходит ещё и ваш выходной конфиг."
         },
-        Regex("""Choose which apps use WayOut\..*""", RegexOption.DOT_MATCHES_ALL) to { m ->
-            val ports = Regex("""ports on this phone, (\d+) for the full connection and (\d+)""")
-                .find(m.value)
-            val full = ports?.groupValues?.get(1) ?: ""
-            val entry = ports?.groupValues?.get(2) ?: ""
-            "Выберите, какие приложения используют WayOut. Изменения применятся при следующем подключении. Ограничение: у WayOut на этом телефоне два локальных SOCKS-порта, $full для полного соединения и $entry только для входа, оба без пароля. Другое приложение, зная порт, может пользоваться им напрямую и обойти этот выбор; входной порт обходит ещё и ваш выходной конфиг."
+        Regex(
+            """Choose which apps use WayOut\. Changes apply on the next connection\. Limit: WayOut listens on two local SOCKS ports on this phone, (\d+) for the full connection and (\d+) for the entry alone, both with no password\. Another app that knows a port can use it directly and skip these choices, and the entry port also skips your exit config\.""",
+        ) to { m ->
+            "Выберите, какие приложения используют WayOut. Изменения применятся при следующем подключении. Ограничение: у WayOut на этом телефоне два локальных SOCKS-порта, ${m.groupValues[1]} для полного соединения и ${m.groupValues[2]} только для входа, оба без пароля. Другое приложение, зная порт, может пользоваться им напрямую и обойти этот выбор; входной порт обходит ещё и ваш выходной конфиг."
         },
     )
 

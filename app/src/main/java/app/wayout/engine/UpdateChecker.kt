@@ -123,15 +123,20 @@ object UpdateChecker {
             val releases = JSONArray(fetched.second)
             var json: JSONObject? = null
             var remote = ""
+            var remoteTag = ""
             for (i in 0 until releases.length()) {
                 val entry = releases.optJSONObject(i) ?: continue
                 if (entry.optBoolean("draft")) continue
-                val tag = optText(entry, "tag_name").trim()
-                    .removePrefix("v").removePrefix("V")
-                if (tag.isEmpty()) continue
+                val rawTag = optText(entry, "tag_name").trim()
+                val tag = rawTag.removePrefix("v").removePrefix("V")
+                // Garbage tag shape never orders as a version:
+                // a tag like 999garbage parsed its leading
+                // number and offered itself as an update.
+                if (!isVersionTagShape(tag)) continue
                 if (json == null || isNewer(tag, remote)) {
                     json = entry
                     remote = tag
+                    remoteTag = rawTag
                 }
             }
             if (json == null || !isNewer(remote, currentVersion)) {
@@ -144,26 +149,27 @@ object UpdateChecker {
                     assets.optJSONObject(i)?.let { assetList.add(it) }
                 }
             }
+            // Iterate assets in order and take the first
+            // that pins whole, not the first name match: a
+            // broken or still-uploading first asset must not
+            // hide a valid duplicate behind it. Pin whole:
+            // uploaded state, a real size, and the exact
+            // download path of this repo, this tag and this
+            // asset name, never any GitHub host path that
+            // merely ends with the name.
             val chosenIndex = chooseAssetIndex(
                 assetList.map { optText(it, "name") },
                 Build.SUPPORTED_ABIS.toList(),
                 remote,
-            )
-            // Pin the asset whole, not by name alone: it
-            // must be uploaded, carry a valid GitHub https
-            // download address and a real size. A name match
-            // with a broken address handed the caller an APK
-            // name beside an empty link, and a still
-            // uploading asset is not a release asset yet.
-            val chosen = chosenIndex?.let { assetList[it] }
-                ?.takeIf { asset ->
+                assetList.map { asset ->
                     val state = optText(asset, "state")
                     (state.isEmpty() || state == "uploaded") &&
-                        isGithubHttps(
-                            optText(asset, "browser_download_url"),
-                        ) &&
-                        asset.optLong("size") > 0L
-                }
+                        asset.optLong("size") > 0L &&
+                        optText(asset, "browser_download_url") ==
+                        expectedAssetUrl(remoteTag, optText(asset, "name"))
+                },
+            )
+            val chosen = chosenIndex?.let { assetList[it] }
             UpdateCheckResult.Available(
                 UpdateInfo(
                     version = remote,
@@ -184,16 +190,15 @@ object UpdateChecker {
                     ),
                     releaseUrl = optText(json, "html_url")
                         .takeIf {
-                            isGithubHttps(it) &&
-                                it.startsWith("$REPO_URL/releases/")
+                            it == "$REPO_URL/releases/tag/$remoteTag"
                         } ?: RELEASES_URL,
                     apkName = chosen?.let { optText(it, "name") }.orEmpty(),
                     apkUrl = chosen?.let { asset ->
                         optText(asset, "browser_download_url")
                             .takeIf {
-                                isGithubHttps(it) &&
-                                    it.substringAfterLast('/') ==
-                                    optText(asset, "name")
+                                it == expectedAssetUrl(
+                                    remoteTag, optText(asset, "name"),
+                                )
                             }
                     }.orEmpty(),
                     sizeBytes = (chosen?.optLong("size") ?: 0L).coerceAtLeast(0L),
@@ -254,22 +259,69 @@ object UpdateChecker {
         names: List<String>,
         supportedAbis: List<String>,
         version: String = "",
+        usable: List<Boolean> = List(names.size) { true },
     ): Int? {
         val primaryAbi = supportedAbis.firstOrNull() ?: return null
         return names.indices.firstOrNull {
             val lower = names[it].lowercase()
-            lower.endsWith(".apk") &&
+            usable.getOrElse(it) { false } &&
+                lower.endsWith(".apk") &&
                 namedAbisOf(lower) == listOf(primaryAbi) &&
-                // Pinned to this release: an asset naming a
-                // different version, or a debug build, is
-                // never the release asset for this phone.
-                // A name with no version at all stays
-                // eligible only when no version is asked.
+                // Pinned to this release by whole version
+                // token: 0.9.1 inside 0.9.19 or 10.9.1 is a
+                // different release, not a match. A debug
+                // build is never the release asset. A name
+                // with no version at all stays eligible only
+                // when no version is asked.
                 (version.isEmpty() ||
-                    lower.contains(version.lowercase())) &&
+                    nameContainsVersionToken(lower, version.lowercase())) &&
                 !lower.contains("debug")
         }
     }
+
+    /**
+     * Pure version-token verdict, unit-tested: the version
+     * stands as its own token in the asset name, bounded by
+     * characters that cannot extend a version number, with
+     * an optional v prefix on the token itself.
+     */
+    internal fun nameContainsVersionToken(
+        lowerName: String,
+        lowerVersion: String,
+    ): Boolean {
+        if (lowerVersion.isEmpty()) return false
+        var from = 0
+        while (true) {
+            val at = lowerName.indexOf(lowerVersion, from)
+            if (at < 0) return false
+            val before = if (at == 0) null else lowerName[at - 1]
+            val afterAt = at + lowerVersion.length
+            val after = if (afterAt >= lowerName.length) {
+                null
+            } else {
+                lowerName[afterAt]
+            }
+            val beforeOk = before == null ||
+                (!before.isDigit() && before != '.')
+            val afterOk = after == null ||
+                (!after.isDigit() && after != '.')
+            if (beforeOk && afterOk) return true
+            from = at + 1
+        }
+    }
+
+    /** Pure tag-shape verdict, unit-tested: digits and dots, optional prerelease and build, nothing else. */
+    internal fun isVersionTagShape(tag: String): Boolean =
+        tag.matches(
+            Regex(
+                "[0-9]+(\\.[0-9]+)*(-[0-9A-Za-z]+(\\.[0-9A-Za-z]+)*)?" +
+                    "(\\+[0-9A-Za-z]+(\\.[0-9A-Za-z]+)*)?",
+            ),
+        )
+
+    /** The one download address an asset of this release may carry. */
+    internal fun expectedAssetUrl(tag: String, assetName: String): String =
+        "$REPO_URL/releases/download/$tag/$assetName"
 
     /**
      * ABI names an asset carries, longest first with matched

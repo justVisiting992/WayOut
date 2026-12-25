@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 the WayOut project
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
 import javax.imageio.ImageIO
@@ -9,6 +10,42 @@ import java.util.zip.ZipInputStream
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// Base64 chunk bundles (fonts and flags below): the chunk
+// files must be exactly .00, .01, ... with no gap and no
+// stray index. Reading until the first missing chunk, the
+// old road, silently truncated the bundle at a gap and left
+// only a hash mismatch to explain it. A missing first chunk
+// or a gap now fails by name before any decode.
+fun chunkedBase64(dir: File, prefix: String, label: String): String {
+    check(dir.isDirectory) { "$label chunk directory $dir is missing" }
+    val chunks = dir.listFiles().orEmpty()
+        .filter { it.isFile && it.name.startsWith(prefix) }
+        .associateBy { file ->
+            val suffix = file.name.removePrefix(prefix)
+            val index = suffix.toIntOrNull()
+            check(index != null && suffix == "%02d".format(index)) {
+                "$label chunk ${file.name} is not a numbered chunk"
+            }
+            index
+        }
+    check(chunks.isNotEmpty()) { "$label has no base64 chunks in $dir" }
+    val expected = (0..chunks.keys.max()).toSet()
+    check(chunks.keys == expected) {
+        "$label base64 chunks have a gap: present ${chunks.keys.sorted()}, " +
+            "expected ${expected.sorted()}"
+    }
+    return chunks.keys.sorted().joinToString("") { chunks.getValue(it).readText() }
+}
+
+// Generated files land only when their bytes change, so a
+// configuration pass over an already correct tree does not
+// churn timestamps and invalidate every resource task.
+fun writeIfChanged(target: File, bytes: ByteArray) {
+    if (target.isFile && target.readBytes().contentEquals(bytes)) return
+    target.parentFile?.mkdirs()
+    target.writeBytes(bytes)
 }
 
 // Base versionCode. The ABI splits add their offsets on top
@@ -43,17 +80,62 @@ android {
         // Log header truth: exact build and core versions,
         // read from the one pins file and the CI commit, so
         // an exported log names its build without guessing.
-        val pins = rootProject.file("scripts/pins.env").readLines()
+        val pinsFile = rootProject.file("scripts/pins.env")
+        check(pinsFile.isFile) {
+            "scripts/pins.env is missing: core versions cannot be stamped"
+        }
+        val pins = pinsFile.readLines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
             .mapNotNull { line ->
                 val eq = line.indexOf('=')
-                if (eq <= 0 || line.startsWith("#")) null
-                else line.substring(0, eq).trim() to
-                    line.substring(eq + 1).trim().trim('"')
+                if (eq <= 0) {
+                    null
+                } else {
+                    line.substring(0, eq).trim() to
+                        line.substring(eq + 1).trim().removeSurrounding("\"")
+                }
             }.toMap()
+        // A missing pin used to stamp "?" into the log header
+        // and the bundled geo generation, where "?" then
+        // compared as a real generation. Fail here, by name.
+        val requiredPins = listOf(
+            "AETHER_VERSION", "LIBV2RAY_VERSION",
+            "ZEPTUN_VERSION", "HEV_VERSION",
+        )
+        val missingPins = requiredPins.filter { pins[it].isNullOrBlank() }
+        check(missingPins.isEmpty()) {
+            "scripts/pins.env is missing pin(s): ${missingPins.joinToString()}"
+        }
+        // Every stamped value is escaped as a Java string
+        // literal: a quote, backslash or newline in the
+        // commit environment or a pin must not break the
+        // generated BuildConfig or smuggle code into it.
+        fun quoted(value: String): String = buildString {
+            append('"')
+            for (c in value) {
+                when (c) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (c.code < 0x20) {
+                        append("\\u%04x".format(c.code))
+                    } else {
+                        append(c)
+                    }
+                }
+            }
+            append('"')
+        }
         buildConfigField(
             "String", "BUILD_COMMIT",
-            "\"" + (System.getenv("WAYOUT_BUILD_COMMIT")
-                ?: System.getenv("GITHUB_SHA") ?: "local") + "\"",
+            quoted(
+                System.getenv("WAYOUT_BUILD_COMMIT")?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("GITHUB_SHA")?.takeIf { it.isNotBlank() }
+                    ?: "local",
+            ),
         )
         // Generation stamp for the geo files bundled inside
         // the AndroidLibXrayLite AAR assets: extraction compares
@@ -62,14 +144,16 @@ android {
         // never a downloaded one.
         buildConfigField(
             "String", "GEO_BUNDLED_GENERATION",
-            "\"" + (pins["LIBV2RAY_VERSION"] ?: "?") + "\"",
+            quoted(pins.getValue("LIBV2RAY_VERSION")),
         )
         buildConfigField(
             "String", "CORE_VERSIONS",
-            "\"aether " + (pins["AETHER_VERSION"] ?: "?") +
-                " xray " + (pins["LIBV2RAY_VERSION"] ?: "?") +
-                " zeptun " + (pins["ZEPTUN_VERSION"] ?: "?") +
-                " hev " + (pins["HEV_VERSION"] ?: "?") + "\"",
+            quoted(
+                "aether " + pins.getValue("AETHER_VERSION") +
+                    " xray " + pins.getValue("LIBV2RAY_VERSION") +
+                    " zeptun " + pins.getValue("ZEPTUN_VERSION") +
+                    " hev " + pins.getValue("HEV_VERSION"),
+            ),
         )
         // No ndk abiFilters: AGP refuses abiFilters beside ABI
         // splits, and the splits below are the filter.
@@ -105,6 +189,12 @@ android {
         }
     }
 
+    // Minification is off in both build types on purpose,
+    // not by omission: no keep rules have been audited for
+    // the bundled JNI cores and serialization, and the
+    // known-working unshrunk shape is what every device
+    // proof so far stands on. Turning R8 on is its own
+    // change, with its own on-device proof, never a drive-by.
     buildTypes {
         getByName("debug") {
             isMinifyEnabled = false
@@ -112,6 +202,27 @@ android {
         getByName("release") {
             if (file("release.keystore").exists()) {
                 signingConfig = signingConfigs.getByName("release")
+                val missingSigningEnv = listOf(
+                    "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD",
+                ).filter { System.getenv(it).isNullOrBlank() }
+                if (missingSigningEnv.isNotEmpty()) {
+                    logger.warn(
+                        "WayOut: app/release.keystore exists but " +
+                            missingSigningEnv.joinToString() +
+                            " is not set, so release signing will fail.",
+                    )
+                }
+            } else {
+                // Loud, not silent: a release APK from this
+                // tree is unsigned and cannot update an
+                // installed signed WayOut. Debug and test
+                // builds still run; only the release shape
+                // carries this warning.
+                logger.warn(
+                    "WayOut: app/release.keystore is missing, so the " +
+                        "release build type is UNSIGNED. Do not ship " +
+                        "its APK as a WayOut release.",
+                )
             }
             isMinifyEnabled = false
         }
@@ -194,7 +305,16 @@ val launcherIconSizes = mapOf(
 // into src/main/res races Gradle input snapshots of the resource
 // tasks, and CI failed early with the repo text PNGs still in
 // place. Running here guarantees real PNG bytes before any task
-// reads the res tree.
+// reads the res tree. This is a known remaining shape, named
+// plainly: moving icons, fonts and flags to generated source
+// directories needs sourceSets exclusions for the placeholder
+// files the push road carries in src, plus task wiring proven
+// by a full build, and the generated res and assets paths are
+// what the push road expects today. Until that move is proven
+// whole, the pins below (PNG size and full decode, font and
+// flag sha256, chunk contiguity, distinct flag names) fail the
+// configuration loudly on any corrupt bundle, and unchanged
+// outputs are not rewritten.
 run {
     val iconDir = layout.projectDirectory.dir("icon")
     val resDir = layout.projectDirectory.dir("src/main/res")
@@ -207,7 +327,11 @@ run {
             "ic_launcher_foreground.png" to foregroundSize,
             "ic_launcher_monochrome.png" to foregroundSize
         ).forEach { (name, expected) ->
-            val encoded = iconDir.file("$density/$name.b64").asFile.readText()
+            val encodedFile = iconDir.file("$density/$name.b64").asFile
+            check(encodedFile.isFile) {
+                "$density/$name.b64 is missing: launcher icon cannot be decoded"
+            }
+            val encoded = encodedFile.readText()
             val bytes = Base64.getMimeDecoder().decode(encoded)
             check(bytes.size > 24 && bytes.copyOfRange(0, 8).contentEquals(pngSignature)) {
                 "$density/$name decoded from base64 is not a PNG"
@@ -230,9 +354,7 @@ run {
             check(decoded != null && decoded.width == expected && decoded.height == expected) {
                 "$density/$name decoded from base64 is a corrupt PNG"
             }
-            val target = resDir.file("$density/$name").asFile
-            target.parentFile.mkdirs()
-            target.writeBytes(bytes)
+            writeIfChanged(resDir.file("$density/$name").asFile, bytes)
         }
     }
 }
@@ -255,19 +377,14 @@ run {
         "vazirmatn_bold.ttf" to
             "547eac7cc61797e2c0598e98587072835868968ef274031b12acda12c25b6e43"
     ).forEach { (name, expectedSha256) ->
-        val encoded = generateSequence(0) { it + 1 }
-            .map { fontDir.file("$name.b64.%02d".format(it)).asFile }
-            .takeWhile { it.exists() }
-            .joinToString("") { it.readText() }
+        val encoded = chunkedBase64(fontDir.asFile, "$name.b64.", name)
         val bytes = Base64.getMimeDecoder().decode(encoded)
         val sha256 = MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it) }
         check(sha256 == expectedSha256) {
             "$name decoded from base64 chunks has sha256 $sha256, expected $expectedSha256"
         }
-        val target = resFontDir.file(name).asFile
-        target.parentFile.mkdirs()
-        target.writeBytes(bytes)
+        writeIfChanged(resFontDir.file(name).asFile, bytes)
     }
 }
 
@@ -284,10 +401,7 @@ run {
 run {
     val flagDir = layout.projectDirectory.dir("flags")
     val assetsFlags = layout.projectDirectory.dir("src/main/assets/flags")
-    val encoded = generateSequence(0) { it + 1 }
-        .map { flagDir.file("flags.zip.b64.%02d".format(it)).asFile }
-        .takeWhile { it.exists() }
-        .joinToString("") { it.readText() }
+    val encoded = chunkedBase64(flagDir.asFile, "flags.zip.b64.", "flags.zip")
     val zipBytes = Base64.getMimeDecoder().decode(encoded)
     val sha256 = MessageDigest.getInstance("SHA-256").digest(zipBytes)
         .joinToString("") { "%02x".format(it) }
@@ -309,13 +423,20 @@ run {
                     String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
                     String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP"
             ) { "${entry.name} decoded from flags.zip is not WebP" }
-            assetsFlags.file(entry.name).asFile.writeBytes(bytes)
-            written.add(entry.name)
+            // Distinct names, not just a distinct count: a
+            // duplicated entry used to overwrite its twin,
+            // pass the 251 count, and ship fewer flags.
+            check(written.add(entry.name)) {
+                "flags.zip repeats flag entry ${entry.name}"
+            }
+            writeIfChanged(assetsFlags.file(entry.name).asFile, bytes)
             count++
             entry = zip.nextEntry
         }
     }
-    check(count == 251) { "flags.zip holds $count flags, expected 251" }
+    check(count == 251 && written.size == 251) {
+        "flags.zip holds $count entries, ${written.size} distinct flags, expected 251"
+    }
     // Stale cleanup: this directory is generated whole by
     // the decode above, so anything in it that this bundle
     // did not write is a leftover from an older bundle or

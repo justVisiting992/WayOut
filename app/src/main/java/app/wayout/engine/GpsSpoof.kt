@@ -110,6 +110,11 @@ object GpsSpoof {
     // The point the failure latched on: a picked point
     // change keeps the picked identity, and must retry.
     private var failedPoint: GpsSpoofPolicy.Point? = null
+    // When the failure latched, elapsed realtime: the latch
+    // is timed, not permanent, so a transient provider
+    // failure retries on its own instead of waiting for an
+    // identity change that may never come.
+    private var failedAtMs: Long = 0L
     private var restoreOwed: Boolean = false
     private var restoreRetryFuture: ScheduledFuture<*>? = null
     private var restoreRetryAttempts: Int = 0
@@ -271,7 +276,10 @@ object GpsSpoof {
                     if (failedIdentity == decision.identity &&
                         failedStanding != null &&
                         failedDecisionStanding == decision.standing &&
-                        failedPoint == decision.point
+                        failedPoint == decision.point &&
+                        !latchRetryDue(
+                            failedAtMs, SystemClock.elapsedRealtime(),
+                        )
                     ) {
                         standing = failedStanding!!
                     } else {
@@ -352,7 +360,17 @@ object GpsSpoof {
                 // not, so a leftover the journal missed
                 // cannot stand unnamed.
                 if (isMockApp(context) && appliedIdentity == null) {
-                    locationManager(context)?.let { removeProviders(it) }
+                    val manager = locationManager(context)
+                    val removed = manager != null && removeProviders(manager)
+                    if (!removed) {
+                        // A failed unconditional removal is a
+                        // restore owed, not a quiet pass: the
+                        // retry road owns it and the standing
+                        // line names it below.
+                        restoreOwed = true
+                        restoreRetryAttempts = 0
+                        scheduleRestoreRetry(context)
+                    }
                 }
                 // A leftover journal with nothing applied in
                 // this process is the crash road.
@@ -453,6 +471,29 @@ object GpsSpoof {
         failedStanding = null
         failedDecisionStanding = null
         failedPoint = null
+        failedAtMs = 0L
+    }
+
+    private fun latchFailureLocked() {
+        failedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    /** Pure latch verdict, unit-tested: retry once the latch has stood its bound. */
+    internal fun latchRetryDue(failedAtMs: Long, nowMs: Long): Boolean =
+        failedAtMs == 0L || nowMs - failedAtMs >= FAILURE_LATCH_RETRY_MS
+
+    /**
+     * Pure restore backoff, unit-tested: doubling from the
+     * base retry, bounded at the cap, so a restore owed for
+     * hours wakes the phone minutes apart, never every
+     * thirty seconds forever and never unboundedly late.
+     */
+    internal fun restoreRetryDelayMs(attempt: Int): Long {
+        var delay = RESTORE_RETRY_MS
+        repeat(attempt.coerceIn(0, 10)) {
+            delay = (delay * 2).coerceAtMost(RESTORE_RETRY_MAX_MS)
+        }
+        return delay
     }
 
     private fun clearLastSessionLocked() {
@@ -588,6 +629,7 @@ object GpsSpoof {
             failedStanding = standing
             failedDecisionStanding = decision.standing
             failedPoint = decision.point
+            latchFailureLocked()
             LivingLog.log("APP", "gps spoofing failed, journal not committed")
             return
         }
@@ -601,6 +643,7 @@ object GpsSpoof {
             failedStanding = standing
             failedDecisionStanding = decision.standing
             failedPoint = decision.point
+            latchFailureLocked()
             restoreOwed = true
             restoreRetryAttempts = 0
             scheduleRestoreRetry(context)
@@ -703,6 +746,7 @@ object GpsSpoof {
         failedStanding = failureStanding
         failedDecisionStanding = decisionStanding
         failedPoint = point
+        latchFailureLocked()
         restoreOwed = !cleaned
         if (restoreOwed) {
             restoreRetryAttempts = 0
@@ -752,16 +796,20 @@ object GpsSpoof {
      */
     private fun scheduleRestoreRetry(context: Context) {
         if (restoreRetryFuture != null && !restoreRetryFuture!!.isDone) return
-        if (!isMockApp(context)) {
-            if (restoreRetryAttempts >= MAX_ROLE_GONE_RESTORE_RETRIES) {
-                LivingLog.log(
-                    "APP",
-                    "gps spoofing restore retry bounded, mock role gone, journal kept",
-                )
-                return
-            }
-            restoreRetryAttempts++
+        if (!isMockApp(context) &&
+            restoreRetryAttempts >= MAX_ROLE_GONE_RESTORE_RETRIES
+        ) {
+            LivingLog.log(
+                "APP",
+                "gps spoofing restore retry bounded, mock role gone, journal kept",
+            )
+            return
         }
+        // Every attempt counts toward the backoff, role held
+        // or not: the delay doubles to its bound instead of
+        // a fixed thirty second wake for the whole outage.
+        val delayMs = restoreRetryDelayMs(restoreRetryAttempts)
+        restoreRetryAttempts++
         val appContext = context.applicationContext
         restoreRetryFuture = pusher.schedule(
             {
@@ -782,7 +830,7 @@ object GpsSpoof {
                     }
                 }
             },
-            RESTORE_RETRY_MS, TimeUnit.MILLISECONDS,
+            delayMs, TimeUnit.MILLISECONDS,
         )
     }
 
@@ -997,6 +1045,8 @@ object GpsSpoof {
     private const val KEY_JOURNAL_PROVIDERS = "gps_journal_providers"
     private const val KEY_JOURNAL_BOOT = "gps_journal_boot"
     private const val RESTORE_RETRY_MS = 30_000L
+    private const val RESTORE_RETRY_MAX_MS = 5L * 60 * 1000
+    private const val FAILURE_LATCH_RETRY_MS = 60_000L
     private const val MAX_ROLE_GONE_RESTORE_RETRIES = 5
     // Keep-last bridge bound: switch and recovery gaps are
     // seconds; a minute unproven is a terminal state.

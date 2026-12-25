@@ -2,6 +2,8 @@
 // Copyright (C) 2026 the WayOut project
 package app.wayout.proxy
 
+import java.util.Locale
+
 /**
  * The complete ISO 3166 alpha-2 to English-name table, display
  * data only. A proven exit can land in any country (the trace
@@ -14,8 +16,12 @@ package app.wayout.proxy
  * list at or above its threshold. This table exists so the
  * panel, the notification and the cleanness sheet can name any
  * proven exit, and so a dynamic country gets its real name.
- * Lookup is case-insensitive on the code; an unknown code is
- * null, never a guessed name. EU sits in the table as the
+ * Lookup trims the code and folds case in the root locale,
+ * so a padded or lowercase code names the same country on
+ * every phone language; an unknown code is null, never a
+ * guessed name. The UK alias is not in this table: it is
+ * not an ISO code, and [Countries] folds it to GB before
+ * lookup so the country keeps one identity everywhere. EU sits in the table as the
  * display label Europe; [Countries] still refuses it as a
  * selectable country, since no trace ever proves EU.
  */
@@ -274,7 +280,8 @@ object CountryNames {
         "ZW" to "Zimbabwe",
     )
 
-    fun nameOf(code: String): String? = NAMES[code.uppercase()]
+    fun nameOf(code: String): String? =
+        NAMES[code.trim().uppercase(Locale.ROOT)]
 
     /** Every code the table carries, for coordinate coverage tests. */
     fun codes(): Set<String> = NAMES.keys

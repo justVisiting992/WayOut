@@ -188,9 +188,13 @@ class HeroKeyView(context: Context) : View(context) {
         val first = !colorsReady
         colorsReady = true
         applyMode(mode)
-        if (first || !animate || !ValueAnimator.areAnimatorsEnabled() ||
+        if (first || !animate || !motionEnabled ||
+            !ValueAnimator.areAnimatorsEnabled() ||
             (fill == this.fill && glyph == this.glyphColor && ring == this.ringColor)
         ) {
+            // Paused snaps too: a refresh behind a stopped
+            // activity must not run a color animator nobody
+            // sees and leave the key mid-crossfade on return.
             colorAnimator?.cancel()
             colorAnimator = null
             snapToTargets()
@@ -385,6 +389,11 @@ class HeroKeyView(context: Context) : View(context) {
         drawnPressed = false
         colorAnimator?.cancel()
         colorAnimator = null
+        // Snap on detach: the unchanged-visual guard in
+        // setVisual would otherwise keep the intermediate
+        // crossfade colors standing after reattach, because
+        // the targets never changed.
+        snapToTargets()
         stopMotion()
         super.onDetachedFromWindow()
     }

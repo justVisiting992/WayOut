@@ -27,7 +27,10 @@ import kotlinx.serialization.json.put
  *   "fakedns" block: the core's default fake IP pools apply, which
  *   is PattNG's explicit choice (CoreConfigManager.configureLocalDns).
  * - Routing off: the fakedns server is omitted entirely, and the
- *   inbound sniffing drops "fakedns" with it (CoreManager),
+ *   internal inbound's sniffing drops "fakedns" with it
+ *   (CoreManager; the LAN inbound never carries it in any
+ *   state, so a guest fake address meets the LAN guard's
+ *   fakedns-pool block instead of reverting to its domain),
  *   unless manual bypass domains stand (ManualRouting): those
  *   join the fakedns scope and get their own domestic server
  *   in either routing state, because a manual direct name
@@ -52,17 +55,38 @@ import kotlinx.serialization.json.put
  *   localhost, and every other name goes to the selected
  *   remote servers alone. The remote servers are the
  *   user's manual DNS choice (ManualRouting.dnsPresetServers),
- *   auto being PattNG's default; their upstream road is still
- *   the dns-module rule to the proxy outbound, so a custom
- *   resolver is reached through the chain, never direct, and
- *   the +local shapes that would dial it direct are refused at
+ *   auto being PattNG's default. Encrypted servers (https
+ *   and quic shapes) ride the dns-module rule through the
+ *   exit, which cannot read or redirect them. Plain
+ *   servers (tcp, udp and bare shapes: Verisign, Dyn and
+ *   bare manual addresses, which publish no encrypted
+ *   endpoint) carry the plain-dns tag and ride Aether
+ *   alone, never the untrusted exit: plain DNS through an
+ *   exit can be transparently redirected to the exit's
+ *   own resolver whatever address was dialed, and the
+ *   latest10 Verisign leak test (2026-12-25, Singapore
+ *   Datacamp exit, Chrome BrowserLeaks Google and Tiggee
+ *   IPv6, 105 servers, no known-DoH block attempt logged)
+ *   is that road answering beside the dropdown. Named
+ *   adaptation and tradeoff: plain queries leave through
+ *   the WARP entry instead of the exit, so Cloudflare
+ *   sees them after the MASQUE egress and the exit sees
+ *   none of them; every app byte still chains through
+ *   the exit, and routeOnly sniffing (CoreManager) keeps
+ *   the exit from re-resolving sniffed domains. A custom
+ *   resolver is never dialed direct, and the +local
+ *   shapes that would dial it direct are refused at
  *   parse time. This
  *   mirrors PattNG's own fakeDNS-off branch, verified in its source:
  *   configureLocalDns adds the fakedns server only when
  *   PREF_FAKE_DNS_ENABLED is on, and configureInbounds adds
  *   "fakedns" to destOverride only under the same flag, so a config
  *   with no fakedns server and no fakedns destOverride is a shape
- *   the fork already runs. WayOut maps routing-off onto that off
+ *   the fork already runs. WayOut's internal inbound follows
+ *   that pairing; its LAN inbound is the named exception,
+ *   carrying no fakedns destOverride in any state, because a
+ *   guest must never spend the phone's internal fake tokens.
+ *   WayOut maps routing-off onto that off
  *   branch because an unscoped fakedns server (empty domain list)
  *   would answer every name with a fake IP while no routing rule
  *   exists to carry the domestic names it exists for. Adaptation
@@ -108,16 +132,24 @@ import kotlinx.serialization.json.put
  * traffic flowed and the watcher ping replied). The
  * v0.9.19 road never paid this: unskipped fakedns
  * answered instantly and the exit resolved the domain.
- * Named adaptation: a multi-server remote or domestic
- * list races in parallel (Xray grouping races adjacent
- * servers with identical properties, which the preset
- * pairs are), every remote and non-localhost domestic
- * server carries a 3 second timeout instead of the 4
- * second default, and optimistic cache serves an expired
- * answer immediately while refreshing in the background,
- * bounded to 600 seconds past expiry so a stale address
- * cannot stand indefinitely. A single-server remote
- * (Auto, Google, Cloudflare, Quad9 DoH) keeps the
+ * Named adaptation: an adjacent same-shape server pair
+ * races in parallel (Xray grouping races adjacent
+ * servers with identical properties, and the per-shape
+ * routing tags below keep unlike shapes, AliDNS and
+ * Yandex DoH ahead of their plain pairs above all, out
+ * of one race group: a plain answer must never beat the
+ * encrypted server the preset put first), every remote
+ * and non-localhost domestic server carries a 3 second
+ * timeout instead of the 4 second default, and
+ * optimistic cache serves an expired answer immediately
+ * while refreshing in the background, bounded to 120
+ * seconds past expiry. The bound is deliberately short:
+ * it only has to cover a transient chained-road stall
+ * while the background refresh lands, and every extra
+ * minute is a minute a stale private, manual or direct
+ * address can stand past the TTL its owner set. A
+ * single-server remote (Auto, Google, Cloudflare,
+ * Quad9 DoH) keeps the
  * sequential PattNG shape; parallel would have nothing
  * to race. The cache lives in the core instance, so a
  * serving rebuild on exit switch or handover clears it.
@@ -161,8 +193,11 @@ import kotlinx.serialization.json.put
  *   is blocked on the internal inbound only, ahead of
  *   manual and preset rules: all of port 853, the
  *   dedicated DoT and DoQ port, to any destination, and
- *   known DoH endpoints on 443 by sniffed domain and by
- *   address, IPv6 addresses included, because ECH hides
+ *   known encrypted-DNS endpoints on every port by
+ *   sniffed domain and by address, IPv6 addresses
+ *   included, because a listed endpoint on an alternate
+ *   port is the same bypass with a different number, and
+ *   ECH hides
  *   the inner SNI of a Cloudflare DoH connection and the
  *   IPv6 anycast addresses were the gap in the first
  *   block (latest9 leak test still Google and
@@ -170,9 +205,13 @@ import kotlinx.serialization.json.put
  *   and browser Secure
  *   DNS then fall back to system DNS, which is the port-53
  *   hijack into the selected resolver. The core's own
- *   upstream is exempt by inbound tag (dns-module and
- *   domestic-dns never match), so selecting Google or
- *   Cloudflare still works through the core. Named limits:
+ *   upstream is exempt by inbound tag (the dns-module
+ *   and domestic shape tags never match), so selecting
+ *   Google or Cloudflare still works through the core.
+ *   Port 53 to a listed endpoint meets the hijack ahead
+ *   of the block and is answered by the selected
+ *   resolver, never blocked and never forwarded. Named
+ *   limits:
  *   an unknown or custom encrypted-DNS endpoint still
  *   bypasses, a strict Private DNS hostname breaks
  *   instead of falling back, split-excluded apps bypass
@@ -196,9 +235,10 @@ import kotlinx.serialization.json.put
  *   (WayOutVpnService TUN_DNS6, routed /128 in every
  *   state), so a system resolver query over IPv6 meets
  *   the same port-53 hijack instead of leaving beside
- *   the tunnel under bypass-LAN, and the 853 and 443
- *   blocks match both families because a field rule with
- *   no network condition matches TCP and UDP alike. The
+ *   the tunnel under bypass-LAN, and the 853 and listed
+ *   endpoint blocks match both families because a field
+ *   rule with no network condition matches TCP and UDP
+ *   alike. The
  *   LAN inbound listens on IPv4 only (CoreManager), so
  *   LAN sharing has no IPv6 road at all. Whether an AAAA
  *   answer is usable depends on the exit, outside this
@@ -213,6 +253,57 @@ object DnsConfig {
 
     /** Inbound tag of the loopback DNS test SOCKS (CoreManager). */
     const val DNS_TEST_TAG = "socks-dns-test"
+
+    /** Routing tag plain TCP remote servers carry (class doc). */
+    const val PLAIN_DNS_TAG = "plain-dns"
+
+    // Per-shape routing tags. The tag is a server
+    // property Xray's parallel grouping reads, so unlike
+    // shapes carrying unlike tags can never race in one
+    // group: AliDNS and Yandex DoH ahead of their plain
+    // pairs, a custom https beside a bare address, a tcp
+    // server beside a udp one. Every tag here has its
+    // road rule in buildRules, by shape family.
+    private const val PLAIN_DNS_UDP_TAG = "plain-dns-udp"
+    private const val REMOTE_HTTPS_TAG = "dns-module-https"
+    private const val REMOTE_QUIC_TAG = "dns-module-quic"
+    private const val DOMESTIC_TAG = "domestic-dns"
+    private const val DOMESTIC_HTTPS_TAG = "domestic-dns-https"
+    private const val DOMESTIC_QUIC_TAG = "domestic-dns-quic"
+    private const val DOMESTIC_TCP_TAG = "domestic-dns-tcp"
+
+    /** Shape class of a server string, ManualRouting's parse. */
+    private fun shapeOf(server: String): String =
+        ManualRouting.dnsDestination(server)?.shape ?: "udp"
+
+    private fun remoteTag(server: String): String = when (shapeOf(server)) {
+        "https" -> REMOTE_HTTPS_TAG
+        "quic" -> REMOTE_QUIC_TAG
+        "tcp" -> PLAIN_DNS_TAG
+        else -> PLAIN_DNS_UDP_TAG
+    }
+
+    private fun domesticTag(server: String): String = when (shapeOf(server)) {
+        "https" -> DOMESTIC_HTTPS_TAG
+        "quic" -> DOMESTIC_QUIC_TAG
+        "tcp" -> DOMESTIC_TCP_TAG
+        else -> DOMESTIC_TAG
+    }
+
+    /** Aether outbound tag, CoreManager's chain hop. */
+    const val AETHER_TAG = "proxy-proxy-1"
+
+    /**
+     * Plain remote shape: anything that is not an
+     * encrypted https or quic endpoint. tcp, udp and
+     * bare addresses can be redirected by whoever
+     * carries them, so they never ride the exit.
+     */
+    fun isPlainRemote(server: String): Boolean {
+        val lower = server.trim().lowercase()
+        return !lower.startsWith("https://") &&
+            !lower.startsWith("quic://")
+    }
 
     /** PattNG's remote DNS default (AppConfig DNS_PROXY). */
     private const val REMOTE_DNS = "https://8.8.8.8/dns-query"
@@ -231,7 +322,7 @@ object DnsConfig {
     private const val DNS_TIMEOUT_MS = 3000
 
     /** Optimistic-cache bound past expiry, seconds (class doc). */
-    private const val SERVE_EXPIRED_TTL_SECONDS = 600
+    private const val SERVE_EXPIRED_TTL_SECONDS = 120
 
     /**
      * The "dns" section. Server construction order is PattNG's: the
@@ -248,19 +339,43 @@ object DnsConfig {
      * them, in either routing state. [privateManualDomains]
      * (ManualRouting privateDomainScopes) joins the private
      * localhost scope. [remoteServers] replaces the single
-     * remote default; an empty list falls back to it, never to
-     * no resolver.
+     * remote default; an empty list stands no remote server,
+     * fail closed, the all-invalid manual shape, and a
+     * non-public remote literal is dropped here as a second
+     * gate behind the parser. An empty [domesticServers]
+     * with a direct scope standing stands a refused
+     * finalQuery server for that scope instead of silently
+     * system or remote.
      */
     // The plain shapes are constants; built once and reused, the
     // JSON elements are immutable. A manual scope or a chosen
     // remote server builds fresh, once per serving build.
     private val dnsSectionActive: JsonObject by lazy { buildDnsSectionUncached(true, emptyList(), listOf(REMOTE_DNS)) }
     private val dnsSectionOff: JsonObject by lazy { buildDnsSectionUncached(false, emptyList(), listOf(REMOTE_DNS)) }
-    // Rules cache keyed by the encrypted-DNS list
-    // version: a refreshed list applies at the next
-    // serving rebuild, never mid-config.
+    // Rules cache keyed by everything the rules read:
+    // the encrypted-DNS list version, the routing state,
+    // the manual-direct flag and the serving remote
+    // destinations the test inbound allows exactly. A
+    // refreshed list or a changed resolver applies at the
+    // next serving rebuild, never mid-config.
+    private data class RulesKey(
+        val version: String,
+        val routingActive: Boolean,
+        val hasManualDirect: Boolean,
+        val remoteSignature: String,
+    )
+
     @Volatile
-    private var rulesCache: Triple<String, Boolean, JsonArray>? = null
+    private var rulesCache: Pair<RulesKey, JsonArray>? = null
+
+    // The serving remote servers the last section build
+    // stood. CoreManager builds the dns section ahead of
+    // the routing rules in one serving build, so the
+    // test-inbound exact rules read the same generation
+    // the section carries, custom servers included,
+    // without a second channel through the caller.
+    @Volatile
+    private var servingRemoteServers: List<String> = listOf(REMOTE_DNS)
 
     /** Contract: immutable section for the routing state and manual scope; callers must not mutate it. */
     fun buildDnsSection(
@@ -269,8 +384,11 @@ object DnsConfig {
         remoteServers: List<String> = listOf(REMOTE_DNS),
         domesticServers: List<String> = listOf(DOMESTIC_DNS),
         privateManualDomains: List<String> = emptyList(),
-    ): JsonObject =
-        if (manualDomains.isEmpty() && privateManualDomains.isEmpty() &&
+    ): JsonObject {
+        servingRemoteServers = remoteServers.distinct()
+            .take(ManualRouting.MAX_DNS_SERVERS)
+            .filter { !ManualRouting.isNonPublicDnsServer(it) }
+        return if (manualDomains.isEmpty() && privateManualDomains.isEmpty() &&
             remoteServers == listOf(REMOTE_DNS) &&
             domesticServers == listOf(DOMESTIC_DNS)
         ) {
@@ -281,6 +399,7 @@ object DnsConfig {
                 privateManualDomains,
             )
         }
+    }
 
     // Private and localhost names answered on the phone in
     // every state. geosite:private joins only while routing
@@ -288,20 +407,15 @@ object DnsConfig {
     // present; naming the category with the files missing or
     // corrupt would refuse the whole config. The reserved
     // suffix scopes need no geo file and stand routing-off.
-    // Same reserved local scope ManualRouting partitions by:
-    // every suffix here is answered on the phone or not at
-    // all, never leaked to a chosen domestic or remote
-    // resolver. Keep in step with ManualRouting's
-    // PRIVATE_SUFFIXES; a suffix present in one and absent
-    // in the other would scope a manual name to localhost
-    // while the same name from an app leaked remote.
-    private val PRIVATE_LOCAL_DOMAINS = listOf(
-        "domain:localhost", "full:localhost",
-        "domain:local", "domain:internal", "domain:home.arpa",
-        "domain:lan", "domain:home", "domain:corp",
-        "domain:intranet", "domain:localdomain",
-        "domain:onion", "domain:exit",
-    )
+    // The scope itself is ManualRouting's single source,
+    // the same list it partitions manual scopes by and
+    // RoutingRules directs by, single-label regexp and
+    // reverse zones included: a suffix present in one
+    // surface and absent in another would scope a manual
+    // name to localhost while the same name from an app
+    // leaked remote.
+    private val PRIVATE_LOCAL_DOMAINS =
+        ManualRouting.privateDomainRuleScopes()
 
     private fun buildDnsSectionUncached(
         routingActive: Boolean,
@@ -312,13 +426,15 @@ object DnsConfig {
     ): JsonObject = buildJsonObject {
         // Bounded like the manual parser bounds its lists: a
         // caller handing duplicates or an oversized list can
-        // never multiply server objects in the config.
+        // never multiply server objects in the config. An
+        // empty domestic or remote list stays empty, fail
+        // closed (buildDnsSection doc); a non-public remote
+        // literal drops at this second gate.
         val domestic = domesticServers.distinct()
             .take(ManualRouting.MAX_DNS_SERVERS)
-            .ifEmpty { listOf(DOMESTIC_DNS) }
         val remote = remoteServers.distinct()
             .take(ManualRouting.MAX_DNS_SERVERS)
-            .ifEmpty { listOf(REMOTE_DNS) }
+            .filter { !ManualRouting.isNonPublicDnsServer(it) }
         // Private names stay out of the fakedns and chosen
         // domestic scopes and ride the localhost scope below.
         // ManualRouting already partitions its scopes; the
@@ -330,14 +446,22 @@ object DnsConfig {
         } else {
             emptyList()
         }
-        val normalManual = manualDomains.filter { !ManualRouting.isPrivateDomainScope(it) }
-        val fakednsDomains = (presetDomains + normalManual).distinct()
+        // Scopes bounded at the manual cap, preset scopes
+        // included in the count: no caller list can grow
+        // the config past what the parser would have kept.
+        val boundedManual = manualDomains.distinct()
+            .take(ManualRouting.MAX_ENTRIES)
+        val normalManual = boundedManual
+            .filter { !ManualRouting.isPrivateDomainScope(it) }
+        val fakednsDomains = (presetDomains + normalManual)
+            .distinct().take(ManualRouting.MAX_ENTRIES + 8)
         val privateDomains = (
             PRIVATE_LOCAL_DOMAINS +
                 (if (routingActive) listOf("geosite:private") else emptyList()) +
-                privateManualDomains +
-                manualDomains.filter { ManualRouting.isPrivateDomainScope(it) }
-            ).distinct()
+                privateManualDomains.distinct()
+                    .take(ManualRouting.MAX_ENTRIES) +
+                boundedManual.filter { ManualRouting.isPrivateDomainScope(it) }
+            ).distinct().take(ManualRouting.MAX_ENTRIES + 32)
         put(
             "servers",
             buildJsonArray {
@@ -369,6 +493,27 @@ object DnsConfig {
                     // a dead first resolver still leaves the
                     // last one queried and no name falls
                     // through to the remote road.
+                    if (domestic.isEmpty()) {
+                        // Fail closed: an all-invalid manual
+                        // domestic list stands a refused
+                        // finalQuery server for the direct
+                        // scope, a TCP dial to the discard
+                        // port on loopback that the direct
+                        // road refuses at once, so a direct
+                        // name fails instead of falling
+                        // through to the remote road or
+                        // silently to the phone resolver.
+                        add(
+                            buildJsonObject {
+                                put("address", "tcp://127.0.0.1:9")
+                                put("domains", strings(fakednsDomains))
+                                put("skipFallback", true)
+                                put("finalQuery", true)
+                                put("tag", DOMESTIC_TCP_TAG)
+                                put("timeoutMs", DNS_TIMEOUT_MS)
+                            },
+                        )
+                    }
                     domestic.forEachIndexed { serverIndex, server ->
                         add(
                             buildJsonObject {
@@ -378,7 +523,7 @@ object DnsConfig {
                                 if (serverIndex == domestic.lastIndex) {
                                     put("finalQuery", true)
                                 }
-                                put("tag", "domestic-dns")
+                                put("tag", domesticTag(server))
                                 // Direct road, same bound as
                                 // remote: a dead domestic
                                 // resolver must not stall a
@@ -404,7 +549,7 @@ object DnsConfig {
                         put("domains", strings(privateDomains))
                         put("skipFallback", true)
                         put("finalQuery", true)
-                        put("tag", "domestic-dns")
+                        put("tag", DOMESTIC_TAG)
                     },
                 )
                 for (server in remote) {
@@ -414,11 +559,21 @@ object DnsConfig {
                     // objects with identical properties
                     // form one parallel race group in
                     // Xray; address is not a grouping
-                    // field, so a preset pair races.
+                    // field, so a same-shape preset pair
+                    // races, and the per-shape tag keeps
+                    // unlike shapes out of one group. Plain
+                    // shapes carry a plain tag, the
+                    // Aether-only road in buildRules;
+                    // encrypted shapes carry their shape
+                    // tag and ride the exit. Xray's
+                    // per-server tag overrides the section
+                    // tag as the routing inbound tag
+                    // (app/dns dns.go, nameserver.go).
                     add(
                         buildJsonObject {
                             put("address", server)
                             put("timeoutMs", DNS_TIMEOUT_MS)
+                            put("tag", remoteTag(server))
                         },
                     )
                 }
@@ -431,13 +586,18 @@ object DnsConfig {
         // bounded past expiry.
         put("serveStale", true)
         put("serveExpiredTTL", SERVE_EXPIRED_TTL_SECONDS)
-        // Race only where a list can race (class doc):
-        // a multi-server remote pair, or a multi-server
-        // domestic list standing in the fakedns scope.
+        // Race only an adjacent same-shape pair (class
+        // doc): the plain preset pairs, a same-shape
+        // custom pair, the plain pair behind AliDNS or
+        // Yandex DoH. Unlike shapes never race, so a
+        // plain answer cannot beat the encrypted server
+        // standing ahead of it.
+        fun hasSameShapePair(servers: List<String>): Boolean =
+            servers.zipWithNext().any { (a, b) -> shapeOf(a) == shapeOf(b) }
         put(
             "enableParallelQuery",
-            remote.size > 1 ||
-                (fakednsDomains.isNotEmpty() && domestic.size > 1),
+            hasSameShapePair(remote) ||
+                (fakednsDomains.isNotEmpty() && hasSameShapePair(domestic)),
         )
         put("tag", "dns-module")
     }
@@ -465,20 +625,29 @@ object DnsConfig {
     /**
      * Contract: immutable rules in serving order, LAN guard ahead
      * of them in CoreManager. [hasManualDirect] is kept for the
-     * caller's shape; the domestic direct rule stands in every
-     * state now, because the private localhost server does.
+     * caller's shape and rides the cache key; the domestic
+     * direct rule stands in every state now, because the
+     * private localhost server does. [remoteServers] names the
+     * serving remote list for the test-inbound exact rules;
+     * null reads the list the last section build stood, the
+     * CoreManager order.
      */
-    fun buildRules(routingActive: Boolean, hasManualDirect: Boolean = false): JsonArray {
-        if (hasManualDirect) return buildRulesUncached(routingActive, true)
-        val version = EncryptedDns.version()
+    fun buildRules(
+        routingActive: Boolean,
+        hasManualDirect: Boolean = false,
+        remoteServers: List<String>? = null,
+    ): JsonArray {
+        val remote = (remoteServers ?: servingRemoteServers)
+            .distinct().take(ManualRouting.MAX_DNS_SERVERS)
+            .filter { !ManualRouting.isNonPublicDnsServer(it) }
+        val key = RulesKey(
+            EncryptedDns.version(), routingActive, hasManualDirect,
+            remote.joinToString(","),
+        )
         val cached = rulesCache
-        if (cached != null && cached.first == version &&
-            cached.second == routingActive
-        ) {
-            return cached.third
-        }
-        val built = buildRulesUncached(routingActive, false)
-        rulesCache = Triple(version, routingActive, built)
+        if (cached != null && cached.first == key) return cached.second
+        val built = buildRulesUncached(remote)
+        rulesCache = key to built
         return built
     }
 
@@ -489,7 +658,30 @@ object DnsConfig {
     // inbound already does; address rules catch IP-literal
     // DoH and the ECH-hidden IPv6 anycast road.
 
-    private fun buildRulesUncached(routingActive: Boolean, hasManualDirect: Boolean): JsonArray = buildJsonArray {
+    /**
+     * Exact test destinations: every remote preset server
+     * and the serving remote list, each with the road its
+     * serving shape rides, plain shapes to Aether and
+     * encrypted shapes to the exit. A staged preset change
+     * tests on its exact road before it applies; a staged
+     * custom server the serving config does not carry yet
+     * rides the narrow shape fallback in the rules below.
+     */
+    private fun testDestinations(
+        remote: List<String>,
+    ): List<ManualRouting.DnsDestination> {
+        val presets = listOf(
+            "auto", "cloudflare", "google", "quad9",
+            "adguard", "verisign", "dyn",
+        ).flatMap { ManualRouting.dnsPresetServers(it, "") }
+        return (presets + remote)
+            .mapNotNull { ManualRouting.dnsDestination(it) }
+            .filter { !ManualRouting.isNonPublicLiteral(it.host) }
+            .distinct()
+            .take(32)
+    }
+
+    private fun buildRulesUncached(remote: List<String>): JsonArray = buildJsonArray {
         // LAN guest DNS first: chained to the exit, never into
         // dns-out, so the domestic localhost scope for Iranian
         // domains can never answer a guest from the phone. The
@@ -505,18 +697,91 @@ object DnsConfig {
             },
         )
         // The DNS test inbound (CoreManager DNS_TEST_PORT,
-        // loopback only): its port-53 traffic chains to the
-        // exit instead of meeting the hijack below, so the
-        // test button can reach a named plain resolver
-        // (Dyn, AdGuard, Verisign, a staged manual server)
-        // through the tunnel and prove that server, not the
-        // serving resolver. Every other port from that
-        // inbound is blocked: it exists for DNS tests alone.
+        // loopback only) is the dedicated test road for
+        // every remote leg, mirroring the serving shape
+        // without the general internal road: a DoH preset
+        // no longer meets the encrypted-DNS block below
+        // and false-fails, a plain preset no longer rides
+        // the exit that could redirect it, and no leg can
+        // fall into a manual or preset direct rule and
+        // prove a local road instead of the named server.
+        // Security shape, in order: private and reserved
+        // destinations and private names block first, so
+        // the test road can never probe the phone's LAN;
+        // exact preset and serving destinations ride their
+        // serving road; a narrow fallback carries a staged
+        // custom server on the standard DNS ports only,
+        // plain port 53 to Aether and DoH port 443 TCP to
+        // the exit, never direct and never an arbitrary
+        // port; everything else blocks. Named limit: the
+        // inbound is loopback with no auth, so any local
+        // app that knows the port can reach those same
+        // DNS-shaped destinations through the chain. It
+        // cannot reach the LAN, cannot go direct, and
+        // cannot use the road as a general proxy, which
+        // is the bound the staged-custom test requires:
+        // the running core's rules are static and the
+        // staged list is not in them until it applies.
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "block")
+                put("ip", strings(RoutingRules.REBINDING_CIDRS))
+                put("inboundTag", strings(listOf(DNS_TEST_TAG)))
+            },
+        )
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", "block")
+                put("domain", strings(PRIVATE_LOCAL_DOMAINS))
+                put("inboundTag", strings(listOf(DNS_TEST_TAG)))
+            },
+        )
+        for (destination in testDestinations(remote)) {
+            val encrypted = destination.shape == "https" ||
+                destination.shape == "quic"
+            add(
+                buildJsonObject {
+                    put("type", "field")
+                    put(
+                        "outboundTag",
+                        if (encrypted) "proxy" else AETHER_TAG,
+                    )
+                    put("port", destination.port.toString())
+                    put("inboundTag", strings(listOf(DNS_TEST_TAG)))
+                    if (ManualRouting.isNonPublicLiteral(destination.host) ||
+                        destination.host.contains(':') ||
+                        destination.host.all { it.isDigit() || it == '.' }
+                    ) {
+                        val bits = if (':' in destination.host) 128 else 32
+                        put(
+                            "ip",
+                            strings(listOf("${destination.host}/$bits")),
+                        )
+                    } else {
+                        put(
+                            "domain",
+                            strings(listOf("full:${destination.host}")),
+                        )
+                    }
+                },
+            )
+        }
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", AETHER_TAG)
+                put("port", "53")
+                put("inboundTag", strings(listOf(DNS_TEST_TAG)))
+            },
+        )
         add(
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "proxy")
-                put("port", "53")
+                put("port", "443")
+                put("network", "tcp")
                 put("inboundTag", strings(listOf(DNS_TEST_TAG)))
             },
         )
@@ -538,17 +803,19 @@ object DnsConfig {
         )
         // Encrypted-DNS bypass block, internal inbound only
         // (class doc): all of port 853, TCP and UDP, to any
-        // destination, and known DoH endpoints on 443 by
-        // sniffed domain and by address, IPv6 included, so
-        // browser Secure DNS and opportunistic Private DNS
-        // fall back to the hijacked system road and the
-        // selected resolver answers. Ahead of manual and
+        // destination, and known encrypted-DNS endpoints
+        // on every port by sniffed domain and by address,
+        // IPv6 included, so an alternate-port DoH or DoT
+        // endpoint is the same block as 443 and browser
+        // Secure DNS and opportunistic Private DNS fall
+        // back to the hijacked system road. Port 53 meets
+        // the hijack above first. Ahead of manual and
         // preset rules by construction in CoreManager: a
         // manual bypass entry naming a resolver endpoint
         // cannot reopen the leak. The core upstream rides
-        // dns-module and domestic-dns inbound tags and
-        // never matches, and the DNS test inbound keeps
-        // its own port-53 road above.
+        // its shape tags and never matches, and the DNS
+        // test inbound keeps its own exact road above,
+        // the named limit there.
         add(
             buildJsonObject {
                 put("type", "field")
@@ -561,7 +828,6 @@ object DnsConfig {
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "block")
-                put("port", "443")
                 put("inboundTag", strings(listOf("socks")))
                 put("domain", strings(EncryptedDns.ruleDomains()))
             },
@@ -570,7 +836,6 @@ object DnsConfig {
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "block")
-                put("port", "443")
                 put("inboundTag", strings(listOf("socks")))
                 put("ip", strings(EncryptedDns.ruleIps()))
             },
@@ -581,19 +846,53 @@ object DnsConfig {
         // stand, and the private localhost server in every
         // state. This is the one deliberate direct DNS road,
         // scoped to direct and private names only; the remote
-        // resolver below still rides the chain.
+        // resolver below still rides the chain. Every
+        // domestic shape tag names the same road.
         add(
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "direct")
-                put("inboundTag", strings(listOf("domestic-dns")))
+                put(
+                    "inboundTag",
+                    strings(
+                        listOf(
+                            DOMESTIC_TAG, DOMESTIC_HTTPS_TAG,
+                            DOMESTIC_QUIC_TAG, DOMESTIC_TCP_TAG,
+                        ),
+                    ),
+                )
+            },
+        )
+        // Plain remote servers ride Aether alone (class
+        // doc): the exit never carries a query it could
+        // redirect to its own resolver. Encrypted remote
+        // servers ride the exit, which cannot read or
+        // redirect them. The section tag stands in the
+        // encrypted rule for any server shape that carries
+        // no per-server tag.
+        add(
+            buildJsonObject {
+                put("type", "field")
+                put("outboundTag", AETHER_TAG)
+                put(
+                    "inboundTag",
+                    strings(listOf(PLAIN_DNS_TAG, PLAIN_DNS_UDP_TAG)),
+                )
             },
         )
         add(
             buildJsonObject {
                 put("type", "field")
                 put("outboundTag", "proxy")
-                put("inboundTag", strings(listOf("dns-module")))
+                put(
+                    "inboundTag",
+                    strings(
+                        listOf(
+                            "dns-module", REMOTE_HTTPS_TAG,
+                            REMOTE_QUIC_TAG,
+                        ),
+                    ),
+                )
             },
         )
     }
@@ -605,6 +904,19 @@ object DnsConfig {
         val tencent = listOf("1.12.12.12", "120.53.53.53")
         return buildJsonObject {
             put("domain:googleapis.cn", "googleapis.com")
+            // AdGuard unfiltered DoH pin (ManualRouting
+            // preset): the hostname resolves from this
+            // map, never from a resolver road that is
+            // not standing yet.
+            put(
+                "unfiltered.adguard-dns.com",
+                strings(
+                    listOf(
+                        "94.140.14.140", "94.140.14.141",
+                        "2a10:50c0::1:ff", "2a10:50c0::2:ff",
+                    ),
+                ),
+            )
             put(
                 "dns.alidns.com",
                 strings(listOf("223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1")),

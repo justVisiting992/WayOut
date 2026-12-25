@@ -13,6 +13,11 @@ licenses/: Aether, AndroidLibXrayLite and Xray-core, Zeptun,
 hev-socks5-tunnel, CameraX, ZXing, and the Vazirmatn and
 Rajdhani fonts. Nothing in this file relicenses them.
 
+The app code also bundles the Kotlin standard library and
+kotlinx.serialization, and AndroidX Core, each under the
+Apache License, Version 2.0. CameraX above is AndroidX
+too and keeps that same license.
+
 The encrypted-DNS bypass list bundled in
 app/src/main/assets/encrypted-dns-domains.txt and
 encrypted-dns-ips.txt is HaGeZi's Encrypted DNS Bypass

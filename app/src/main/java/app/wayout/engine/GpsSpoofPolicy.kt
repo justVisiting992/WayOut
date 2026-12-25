@@ -32,15 +32,36 @@ import app.wayout.proxy.CountryCoordinates
  */
 object GpsSpoofPolicy {
 
-    /** A validated point. Construction refuses out of range. */
-    data class Point(val latitude: Double, val longitude: Double) {
+    /**
+     * A validated point. Construction refuses out of range
+     * and normalizes negative zero: -0.0 is a typing or
+     * storage artefact, not a place, and its distinct
+     * Double equality must not churn providers or print as
+     * a signed zero.
+     */
+    class Point(latitude: Double, longitude: Double) {
+        val latitude: Double = if (latitude == 0.0) 0.0 else latitude
+        val longitude: Double = if (longitude == 0.0) 0.0 else longitude
+
         init {
-            require(latitude.isFinite() && latitude in -90.0..90.0)
-            require(longitude.isFinite() && longitude in -180.0..180.0)
+            require(this.latitude.isFinite() && this.latitude in -90.0..90.0)
+            require(this.longitude.isFinite() && this.longitude in -180.0..180.0)
         }
+
+        operator fun component1(): Double = latitude
+        operator fun component2(): Double = longitude
+
+        override fun equals(other: Any?): Boolean =
+            other is Point && latitude == other.latitude &&
+                longitude == other.longitude
+
+        override fun hashCode(): Int =
+            31 * latitude.hashCode() + longitude.hashCode()
+
+        override fun toString(): String = "Point(latitude=$latitude, longitude=$longitude)"
     }
 
-    enum class Source { FOLLOW_EXIT, PICKED }
+    enum class Source { FOLLOW_EXIT, PICKED, UNKNOWN }
 
     /** What the user saved. Picked is null when no valid point stands. */
     data class Desired(
@@ -62,6 +83,7 @@ object GpsSpoofPolicy {
         WAITING_EXIT,
         NO_POINT_FOR_COUNTRY,
         INVALID_PICKED,
+        INVALID_SOURCE,
         NOT_MOCK_APP,
         ROLE_REVOKED,
         PROVIDER_FAILED,
@@ -115,6 +137,12 @@ object GpsSpoofPolicy {
             standing = standing,
         )
         if (!desired.enabled) return standDown(Standing.OFF)
+        // An unknown stored source is corruption or a newer
+        // build's value: stand down by name, never guess
+        // follow-exit and claim a point nobody chose.
+        if (desired.source == Source.UNKNOWN) {
+            return standDown(Standing.INVALID_SOURCE)
+        }
         // Proxy-only mode and split tunneling stand GPS
         // down: traffic does not all carry the exit
         // identity, so a spoofed point would claim more
@@ -165,6 +193,7 @@ object GpsSpoofPolicy {
         val identity: String
         var country = ""
         when (desired.source) {
+            Source.UNKNOWN -> return standDown(Standing.INVALID_SOURCE)
             Source.PICKED -> {
                 point = desired.picked ?: return standDown(Standing.INVALID_PICKED)
                 identity = "picked"
@@ -239,12 +268,24 @@ object GpsSpoofPolicy {
         else -> null
     }
 
-    /** Stored source text reads back safe: unknown is follow-exit, never a guess. */
+    /**
+     * Stored source text reads back exact: only the two
+     * known spellings stand. Absent or blank is the fresh
+     * install default, follow-exit. A present value in no
+     * known spelling is UNKNOWN and stands down.
+     */
     fun sourceOf(stored: String?): Source =
-        if (stored?.trim()?.lowercase() == "picked") Source.PICKED else Source.FOLLOW_EXIT
+        when (stored?.trim()?.lowercase()) {
+            "picked" -> Source.PICKED
+            "follow", "", null -> Source.FOLLOW_EXIT
+            else -> Source.UNKNOWN
+        }
 
-    fun storedSource(source: Source): String =
-        if (source == Source.PICKED) "picked" else "follow"
+    fun storedSource(source: Source): String = when (source) {
+        Source.PICKED -> "picked"
+        Source.FOLLOW_EXIT -> "follow"
+        Source.UNKNOWN -> "unknown"
+    }
 
     // ---------------------------------------------------------- restore journal
 

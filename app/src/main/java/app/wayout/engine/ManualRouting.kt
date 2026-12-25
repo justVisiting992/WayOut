@@ -101,10 +101,22 @@ object ManualRouting {
         val ipRules: List<String>,
         val invalid: List<Invalid>,
         val entries: Int,
+        // Kept entries the user should see named before
+        // they stand: broad scopes ("broad") and geo
+        // categories this pure parser cannot prove exist
+        // in the geo files ("geo-unknown"). Warnings ride
+        // the same validation result as invalid lines, so
+        // a surface that reads one can read both; the
+        // entry itself still stands, user ordered.
+        val warnings: List<Invalid> = emptyList(),
     )
 
     /** A parsed custom DNS list: normalized servers in entry order, deduped, and every refused entry. */
-    data class DnsParsed(val servers: List<String>, val invalid: List<Invalid>)
+    data class DnsParsed(
+        val servers: List<String>,
+        val invalid: List<Invalid>,
+        val warnings: List<Invalid> = emptyList(),
+    )
 
     /**
      * Text bounded to [MAX_TEXT_CHARS]; the refused tail is one
@@ -113,29 +125,53 @@ object ManualRouting {
      * text kept is itself capped: an invalid entry is UI text,
      * never a second copy of a huge paste.
      */
-    private fun capText(text: String, invalid: MutableList<Invalid>): String {
+    private fun capText(text: String, invalid: InvalidCollector): String {
         if (text.length <= MAX_TEXT_CHARS) return text
-        val kept = text.substring(0, MAX_TEXT_CHARS)
+        // Never keep a partial line: a truncated domain or
+        // server can parse as a different valid entry the
+        // user never wrote. The kept text ends at the last
+        // complete line inside the cap, and the whole
+        // refused tail, partial line included, is the one
+        // "limit" entry.
+        val head = text.substring(0, MAX_TEXT_CHARS)
+        val kept = when {
+            head.endsWith("\n") -> head
+            text[MAX_TEXT_CHARS] == '\n' -> head + "\n"
+            else -> head.substring(0, head.lastIndexOf('\n') + 1)
+        }
         val lineNo = kept.count { it == '\n' } + 1
-        addInvalid(
-            invalid,
-            Invalid(lineNo, text.substring(MAX_TEXT_CHARS).trim().take(253), "limit"),
-        )
+        val tailFirstLine = text.substring(kept.length)
+            .substringBefore('\n').trim().take(253)
+        invalid.add(Invalid(lineNo, tailFirstLine, "limit"))
         return kept
     }
 
-    /** Invalid list bounded; past the cap one "limit" entry stands for the rest. */
-    private fun addInvalid(invalid: MutableList<Invalid>, entry: Invalid) {
-        val bounded = if (entry.text.length > 512) {
-            entry.copy(text = entry.text.take(512))
-        } else {
-            entry
-        }
-        when {
-            invalid.size < MAX_INVALID -> invalid.add(bounded)
-            invalid.size == MAX_INVALID ->
-                invalid.add(Invalid(bounded.line, bounded.text, "limit"))
-            else -> Unit
+    /**
+     * Invalid list bounded at exactly [MAX_INVALID]: the
+     * first entries stand detailed, and only when one more
+     * arrives past a full list does the last detailed entry
+     * give way to one "limit" summary naming the first
+     * omitted line. Exactly at the cap nothing is replaced.
+     */
+    private class InvalidCollector {
+        val list = ArrayList<Invalid>()
+        private var summarized = false
+
+        fun add(entry: Invalid) {
+            val bounded = if (entry.text.length > 512) {
+                entry.copy(text = entry.text.take(512))
+            } else {
+                entry
+            }
+            when {
+                list.size < MAX_INVALID -> list.add(bounded)
+                !summarized -> {
+                    summarized = true
+                    list[list.lastIndex] =
+                        Invalid(bounded.line, bounded.text, "limit")
+                }
+                else -> Unit
+            }
         }
     }
 
@@ -155,12 +191,13 @@ object ManualRouting {
     fun parse(text: String): Parsed {
         val domains = LinkedHashSet<String>()
         val ips = LinkedHashSet<String>()
-        val invalid = ArrayList<Invalid>()
+        val invalid = InvalidCollector()
+        val warnings = InvalidCollector()
         val capped = capText(text, invalid)
         val lines = capped.split('\n')
         for ((index, rawLine) in lines.withIndex()) {
             if (index >= MAX_LINES) {
-                addInvalid(invalid, Invalid(index + 1, rawLine.trim().take(253), "limit"))
+                invalid.add(Invalid(index + 1, rawLine.trim().take(253), "limit"))
                 break
             }
             val line = rawLine.trim()
@@ -168,26 +205,101 @@ object ManualRouting {
             val lineNo = index + 1
             when (val result = parseEntry(line)) {
                 is EntryResult.Refused ->
-                    addInvalid(invalid, Invalid(lineNo, line, result.reason))
+                    invalid.add(Invalid(lineNo, line, result.reason))
                 is EntryResult.Domain -> {
                     if (result.rule in domains) continue
                     if (domains.size + ips.size >= MAX_ENTRIES) {
-                        addInvalid(invalid, Invalid(lineNo, line, "limit"))
+                        invalid.add(Invalid(lineNo, line, "limit"))
                     } else {
                         domains.add(result.rule)
+                        warningFor(result.rule)?.let {
+                            warnings.add(Invalid(lineNo, line, it))
+                        }
                     }
                 }
                 is EntryResult.Ip -> {
                     if (result.rule in ips) continue
                     if (domains.size + ips.size >= MAX_ENTRIES) {
-                        addInvalid(invalid, Invalid(lineNo, line, "limit"))
+                        invalid.add(Invalid(lineNo, line, "limit"))
                     } else {
                         ips.add(result.rule)
+                        warningFor(result.rule)?.let {
+                            warnings.add(Invalid(lineNo, line, it))
+                        }
                     }
                 }
             }
         }
-        return Parsed(domains.toList(), ips.toList(), invalid, domains.size + ips.size)
+        return Parsed(
+            domains.toList(), ips.toList(), invalid.list,
+            domains.size + ips.size, warnings.list,
+        )
+    }
+
+    // Geo categories this code itself names elsewhere, so
+    // their existence in the bundled geo files is the
+    // standing assumption of the preset and the private
+    // scope. Any other category may be real, but this pure
+    // parser holds no geo file to prove it, and an unknown
+    // category refuses the core start or drops with geo:
+    // that is a distinct warning, never a silent keep and
+    // never a refusal of a category that may exist.
+    private val KNOWN_GEO_CATEGORIES = setOf(
+        "private", "cn", "ir", "google",
+        "category-ads-all", "category-ir",
+    )
+
+    /**
+     * Warning reason for a kept rule, or null. Broad means
+     * the entry plausibly bypasses far more than one site:
+     * a whole TLD or single label, a short keyword, an
+     * everything regexp, a wide CIDR, a whole-country or
+     * private geoip. The entry stands; the warning is the
+     * surface naming its reach.
+     */
+    private fun warningFor(rule: String): String? {
+        when {
+            rule.startsWith("geosite:") || rule.startsWith("geoip:") -> {
+                val category = rule.substringAfter(':')
+                    .substringBefore('@')
+                if (category !in KNOWN_GEO_CATEGORIES) {
+                    return "geo-unknown"
+                }
+                if (rule.startsWith("geoip:")) return "broad"
+                return null
+            }
+            rule.startsWith("domain:") -> {
+                val host = rule.removePrefix("domain:")
+                // A single label reads private for the DNS
+                // scope, but domain:ir is still a whole-TLD
+                // bypass and warns broad; a reserved local
+                // label does not.
+                if ('.' !in host && host !in PRIVATE_SUFFIXES) {
+                    return "broad"
+                }
+            }
+            rule.startsWith("keyword:") -> {
+                if (rule.removePrefix("keyword:").length < 4) {
+                    return "broad"
+                }
+            }
+            rule.startsWith("regexp:") -> {
+                val pattern = rule.removePrefix("regexp:")
+                if (pattern in setOf(
+                        ".*", ".+", "^.*$", "^.+$", "^.*", ".*$",
+                    )
+                ) {
+                    return "broad"
+                }
+            }
+            '/' in rule -> {
+                val bits = rule.substringAfter('/').toIntOrNull()
+                    ?: return null
+                val wide = if (':' in rule) bits <= 16 else bits <= 8
+                if (wide) return "broad"
+            }
+        }
+        return null
     }
 
     private sealed interface EntryResult {
@@ -271,9 +383,11 @@ object ManualRouting {
                 // the Java compile. The stored pattern is
                 // lowercased outside escapes, so an uppercase
                 // literal can still match a domain.
+                // Java refuses [\b] where RE2 reads backspace,
+                // so the compile check alone spells it hex.
                 val normalized = lowerRegexp(rest)
                 if (rest.length > MAX_REGEXP_LENGTH || !isRe2SafeRegexp(rest) ||
-                    runCatching { Regex(normalized) }.isFailure
+                    runCatching { Regex(normalized.replace("[\\b]", "[\\x08]")) }.isFailure
                 ) {
                     EntryResult.Refused("regexp")
                 } else {
@@ -480,7 +594,13 @@ object ManualRouting {
         val e = pattern.getOrNull(start + 1) ?: return -1
         return when {
             e in "dDsSwWaftnr" -> start + 2
-            e in "bBAz" -> if (inClass) -1 else start + 2
+            // Inside a class [\b] is the backspace character
+            // in RE2 and Java alike, a founded shape, not
+            // the word boundary it is outside. [\B], [\A]
+            // and [\z] have no such class reading and stay
+            // refused.
+            e == 'b' -> start + 2
+            e in "BAz" -> if (inClass) -1 else start + 2
             e == 'p' || e == 'P' -> {
                 if (pattern.getOrNull(start + 2) == '{') {
                     val close = pattern.indexOf('}', start + 3)
@@ -591,6 +711,15 @@ object ManualRouting {
                         out.append(canonical ?: name).append('}')
                         i = close + 1
                     }
+                }
+                c == '\\' && pattern.getOrNull(i + 1) in listOf('p', 'P') &&
+                    pattern.getOrNull(i + 2)?.isLetter() == true -> {
+                    // Single-letter category \pL and \PL: the
+                    // category letter is syntax with fixed
+                    // case, and lowercasing it stored \pl,
+                    // which neither RE2 nor Java compiles.
+                    out.append(pattern, i, i + 3)
+                    i += 3
                 }
                 c == '\\' -> {
                     out.append(pattern, i, minOf(i + 2, pattern.length))
@@ -938,9 +1067,15 @@ object ManualRouting {
      * geoip:cn take PattNG's ext-file rewrite (RoutingRules).
      */
     fun buildRules(parsed: Parsed, includeGeo: Boolean): JsonArray = buildJsonArray {
-        val domains = parsed.domainRules.filter { includeGeo || !it.startsWith("geosite:") }
+        // Bounded like the parser bounds its lists: a
+        // Parsed handed in by any caller can never multiply
+        // rule entries past the manual cap.
+        val domains = parsed.domainRules
+            .filter { includeGeo || !it.startsWith("geosite:") }
+            .distinct().take(MAX_ENTRIES)
         val ips = parsed.ipRules
             .filter { includeGeo || !it.startsWith("geoip:") }
+            .distinct().take(MAX_ENTRIES)
             .map { rewriteGeoIp(it) }
         if (domains.isNotEmpty()) {
             add(
@@ -976,7 +1111,7 @@ object ManualRouting {
     fun directDomainScopes(parsed: Parsed, includeGeo: Boolean): List<String> =
         parsed.domainRules.filter { rule ->
             (includeGeo || !rule.startsWith("geosite:")) && !isPrivateDomainScope(rule)
-        }
+        }.distinct().take(MAX_ENTRIES)
 
     /**
      * The manual private and localhost domain rules DnsConfig
@@ -987,7 +1122,7 @@ object ManualRouting {
     fun privateDomainScopes(parsed: Parsed, includeGeo: Boolean): List<String> =
         parsed.domainRules.filter { rule ->
             (includeGeo || !rule.startsWith("geosite:")) && isPrivateDomainScope(rule)
-        }
+        }.distinct().take(MAX_ENTRIES)
 
     /**
      * A domain rule naming private or localhost space:
@@ -1005,14 +1140,54 @@ object ManualRouting {
     // or remote resolver and never faked. .onion and .exit
     // ride here too: leaking them to a resolver is the harm,
     // and the localhost road simply does not answer them.
+    // Reverse zones (in-addr.arpa, ip6.arpa) name addresses,
+    // not public sites, and a reverse lookup for a LAN
+    // address leaked to a remote resolver names the LAN.
+    // invalid, test, example and alt are the RFC 6761 and
+    // RFC 9476 special-use names that must never resolve
+    // on the public road.
     private val PRIVATE_SUFFIXES = listOf(
         "localhost", "local", "internal", "home.arpa", "lan",
         "home", "corp", "intranet", "localdomain", "onion", "exit",
+        "in-addr.arpa", "ip6.arpa",
+        "invalid", "test", "example", "alt",
+    )
+
+    /**
+     * The private scope as Xray domain rules, the single
+     * source DnsConfig's localhost server and RoutingRules'
+     * private direct rule both ride, so the two surfaces
+     * can never drift apart. The regexp scopes the
+     * single-label names no suffix rule can name: a bare
+     * label with an optional trailing dot is a LAN name by
+     * shape, answered on the phone or not at all.
+     */
+    internal fun privateDomainRuleScopes(): List<String> =
+        listOf("full:localhost", "regexp:^[^.]+\\.?$") +
+            PRIVATE_SUFFIXES.map { "domain:$it" }
+
+    // Public TLDs a single-label domain: rule plausibly
+    // names as a whole-TLD bypass, the preset's domain:ir
+    // first among them. A single label outside this set
+    // reads as a LAN name; a label inside it keeps its
+    // public scope, so the Iran preset scope can never be
+    // partitioned into the localhost scope by shape.
+    private val PUBLIC_TLDS = setOf(
+        "ir", "com", "net", "org", "io", "co", "me", "tv",
+        "cc", "xyz", "info", "biz", "gov", "edu", "mil",
+        "int", "arpa", "app", "dev", "ai", "gg", "to",
+        "us", "uk", "de", "fr", "ru", "cn", "jp", "kr",
+        "in", "tr", "ae", "sa", "iq", "af", "pk", "az",
+        "am", "ge", "by", "ua", "nl", "se", "no", "fi",
+        "dk", "es", "it", "pl", "br", "mx", "ar", "au",
+        "ca", "ch", "at", "be", "cz", "hu", "gr", "pt",
+        "online", "site", "top", "club", "shop", "store",
+        "tech", "pro", "name", "mobi", "asia", "eu",
     )
 
     internal fun isPrivateDomainScope(rule: String): Boolean {
         if (rule == "geosite:private" || rule.startsWith("geosite:private@")) return true
-        val host = when {
+        val rawHost = when {
             rule.startsWith("domain:") -> rule.removePrefix("domain:")
             rule.startsWith("full:") -> rule.removePrefix("full:")
             // A keyword naming a local suffix whole (keyword:local,
@@ -1020,17 +1195,35 @@ object ManualRouting {
             // merely contains one as a substring stays normal,
             // since it also matches public names.
             rule.startsWith("keyword:") -> {
-                val keyword = rule.removePrefix("keyword:").trimStart('.')
+                val keyword = rule.removePrefix("keyword:")
+                    .lowercase().trimStart('.').trimEnd('.')
                 return keyword in PRIVATE_SUFFIXES
             }
             else -> return false
+        }
+        // A trailing dot is the same name in DNS and must
+        // not slip the scope: printer.local. is printer.local.
+        val host = rawHost.lowercase().trimEnd('.')
+        if (host.isEmpty()) return true
+        // A single label is a LAN name by shape:
+        // domain:printer and full:nas name the phone's
+        // own network, never a public site. The exception
+        // is a bare public TLD named as a whole-TLD
+        // bypass, domain:ir above all, which keeps its
+        // public scope; a full: single label is an exact
+        // LAN host whatever the label.
+        if ('.' !in host) {
+            return rule.startsWith("full:") || host !in PUBLIC_TLDS
         }
         return PRIVATE_SUFFIXES.any { host == it || host.endsWith(".$it") }
     }
 
     /** A resolver hostname under a reserved local suffix names the phone's own LAN, never a public resolver. */
-    internal fun isPrivateDnsHostname(host: String): Boolean =
-        PRIVATE_SUFFIXES.any { host == it || host.endsWith(".$it") }
+    internal fun isPrivateDnsHostname(host: String): Boolean {
+        val name = host.lowercase().trimEnd('.')
+        if ('.' !in name) return true
+        return PRIVATE_SUFFIXES.any { name == it || name.endsWith(".$it") }
+    }
 
     /** Whether the list carries any geosite:/geoip: entry, the entries a core start can refuse by category name. */
     fun hasGeoEntries(parsed: Parsed): Boolean =
@@ -1074,6 +1267,147 @@ object ManualRouting {
     }
 
     /**
+     * A non-public IPv4 address: private, loopback,
+     * link-local, CGNAT, documentation, benchmarking,
+     * special-purpose anycast blocks, reserved and
+     * multicast. A remote resolver at such an address is
+     * not a public resolver: through the chain it names
+     * the exit network's own space or nothing at all, and
+     * as a staged test destination it would probe that
+     * space. A domestic resolver may legitimately stand
+     * there (Radar Game's 10.202 pair), so this test gates
+     * the remote road only.
+     */
+    internal fun isNonPublicV4(value: Long): Boolean {
+        fun inCidr(base: Long, bits: Int): Boolean =
+            maskV4(value, bits) == maskV4(base, bits)
+        fun addr(a: Int, b: Int, c: Int, d: Int): Long =
+            (a.toLong() shl 24) or (b.toLong() shl 16) or
+                (c.toLong() shl 8) or d.toLong()
+        return isUnusableDnsV4(value) ||
+            inCidr(addr(10, 0, 0, 0), 8) ||
+            inCidr(addr(172, 16, 0, 0), 12) ||
+            inCidr(addr(192, 168, 0, 0), 16) ||
+            inCidr(addr(127, 0, 0, 0), 8) ||
+            inCidr(addr(169, 254, 0, 0), 16) ||
+            inCidr(addr(100, 64, 0, 0), 10) ||
+            inCidr(addr(192, 0, 0, 0), 24) ||
+            inCidr(addr(192, 0, 2, 0), 24) ||
+            inCidr(addr(198, 18, 0, 0), 15) ||
+            inCidr(addr(198, 51, 100, 0), 24) ||
+            inCidr(addr(203, 0, 113, 0), 24) ||
+            inCidr(addr(192, 12, 109, 0), 24) ||
+            inCidr(addr(192, 31, 196, 0), 24) ||
+            inCidr(addr(192, 52, 193, 0), 24) ||
+            inCidr(addr(192, 88, 99, 0), 24) ||
+            inCidr(addr(192, 175, 48, 0), 24) ||
+            inCidr(addr(240, 0, 0, 0), 4)
+    }
+
+    /** The IPv6 half of [isNonPublicV4], translated forms included. */
+    internal fun isNonPublicV6(groups: IntArray): Boolean {
+        if (isUnusableDnsV6(groups)) return true
+        if (isIpv4Mapped(groups)) {
+            return isNonPublicV4(
+                (groups[6].toLong() shl 16) or groups[7].toLong(),
+            )
+        }
+        fun prefix(vararg head: Int, bits: Int): Boolean {
+            val masked = maskV6(groups, bits)
+            for (i in head.indices) if (masked[i] != head[i]) return false
+            return true
+        }
+        return prefix(0, 0, 0, 0, 0, 0, 0, 1, bits = 128) || // loopback
+            prefix(0xFC00, bits = 7) || // unique-local
+            prefix(0xFE80, bits = 10) || // link-local
+            prefix(0xFEC0, bits = 10) || // site-local, deprecated
+            prefix(0, 0, 0, 0, 0, 0, bits = 96) || // compatible
+            prefix(0, 0, 0, 0, 0xFFFF, 0, bits = 96) || // translated
+            prefix(0x0064, 0xFF9B, bits = 96) || // NAT64 well-known
+            prefix(0x0064, 0xFF9B, 0x0001, bits = 48) || // NAT64 local
+            prefix(0x0100, 0, 0, 0, bits = 64) || // discard-only
+            prefix(0x2001, bits = 32) || // Teredo
+            prefix(0x2001, 0x0002, bits = 48) || // benchmarking
+            prefix(0x2001, 0x0DB8, bits = 32) || // documentation
+            prefix(0x2001, 0x0020, bits = 28) || // ORCHIDv2
+            prefix(0x2002, bits = 16) || // 6to4
+            prefix(0x3FFF, 0, bits = 20) || // documentation
+            prefix(0x5F00, bits = 16) // SRv6 SIDs
+    }
+
+    /** Whether a literal host is non-public; a hostname is not judged here. */
+    internal fun isNonPublicLiteral(host: String): Boolean {
+        val bare = host.removeSurrounding("[", "]")
+        parseIpv4(bare)?.let { return isNonPublicV4(it) }
+        parseIpv6(bare)?.let { return isNonPublicV6(it) }
+        return false
+    }
+
+    /** One DNS server destination: host, port and shape class. */
+    internal data class DnsDestination(
+        val host: String,
+        val port: Int,
+        val shape: String,
+    )
+
+    /**
+     * The destination a normalized server string dials, or
+     * null when the shape carries none this code can name.
+     * Shape is https, quic, tcp or udp (a bare address).
+     * DnsConfig's test-inbound exact rules and DnsTest's
+     * road choice both read this, so the destination the
+     * test dials and the destination the rule allows are
+     * parsed by one road.
+     */
+    internal fun dnsDestination(server: String): DnsDestination? {
+        val lower = server.trim().lowercase()
+        val (shape, rest, defaultPort) = when {
+            lower.startsWith("https://") ->
+                Triple("https", server.substring(8), 443)
+            lower.startsWith("quic://") ->
+                Triple("quic", server.substring(7), 853)
+            lower.startsWith("tcp://") ->
+                Triple("tcp", server.substring(6), 53)
+            "://" in lower -> return null
+            else -> Triple("udp", server.trim(), 53)
+        }
+        val authority = rest.substringBefore('/')
+        if (authority.isEmpty()) return null
+        if (authority.startsWith("[")) {
+            val close = authority.indexOf(']')
+            if (close < 0) return null
+            val host = authority.substring(1, close)
+            val tail = authority.substring(close + 1)
+            val port = if (tail.isEmpty()) {
+                defaultPort
+            } else {
+                if (!validPortTail(tail)) return null
+                tail.substring(1).toInt()
+            }
+            return DnsDestination(host.lowercase(), port, shape)
+        }
+        val colon = authority.lastIndexOf(':')
+        return if (colon > 0 && authority.indexOf(':') == colon &&
+            validPortTail(authority.substring(colon))
+        ) {
+            DnsDestination(
+                authority.substring(0, colon).lowercase(),
+                authority.substring(colon + 1).toInt(),
+                shape,
+            )
+        } else {
+            DnsDestination(authority.lowercase(), defaultPort, shape)
+        }
+    }
+
+    /** Whether a server string dials a non-public literal or a private hostname. */
+    internal fun isNonPublicDnsServer(server: String): Boolean {
+        val destination = dnsDestination(server) ?: return true
+        return isNonPublicLiteral(destination.host) ||
+            isPrivateDnsHostname(destination.host)
+    }
+
+    /**
      * Parse a custom DNS list, entries separated by lines or
      * commas, # comment lines ignored. Accepted: a bare IPv4 or
      * IPv6 address, an https:// DNS-over-HTTPS URL, tcp:// and
@@ -1084,14 +1418,21 @@ object ManualRouting {
      * the phone's own resolver as the remote road), userinfo,
      * query and fragment. At most [MAX_DNS_SERVERS] unique
      * servers; further valid entries are invalid "limit".
+     * With [forRemote] a private, loopback, link-local or
+     * reserved literal is refused "private": the remote
+     * road rides the chain, where such an address names
+     * the exit network's space or nothing, never a public
+     * resolver. The domestic road dials direct on the
+     * phone's own network, where a private resolver is a
+     * legitimate choice, so it allows them.
      */
-    fun parseDns(text: String): DnsParsed {
+    fun parseDns(text: String, forRemote: Boolean = false): DnsParsed {
         val servers = LinkedHashSet<String>()
-        val invalid = ArrayList<Invalid>()
+        val invalid = InvalidCollector()
         val lines = capText(text, invalid).split('\n')
         for ((index, rawLine) in lines.withIndex()) {
             if (index >= MAX_LINES) {
-                addInvalid(invalid, Invalid(index + 1, rawLine.trim().take(253), "limit"))
+                invalid.add(Invalid(index + 1, rawLine.trim().take(253), "limit"))
                 break
             }
             val line = rawLine.trim()
@@ -1099,25 +1440,27 @@ object ManualRouting {
             for (token in line.split(',')) {
                 val entry = token.trim()
                 if (entry.isEmpty()) continue
-                val normalized = normalizeDnsServer(entry)
+                val normalized = normalizeDnsServer(entry, forRemote)
                 if (normalized == null) {
-                    addInvalid(
-                        invalid,
-                        Invalid(index + 1, entry, dnsRefusalReason(entry)),
+                    invalid.add(
+                        Invalid(
+                            index + 1, entry,
+                            dnsRefusalReason(entry, forRemote),
+                        ),
                     )
                 } else if (normalized in servers) {
                     continue
                 } else if (servers.size >= MAX_DNS_SERVERS) {
-                    addInvalid(invalid, Invalid(index + 1, entry, "limit"))
+                    invalid.add(Invalid(index + 1, entry, "limit"))
                 } else {
                     servers.add(normalized)
                 }
             }
         }
-        return DnsParsed(servers.toList(), invalid)
+        return DnsParsed(servers.toList(), invalid.list)
     }
 
-    private fun dnsRefusalReason(entry: String): String {
+    private fun dnsRefusalReason(entry: String, forRemote: Boolean): String {
         val lower = entry.lowercase()
         return when {
             entry.any { it.code > 127 } -> "idn"
@@ -1126,11 +1469,12 @@ object ManualRouting {
             "://" in lower && !lower.startsWith("https://") &&
                 !lower.startsWith("tcp://") && !lower.startsWith("quic://") -> "unsupported"
             '%' in entry && ':' in entry -> "zone"
+            forRemote && isNonPublicDnsServer(entry) -> "private"
             else -> "dns"
         }
     }
 
-    private fun normalizeDnsServer(entry: String): String? {
+    private fun normalizeDnsServer(entry: String, forRemote: Boolean): String? {
         if (entry.any { it.code > 127 || it.isWhitespace() }) return null
         if ('%' in entry) return null
         val lower = entry.lowercase()
@@ -1144,10 +1488,17 @@ object ManualRouting {
                 entry
             }
             parseIpv4(bare)?.let {
-                return if (isUnusableDnsV4(it)) null else formatIpv4(it)
+                return if (isUnusableDnsV4(it) ||
+                    (forRemote && isNonPublicV4(it))
+                ) {
+                    null
+                } else {
+                    formatIpv4(it)
+                }
             }
             parseIpv6(bare)?.let { groups ->
                 if (isUnusableDnsV6(groups)) return null
+                if (forRemote && isNonPublicV6(groups)) return null
                 if (isIpv4Mapped(groups)) {
                     return formatIpv4((groups[6].toLong() shl 16) or groups[7].toLong())
                 }
@@ -1175,6 +1526,7 @@ object ManualRouting {
             portTail = rest.substring(close + 1)
             val groups = parseIpv6(host) ?: return null
             if (isUnusableDnsV6(groups)) return null
+            if (forRemote && isNonPublicV6(groups)) return null
             host = if (isIpv4Mapped(groups)) {
                 formatIpv4((groups[6].toLong() shl 16) or groups[7].toLong())
             } else {
@@ -1191,6 +1543,7 @@ object ManualRouting {
             }
             val v4 = parseIpv4(host)
             if (v4 != null && isUnusableDnsV4(v4)) return null
+            if (v4 != null && forRemote && isNonPublicV4(v4)) return null
             host = if (v4 != null) {
                 formatIpv4(v4)
             } else {
@@ -1224,19 +1577,30 @@ object ManualRouting {
     /**
      * The remote DNS servers for a mode: auto and google are
      * PattNG's default, cloudflare and quad9 their DoH
-     * endpoints, custom the parsed custom list. An unknown mode,
-     * or a custom list with no valid server, falls back to auto,
-     * never to an empty resolver road. A custom list with some
-     * valid servers uses those; the refused ones are the UI's to
-     * show from [parseDns].
+     * endpoints, custom the parsed custom list. A custom
+     * list with no valid server returns empty, fail closed:
+     * silently answering from Google while the status line
+     * says Manual is a resolver the user never chose, and
+     * DnsConfig stands no remote server for an empty list,
+     * so foreign names fail instead of leaking to it. An
+     * unknown mode still reads as auto, the stale-storage
+     * shape Engine already sanitizes before it can stand.
+     * A custom list with some valid servers uses those; the
+     * refused ones are the UI's to show from [parseDns].
      */
     fun dnsPresetServers(mode: String, custom: String): List<String> =
         when (mode.trim().lowercase()) {
             "cloudflare" -> listOf("https://1.1.1.1/dns-query")
             "google" -> listOf(AUTO_DNS)
             "quad9" -> listOf("https://9.9.9.9/dns-query")
-            // Plain pairs, reached through the tunnel over
-            // TCP, never UDP: a bare address in the dns
+            // AdGuard unfiltered is DoH, pinned in
+            // DnsConfig hosts to 94.140.14.140 and
+            // 94.140.14.141, so the exit cannot intercept
+            // or redirect it. Verisign and Dyn are plain
+            // pairs, reached through Aether over TCP,
+            // never UDP and never through the untrusted
+            // exit (DnsConfig plain-dns road): a bare
+            // address in the dns
             // section is Xray's plain UDP client, and that
             // UDP must relay through the serving exit, which
             // many exits do not relay at all and the rest
@@ -1252,14 +1616,14 @@ object ManualRouting {
             // and trace timeouts, tx climbing, rx trickle,
             // repeated switches). tcp:// is Xray's founded
             // DNS-over-TCP server shape and rides the same
-            // dns-module rule through the exit as the DoH
-            // presets. AdGuard unfiltered DoH exists, but
-            // its hostname has no hosts pin in DnsConfig,
-            // and an unpinned DoH host would need
-            // resolution before the resolver road stands.
-            // Dyn (Oracle recursive) and Verisign publish
-            // no DoH or DoT endpoint.
-            "adguard" -> listOf("tcp://94.140.14.140", "tcp://94.140.14.141")
+            // plain-dns rule through Aether. Dyn (Oracle
+            // recursive) and Verisign publish no DoH or
+            // DoT endpoint, so plain is their only shape
+            // and the exit must not carry it: plain DNS
+            // through an untrusted exit can be
+            // transparently redirected to the exit's own
+            // resolver whatever address was dialed.
+            "adguard" -> listOf("https://unfiltered.adguard-dns.com/dns-query")
             "verisign" -> listOf("tcp://64.6.64.6", "tcp://64.6.65.6")
             "dyn" -> listOf("tcp://216.146.35.35", "tcp://216.146.36.36")
             // A bare manual address is the same plain road
@@ -1268,7 +1632,7 @@ object ManualRouting {
             // servers keep the bare UDP shape: that road
             // dials direct on the phone's own network,
             // where UDP DNS is the native road.
-            "custom", "manual" -> parseDns(custom).servers
+            "custom", "manual" -> parseDns(custom, forRemote = true).servers
                 .map { server ->
                     if ("://" in server) {
                         server
@@ -1278,7 +1642,6 @@ object ManualRouting {
                         "tcp://$server"
                     }
                 }
-                .ifEmpty { listOf(AUTO_DNS) }
             else -> listOf(AUTO_DNS)
         }
 
@@ -1296,9 +1659,14 @@ object ManualRouting {
      * dns.alidns.com to 223.5.5.5 and 223.6.6.6, so the DoH
      * road needs no prior resolution, and the plain pair
      * stands behind it as fallback. Manual is the parsed
-     * custom list; empty or unknown falls back to system,
-     * never to the remote road, so direct names can never
-     * silently resolve through the tunnel.
+     * custom list; a manual list with no valid server
+     * returns empty, fail closed, never silently system
+     * while the status line says Manual: DnsConfig stands
+     * a refused finalQuery server for the direct scope,
+     * so direct names fail instead of resolving through
+     * the tunnel or the phone resolver unchosen. An
+     * unknown mode still reads as system, the
+     * stale-storage shape Engine sanitizes.
      */
     fun domesticDnsServers(mode: String, custom: String): List<String> =
         when (mode.trim().lowercase()) {
@@ -1307,7 +1675,7 @@ object ManualRouting {
             "radar" -> RADAR_SERVERS
             "shecan" -> SHECAN_SERVERS
             "yandex" -> YANDEX_SERVERS
-            "custom", "manual" -> parseDns(custom).servers.ifEmpty { listOf("localhost") }
+            "custom", "manual" -> parseDns(custom, forRemote = false).servers
             else -> listOf("localhost")
         }
 

@@ -32,6 +32,9 @@ import javax.net.ssl.HttpsURLConnection
  * session (slice 3). The main pair comes from each source repo's
  * mutable "latest" release: the name is a moving target, not a
  * pinned version, and the update log and settings line say so.
+ * Named skip: that mutable source stands as ordered, with
+ * validation and the applied SHA-256 log line as the record
+ * of what actually landed.
  * A present but corrupt file is re-fetched like a missing one, and
  * when it cannot be replaced the routing preset stays off for the
  * session instead of bricking the connect (CoreManager). Applying
@@ -159,20 +162,56 @@ object GeoAssets {
      * these mutable latest-release files to check against, so
      * shape plus required categories is the whole validation.
      */
-    // Validation cache keyed by path, length and mtime: a
-    // serving rebuild beside live traffic must not re-read
-    // megabytes of geo data to re-prove the same files.
+    // Validation cache keyed by path, length, mtime, file
+    // identity and a head-and-tail sample hash: a serving
+    // rebuild beside live traffic must not re-read megabytes
+    // of geo data to re-prove the same files, and a same-size,
+    // same-mtime replacement (rename restore, preserved
+    // timestamps) must not inherit the old verdict. Apply and
+    // recovery also clear the cache whole, so every road this
+    // file itself moves a live file invalidates by name.
     private val validCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     fun isValid(file: File): Boolean {
         if (!isPresent(file)) return false
-        val key = file.absolutePath + ":" + file.length() + ":" + file.lastModified()
+        val key = validityCacheKey(file)
         validCache[key]?.let { return it }
         val result = isValidUncached(file)
         if (validCache.size > 16) validCache.clear()
-        validCache[key] = result
+        // Re-key after the scan: a file replaced during the
+        // scan must not store its verdict under the old key.
+        if (validityCacheKey(file) == key) validCache[key] = result
         return result
     }
+
+    private fun validityCacheKey(file: File): String {
+        val identity = runCatching {
+            val attrs = java.nio.file.Files.readAttributes(
+                file.toPath(),
+                java.nio.file.attribute.BasicFileAttributes::class.java,
+            )
+            (attrs.fileKey()?.toString() ?: "") + ":" +
+                attrs.creationTime().toMillis()
+        }.getOrDefault("")
+        return file.absolutePath + ":" + file.length() + ":" +
+            file.lastModified() + ":" + identity + ":" +
+            sampleHashHex(file)
+    }
+
+    /** SHA-256 of the first and last 8 KiB: the cheap content leg of the cache key. */
+    private fun sampleHashHex(file: File): String = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            val buffer = ByteArray(8192)
+            val head = raf.read(buffer)
+            if (head > 0) digest.update(buffer, 0, head)
+            val tailStart = (raf.length() - buffer.size).coerceAtLeast(0L)
+            raf.seek(tailStart)
+            val tail = raf.read(buffer)
+            if (tail > 0) digest.update(buffer, 0, tail)
+        }
+        digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }.getOrDefault("unreadable")
 
     /**
      * Streaming framing check: varints and entry skips read from
@@ -1176,6 +1215,21 @@ object GeoAssets {
         stampValue: String? = null,
     ): Boolean {
         if (staged.isEmpty()) return true
+        // Journal clobber refusal: a standing journal is an
+        // interrupted apply recovery has not settled. Writing
+        // a new journal over it would erase the only record
+        // of which backups belong to which generation, and
+        // the rollback road with it. Recovery runs before
+        // every apply at the callers; a journal still standing
+        // here means recovery kept it for retry, so this
+        // apply refuses whole and the old set stands.
+        if (File(dir, JOURNAL).isFile) {
+            LivingLog.log(
+                "APP",
+                "geo apply refused, previous apply journal still standing",
+            )
+            return false
+        }
         val hashes = LinkedHashMap<String, String>()
         for ((name, file) in staged) {
             if (!isValid(file)) {
@@ -1272,6 +1326,17 @@ object GeoAssets {
         journal.delete()
         syncDir(dir)
         validCache.clear()
+        // The applied set named by hash: the source is a
+        // mutable latest release, so this line is the record
+        // of exactly what landed, file by file.
+        LivingLog.log(
+            "APP", "geo set applied",
+            mapOf(
+                "sha256" to hashes.entries.joinToString(",") {
+                    it.key + ":" + it.value
+                },
+            ),
+        )
         return true
     }
 
@@ -1286,10 +1351,18 @@ object GeoAssets {
         val deadlineMs = System.currentTimeMillis() + ENTRY_DOWNLOAD_TIMEOUT_MS
         return try {
             connection = (URL(url).openConnection() as HttpsURLConnection).apply {
+                // Both timeouts stand before connect: a
+                // connected HttpsURLConnection may refuse a
+                // new read timeout, and the per-chunk
+                // reassignment this replaced could fail the
+                // whole download after the first chunk. The
+                // deadline is checked between chunks; one
+                // read may outlive it by at most this bound.
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
             }
+            connection.connect()
             if (connection.responseCode != HttpsURLConnection.HTTP_OK) return false
             // Redirects are followed by the connection; the
             // landing URL must still be HTTPS, never a downgrade
@@ -1309,11 +1382,9 @@ object GeoAssets {
                 dest.outputStream().use { output ->
                     val buffer = ByteArray(16 * 1024)
                     while (true) {
-                        val remainingMs = deadlineMs - System.currentTimeMillis()
-                        if (remainingMs <= 0) return false
-                        // One read may not outlive the deadline:
-                        // the read timeout shrinks to what remains.
-                        connection.readTimeout = remainingMs.coerceAtMost(30_000L).toInt()
+                        if (System.currentTimeMillis() >= deadlineMs) {
+                            return false
+                        }
                         val n = input.read(buffer)
                         if (n < 0) break
                         total += n

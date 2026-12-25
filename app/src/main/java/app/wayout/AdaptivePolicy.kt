@@ -331,12 +331,12 @@ object AdaptivePolicy {
 
     /**
      * Autosize floor for a base size in sp: shrink to about
-     * three fifths before ellipsis may stand, never below
-     * the 7sp readable floor the footer already uses, and
-     * never above the base itself. Proportional, so the
-     * floor rides the user's font scale with the base: a
-     * large-font user gets larger fitted text, not the same
-     * pixels squeezed back down.
+     * four fifths before ellipsis may stand, never below
+     * the 11sp readable floor (user order 2026-12-25, wrap
+     * before tiny), and never above the base itself.
+     * Proportional, so the floor rides the user's font
+     * scale with the base: a large-font user gets larger
+     * fitted text, not the same pixels squeezed back down.
      */
     fun autoSizeMinSp(baseSp: Float): Float =
         maxOf(11f, baseSp * 0.8f).coerceAtMost(baseSp) // readable floor: wrap before tiny (user 2026-12-25)

@@ -125,7 +125,12 @@ object BatteryReliability {
 
     private fun isXiaomiFamily(): Boolean = vendorFamily() == "xiaomi"
 
-    /** AOSP Doze whitelist fact alone. Unknown reads exempt: never nag on a guess. */
+    /**
+     * AOSP Doze whitelist fact alone. Named skip: unknown
+     * reads exempt, never nag on a guess, as ordered. The
+     * diagnostics line carries the same fact so a screen-off
+     * failure still names its layer.
+     */
     fun isAospExempt(context: Context): Boolean = runCatching {
         val pm = context.getSystemService(PowerManager::class.java)
             ?: return@runCatching true
@@ -220,16 +225,34 @@ object BatteryReliability {
             }
             val opened = runCatching { activity.startActivity(intent) }.isSuccess
             if (opened) {
-                if (family == "xiaomi") {
-                    // Alternate Xiaomi taps while the banner
-                    // stands: vendor page, standard dialog,
-                    // vendor page. Either approval that the
-                    // facts can read hides the banner first.
-                    prefs.edit()
-                        .putBoolean(vendorRoadOpenedKey, road.startsWith("vendor-"))
-                        .commit()
-                } else if (road.startsWith("vendor-")) {
-                    prefs.edit().putBoolean(vendorRoadOpenedKey, true).commit()
+                val stateCommitted = when {
+                    family == "xiaomi" -> {
+                        // Alternate Xiaomi taps while the banner
+                        // stands: vendor page, standard dialog,
+                        // vendor page. Either approval that the
+                        // facts can read hides the banner first.
+                        prefs.edit()
+                            .putBoolean(
+                                vendorRoadOpenedKey,
+                                road.startsWith("vendor-"),
+                            )
+                            .commit()
+                    }
+                    road.startsWith("vendor-") ->
+                        prefs.edit()
+                            .putBoolean(vendorRoadOpenedKey, true)
+                            .commit()
+                    else -> true
+                }
+                if (!stateCommitted) {
+                    // The alternation state did not land on
+                    // disk: the next tap may repeat this road
+                    // after a process death. Named, not silent.
+                    LivingLog.log(
+                        "APP",
+                        "battery settings road state commit failed",
+                        mapOf("road" to road, "family" to family),
+                    )
                 }
                 LivingLog.log(
                     "APP", "battery settings opened",
@@ -484,8 +507,18 @@ object BatteryReliability {
         return runCatching {
             val am = context.getSystemService(ActivityManager::class.java)
                 ?: return@runCatching null
-            val exit = am.getHistoricalProcessExitReasons(context.packageName, 0, 1)
-                .firstOrNull() ?: return@runCatching null
+            // Process filter: the history holds every
+            // process of the package, and a secondary
+            // process exit is not the main process death
+            // this diagnosis names. Fetch a bounded window
+            // and take the newest main-process record.
+            val exits = am.getHistoricalProcessExitReasons(
+                context.packageName, 0, 10,
+            )
+            val exitIndex = mainProcessExitIndex(
+                exits.map { it.processName }, context.packageName,
+            ) ?: return@runCatching null
+            val exit = exits[exitIndex]
             // Reason, status and importance name the layer.
             // Process name, free-text description and the
             // exact timestamp stay out of the exported log.
@@ -496,6 +529,18 @@ object BatteryReliability {
             )
         }.getOrNull()
     }
+
+    /**
+     * Pure process-filter verdict, unit-tested: index of
+     * the newest record whose process is the main process
+     * (the package name itself), or null when the window
+     * holds only secondary processes.
+     */
+    internal fun mainProcessExitIndex(
+        processNames: List<String?>,
+        packageName: String,
+    ): Int? = processNames.indexOfFirst { it == packageName }
+        .takeIf { it >= 0 }
 
     private fun exitReasonName(reason: Int): String = when (reason) {
         ApplicationExitInfo.REASON_UNKNOWN -> "unknown"
