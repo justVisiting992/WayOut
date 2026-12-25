@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 the WayOut project
+package app.wayout
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.view.View
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
+
+/**
+ * The exit-country card's flag wash: the proven or selected
+ * country's flag anchored to the trailing end of the card,
+ * melting into the surface through a gradient mask, under
+ * a surface scrim that keeps the card text legible over
+ * any flag. Two soft diagonal bands over the flag give
+ * the waving-fabric feel of the reference photo without
+ * photo assets; everything is static, so reduced motion
+ * and battery see no animation except the short country
+ * crossfade, which reduced motion makes instant.
+ *
+ * Flag artwork: yammadev/flag-icons (MIT), rasterized at
+ * build time to 320px WebP under assets/flags. Decoding
+ * runs off the main thread and one bitmap is cached, so
+ * the wash never stalls a frame or holds the whole set.
+ * In RTL the wash mirrors to the left end: the text start
+ * side stays clean in every language.
+ */
+class FlagWashView(
+    context: Context,
+    private val surfaceColor: Int,
+    private val darkMode: Boolean,
+    private val densityDpi: Int,
+    private val cornerRadiusPx: Float,
+) : View(context) {
+
+    private var shownCode: String? = null
+    private var current: Bitmap? = null
+    private var previous: Bitmap? = null
+    private var fade = 1f
+    private var generation = 0
+    private var animator: ValueAnimator? = null
+
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val maskPaint = Paint().apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    }
+    private val scrimPaint = Paint()
+    private val wavePaint = Paint()
+    private val clipPath = Path()
+    private val cardRect = RectF()
+
+    init {
+        // Decorative: the card itself carries the label and
+        // the country name as text.
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        isClickable = false
+        isFocusable = false
+    }
+
+    /**
+     * Stand [code]'s flag, or none for null. Repeated calls
+     * with the standing code cost nothing, so the render
+     * tick may call this every pass.
+     */
+    fun show(code: String?) {
+        val clean = FlagWashPolicy.normalize(code)
+        if (clean == shownCode) return
+        shownCode = clean
+        val gen = ++generation
+        if (clean == null) {
+            crossfadeTo(null)
+            return
+        }
+        cachedBitmap(clean)?.let {
+            crossfadeTo(it)
+            return
+        }
+        decodeExecutor.execute {
+            val bitmap = try {
+                context.assets.open(FlagWashPolicy.assetName(clean)!!).use {
+                    BitmapFactory.decodeStream(it)
+                }
+            } catch (e: Exception) {
+                null
+            }
+            if (bitmap != null) cacheBitmap(clean, bitmap)
+            post {
+                // A newer country, or a detached card, wins:
+                // a late decode never paints over either.
+                if (gen == generation && isAttachedToWindow) {
+                    crossfadeTo(bitmap)
+                }
+            }
+        }
+    }
+
+    private fun crossfadeTo(next: Bitmap?) {
+        animator?.cancel()
+        previous = current
+        current = next
+        if (previous == null || !ValueAnimator.areAnimatorsEnabled()) {
+            fade = 1f
+            previous = null
+            invalidate()
+            return
+        }
+        fade = 0f
+        animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = FlagWashPolicy.CROSSFADE_MS
+            interpolator = DesignTokens.Motion.standardDecelerate()
+            addUpdateListener {
+                fade = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+        // The outgoing bitmap is released by the cache
+        // policy, never recycled here: it may be the cached
+        // one a later country change stands again.
+        postDelayed({
+            if (fade >= 1f) previous = null
+        }, FlagWashPolicy.CROSSFADE_MS + 50)
+    }
+
+    override fun onDetachedFromWindow() {
+        generation++
+        animator?.cancel()
+        animator = null
+        previous = null
+        fade = 1f
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (width == 0 || height == 0) return
+        if (current == null && previous == null) return
+        cardRect.set(0f, 0f, width.toFloat(), height.toFloat())
+        clipPath.reset()
+        clipPath.addRoundRect(
+            cardRect, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW,
+        )
+        canvas.save()
+        canvas.clipPath(clipPath)
+        previous?.let { drawFlag(canvas, it, 1f - fade) }
+        current?.let { drawFlag(canvas, it, fade) }
+        drawScrim(canvas)
+        canvas.restore()
+    }
+
+    private fun drawFlag(canvas: Canvas, bitmap: Bitmap, alpha: Float) {
+        if (alpha <= 0f) return
+        val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        val flagWidth = width * FlagWashPolicy.FLAG_WIDTH_FRACTION
+        val left = if (rtl) 0f else width - flagWidth
+        val dest = RectF(left, 0f, left + flagWidth, height.toFloat())
+        // Center crop: the flag fills the wash height and
+        // the trailing width without stretching its bands.
+        val srcAspect = bitmap.width.toFloat() / bitmap.height
+        val destAspect = dest.width() / dest.height()
+        val src = if (srcAspect > destAspect) {
+            val cropWidth = (bitmap.height * destAspect).roundToInt()
+            val x = (bitmap.width - cropWidth) / 2
+            Rect(x, 0, x + cropWidth, bitmap.height)
+        } else {
+            val cropHeight = (bitmap.width / destAspect).roundToInt()
+            val y = (bitmap.height - cropHeight) / 2
+            Rect(0, y, bitmap.width, y + cropHeight)
+        }
+        val layer = canvas.saveLayer(cardRect, null)
+        bitmapPaint.alpha = (alpha * 255).roundToInt()
+        canvas.drawBitmap(bitmap, src, dest, bitmapPaint)
+        drawWaveBands(canvas, dest, alpha)
+        // Gradient mask: alpha stops run from the text side
+        // to the trailing end, mirrored in RTL so the melt
+        // always falls away from the words.
+        val alphas = FlagWashPolicy.flagAlphas(darkMode, densityDpi)
+        val positions = FlagWashPolicy.STOP_POSITIONS
+        val colors = IntArray(alphas.size) {
+            Color.argb((alphas[it] * 255).roundToInt(), 0, 0, 0)
+        }
+        maskPaint.shader = if (rtl) {
+            LinearGradient(
+                width.toFloat(), 0f, 0f, 0f,
+                colors, positions, Shader.TileMode.CLAMP,
+            )
+        } else {
+            LinearGradient(
+                0f, 0f, width.toFloat(), 0f,
+                colors, positions, Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(cardRect, maskPaint)
+        canvas.restoreToCount(layer)
+    }
+
+    /**
+     * Two soft diagonal bands, highlight then shadow, at
+     * most 10% alpha: fabric folds without a photo. They
+     * ride inside the mask layer, so they melt with the
+     * flag and never stripe the text side.
+     */
+    private fun drawWaveBands(canvas: Canvas, dest: RectF, alpha: Float) {
+        val highlight = (0.10f * alpha * 255).roundToInt()
+        val shadow = (0.08f * alpha * 255).roundToInt()
+        wavePaint.shader = LinearGradient(
+            dest.left, dest.top, dest.right, dest.bottom,
+            intArrayOf(
+                Color.argb(0, 255, 255, 255),
+                Color.argb(highlight, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+                Color.argb(shadow, 0, 0, 0),
+                Color.argb(0, 0, 0, 0),
+            ),
+            floatArrayOf(0f, 0.35f, 0.55f, 0.78f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(dest, wavePaint)
+    }
+
+    /**
+     * Surface scrim over the wash, strongest under the text
+     * column: the legibility guarantee over white-heavy
+     * flags, fading so the trailing flag still shows.
+     */
+    private fun drawScrim(canvas: Canvas) {
+        val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        val alphas = FlagWashPolicy.scrimAlphas(darkMode)
+        val colors = IntArray(alphas.size) {
+            Color.argb(
+                (alphas[it] * 255).roundToInt(),
+                Color.red(surfaceColor),
+                Color.green(surfaceColor),
+                Color.blue(surfaceColor),
+            )
+        }
+        scrimPaint.shader = if (rtl) {
+            LinearGradient(
+                width.toFloat(), 0f, 0f, 0f,
+                colors, FlagWashPolicy.SCRIM_POSITIONS,
+                Shader.TileMode.CLAMP,
+            )
+        } else {
+            LinearGradient(
+                0f, 0f, width.toFloat(), 0f,
+                colors, FlagWashPolicy.SCRIM_POSITIONS,
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(cardRect, scrimPaint)
+    }
+
+    companion object {
+        // One decode thread, daemon by factory default of
+        // the pool's threads being non-daemon is avoided by
+        // never holding the process: the pool is shared and
+        // idle threads time out only in cached pools, so a
+        // single thread executor is created lazily and the
+        // app process owns its lifetime either way.
+        private val decodeExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "wayout-flag-decode").apply { isDaemon = true }
+        }
+
+        // Exactly one cached bitmap: the standing flag.
+        // A country change replaces it; the outgoing bitmap
+        // is left for GC once the crossfade ends, never
+        // recycled under a view that may still draw it.
+        private var cachedCode: String? = null
+        private var cached: Bitmap? = null
+
+        @Synchronized
+        private fun cachedBitmap(code: String): Bitmap? =
+            if (code == cachedCode) cached else null
+
+        @Synchronized
+        private fun cacheBitmap(code: String, bitmap: Bitmap) {
+            cachedCode = code
+            cached = bitmap
+        }
+    }
+}

@@ -600,7 +600,7 @@ object DesignTokens {
         const val KeyHaloDp = 12
         const val KeyRingStrokeDp = 3
         const val GlowSizeDp = 340
-        const val GlowFadeMs = 400L
+        const val GlowFadeMs = 200L
         // M3 filled cards are tonal: no elevation shadow.
         const val CardElevationDp = 0
         // The Bettbox-style gradient bar (status rectangle + score card).
@@ -628,36 +628,47 @@ object DesignTokens {
         const val MaxPanelWidthDp = 600
     }
 
-    /** M3 motion: emphasized easings and the sheet durations. */
+    /** M3 motion: emphasized easings and the duration ladder. */
     object Motion {
-        // One standard speed for every menu motion (user order
-        // 2026-12-17): submenu expand and collapse, sheet and
-        // panel enter and exit, and the settle to fullscreen or
-        // back all run the M3 long1 duration, 450 ms, on the
-        // emphasized curves below. At 120 Hz the older 250 to
-        // 350 ms ladder read as barely any animation. Micro
-        // press feedback stays short; it is touch response, not
-        // menu motion. While a finger drags a menu there is no
-        // timed animation at all: the menu follows the touch
-        // 1:1, and only automatic motion after release, Back,
-        // or a tap runs this standard speed, closing on the
-        // opening curve so close and open feel equal in
-        // portrait and landscape alike. No raw ms in view code.
-        const val StandardMs = 450L
+        // Material 3 duration ladder (user order 2026-12-25,
+        // after the one-speed 450 ms road read dull): the
+        // base duration is ours by surface size, the speed
+        // multiplier is the OS animator duration scale.
+        // ValueAnimator and ViewPropertyAnimator apply that
+        // scale themselves, so no code here or in view code
+        // ever multiplies it in again; doing so would
+        // double-scale. The one road the OS does not scale,
+        // the sheet OverScroller settle, reads the scale
+        // once in MainActivity.osScaledMs. Animators off
+        // (scale 0, remove animations, Battery Saver) snaps
+        // instantly at every areAnimatorsEnabled gate.
+        // Entries and cards are medium in-place changes:
+        // expand medium2, collapse medium1, exits leaving
+        // quicker than entrances arrive. Sheets are larger:
+        // enter medium4, exit medium2. The tab slide is a
+        // medium change. Only the fullscreen settle, the
+        // one large-surface motion, keeps long1. Micro
+        // press feedback stays short; it is touch response,
+        // not menu motion. While a finger drags a menu
+        // there is no timed animation at all: the menu
+        // follows the touch 1:1, and only automatic motion
+        // after release, Back, or a tap runs these tokens.
+        // No raw ms in view code.
+        const val ExpandMs = 300L
+        const val CollapseMs = 250L
+        const val SheetEnterMs = 400L
+        const val SheetExitMs = 300L
+        const val TabMs = 300L
+        const val FullscreenMs = 450L
+        const val FadeMs = 200L
         const val PressMs = 100L
         const val PressReleaseMs = 200L
-        const val FadeMs = StandardMs
-        const val ExpandMs = StandardMs
-        const val CollapseMs = StandardMs
-        const val SheetEnterMs = StandardMs
-        const val SheetExitMs = StandardMs
-        const val SpringBackMs = StandardMs
-        // Floor for a settle over short remaining travel or
-        // after a fast release fling: visible, never instant,
-        // and never the full standard over a remainder the
-        // finger already travelled. Automatic full-travel
-        // open and close both run StandardMs.
-        const val SettleMinMs = 140L
+        // Drag settle after release: proportional to the
+        // remaining travel, floored so a short settle stays
+        // visible and capped at the medium token so a long
+        // remainder never drags at sheet-enter speed.
+        const val SettleMinMs = 120L
+        const val SettleMaxMs = 300L
 
         // Cached: PathInterpolator is stateless, and these are asked
         // for on every animation start. One instance each, no churn.
@@ -666,27 +677,20 @@ object DesignTokens {
             PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
         private val emphasizedAccelerateInterpolator: Interpolator =
             PathInterpolator(0.3f, 0.0f, 0.8f, 0.15f)
-        // M3 standard curve. The emphasized curve front-loads
-        // most travel into the first frames, so a 450 ms expand
-        // read as a flash on open while the same curve closing
-        // read gentle (user report 2026-12-25). Expand and
-        // collapse both ride this gentler curve at StandardMs,
-        // one speed and feel across settings sections, country
-        // submenus and Connections app cards.
-        private val expandInterpolator: Interpolator =
-            PathInterpolator(0.4f, 0.0f, 0.2f, 1.0f)
+        private val standardDecelerateInterpolator: Interpolator =
+            PathInterpolator(0.0f, 0.0f, 0.0f, 1.0f)
 
-        /** Emphasized: the standard M3 curve for large transitions. */
+        /** Emphasized: expand, tab slide and fullscreen settle. */
         fun emphasized(): Interpolator = emphasizedInterpolator
 
-        /** Emphasized decelerate: entrances and spring-backs land softly. */
+        /** Emphasized decelerate: sheet entrances and drag settles land softly. */
         fun emphasizedDecelerate(): Interpolator = emphasizedDecelerateInterpolator
 
-        /** Emphasized accelerate: exits leave quickly. */
+        /** Emphasized accelerate: collapse and sheet exits leave quickly. */
         fun emphasizedAccelerate(): Interpolator = emphasizedAccelerateInterpolator
 
-        /** Gentle standard curve for every expand and collapse. */
-        fun expandCurve(): Interpolator = expandInterpolator
+        /** Standard decelerate: plain fades, the flag crossfade included. */
+        fun standardDecelerate(): Interpolator = standardDecelerateInterpolator
     }
 
     /** Readable text color on an arbitrary fill (the risk chip sits on Bettbox's data colors). */

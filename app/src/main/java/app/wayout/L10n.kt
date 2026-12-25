@@ -194,6 +194,20 @@ object L10n {
     fun t(text: String): String = translate(text, language)
 
     /**
+     * One dynamic value (name, URL, IP, version, count
+     * list) as its own bidi unit inside a Persian
+     * sentence built by concatenation. Other languages
+     * pass through: their paragraphs are left to right
+     * and need no isolate. See BidiPolicy.
+     */
+    fun isolate(value: String): String =
+        if (isFa) BidiPolicy.isolate(value) else value
+
+    /** A Persian label-and-value pair as one RTL unit. */
+    fun isolateRtl(value: String): String =
+        if (isFa) BidiPolicy.isolateRtl(value) else value
+
+    /**
      * The fixed table of one language, for the completeness
      * test: every language must carry exactly the Persian
      * table's keys, so a new string cannot ship translated
@@ -214,7 +228,23 @@ object L10n {
             RUSSIAN -> RU
             else -> return text
         }
-        table[text]?.let { return it }
+        // Persian paragraphs carry English technical
+        // tokens (DNS, GPS, domain:, *.example.com,
+        // versions, ports). Every Latin or digit run
+        // rides an LRI isolate so punctuation stays
+        // attached and reading order is logical, in
+        // explanations, labels, announcements and
+        // dynamic pattern sentences alike (BidiPolicy).
+        // Unknown strings are user data or unmapped
+        // narration; their Latin runs isolate the same
+        // way instead of reversing inside the sentence.
+        fun finish(result: String): String =
+            if (lang == PERSIAN) {
+                BidiPolicy.isolateLatinRuns(result)
+            } else {
+                result
+            }
+        table[text]?.let { return finish(it) }
         val patterns = when (lang) {
             PERSIAN -> PATTERNS
             CHINESE -> PATTERNS_ZH
@@ -222,9 +252,9 @@ object L10n {
         }
         for ((pattern, build) in patterns) {
             val match = pattern.matchEntire(text) ?: continue
-            return build(match)
+            return finish(build(match))
         }
-        return text
+        return finish(text)
     }
 
     /**
@@ -255,6 +285,7 @@ object L10n {
             "خط‌های نامعتبر: ${m.groupValues[1]} و ${faNum(m.groupValues[2])} تای دیگر"
         },
         Regex("""Invalid lines: (.+)""") to { m -> "خط‌های نامعتبر: ${m.groupValues[1]}" },
+        Regex("""\+(\d+) more""") to { m -> "+${faNum(m.groupValues[1])} مورد دیگر" },
         Regex("""1 valid entry""") to { "۱ مورد معتبر" },
         Regex("""(\d+) valid entries""") to { m -> "${faNum(m.groupValues[1])} مورد معتبر" },
         Regex("""(\d+) selected""") to { m -> "${faNum(m.groupValues[1])} برنامه انتخاب شده" },
@@ -353,6 +384,7 @@ object L10n {
             "无效行：${m.groupValues[1]}，还有 ${m.groupValues[2]} 行"
         },
         Regex("""Invalid lines: (.+)""") to { m -> "无效行：${m.groupValues[1]}" },
+        Regex("""\+(\d+) more""") to { m -> "还有 ${m.groupValues[1]} 个" },
         Regex("""1 valid entry""") to { "1 条有效" },
         Regex("""(\d+) valid entries""") to { m -> "${m.groupValues[1]} 条有效" },
         Regex("""(\d+) selected""") to { m -> "已选 ${m.groupValues[1]} 个应用" },
@@ -463,6 +495,7 @@ object L10n {
             "Неверные строки: ${m.groupValues[1]} и ещё ${m.groupValues[2]}"
         },
         Regex("""Invalid lines: (.+)""") to { m -> "Неверные строки: ${m.groupValues[1]}" },
+        Regex("""\+(\d+) more""") to { m -> "ещё ${m.groupValues[1]}" },
         Regex("""1 valid entry""") to { "1 верная запись" },
         Regex("""(\d+) valid entries""") to { m ->
             val n = m.groupValues[1]
@@ -789,8 +822,9 @@ object L10n {
         "Global (Loyalsoldier)" to "جهانی (Loyalsoldier)",
         "Russia (runetfreedom)" to "روسیه (runetfreedom)",
         "Manual bypass" to "دور زدن دستی",
-        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
-            "هر خط یکی: IP، بازهٔ CIDR، دامنه یا نام SNI. پیشوندها: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. اگر URL یا host:port بچسبانید، فقط هاستش خوانده می‌شود و *.example.com زیردامنه‌ها را هم می‌گیرد. برای دامنهٔ بین‌المللی، شکل punycode آن را بنویسید (xn--...). خط خالی، کامنت با # و تکراری‌ها اشکالی ندارند.",
+        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes:" to "هر خط یکی: IP، بازهٔ CIDR، دامنه یا نام SNI. پیشوندها:",
+        "A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
+            "اگر URL یا host:port بچسبانید، فقط هاستش خوانده می‌شود و *.example.com زیردامنه‌ها را هم می‌گیرد. برای دامنهٔ بین‌المللی، شکل punycode آن را بنویسید (xn--...). خط خالی، کامنت با # و تکراری‌ها اشکالی ندارند.",
         "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and apps split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed." to
             "این‌ها مستقیم و بیرون از تونل می‌روند، حتی نشانی خصوصی یا رزروشده‌ای که خودتان اضافه کنید. از اتصال بعدی یا تعویض بعدی خروجی اعمال می‌شود. مهمان‌های شبکهٔ محلی هیچ‌وقت از این فهرست استفاده نمی‌کنند و برنامه‌هایی که «پروکسی به تفکیک برنامه» بیرون می‌گذارد از قبل مستقیم‌اند. وقتی WayOut در حال جستجوست یا وصل نشده، قطع‌کنندهٔ اضطراری باز هم ترافیک را نگه می‌دارد.",
         "No manual bypass entries" to "موردی برای دور زدن دستی نیست",
@@ -909,6 +943,8 @@ object L10n {
         "Official WayOut signing key" to "کلید امضای رسمی WayOut",
         "Different signing identity" to "هویت امضای متفاوت",
         "Build" to "بیلد",
+        "Flag artwork" to "طرح پرچم‌ها",
+        "yammadev/flag-icons, MIT license" to "yammadev/flag-icons، مجوز MIT",
         "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel." to
             "WayOut کانفیگ‌های شما را از ورودی Aether WARP MASQUE زنجیر می‌کند تا ترافیک از داخل تونل به کانفیگ خروجی برسد، نه از کنار آن. یک کشور انتخاب کنید، یا خروجی ذخیره‌شده، یا اشتراک خودتان؛ یا بگذارید حالت خودکار انتخاب کند. اولین کانفیگی که جواب بدهد و خروجی‌اش ثابت شود وصل می‌شود، خروجی‌های یدک آماده می‌مانند و اگر خروجی‌ای گیر کند، بدون قطع شدن تونل عوض می‌شود.",
         "GitHub" to "GitHub",
@@ -1392,7 +1428,9 @@ object L10n {
         "Global (Loyalsoldier)" to "全球（Loyalsoldier）",
         "Russia (runetfreedom)" to "俄罗斯（runetfreedom）",
         "Manual bypass" to "手动直连",
-        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to "每行一条：IP、CIDR 网段、域名或 SNI 名称。可用前缀：domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:。粘贴 URL 或 host:port 时只读取主机部分，*.example.com 覆盖子域名。国际域名请写 punycode 形式（xn--...）。空行、# 注释和重复项都没有问题。",
+        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes:" to "每行一条：IP、CIDR 网段、域名或 SNI 名称。可用前缀：",
+        "A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
+            "粘贴 URL 或 host:port 时只读取主机部分，*.example.com 覆盖子域名。国际域名请写 punycode 形式（xn--...）。空行、# 注释和重复项都没有问题。",
         "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and apps split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed." to "这些流量直接连接，不走隧道，包括你添加的私有或保留地址。下次连接或切换出口时生效。局域网访客永远不会使用这份列表，分应用代理中被排除的应用本来就直连。WayOut 正在寻找出口或连接失败时，防泄漏开关仍会阻止流量。",
         "No manual bypass entries" to "没有手动直连条目",
         "Fix the invalid manual bypass lines first." to "请先修正手动直连中的无效行。",
@@ -1500,6 +1538,8 @@ object L10n {
         "Official WayOut signing key" to "WayOut 官方签名密钥",
         "Different signing identity" to "不同的签名身份",
         "Build" to "构建版本",
+        "Flag artwork" to "旗帜图案",
+        "yammadev/flag-icons, MIT license" to "yammadev/flag-icons，MIT 许可证",
         "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel." to "WayOut 将你的配置经 Aether WARP MASQUE 入口串联起来，流量只能通过隧道到达出口配置，绝不绕开隧道。你可以选择国家、已保存出口或自己的订阅，也可以交给“自动”。第一个有响应并验证出口无误的配置即投入使用，备用出口随时待命；出口卡住时会自动切换，隧道不会中断。",
         "GitHub" to "GitHub",
         "Source code, issues and the project page" to "源代码、问题反馈和项目主页",
@@ -1946,7 +1986,9 @@ object L10n {
         "Global (Loyalsoldier)" to "Глобальная (Loyalsoldier)",
         "Russia (runetfreedom)" to "Россия (runetfreedom)",
         "Manual bypass" to "Ручной обход",
-        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to "По одному в строке: IP, диапазон CIDR, домен или имя SNI. Префиксы: domain: full: keyword: regexp: geosite: geoip: ip: cidr: sni:. Вставленный URL или host:port читается только как хост, а *.example.com охватывает поддомены. Для международного домена пишите его punycode-форму (xn--...). Пустые строки, комментарии с # и дубли допустимы.",
+        "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes:" to "По одному в строке: IP, диапазон CIDR, домен или имя SNI. Префиксы:",
+        "A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
+            "Вставленный URL или host:port читается только как хост, а *.example.com охватывает поддомены. Для международного домена пишите его punycode-форму (xn--...). Пустые строки, комментарии с # и дубли допустимы.",
         "These go direct, outside the tunnel, including any private or reserved address you add. Applies on the next connection or exit switch. Guests on your local network never use this list, and apps split tunneling leaves out already go direct. The kill switch still blocks traffic while WayOut searches or has failed." to "Это идёт напрямую, вне туннеля, включая частные и зарезервированные адреса, которые вы добавите. Применяется при следующем подключении или смене выхода. Гости вашей локальной сети никогда не используют этот список, а приложения, исключённые раздельным туннелированием, и так идут напрямую. Kill Switch по-прежнему блокирует трафик, пока WayOut ищет выход или после ошибки.",
         "No manual bypass entries" to "Ручных исключений нет",
         "Fix the invalid manual bypass lines first." to "Сначала исправьте неверные строки ручного обхода.",
@@ -2054,6 +2096,8 @@ object L10n {
         "Official WayOut signing key" to "Официальный ключ подписи WayOut",
         "Different signing identity" to "Другая идентичность подписи",
         "Build" to "Сборка",
+        "Flag artwork" to "Флаги",
+        "yammadev/flag-icons, MIT license" to "yammadev/flag-icons, лицензия MIT",
         "WayOut chains your configs through an Aether WARP MASQUE entry, so traffic reaches the exit config through the tunnel and never beside it. Pick a country, a saved exit, your own subscription, or let Automatic choose. The first config that answers and proves its exit serves, spares stay ready, and a stalled exit is switched without dropping the tunnel." to "WayOut пропускает ваши конфиги цепочкой через вход Aether WARP MASQUE, поэтому трафик идёт к выходному конфигу через туннель и никогда мимо него. Выберите страну, сохранённый выход, свою подписку или доверьтесь автоматическому выбору. Первый конфиг, который ответит и подтвердит свой выход, начинает работать, запасные остаются наготове, а зависший выход переключается без разрыва туннеля.",
         "GitHub" to "GitHub",
         "Source code, issues and the project page" to "Исходный код, вопросы и страница проекта",

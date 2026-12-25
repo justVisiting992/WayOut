@@ -10,6 +10,7 @@ import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -36,6 +37,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.Layout
@@ -356,6 +358,7 @@ class MainActivity : Activity() {
     private var historyAnchorAdjusting: Boolean = false
     private val historyTimeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private lateinit var countryValueView: TextView
+    private lateinit var flagWashView: FlagWashView
     private lateinit var mainKeySection: FrameLayout
     private lateinit var mainSlack: View
     private var mainTwoColumn: Boolean = false
@@ -633,14 +636,14 @@ class MainActivity : Activity() {
     // edge to edge on every API level, insets applied once as root
     // padding, sections sized by wrap_content, match_parent and
     // LinearLayout weights inside the safe area, and logical
-    // minimum heights that never shrink to fit. Extra height is
-    // distributed by weight; missing height scrolls. Portrait is
+    // minimum heights that shrink in budget order. Extra height is
+    // distributed by weight; fit tiers keep every element on one screen. Portrait is
     // always the default one column, tablet included (user order
     // 2026-12-20): width alone never promotes a portrait window
     // into the landscape shape. A landscape window at medium
     // width and up (the official 600dp breakpoint, landscape
     // phones and tablets) is two columns: power on the left,
-    // status, traffic and country in a scrollable right column.
+    // status, traffic and country in a fitted right column.
     // The width floor stays so a narrow landscape split or
     // freeform window keeps the readable single column instead
     // of squeezing two. Window bounds only choose the shape;
@@ -693,7 +696,7 @@ class MainActivity : Activity() {
     // Type follows the window size class, never a fraction of the
     // full height, and never cancels the user's font scale: text
     // sizes are sp, large fonts grow the wrap_content rows, and
-    // the scroll road absorbs what no longer fits.
+    // fit tiers absorb what no longer fits.
     private val mainScale: Float
         get() = when {
             mainLayoutTwoColumn -> 1f
@@ -703,19 +706,90 @@ class MainActivity : Activity() {
         }
 
     /** Main-screen text size for the current window size class. */
-    private fun ts(base: Float): Float = base * mainScale
+    private fun ts(base: Float): Float = base *
+        AdaptivePolicy.typeFactor(mainScale, resources.configuration.fontScale)
 
-    /** The 48dp minimum touch target, never shrunk to fit. */
-    private fun mainBox(): Int = layoutDp(DesignTokens.Component.MinTouchDp)
+    /**
+     * Main touch target by fit tier: 48dp wherever height
+     * allows, proportionally smaller only in compact tiers
+     * after traffic, hero, gaps and padding gave their spare
+     * (AdaptivePolicy.fit), 36dp floor in the micro tier.
+     * Sheets and panels keep the full 48dp target.
+     */
+    private fun mainBox(): Int = layoutDp(mainFit.touchDp)
+
+    /**
+     * Text fit (user order 2026-12-25, slogan clipped with
+     * an ellipsis on his phone): every fixed label in a
+     * constrained row autosizes toward the AdaptivePolicy
+     * floor before ellipsis may stand, in every language
+     * and at every font scale. The founded road is the
+     * platform autosizing TextView (API 26+, app floor 29):
+     * it refits on text and width changes by itself, so
+     * dynamic labels (status, country, counts) stay fitted
+     * without a watcher. Sizes ride in px from the sp base
+     * through scaledDensity, so the floor keeps the user's
+     * font scale proportion instead of cancelling it.
+     * Callers must give the view a constrained width
+     * (weight, match_parent or a max width): autosize in a
+     * wrap_content width grows the view instead of
+     * shrinking the text. Ellipsis remains only below the
+     * floor, and for dynamic data where truncation is the
+     * honest shape (package, host, config name).
+     */
+    private fun TextView.fitText(baseSp: Float, lines: Int = 1) {
+        maxLines = lines
+        if (ellipsize == null) ellipsize = TextUtils.TruncateAt.END
+        val scaled = resources.displayMetrics.scaledDensity
+        val minPx = (AdaptivePolicy.autoSizeMinSp(baseSp) * scaled).roundToInt()
+        val maxPx = (baseSp * scaled).roundToInt()
+        if (maxPx > minPx) {
+            setAutoSizeTextTypeUniformWithConfiguration(
+                minPx, maxPx, maxOf(1, (0.5f * scaled).roundToInt()),
+                TypedValue.COMPLEX_UNIT_PX,
+            )
+        }
+    }
+
+    // Device adaptation (AdaptivePolicy): density-tiered neon,
+    // ambient motion by battery saver, low RAM, density and
+    // refresh rate, large font scale never cancelled. Read
+    // live, so toggling battery saver lands on the next ring
+    // update without a restart.
+    private val densityDpi: Int
+        get() = resources.displayMetrics.densityDpi
+
+    private fun ambientLevel(): AdaptivePolicy.Ambient {
+        val powerSave = getSystemService(PowerManager::class.java)
+            ?.isPowerSaveMode == true
+        val lowRam = getSystemService(ActivityManager::class.java)
+            ?.isLowRamDevice == true
+        @Suppress("DEPRECATION")
+        val refreshHz = windowManager.defaultDisplay?.refreshRate ?: 60f
+        return AdaptivePolicy.ambient(powerSave, lowRam, densityDpi, refreshHz)
+    }
+
+    /** Neon shadow for a TextView, density tiered. */
+    private fun TextView.neonShadow(baseDp: Int, color: Int, darkAlpha: Int, lightAlpha: Int) {
+        setShadowLayer(
+            dp(AdaptivePolicy.shadowRadiusDp(baseDp, densityDpi)).toFloat(), 0f, 0f,
+            Color.argb(
+                AdaptivePolicy.shadowAlpha(
+                    if (darkMode) darkAlpha else lightAlpha, densityDpi,
+                ),
+                Color.red(color), Color.green(color), Color.blue(color),
+            ),
+        )
+    }
 
     /** One vertical rhythm, by height class: 8, 12 or 16dp. */
-    private fun mainGap(): Int = layoutDp(
-        when {
-            mainLayoutCompactHeight -> 8
-            windowHeightDp >= 900f -> 16
-            else -> 12
-        },
-    )
+    private fun mainGap(): Int = layoutDp(mainFit.gapDp)
+
+    /** Main fit tier for this window, font scale and shape. */
+    private val mainFit: AdaptivePolicy.Fit
+        get() = AdaptivePolicy.fit(
+            windowHeightDp, resources.configuration.fontScale, mainLayoutTwoColumn,
+        )
 
     /** The hero key's laid-out size in px, set from its measured section. */
     private var keySizePx: Int = 0
@@ -790,32 +864,13 @@ class MainActivity : Activity() {
             clipToPadding = false
         }
         // Default one column (every portrait window, tablet
-        // included): the whole stack scrolls only when its
-        // logical heights exceed the safe area. Two columns: the
-        // root never scrolls, the power stays put on the left and
-        // only the right column scrolls.
-        val mainOuter: View = if (mainTwoColumn) {
-            root
-        } else {
-            ScrollView(this).apply {
-                isFillViewport = true
-                // No visible scroll bar anywhere in the app
-                // (user order 2026-12-20): the theme style
-                // already says so, this pins it at the site.
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                clipChildren = false
-                clipToPadding = false
-                addView(
-                    root,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                    ),
-                )
-            }
-        }
+        // included) and two columns alike: nothing scrolls.
+        // No scroll on the main page, any window (user order
+        // 2026-12-25): fit tiers step every section minimum
+        // down and weights absorb the rest, so header, key,
+        // status, traffic, country and footer all stand on
+        // one screen, small phones and large fonts included.
+        val mainOuter: View = root
         mainOuter.background = ambientBackground()
         // Side margins by width class, with a readable content cap:
         // 600dp in one column, 1040dp across two. Insets add once,
@@ -824,7 +879,7 @@ class MainActivity : Activity() {
         val sideMargin = layoutDp(if (mainTwoColumn) 24 else 16)
         val maxContent = layoutDp(if (mainTwoColumn) 1040 else DesignTokens.Component.MaxPanelWidthDp)
         val sidePad = maxOf(sideMargin, (windowWidthPx() - maxContent) / 2)
-        mainOuter.setPadding(sidePad, layoutDp(12), sidePad, layoutDp(16))
+        mainOuter.setPadding(sidePad, layoutDp(mainFit.rootPadDp), sidePad, layoutDp(mainFit.rootPadDp + 4))
         mainOuter.setOnApplyWindowInsetsListener { view, insets ->
             val bars = barInsets(insets)
             lastBarInsetsPx = bars
@@ -834,8 +889,8 @@ class MainActivity : Activity() {
             // the same stuck-right root the menus had.
             val sideInset = maxOf(bars[0], bars[2])
             view.setPadding(
-                sidePad + sideInset, bars[1] + layoutDp(12),
-                sidePad + sideInset, bars[3] + layoutDp(16),
+                sidePad + sideInset, bars[1] + layoutDp(mainFit.rootPadDp),
+                sidePad + sideInset, bars[3] + layoutDp(mainFit.rootPadDp + 4),
             )
             insets
         }
@@ -849,6 +904,13 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Wordmark and slogan fit the header width left
+        // beside the three buttons: match_parent inside the
+        // weighted title column plus autosize, so the slogan
+        // shrinks a step instead of clipping with an
+        // ellipsis (user report 2026-12-25), Russian long
+        // form and large font scale included. Tracking
+        // stays; the size gives, not the words.
         titleColumn.addView(
             TextView(this).apply {
                 text = "WayOut"
@@ -856,21 +918,30 @@ class MainActivity : Activity() {
                 typeface = wordmarkFont
                 letterSpacing = DesignTokens.Type.WordmarkSpacing
                 gravity = Gravity.START
-                maxLines = 1
                 setTextColor(palette.onSurface)
                 setLineSpacing(0f, 1.15f)
+                fitText(ts(DesignTokens.Type.Wordmark))
             },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
         )
-        titleColumn.addView(TextView(this).apply {
-            text = L10n.t("SEAMLESS CONNECTION")
-            gravity = Gravity.START
-            textSize = ts(DesignTokens.Type.Label)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            letterSpacing = if (L10n.language == L10n.ENGLISH) 0.18f else 0f
-            setTextColor(palette.onSurfaceVariant)
-            setPadding(0, layoutDp(2), 0, 0)
-        })
+        titleColumn.addView(
+            TextView(this).apply {
+                text = L10n.t("SEAMLESS CONNECTION")
+                gravity = Gravity.START
+                textSize = ts(DesignTokens.Type.Label)
+                letterSpacing = if (L10n.language == L10n.ENGLISH) 0.18f else 0f
+                setTextColor(palette.onSurfaceVariant)
+                setPadding(0, layoutDp(2), 0, 0)
+                fitText(ts(DesignTokens.Type.Label))
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         headerRow.addView(
             titleColumn,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
@@ -935,7 +1006,7 @@ class MainActivity : Activity() {
             settingsButton,
             LinearLayout.LayoutParams(mainBox(), mainBox()),
         )
-        headerRow.minimumHeight = layoutDp(56)
+        headerRow.minimumHeight = layoutDp(mainFit.headerDp)
         root.addView(
             headerRow,
             LinearLayout.LayoutParams(
@@ -952,7 +1023,7 @@ class MainActivity : Activity() {
         val keySection = FrameLayout(this).apply {
             clipChildren = false
             clipToPadding = false
-            minimumHeight = layoutDp(184)
+            minimumHeight = layoutDp(mainFit.keyDp)
         }
         mainKeySection = keySection
         val mainGap = mainGap()
@@ -960,13 +1031,14 @@ class MainActivity : Activity() {
         // its design size in one column and a step larger across
         // two. It is resized from the section's real bounds below,
         // never from a fraction of the full window.
-        val keySize = layoutDp(184)
+        val keySize = layoutDp(mainFit.keyDp)
         keySizePx = keySize
         glowBack = View(this)
         glowFront = View(this)
         for (glow in listOf(glowBack, glowFront)) {
             glow.scaleX = DesignTokens.Component.GlowSizeDp.toFloat() /
-                (DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
+                (DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp) *
+                AdaptivePolicy.glowScale(densityDpi)
             glow.scaleY = glow.scaleX
             // Center the wash on the disc, above the section's middle.
             glow.translationY = -layoutDp(12).toFloat()
@@ -1071,7 +1143,7 @@ class MainActivity : Activity() {
             if (sectionWidth > 0 && sectionHeight > 0) {
                 val cap = layoutDp(if (mainTwoColumn) 240 else 208)
                 val size = minOf(sectionWidth, sectionHeight, cap)
-                    .coerceAtLeast(layoutDp(96))
+                    .coerceAtLeast(layoutDp(mainFit.keyDp))
                 // The field's outer diameter: cover the section
                 // and spill a little into the gap beside it, but
                 // stay clear of the right column's cards and the
@@ -1117,15 +1189,15 @@ class MainActivity : Activity() {
         // The live status line: a running caption of the engine's
         // current action (Engine.displayStatus), the Aether stage while
         // the entry rises, wave progress, proofs, failovers, cleanness,
-        // entry events. One line in the row; a long caption ellipsizes
-        // instead of pushing the button off the row.
+        // entry events. One line in the row; a long caption
+        // autosizes toward the floor before it may
+        // ellipsize, and never pushes the button off.
         statusView = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Detail)
             gravity = Gravity.CENTER
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.2f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(ts(DesignTokens.Type.Detail))
             minHeight = mainBox()
             // The status line is a pill: a tinted rounded surface with
             // comfortable padding, one calm object. It is also the tap
@@ -1151,7 +1223,11 @@ class MainActivity : Activity() {
         nextExitButton = Button(this).apply {
             text = L10n.t("Next exit")
             textSize = ts(DesignTokens.Type.Detail)
-            maxLines = 1
+            // Capped share of the row plus autosize: a long
+            // translation or large font shrinks the label
+            // instead of starving the status pill.
+            maxWidth = (windowWidthPx() * 0.42f).roundToInt()
+            fitText(ts(DesignTokens.Type.Detail))
             typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onSecondaryContainer)
@@ -1278,8 +1354,8 @@ class MainActivity : Activity() {
         // sheet, as the old cleanness card did.
         statusCard = filledCard().apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = layoutDp(120)
-            setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
+            minimumHeight = layoutDp(mainFit.statusCardDp)
+            setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
         }
         statusCard.contentDescription = L10n.t("Connection status. Tap for full IP information.")
         line1View = TextView(this).apply {
@@ -1289,8 +1365,7 @@ class MainActivity : Activity() {
             // paragraph direction.
             gravity = Gravity.START
             textSize = ts(DesignTokens.Type.Status)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(ts(DesignTokens.Type.Status))
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             setLineSpacing(0f, 1.2f)
@@ -1363,14 +1438,16 @@ class MainActivity : Activity() {
         )
         line2View = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Detail)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(ts(DesignTokens.Type.Detail))
             setTextColor(palette.onSurfaceVariant)
             setLineSpacing(0f, 1.25f)
             runCatching { fontFeatureSettings = "tnum" }
         }
-        line2Row.addView(line2View)
-        line2Row.minimumHeight = layoutDp(24)
+        line2Row.addView(
+            line2View,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        line2Row.minimumHeight = layoutDp(mainFit.statusLine2Dp)
         statusCard.addView(line2Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         line3Row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1381,7 +1458,7 @@ class MainActivity : Activity() {
         }
         percentView = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Detail)
-            maxLines = 1
+            fitText(ts(DesignTokens.Type.Detail))
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
             runCatching { fontFeatureSettings = "tnum" }
@@ -1389,9 +1466,12 @@ class MainActivity : Activity() {
         line3Row.addView(percentView)
         levelView = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Detail)
-            maxLines = 1
+            fitText(ts(DesignTokens.Type.Detail))
             setTextColor(palette.onSurfaceVariant)
             setPaddingRelative(layoutDp(8), 0, 0, 0)
+            // Capped share: a long level word shrinks
+            // instead of squeezing the gauge to nothing.
+            maxWidth = (windowWidthPx() * 0.34f).roundToInt()
         }
         line3Row.addView(levelView)
         // The gauge's gradient runs red to green: the filled part is
@@ -1409,7 +1489,7 @@ class MainActivity : Activity() {
                 marginStart = layoutDp(12)
             },
         )
-        line3Row.minimumHeight = layoutDp(28)
+        line3Row.minimumHeight = layoutDp(mainFit.statusLine3Dp)
         statusCard.addView(line3Row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         statusCard.setOnClickListener { showCleannessSheet() }
 
@@ -1431,8 +1511,8 @@ class MainActivity : Activity() {
                 cornerRadius = dp(DesignTokens.Radius.Card).toFloat()
                 setStroke(dp(1), palette.outlineVariant)
             }
-            minimumHeight = layoutDp(208)
-            setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
+            minimumHeight = layoutDp(mainFit.trafficCardDp)
+            setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
             visibility = View.GONE
             isClickable = true
             contentDescription = L10n.t("Traffic. Tap for speed test.")
@@ -1459,18 +1539,25 @@ class MainActivity : Activity() {
             wordHolder.addView(TextView(this).apply {
                 text = L10n.t(word)
                 textSize = ts(DesignTokens.Type.Label + 1f)
-                maxLines = 1
+                // Fixed holder, every language: the word
+                // autosizes inside it instead of clipping
+                // at the holder edge.
+                fitText(ts(DesignTokens.Type.Label + 1f))
                 gravity = Gravity.CENTER
                 typeface = rajdhaniBold
                 letterSpacing = if (L10n.language == L10n.ENGLISH) 0.22f else 0f
                 setTextColor(wordColor)
-                setShadowLayer(dp(5).toFloat(), 0f, 0f, glowOf(wordColor, if (darkMode) 140 else 65))
+                neonShadow(5, wordColor, 140, 65)
                 // Persian vertical words flip 180 degrees
                 // from English so they read in RTL direction
                 // (user order 2026-12-13).
                 rotation = if (L10n.isFa) 90f else 270f
                 contentDescription = L10n.t(word)
-            }, FrameLayout.LayoutParams(layoutDp(72), layoutDp(24), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(
+                    layoutDp((72 * AdaptivePolicy.holderScale(resources.configuration.fontScale)).roundToInt()),
+                    layoutDp((24 * AdaptivePolicy.holderScale(resources.configuration.fontScale)).roundToInt()),
+                    Gravity.CENTER,
+                ))
             rect.addView(wordHolder, LinearLayout.LayoutParams(layoutDp(28), LinearLayout.LayoutParams.MATCH_PARENT))
             val lines = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1492,7 +1579,7 @@ class MainActivity : Activity() {
                     maxLines = 1
                     typeface = rajdhaniBold
                     setTextColor(color)
-                    setShadowLayer(dp(6).toFloat(), 0f, 0f, glowOf(color, if (darkMode) 150 else 70))
+                    neonShadow(6, color, 150, 70)
                 })
                 val value = TextView(this).apply {
                     text = "0 B"
@@ -1503,11 +1590,10 @@ class MainActivity : Activity() {
                     textDirection = View.TEXT_DIRECTION_LTR
                     gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
                     textSize = ts(DesignTokens.Type.Status + 2f)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
+                    fitText(ts(DesignTokens.Type.Status + 2f))
                     typeface = rajdhaniBold
                     setTextColor(color)
-                    setShadowLayer(dp(6).toFloat(), 0f, 0f, glowOf(color, if (darkMode) 150 else 70))
+                    neonShadow(6, color, 150, 70)
                     // Numbers sit a tad right of their sign, the
                     // same fraction of the window in both
                     // rectangles, so SPEED and TOTAL align
@@ -1540,7 +1626,7 @@ class MainActivity : Activity() {
         trafficTotalDownView = totalValues.first
         trafficTotalUpView = totalValues.second
         trafficRects.addView(totalRect, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        trafficRects.minimumHeight = layoutDp(72)
+        trafficRects.minimumHeight = layoutDp(mainFit.trafficRectsDp)
         trafficCard.addView(
             trafficRects,
             LinearLayout.LayoutParams(
@@ -1553,51 +1639,127 @@ class MainActivity : Activity() {
         }
         // The plot is the flexible part: it takes every pixel the
         // weighted card gains on a tall window, and its logical
-        // minimum is what makes a short window scroll instead of
-        // squeezing the counters.
-        trafficGraph.minimumHeight = layoutDp(96)
+        // minimum steps down by fit tier instead of squeezing
+        // the counters; ultra tier stands the plot down.
+        trafficGraph.minimumHeight = layoutDp(mainFit.graphDp)
+        // Ultra tier: the plot stands down so every card
+        // fits the short window; counters stay.
+        if (mainFit.graphDp == 0) trafficGraph.visibility = View.GONE
         trafficCard.addView(
             trafficGraph,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
                 .apply { topMargin = layoutDp(8) },
         )
 
-        // Country card above the footer: an M3 outlined card.
-        val countryCard = outlinedCard().apply {
-            minimumHeight = layoutDp(64)
-            setPadding(layoutDp(16), layoutDp(12), layoutDp(16), layoutDp(12))
+        // Country card above the footer: an M3 outlined card
+        // carrying the exit flag wash behind its text. The
+        // wash anchors to the trailing end and melts toward
+        // the words under a surface scrim, so the label and
+        // value stay legible over any flag; the text column
+        // caps at 68% of the card and the chevron rides a
+        // surface chip. No proven or selected country, no
+        // flag: the plain card stands exactly as before.
+        val countryCard = FrameLayout(this).apply {
+            minimumHeight = layoutDp(mainFit.countryDp)
+            background = outlinedCard().background
+            contentDescription = L10n.t("Exit country. Tap to choose.")
         }
-        countryCard.orientation = LinearLayout.HORIZONTAL
-        countryCard.gravity = Gravity.CENTER_VERTICAL
-        countryCard.contentDescription = L10n.t("Exit country. Tap to choose.")
+        flagWashView = FlagWashView(
+            this, palette.surface, darkMode, densityDpi,
+            dp(DesignTokens.Radius.Card).toFloat(),
+        )
+        countryCard.addView(
+            flagWashView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        val countryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(layoutDp(16), layoutDp(mainFit.cardPadDp), layoutDp(16), layoutDp(mainFit.cardPadDp))
+        }
+        countryCard.addView(
+            countryRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
         val countryTexts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        countryTexts.addView(TextView(this).apply {
-            text = L10n.t("EXIT COUNTRY")
-            textSize = ts(DesignTokens.Type.Label)
-            maxLines = 1
-            typeface = rajdhaniBold
-            setTextColor(palette.onSurfaceVariant)
-        })
+        countryTexts.addView(
+            TextView(this).apply {
+                text = L10n.t("EXIT COUNTRY")
+                textSize = ts(DesignTokens.Type.Label)
+                fitText(ts(DesignTokens.Type.Label))
+                typeface = rajdhaniBold
+                setTextColor(palette.onSurfaceVariant)
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         countryValueView = TextView(this).apply {
             textSize = ts(DesignTokens.Type.Body)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(ts(DesignTokens.Type.Body))
             setTextColor(palette.onSurface)
             setPadding(0, layoutDp(2), 0, 0)
         }
-        countryTexts.addView(countryValueView)
-        countryCard.addView(countryTexts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        countryCard.addView(TextView(this).apply {
-            text = if (resources.configuration.layoutDirection ==
-                View.LAYOUT_DIRECTION_RTL
-            ) "‹" else "›"
-            textSize = ts(26f)
-            setTextColor(palette.onSurfaceVariant)
-            // Decorative: the card itself carries the label.
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        })
+        countryTexts.addView(
+            countryValueView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        countryRow.addView(
+            countryTexts,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT,
+                FlagWashPolicy.TEXT_WIDTH_FRACTION,
+            ),
+        )
+        val countrySpacer = FrameLayout(this)
+        countrySpacer.addView(
+            TextView(this).apply {
+                text = if (resources.configuration.layoutDirection ==
+                    View.LAYOUT_DIRECTION_RTL
+                ) "‹" else "›"
+                textSize = ts(26f)
+                setTextColor(palette.onSurfaceVariant)
+                gravity = Gravity.CENTER
+                setPadding(layoutDp(8), layoutDp(2), layoutDp(8), layoutDp(2))
+                // Surface chip at 72% alpha: the chevron
+                // stays visible over any flag color.
+                background = rounded(
+                    Color.argb(
+                        184,
+                        Color.red(palette.surface),
+                        Color.green(palette.surface),
+                        Color.blue(palette.surface),
+                    ),
+                    DesignTokens.Radius.Full,
+                )
+                // Decorative: the card itself carries the label.
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL,
+            ),
+        )
+        countryRow.addView(
+            countrySpacer,
+            LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT,
+                1f - FlagWashPolicy.TEXT_WIDTH_FRACTION,
+            ),
+        )
         countryCard.setOnClickListener { showCountryDialog() }
         addPressScale(countryCard)
 
@@ -1606,8 +1768,8 @@ class MainActivity : Activity() {
         // every language, the whole sentence first and the
         // lion-and-sun flag right after it in reading order, so
         // Persian mirrors the flag to the left of the words. It
-        // is a fixed row in the stack, never an overlay: short
-        // windows scroll to it, and the root insets keep it
+        // is a fixed row in the stack, never an overlay: fit
+        // tiers keep it on screen, and the root insets keep it
         // clear of the navigation bar. On a narrow window or at
         // a large font scale the sentence shrinks a little
         // instead of wrapping or pushing the flag off the row.
@@ -1659,11 +1821,7 @@ class MainActivity : Activity() {
                     textSize = base * resources.displayMetrics.scaledDensity
                 }
                 val desired = paint.measureText(footerText)
-                val fitted = if (desired > available) {
-                    (base * available / desired).coerceAtLeast(7f)
-                } else {
-                    base
-                }
+                val fitted = AdaptivePolicy.fitTextSp(base, desired, available)
                 if (kotlin.math.abs(footerLabel.textSize /
                         resources.displayMetrics.scaledDensity - fitted) > 0.05f
                 ) {
@@ -1681,7 +1839,7 @@ class MainActivity : Activity() {
         mainSlack = View(this).apply { visibility = View.GONE }
         statusRow.minimumHeight = mainBox()
         if (mainTwoColumn) {
-            // Power left, everything else in the scrollable right
+            // Power left, everything else in the fitted right
             // column (user choice, 2026-12-16).
             val body = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1701,7 +1859,7 @@ class MainActivity : Activity() {
                 ),
             )
             // Notification banner below the status row, in the
-            // scrollable column: never over the power key.
+            // fitted column: never over the power key.
             rightColumn.addView(
                 notifNote,
                 LinearLayout.LayoutParams(
@@ -1716,7 +1874,7 @@ class MainActivity : Activity() {
             )
             rightColumn.addView(
                 trafficCard,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.55f)
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.3f)
                     .apply { setMargins(0, mainGap, 0, 0) },
             )
             rightColumn.addView(
@@ -1737,28 +1895,15 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply { setMargins(0, mainGap, 0, 0) },
             )
-            val rightScroll = ScrollView(this).apply {
-                isFillViewport = true
-                isVerticalScrollBarEnabled = false
-                isHorizontalScrollBarEnabled = false
-                overScrollMode = View.OVER_SCROLL_NEVER
-                clipChildren = false
-                clipToPadding = false
-                addView(
-                    rightColumn,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                    ),
-                )
-            }
+            // Right column stands whole, no scroll: weighted
+            // status and traffic cards flex to the height.
             // Physical left and right in both languages: in RTL the
-            // horizontal row lays out from the right, so the scroll
+            // horizontal row lays out from the right, so the fitted
             // column is added first to land on the right and the
             // power key second to land on the left.
             if (L10n.isFa) {
                 body.addView(
-                    rightScroll,
+                    rightColumn,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f)
                         .apply { marginEnd = layoutDp(16) },
                 )
@@ -1772,7 +1917,7 @@ class MainActivity : Activity() {
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f),
                 )
                 body.addView(
-                    rightScroll,
+                    rightColumn,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f)
                         .apply { marginStart = layoutDp(16) },
                 )
@@ -1790,7 +1935,7 @@ class MainActivity : Activity() {
             }
             body.addView(
                 keySection,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2.1f),
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2.6f),
             )
             body.addView(
                 statusRow,
@@ -1817,7 +1962,7 @@ class MainActivity : Activity() {
             )
             body.addView(
                 trafficCard,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2.3f)
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.7f)
                     .apply { setMargins(0, mainGap, 0, 0) },
             )
             body.addView(
@@ -2163,8 +2308,11 @@ class MainActivity : Activity() {
             ring.scaleX = diameter
             ring.scaleY = diameter
             ring.alpha = restAlphas[index]
-            if (!ValueAnimator.areAnimatorsEnabled()) {
-                // Reduced motion: the dashed field stands still,
+            if (!ValueAnimator.areAnimatorsEnabled() ||
+                ambientLevel() != AdaptivePolicy.Ambient.FULL
+            ) {
+                // Reduced motion, battery saver, low RAM, low
+                // density or sub-60Hz: the dashed field stands still,
                 // arcs staggered so it still reads as orbit tracks.
                 ring.rotation = index * 37f
                 continue
@@ -2265,7 +2413,9 @@ class MainActivity : Activity() {
 
     private fun startPulse() {
         pulseRing.visibility = View.VISIBLE
-        if (!ValueAnimator.areAnimatorsEnabled()) {
+        if (!ValueAnimator.areAnimatorsEnabled() ||
+            ambientLevel() == AdaptivePolicy.Ambient.STATIC
+        ) {
             // Reduced motion: a static green ring at rest alpha, and
             // nothing runs. It keeps the heartbeat's wider diameter,
             // a little farther outside the button (user order,
@@ -2316,7 +2466,9 @@ class MainActivity : Activity() {
      * once per connect, then the heartbeat pulse owns the state.
      */
     private fun fireBurst() {
-        if (!ValueAnimator.areAnimatorsEnabled()) return
+        if (!ValueAnimator.areAnimatorsEnabled() ||
+            ambientLevel() == AdaptivePolicy.Ambient.STATIC
+        ) return
         burstAnimator?.cancel()
         burstRing.visibility = View.VISIBLE
         burstRing.scaleX = 1f
@@ -2356,10 +2508,33 @@ class MainActivity : Activity() {
         dotAnimator?.cancel()
         liveDot.alpha = 0.25f
         dotAnimator = ObjectAnimator.ofFloat(liveDot, View.ALPHA, 0.25f, 1f).apply {
-            duration = DesignTokens.Motion.ExpandMs
-            interpolator = DesignTokens.Motion.emphasizedDecelerate()
+            duration = DesignTokens.Motion.FadeMs
+            interpolator = DesignTokens.Motion.standardDecelerate()
             start()
         }
+    }
+
+    /**
+     * The OS animator duration scale, applied exactly once
+     * to the roads the OS does not scale itself: the sheet
+     * OverScroller settle and handler delays timed to an
+     * exit. ValueAnimator and ViewPropertyAnimator already
+     * multiply by this scale inside the platform, so their
+     * durations are never passed through here; that would
+     * double-scale. Scale 0 never reaches here, the
+     * areAnimatorsEnabled gates snap instantly first.
+     */
+    private fun osScaledMs(baseMs: Long): Long {
+        val scale = if (Build.VERSION.SDK_INT >= 33) {
+            ValueAnimator.getDurationScale()
+        } else {
+            Settings.Global.getFloat(
+                contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            )
+        }
+        return (baseMs * scale).toLong()
     }
 
     /**
@@ -2526,7 +2701,7 @@ class MainActivity : Activity() {
     }
 
     private fun glowDrawable(color: Int): GradientDrawable {
-        val alpha = if (darkMode) 56 else 26
+        val alphas = AdaptivePolicy.glowAlphas(darkMode, densityDpi)
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             gradientType = GradientDrawable.RADIAL_GRADIENT
@@ -2538,9 +2713,13 @@ class MainActivity : Activity() {
                 else dp(DesignTokens.Component.KeyDiameterDp + 2 * DesignTokens.Component.KeyHaloDp)
             ).toFloat() / 2f
             colors = intArrayOf(
-                Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color)),
+                Color.argb(alphas[0], Color.red(color), Color.green(color), Color.blue(color)),
+                Color.argb(alphas[1], Color.red(color), Color.green(color), Color.blue(color)),
                 Color.TRANSPARENT,
             )
+            // Three stops: the middle carries the falloff so a
+            // low bit depth panel does not band the wash.
+            setGradientPositions(floatArrayOf(0f, 0.55f, 1f))
         }
     }
 
@@ -2621,8 +2800,11 @@ class MainActivity : Activity() {
             strokeJoin = Paint.Join.ROUND
             strokeCap = Paint.Cap.ROUND
             setShadowLayer(
-                dp(5).toFloat(), 0f, 0f,
-                Color.argb(if (darkMode) 140 else 60, Color.red(color), Color.green(color), Color.blue(color)),
+                dp(AdaptivePolicy.shadowRadiusDp(5, densityDpi)).toFloat(), 0f, 0f,
+                Color.argb(
+                    AdaptivePolicy.shadowAlpha(if (darkMode) 140 else 60, densityDpi),
+                    Color.red(color), Color.green(color), Color.blue(color),
+                ),
             )
         }
         private val downPaint = strokePaint(downColor, 2)
@@ -2645,9 +2827,9 @@ class MainActivity : Activity() {
             typeface = rajdhaniBold
             letterSpacing = if (L10n.language == L10n.ENGLISH) 0.04f else 0f
             setShadowLayer(
-                dp(6).toFloat(), 0f, 0f,
+                dp(AdaptivePolicy.shadowRadiusDp(6, densityDpi)).toFloat(), 0f, 0f,
                 Color.argb(
-                    if (darkMode) 170 else 80,
+                    AdaptivePolicy.shadowAlpha(if (darkMode) 170 else 80, densityDpi),
                     Color.red(peakColor), Color.green(peakColor), Color.blue(peakColor),
                 ),
             )
@@ -3343,12 +3525,28 @@ class MainActivity : Activity() {
                 if (held) "Retry" else "Next exit. Switch to another checked exit.",
             )
         }
-        // Country card.
+        // Country card. The flag wash follows the country
+        // the card names: a specific selection previews its
+        // flag, Automatic and the pools show the proven
+        // exit while connected, and no country means the
+        // plain card. When the wash stands for the named
+        // country the flag emoji leaves the value, so the
+        // flag never appears twice.
         val selected = Countries.of(Engine.selectedCountryCode)
+        val washCode = FlagWashPolicy.displayCode(
+            Engine.selectedCountryCode,
+            selected != null,
+            connected,
+            Engine.exitCountry,
+        )
+        if (::flagWashView.isInitialized) flagWashView.show(washCode)
         setTextIfChanged(
             countryValueView,
             when {
                 Engine.selectedCountryCode == Engine.SAVED_CODE -> "Saved exits"
+                selected != null && washCode == FlagWashPolicy.normalize(
+                    Engine.selectedCountryCode,
+                ) -> selected.name
                 selected != null -> "${selected.flag} ${selected.name}"
                 Engine.selectedCountryCode.isNullOrEmpty() -> "Automatic \u00b7 checked first"
                 subscriptionLabel() != null -> subscriptionLabel()!!
@@ -3641,13 +3839,11 @@ class MainActivity : Activity() {
             viewConfiguration.scaledMaximumFlingVelocity.toFloat()
         // The settle scroller, ViewDragHelper copy: release
         // settling runs on an OverScroller, the same machinery
-        // BottomSheetBehavior settles with, at the one standard
-        // menu duration (user order 2026-12-17).
-        // The opening curve, so a close travels like the open
-        // reversed instead of lingering at its start on the
-        // accelerate curve (user report 2026-12-17: closing
-        // read slower than opening at the same duration).
-        private val settleScroller = OverScroller(
+        // BottomSheetBehavior settles with. Its curve is
+        // chosen per settle by direction (decelerate landing,
+        // accelerate leaving, emphasized to fullscreen), so
+        // the scroller is rebuilt at each settle start.
+        private var settleScroller = OverScroller(
             this@MainActivity,
             DesignTokens.Motion.emphasizedDecelerate(),
         )
@@ -3962,10 +4158,15 @@ class MainActivity : Activity() {
             // One continuous settle from wherever the finger left
             // the sheet, at the finger's speed: no restart from
             // rest, no clamped duration breaking the velocity.
-            settleToLift(-dismissTravelPx.toFloat(), velocityY) {
-                runCatching { dialog.dismiss() }
-                noteDismissed()
-            }
+            settleToLift(
+                -dismissTravelPx.toFloat(),
+                velocityY,
+                onEnd = {
+                    runCatching { dialog.dismiss() }
+                    noteDismissed()
+                },
+                leaving = true,
+            )
         }
 
         /**
@@ -4106,20 +4307,21 @@ class MainActivity : Activity() {
          * Settles the lift to [targetLiftPx] in one OverScroller
          * run from the release position, driven frame by frame
          * with postOnAnimation the way BottomSheetBehavior's
-         * SettleRunnable drives continueSettling. Automatic
-         * motion runs the shared Motion standard speed, the
-         * opening speed; less remaining travel or a faster
-         * release fling takes proportionally less, so a
-         * dragged sheet continues at the finger's speed
-         * (user order 2026-12-17). While the finger is down
-         * there is no settle at all: the drag road applies
-         * the lift 1:1. The sheet never stops midway and
-         * restarts.
+         * SettleRunnable drives continueSettling. The base
+         * duration is the M3 token for the destination:
+         * fullscreen long1, leaving sheet-exit, landing back
+         * at rest the drag-settle cap. Less remaining travel
+         * or a faster release fling takes proportionally
+         * less, so a dragged sheet continues at the finger's
+         * speed. While the finger is down there is no settle
+         * at all: the drag road applies the lift 1:1. The
+         * sheet never stops midway and restarts.
          */
         private fun settleToLift(
             targetLiftPx: Float,
             velocityY: Float,
-            onEnd: (() -> Unit)?,
+            onEnd: (() -> Unit)? = null,
+            leaving: Boolean = false,
         ) {
             if (!ValueAnimator.areAnimatorsEnabled()) {
                 applyLift(targetLiftPx)
@@ -4136,36 +4338,55 @@ class MainActivity : Activity() {
             sheetAnimator?.cancel()
             sheetAnimator = null
             settleOnEnd = onEnd
-            // Automatic motion runs the standard speed: the
-            // full opening travel takes StandardMs, exactly
-            // the opening. A settle over less remaining
-            // travel takes proportionally less, and a release
-            // fling faster than that standard speed shortens
-            // it further, so the sheet continues at the
-            // finger's speed after release instead of
-            // resisting it for a fixed 450 ms over a short
-            // remainder (user report 2026-12-17). The floor
-            // keeps a short settle visible, never instant.
-            // In landscape the stretched sheet's growth
-            // travel is only the margins, so this same road
-            // settles that short travel quickly instead of
-            // dragging it out at portrait duration.
+            // Proportional to the remaining travel against
+            // the destination token, and a release fling
+            // faster than that shortens it further, so the
+            // sheet continues at the finger's speed after
+            // release instead of resisting it over a short
+            // remainder. The floor keeps a short settle
+            // visible, never instant; the cap is the token
+            // itself. In landscape the stretched sheet's
+            // growth travel is only the margins, so this same
+            // road settles that short travel quickly instead
+            // of dragging it out at portrait duration.
+            // OverScroller is the one road the OS animator
+            // scale does not apply by itself, so osScaledMs
+            // applies it exactly once here; every
+            // ValueAnimator road is scaled by the OS and
+            // must never be multiplied again.
             val referenceTravelPx = maxOf(
                 dismissTravelPx.toFloat(),
                 maxLiftPx,
                 1f,
             )
             val distancePx = kotlin.math.abs(deltaPx).toFloat()
-            var durationMs = DesignTokens.Motion.StandardMs *
-                distancePx / referenceTravelPx
+            val baseMs = when {
+                targetLiftPx >= maxLiftPx ->
+                    DesignTokens.Motion.FullscreenMs
+                leaving -> DesignTokens.Motion.SheetExitMs
+                else -> DesignTokens.Motion.SettleMaxMs
+            }
+            var durationMs = baseMs * distancePx / referenceTravelPx
             val releaseSpeed = kotlin.math.abs(velocityY)
             if (releaseSpeed > minFlingVelocity) {
                 val flingMs = distancePx / releaseSpeed * 1000f
                 if (flingMs < durationMs) durationMs = flingMs
             }
-            val settleMs = durationMs.toLong().coerceIn(
-                DesignTokens.Motion.SettleMinMs,
-                DesignTokens.Motion.StandardMs,
+            val settleMs = osScaledMs(
+                durationMs.toLong().coerceIn(
+                    DesignTokens.Motion.SettleMinMs,
+                    baseMs,
+                ),
+            ).coerceAtLeast(1L)
+            settleScroller = OverScroller(
+                this@MainActivity,
+                when {
+                    targetLiftPx >= maxLiftPx ->
+                        DesignTokens.Motion.emphasized()
+                    leaving ->
+                        DesignTokens.Motion.emphasizedAccelerate()
+                    else -> DesignTokens.Motion.emphasizedDecelerate()
+                },
             )
             settleScroller.startScroll(
                 0,
@@ -4475,31 +4696,24 @@ class MainActivity : Activity() {
      * pass through untouched, so rows stay clickable.
      */
     /**
-     * Two-page swipe pager for the Speed Test / Connections
-     * tabs (user order 2026-12-25). Standard tab behavior
-     * without a ViewPager2 dependency: horizontal drag follows
-     * the finger, release past a quarter width or a fling
-     * settles to the neighbor on the standard motion token,
-     * vertical drags stay with the sheet ScrollView. RTL
-     * mirrors the swipe direction, as Material tabs do.
+     * Two-page tab pager for the Speed Test / Connections
+     * tabs. Tab chips only (user order 2026-12-25: the
+     * right-left swipe was buggy and unresponsive on device,
+     * so the gesture is removed whole). The section
+     * animation stays: tapping a chip slides pages on the
+     * standard motion token, RTL mirrored. No touch
+     * interception here at all, so vertical scrolling and
+     * sheet drag belong entirely to the sheet ScrollView.
      */
-    private inner class SwipePagerLayout(
+    private inner class TabPagerLayout(
         private val pages: List<View>,
         private val onPageChanged: (Int) -> Unit,
     ) : FrameLayout(this@MainActivity) {
         var currentPage: Int = 0
             private set
-        private val slopPx: Int =
-            ViewConfiguration.get(this@MainActivity).scaledTouchSlop
-        private val minFling: Float =
-            ViewConfiguration.get(this@MainActivity)
-                .scaledMinimumFlingVelocity.toFloat()
-        private var downX = 0f
-        private var downY = 0f
-        private var dragDx = 0f
-        private var dragging = false
-        private var targetPage = -1
-        private var tracker: VelocityTracker? = null
+        // Guards a cancelled slide's end action from hiding
+        // the page a rapid second tap just brought back.
+        private var transitionGeneration = 0
 
         init {
             pages.forEachIndexed { index, page ->
@@ -4517,8 +4731,7 @@ class MainActivity : Activity() {
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             // Height is the tallest page, measured even while
-            // GONE, so settling never jumps the sheet height
-            // and the drag never grows it mid-gesture.
+            // GONE, so the slide never jumps the sheet height.
             var maxHeight = 0
             for (page in pages) {
                 measureChild(page, widthMeasureSpec, heightMeasureSpec)
@@ -4544,14 +4757,6 @@ class MainActivity : Activity() {
             get() = resources.configuration.layoutDirection ==
                 View.LAYOUT_DIRECTION_RTL
 
-        /** Neighbor in the drag direction, or -1 at the edge. */
-        private fun neighborFor(dx: Float): Int {
-            // LTR: swipe left advances. RTL: swipe right advances.
-            val advance = if (rtl) dx > 0 else dx < 0
-            val next = if (advance) currentPage + 1 else currentPage - 1
-            return if (next in pages.indices) next else -1
-        }
-
         fun setPage(index: Int, animate: Boolean) {
             if (index !in pages.indices || index == currentPage) return
             val from = pages[currentPage]
@@ -4560,6 +4765,7 @@ class MainActivity : Activity() {
             // Incoming starts on the side it logically lives:
             // end side going forward in LTR, start side in RTL.
             val sign = if (forward != rtl) 1f else -1f
+            val generation = ++transitionGeneration
             pages.forEach { it.animate().cancel() }
             currentPage = index
             onPageChanged(index)
@@ -4573,118 +4779,20 @@ class MainActivity : Activity() {
             }
             to.translationX = sign * width
             from.animate().translationX(-sign * width)
-                .setDuration(DesignTokens.Motion.StandardMs)
-                .setInterpolator(DesignTokens.Motion.expandCurve())
+                .setDuration(DesignTokens.Motion.TabMs)
+                .setInterpolator(DesignTokens.Motion.emphasized())
                 .withEndAction {
-                    from.visibility = View.GONE
-                    from.translationX = 0f
+                    if (generation == transitionGeneration &&
+                        pages[currentPage] != from
+                    ) {
+                        from.visibility = View.GONE
+                        from.translationX = 0f
+                    }
                 }.start()
             to.animate().translationX(0f)
-                .setDuration(DesignTokens.Motion.StandardMs)
-                .setInterpolator(DesignTokens.Motion.expandCurve())
+                .setDuration(DesignTokens.Motion.TabMs)
+                .setInterpolator(DesignTokens.Motion.emphasized())
                 .start()
-        }
-
-        override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.x
-                    downY = event.y
-                    dragDx = 0f
-                    dragging = false
-                    targetPage = -1
-                    tracker?.recycle()
-                    tracker = VelocityTracker.obtain()
-                    tracker?.addMovement(event)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    tracker?.addMovement(event)
-                    val dx = event.x - downX
-                    val dy = event.y - downY
-                    if (!dragging &&
-                        kotlin.math.abs(dx) > slopPx &&
-                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f &&
-                        neighborFor(dx) >= 0
-                    ) {
-                        dragging = true
-                        // Rebase past the slop: the page must
-                        // not jump by the slop on takeover.
-                        downX += if (dx > 0) slopPx else -slopPx
-                        targetPage = neighborFor(dx)
-                        parent?.requestDisallowInterceptTouchEvent(true)
-                        pages[targetPage].visibility = View.VISIBLE
-                        return true
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    tracker?.recycle()
-                    tracker = null
-                }
-            }
-            return false
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (!dragging) return super.onTouchEvent(event)
-            tracker?.addMovement(event)
-            when (event.actionMasked) {
-                MotionEvent.ACTION_MOVE -> {
-                    dragDx = event.x - downX
-                    val w = width.toFloat().coerceAtLeast(1f)
-                    val clamped = dragDx.coerceIn(-w, w)
-                    pages[currentPage].translationX = clamped
-                    val side = if (dragDx < 0) w else -w
-                    pages[targetPage].translationX = clamped + side
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val cancelled =
-                        event.actionMasked == MotionEvent.ACTION_CANCEL
-                    tracker?.computeCurrentVelocity(1000)
-                    val velocityX = tracker?.xVelocity ?: 0f
-                    tracker?.recycle()
-                    tracker = null
-                    val w = width.toFloat().coerceAtLeast(1f)
-                    val flingToward = kotlin.math.abs(velocityX) > minFling &&
-                        (velocityX < 0) == (dragDx < 0)
-                    val commit = !cancelled &&
-                        (kotlin.math.abs(dragDx) > w / 4f || flingToward)
-                    val from = pages[currentPage]
-                    val to = pages[targetPage]
-                    val side = if (dragDx < 0) w else -w
-                    dragging = false
-                    if (commit) {
-                        currentPage = targetPage
-                        onPageChanged(currentPage)
-                        markA11y(currentPage)
-                        from.animate().translationX(-side)
-                            .setDuration(DesignTokens.Motion.StandardMs)
-                            .setInterpolator(DesignTokens.Motion.expandCurve())
-                            .withEndAction {
-                                from.visibility = View.GONE
-                                from.translationX = 0f
-                            }.start()
-                        to.animate().translationX(0f)
-                            .setDuration(DesignTokens.Motion.StandardMs)
-                            .setInterpolator(DesignTokens.Motion.expandCurve())
-                            .start()
-                    } else {
-                        from.animate().translationX(0f)
-                            .setDuration(DesignTokens.Motion.StandardMs)
-                            .setInterpolator(DesignTokens.Motion.expandCurve())
-                            .start()
-                        to.animate().translationX(side)
-                            .setDuration(DesignTokens.Motion.StandardMs)
-                            .setInterpolator(DesignTokens.Motion.expandCurve())
-                            .withEndAction {
-                                to.visibility = View.GONE
-                                to.translationX = 0f
-                            }.start()
-                    }
-                    targetPage = -1
-                    parent?.requestDisallowInterceptTouchEvent(false)
-                }
-            }
-            return true
         }
     }
 
@@ -5386,15 +5494,14 @@ class MainActivity : Activity() {
                 noteDismissed()
                 return
             }
-            // Closing travels on the opening curve at the
-            // opening duration: the accelerate curve spent
-            // most of its time near the start, so Settings
-            // and About read as closing slower than they
-            // opened (user report 2026-12-17).
+            // Closing leaves on the accelerate curve at the
+            // sheet-exit token, quicker than the entrance
+            // arrived: the M3 asymmetry (user order
+            // 2026-12-25, replacing the equal-speed road).
             animatePanel(
                 0f,
                 DesignTokens.Motion.SheetExitMs,
-                DesignTokens.Motion.emphasizedDecelerate(),
+                DesignTokens.Motion.emphasizedAccelerate(),
                 onEnd = {
                     runCatching { dialog.dismiss() }
                     noteDismissed()
@@ -5641,7 +5748,7 @@ class MainActivity : Activity() {
                 }
                 content.addView(TextView(this).apply {
                     text = (if (address.hotspot) L10n.t("Hotspot gateway ") else "") +
-                        "${address.ip}:$port"
+                        L10n.isolate("${address.ip}:$port")
                     textSize = DesignTokens.Type.Body
                     typeface = Typeface.MONOSPACE
                     gravity = Gravity.CENTER
@@ -5656,6 +5763,8 @@ class MainActivity : Activity() {
                     textSize = DesignTokens.Type.Detail
                     typeface = Typeface.MONOSPACE
                     gravity = Gravity.CENTER
+                    layoutDirection = View.LAYOUT_DIRECTION_LTR
+                    textDirection = View.TEXT_DIRECTION_LTR
                     setTextColor(palette.onSurfaceVariant)
                     setTextIsSelectable(true)
                     setPadding(dp(8), dp(4), dp(8), dp(8))
@@ -5790,7 +5899,7 @@ class MainActivity : Activity() {
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(TextView(this).apply {
-            text = "WayOut " + BuildConfig.VERSION_NAME
+            text = L10n.isolate("WayOut " + BuildConfig.VERSION_NAME)
             gravity = Gravity.START
             textSize = DesignTokens.Type.Detail
             setTextColor(palette.onSurfaceVariant)
@@ -5982,6 +6091,12 @@ class MainActivity : Activity() {
                 BuildConfig.VERSION_NAME + " (" +
                     BuildConfig.BUILD_COMMIT.take(12) + ")",
             ) { },
+        )
+        passport.addView(
+            aboutRow(
+                R.drawable.ic_code, "Flag artwork",
+                "yammadev/flag-icons, MIT license",
+            ) { openExternal("https://github.com/yammadev/flag-icons") },
         )
         content.addView(passport, topMarginParams())
         content.addView(TextView(this).apply {
@@ -6285,6 +6400,7 @@ class MainActivity : Activity() {
         val copyButton = Button(this).apply {
             text = L10n.t("Copy address")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             typeface = rajdhaniBold
             isAllCaps = false
             minHeight = dp(DesignTokens.Component.MinTouchDp)
@@ -6322,12 +6438,9 @@ class MainActivity : Activity() {
         card.addView(
             copyButton,
             LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(14)
-            },
+            ).apply { topMargin = dp(14) },
         )
         return card
     }
@@ -6663,7 +6776,7 @@ class MainActivity : Activity() {
     /**
      * The announcement dialogue: a floating centered panel
      * like the settings menu, CenterPanelSession with the wrap
-     * shape in both orientations, standard 450 ms motion,
+     * shape in both orientations, sheet motion tokens,
      * animators-off instant, scrim and back dismiss through
      * the panel road. Height is adjusted to the content, not
      * fixed: the panel grows to fit the whole message, caps
@@ -6901,7 +7014,7 @@ class MainActivity : Activity() {
                         }
                         else -> offerPendingUpdate()
                     }
-                }, DesignTokens.Motion.StandardMs)
+                }, osScaledMs(DesignTokens.Motion.SheetExitMs))
             }
         }
         val panel = session.panel
@@ -6949,6 +7062,7 @@ class MainActivity : Activity() {
         val gotItButton = Button(this).apply {
             text = dismissLabel
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             typeface = rajdhaniBold
             isAllCaps = false
             minHeight = dp(DesignTokens.Component.MinTouchDp)
@@ -6971,7 +7085,10 @@ class MainActivity : Activity() {
             setOnClickListener { if (!dismissLocked) session.dismiss() }
         }
         addPressScale(gotItButton)
-        buttons.addView(gotItButton)
+        buttons.addView(
+            gotItButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
         var linkButton: Button? = null
         if (hasPrimary) {
             val button = Button(this).apply {
@@ -6982,12 +7099,13 @@ class MainActivity : Activity() {
                         .ifEmpty { L10n.t("Open link") }
                 }
                 textSize = DesignTokens.Type.Body
+                fitText(DesignTokens.Type.Body)
                 typeface = rajdhaniBold
                 isAllCaps = false
                 setTextColor(palette.onSurface)
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 minWidth = 0
-                setPadding(pctW(0.08f), 0, pctW(0.08f), 0)
+                setPadding(pctW(0.04f), 0, pctW(0.04f), 0)
                 background = filledOnGlow()
                 setOnClickListener {
                     if (isDonationAction) {
@@ -7020,8 +7138,7 @@ class MainActivity : Activity() {
             buttons.addView(
                 button,
                 LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                 ).apply { marginStart = dp(DesignTokens.Space.S2) },
             )
         }
@@ -7045,7 +7162,7 @@ class MainActivity : Activity() {
             if (dismissLocked) {
                 val seconds =
                     Announcements.dismissCountdownSeconds(remainingMs)
-                gotItButton.text = dismissLabel + " · " + seconds
+                gotItButton.text = L10n.isolateRtl(dismissLabel + " · " + seconds)
                 gotItButton.contentDescription =
                     L10n.t("Please wait a few seconds")
             } else {
@@ -7177,6 +7294,7 @@ class MainActivity : Activity() {
         val gotItButton = Button(this).apply {
             text = L10n.t("Got it")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onPrimary)
@@ -7194,7 +7312,13 @@ class MainActivity : Activity() {
             setOnClickListener { session.dismiss() }
         }
         addPressScale(gotItButton)
-        buttons.addView(gotItButton)
+        buttons.addView(
+            gotItButton,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         panel.addView(buttons, topMarginParams())
         if (session.show()) {
             prefs.edit().putBoolean("first_run_notice_shown", true).apply()
@@ -7287,8 +7411,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSecondaryContainer)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             minWidth = 0
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(DesignTokens.Type.Body)
             setPadding(dp(8), 0, dp(8), 0)
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSecondaryContainer)),
@@ -7320,8 +7443,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onPrimary)
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             minWidth = 0
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(DesignTokens.Type.Body)
             setPadding(dp(8), 0, dp(8), 0)
             val states = StateListDrawable()
             states.addState(intArrayOf(android.R.attr.state_pressed), rounded(palette.primaryPressed, DesignTokens.Radius.Full))
@@ -7524,26 +7646,33 @@ class MainActivity : Activity() {
         linksEnabled: () -> Boolean = { true },
     ): CharSequence {
         val out = SpannableStringBuilder()
+        // Persian release notes and announcements carry
+        // English tokens, versions and URLs: prose
+        // segments isolate their Latin runs, code and
+        // link labels ride as whole units, so punctuation
+        // and reading order stay logical (BidiPolicy).
+        fun prose(text: String): String =
+            if (L10n.isFa) BidiPolicy.isolateLatinRuns(text) else text
         for (segment in segments) {
             val start = out.length
             when (segment) {
-                is ReleaseNotes.Segment.Text -> out.append(segment.text)
+                is ReleaseNotes.Segment.Text -> out.append(prose(segment.text))
                 is ReleaseNotes.Segment.Bold -> {
-                    out.append(segment.text)
+                    out.append(prose(segment.text))
                     out.setSpan(
                         StyleSpan(Typeface.BOLD), start, out.length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
                 is ReleaseNotes.Segment.Italic -> {
-                    out.append(segment.text)
+                    out.append(prose(segment.text))
                     out.setSpan(
                         StyleSpan(Typeface.ITALIC), start, out.length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
                 is ReleaseNotes.Segment.Code -> {
-                    out.append(segment.text)
+                    out.append(L10n.isolate(segment.text))
                     out.setSpan(
                         TypefaceSpan("monospace"), start, out.length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -7555,7 +7684,7 @@ class MainActivity : Activity() {
                     )
                 }
                 is ReleaseNotes.Segment.Link -> {
-                    out.append(segment.label)
+                    out.append(L10n.isolate(segment.label))
                     out.setSpan(
                         object : ClickableSpan() {
                             override fun onClick(widget: View) {
@@ -7594,7 +7723,7 @@ class MainActivity : Activity() {
             setImageResource(iconRes)
             setColorFilter(palette.onSurface)
             contentDescription = L10n.t(description)
-            setPadding(mainBox() / 4, mainBox() / 4, mainBox() / 4, mainBox() / 4)
+            setPadding(layoutDp(12), layoutDp(12), layoutDp(12), layoutDp(12))
             background = RippleDrawable(
                 ColorStateList.valueOf(rippleOf(palette.onSurface)),
                 null,
@@ -7791,11 +7920,11 @@ class MainActivity : Activity() {
             swapping = true
             old.animate().cancel()
             next.animate().cancel()
-            // One standard menu motion in total: half fading
-            // the old content out, half fading the new in.
+            // One fade token in total: half fading the old
+            // content out, half fading the new in.
             old.animate().alpha(0f)
-                .setDuration(DesignTokens.Motion.StandardMs / 2)
-                .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
+                .setDuration(DesignTokens.Motion.FadeMs / 2)
+                .setInterpolator(DesignTokens.Motion.standardDecelerate())
                 .withEndAction {
                     if (gen != swapGen) return@withEndAction
                     if (session.isDismissed) {
@@ -7812,8 +7941,8 @@ class MainActivity : Activity() {
                     scroll.addView(next)
                     scroll.scrollTo(0, 0)
                     next.animate().alpha(1f)
-                        .setDuration(DesignTokens.Motion.StandardMs / 2)
-                        .setInterpolator(DesignTokens.Motion.emphasizedDecelerate())
+                        .setDuration(DesignTokens.Motion.FadeMs / 2)
+                        .setInterpolator(DesignTokens.Motion.standardDecelerate())
                         .withEndAction {
                             if (gen != swapGen) return@withEndAction
                             swapping = false
@@ -7997,20 +8126,31 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     setPaddingRelative(dp(DesignTokens.Space.S2), 0, 0, 0)
                 }
-                texts.addView(TextView(this@MainActivity).apply {
-                    text = entry.label
-                    textSize = DesignTokens.Type.Body
-                    setTextColor(palette.onSurface)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                texts.addView(TextView(this@MainActivity).apply {
-                    text = entry.packageName
-                    textSize = DesignTokens.Type.Small
-                    setTextColor(palette.onSurfaceVariant)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                })
+                texts.addView(
+                    TextView(this@MainActivity).apply {
+                        text = L10n.isolate(entry.label)
+                        textSize = DesignTokens.Type.Body
+                        setTextColor(palette.onSurface)
+                        fitText(DesignTokens.Type.Body)
+                    },
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                texts.addView(
+                    TextView(this@MainActivity).apply {
+                        text = entry.packageName
+                        textSize = DesignTokens.Type.Small
+                        setTextColor(palette.onSurfaceVariant)
+                        ellipsize = TextUtils.TruncateAt.MIDDLE
+                        fitText(DesignTokens.Type.Small)
+                    },
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
                 row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 val check = TextView(this@MainActivity).apply {
                     textSize = DesignTokens.Type.Body
@@ -8022,7 +8162,8 @@ class MainActivity : Activity() {
                     val selected = entry.packageName in stagedPerAppSet
                     check.text = if (selected) "✓" else ""
                     row.contentDescription =
-                        entry.label + L10n.t(if (selected) ", selected" else ", not selected")
+                        L10n.isolate(entry.label) +
+                        L10n.t(if (selected) ", selected" else ", not selected")
                 }
                 markCheck()
                 row.addView(check)
@@ -8399,8 +8540,8 @@ class MainActivity : Activity() {
         val sectionOpen = HashMap<LinearLayout, Boolean>()
         fun animateSectionHeight(body: LinearLayout, open: Boolean) {
             sectionOpen[body] = open
-            // The one shared submenu road, same speed and curve
-            // as the country submenus (user order 2026-12-17).
+            // The one shared submenu road, same tokens and
+            // curves as the country submenus.
             animateSubmenuBody(body, open)
         }
         fun section(title: String, explanation: String): LinearLayout {
@@ -8442,7 +8583,7 @@ class MainActivity : Activity() {
                             animateSectionHeight(other, open = false)
                             sectionChevrons[index].animate().rotation(0f)
                                 .setDuration(DesignTokens.Motion.CollapseMs)
-                                .setInterpolator(DesignTokens.Motion.expandCurve()).start()
+                                .setInterpolator(DesignTokens.Motion.emphasizedAccelerate()).start()
                         }
                     }
                     animateSectionHeight(body, open = opening)
@@ -8451,7 +8592,10 @@ class MainActivity : Activity() {
                             if (opening) DesignTokens.Motion.ExpandMs
                             else DesignTokens.Motion.CollapseMs,
                         )
-                        .setInterpolator(DesignTokens.Motion.expandCurve()).start()
+                        .setInterpolator(
+                            if (opening) DesignTokens.Motion.emphasized()
+                            else DesignTokens.Motion.emphasizedAccelerate(),
+                        ).start()
                 }
             }
             addPressScale(header)
@@ -9367,6 +9511,7 @@ class MainActivity : Activity() {
         val updateButton = Button(this).apply {
             text = L10n.t("Update routing data")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             isAllCaps = false
             setTextColor(palette.onPrimary)
             val states = StateListDrawable()
@@ -9486,9 +9631,40 @@ class MainActivity : Activity() {
         routingBody.addView(manualLabel("Manual bypass"))
         routingBody.addView(manualNote(
             "One per line: an IP, a CIDR range, a domain or an SNI name. " +
-                "Prefixes: domain: full: keyword: regexp: geosite: geoip: " +
-                "ip: cidr: sni:. A pasted URL or host:port is read as its " +
-                "host, and *.example.com covers subdomains. For an " +
+                "Prefixes:",
+        ))
+        // The prefix syntax is code, not prose: its own
+        // left-to-right line in every language, monospace,
+        // so colons and order read exactly as typed even
+        // inside the Persian paragraph around it (user
+        // screenshot 2026-12-25). It wraps left-aligned
+        // on a narrow phone instead of shrinking.
+        routingBody.addView(TextView(this).apply {
+            text = "domain: full: keyword: regexp: geosite: " +
+                "geoip: ip: cidr: sni:"
+            textSize = DesignTokens.Type.Detail
+            typeface = Typeface.MONOSPACE
+            setTextColor(palette.onSurface)
+            gravity = Gravity.LEFT
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            textDirection = View.TEXT_DIRECTION_LTR
+            setLineSpacing(0f, 1.3f)
+            background = rounded(
+                palette.surfaceContainerHigh, DesignTokens.Radius.Chip,
+                palette.outlineVariant,
+            )
+            setPadding(
+                dp(DesignTokens.Space.S2), dp(8),
+                dp(DesignTokens.Space.S2), dp(8),
+            )
+            contentDescription = text
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(DesignTokens.Space.S1) })
+        routingBody.addView(manualNote(
+            "A pasted URL or host:port is read as its host, and " +
+                "*.example.com covers subdomains. For an " +
                 "international domain, use its punycode form (xn--...). " +
                 "Blank lines, # comments and duplicates are fine.",
         ))
@@ -9569,8 +9745,7 @@ class MainActivity : Activity() {
             val valueText = TextView(this).apply {
                 textSize = DesignTokens.Type.Body
                 setTextColor(palette.onSurface)
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
+                fitText(DesignTokens.Type.Body)
             }
             val chevron = ImageView(this).apply {
                 setImageResource(R.drawable.ic_chevron)
@@ -9614,8 +9789,14 @@ class MainActivity : Activity() {
                     open = !open
                     animateSubmenuBody(list, open)
                     chevron.animate().rotation(if (open) 180f else 0f)
-                        .setDuration(DesignTokens.Motion.ExpandMs)
-                        .setInterpolator(DesignTokens.Motion.expandCurve()).start()
+                        .setDuration(
+                            if (open) DesignTokens.Motion.ExpandMs
+                            else DesignTokens.Motion.CollapseMs,
+                        )
+                        .setInterpolator(
+                            if (open) DesignTokens.Motion.emphasized()
+                            else DesignTokens.Motion.emphasizedAccelerate(),
+                        ).start()
                 }
             }
             addPressScale(header)
@@ -9650,8 +9831,8 @@ class MainActivity : Activity() {
                         open = false
                         animateSubmenuBody(list, false)
                         chevron.animate().rotation(0f)
-                            .setDuration(DesignTokens.Motion.ExpandMs)
-                            .setInterpolator(DesignTokens.Motion.expandCurve()).start()
+                            .setDuration(DesignTokens.Motion.CollapseMs)
+                            .setInterpolator(DesignTokens.Motion.emphasizedAccelerate()).start()
                     }
                 }
                 addPressScale(row)
@@ -9701,10 +9882,16 @@ class MainActivity : Activity() {
         fun refreshDnsStatus() {
             val fakeDnsOn = stagedRoutingEnabled ||
                 ManualRouting.parse(stagedManualBypass).domainRules.isNotEmpty()
-            dnsStatusLine.text = L10n.t("Remote") + ": " +
-                dnsChoiceLabel(stagedManualDnsMode, remoteDnsChoices) + " · " +
+            // Label and value pairs ride RLI isolates:
+            // the separator dot can never jump between a
+            // Persian label and its Latin provider name.
+            dnsStatusLine.text = L10n.isolateRtl(
+                L10n.t("Remote") + ": " +
+                    dnsChoiceLabel(stagedManualDnsMode, remoteDnsChoices),
+            ) + " · " + L10n.isolateRtl(
                 L10n.t("Domestic") + ": " +
-                dnsChoiceLabel(stagedDomesticDnsMode, domesticDnsChoices) + " · " +
+                    dnsChoiceLabel(stagedDomesticDnsMode, domesticDnsChoices),
+            ) + " · " +
                 L10n.t(if (fakeDnsOn) "FakeDNS on" else "FakeDNS off")
         }
         dnsStatusRefresh = { refreshDnsStatus() }
@@ -9861,7 +10048,9 @@ class MainActivity : Activity() {
                     }
                     return when {
                         best != null -> L10n.t("works") + ", " +
-                            L10n.counter(best!!.toString()) + " ms"
+                            L10n.isolate(
+                                L10n.counter(best!!.toString()) + " ms",
+                            )
                         unsupported == servers.size -> L10n.t("cannot test this kind here")
                         else -> L10n.t("no answer")
                     }
@@ -9890,8 +10079,11 @@ class MainActivity : Activity() {
                     ) return@runOnUiThread
                     dnsTestRunning = false
                     dnsTestButton.isEnabled = true
-                    dnsTestLine.text = L10n.t("Remote") + ": " + remoteText +
-                        " · " + L10n.t("Domestic") + ": " + domesticText
+                    dnsTestLine.text = L10n.isolateRtl(
+                        L10n.t("Remote") + ": " + remoteText,
+                    ) + " · " + L10n.isolateRtl(
+                        L10n.t("Domestic") + ": " + domesticText,
+                    )
                 }
             }.start()
         }
@@ -9931,6 +10123,7 @@ class MainActivity : Activity() {
         val developerOptionsButton = Button(this).apply {
             text = L10n.t("Open mock location app selection")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             isAllCaps = false
             setTextColor(palette.onPrimary)
             val states = StateListDrawable()
@@ -9976,7 +10169,9 @@ class MainActivity : Activity() {
             gpsStandingLine.text = when {
                 GpsSpoof.standing == GpsSpoofPolicy.Standing.APPLIED ->
                     L10n.t("Now: spoofing follows the exit country:") + " " +
-                        Countries.nameOf(GpsSpoof.appliedCountry)
+                        L10n.isolate(
+                            Countries.nameOf(GpsSpoof.appliedCountry),
+                        )
                 GpsSpoof.standing == GpsSpoofPolicy.Standing.LOCATION_OFF ->
                     L10n.t("Now: location is off in system settings.")
                 GpsSpoof.standing == GpsSpoofPolicy.Standing.STAND_DOWN_PROXY_SPLIT ->
@@ -10312,8 +10507,9 @@ class MainActivity : Activity() {
      * every submenu body, country Saved exits and
      * Subscriptions and the settings sections alike, expands
      * and collapses by animating its real height with the
-     * content fading, at the shared Motion standard speed on
-     * the emphasized curve. The country submenus used to flip
+     * content fading, expand on the emphasized curve at
+     * medium2 and collapse on the accelerate curve at
+     * medium1, the M3 ladder. The country submenus used to flip
      * visibility instantly with only the chevron turning,
      * which read as no animation at all. Animators off means
      * the instant flip, as everywhere else.
@@ -10346,10 +10542,24 @@ class MainActivity : Activity() {
                     (lp?.marginStart ?: 0) - (lp?.marginEnd ?: 0))
                     .coerceAtLeast(0)
             }
+            // Exact final width, never AT_MOST: measuring a
+            // wrap-width body at most the parent width lets
+            // weighted columns wrap taller than the width
+            // they finally lay out at, so the animator
+            // overshoots the real height and the end-of-
+            // animation WRAP_CONTENT snap hiccups back down
+            // (device video 2026-12-25). Pin the body to the
+            // parent content width and measure exactly that,
+            // so target height is the settled height and the
+            // height only ever moves one way.
+            if (parentWidth > 0) {
+                body.layoutParams.width =
+                    LinearLayout.LayoutParams.MATCH_PARENT
+            }
             body.measure(
                 if (parentWidth > 0) {
                     View.MeasureSpec.makeMeasureSpec(
-                        parentWidth, View.MeasureSpec.AT_MOST,
+                        parentWidth, View.MeasureSpec.EXACTLY,
                     )
                 } else {
                     View.MeasureSpec.makeMeasureSpec(
@@ -10367,10 +10577,13 @@ class MainActivity : Activity() {
             body.layoutParams.height = from
             val animator = ValueAnimator.ofInt(from, target).apply {
                 duration = DesignTokens.Motion.ExpandMs
-                interpolator = DesignTokens.Motion.expandCurve()
+                interpolator = DesignTokens.Motion.emphasized()
                 val startAlpha = body.alpha
                 addUpdateListener { anim ->
-                    body.layoutParams.height = anim.animatedValue as Int
+                    body.layoutParams.height =
+                        (anim.animatedValue as Int).coerceIn(
+                            minOf(from, target), maxOf(from, target),
+                        )
                     body.alpha = startAlpha +
                         (1f - startAlpha) * anim.animatedFraction
                     body.requestLayout()
@@ -10394,10 +10607,11 @@ class MainActivity : Activity() {
             val from = body.height
             val animator = ValueAnimator.ofInt(from, 0).apply {
                 duration = DesignTokens.Motion.CollapseMs
-                interpolator = DesignTokens.Motion.expandCurve()
+                interpolator = DesignTokens.Motion.emphasizedAccelerate()
                 val startAlpha = body.alpha
                 addUpdateListener { anim ->
-                    body.layoutParams.height = anim.animatedValue as Int
+                    body.layoutParams.height =
+                        (anim.animatedValue as Int).coerceIn(0, from)
                     body.alpha = startAlpha * (1f - anim.animatedFraction)
                     body.requestLayout()
                 }
@@ -10591,7 +10805,10 @@ class MainActivity : Activity() {
                     if (opening) DesignTokens.Motion.ExpandMs
                     else DesignTokens.Motion.CollapseMs,
                 )
-                .setInterpolator(DesignTokens.Motion.expandCurve()).start()
+                .setInterpolator(
+                    if (opening) DesignTokens.Motion.emphasized()
+                    else DesignTokens.Motion.emphasizedAccelerate(),
+                ).start()
         }
         header.addView(chevron, LinearLayout.LayoutParams(dp(DesignTokens.Component.MinTouchDp), dp(DesignTokens.Component.MinTouchDp)))
         container.addView(header)
@@ -10843,7 +11060,7 @@ class MainActivity : Activity() {
                         states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                         background = states
                         contentDescription = L10n.t("Use this config") +
-                            " " + entry.name +
+                            " " + L10n.isolate(entry.name) +
                             if (code == entryCode) L10n.t(", selected") else ""
                         setOnClickListener {
                             Engine.pickSubscriptionConfig(this@MainActivity, entry.id)
@@ -10858,16 +11075,14 @@ class MainActivity : Activity() {
                         text = entry.name
                         textSize = DesignTokens.Type.Body
                         setTextColor(palette.onSurface)
-                        maxLines = 2
-                        ellipsize = TextUtils.TruncateAt.END
+                        fitText(DesignTokens.Type.Body, lines = 2)
                     })
                     if (entry.detail.isNotEmpty()) {
                         texts.addView(TextView(this).apply {
                             text = entry.detail
                             textSize = DesignTokens.Type.Small
                             setTextColor(palette.onSurfaceVariant)
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
+                            fitText(DesignTokens.Type.Small)
                         })
                     }
                     row.addView(selectedCheckSlot(code == entryCode))
@@ -10926,7 +11141,7 @@ class MainActivity : Activity() {
                     states.addState(intArrayOf(), rounded(Color.TRANSPARENT, DesignTokens.Radius.Chip))
                     background = states
                     contentDescription = L10n.t("Use this subscription") +
-                        " " + entry.name +
+                        " " + L10n.isolate(entry.name) +
                         if (selected) L10n.t(", selected") else ""
                     // The header tap still selects the whole
                     // pool, as the row tap did; the chevron and
@@ -10945,8 +11160,7 @@ class MainActivity : Activity() {
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniBold
                     setTextColor(palette.onSurface)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
+                    fitText(DesignTokens.Type.Body, lines = 2)
                 })
                 // Count first, so it can never be the part
                 // that ellipsizes away; the host, or the
@@ -10965,8 +11179,7 @@ class MainActivity : Activity() {
                     text = detail
                     textSize = DesignTokens.Type.Small
                     setTextColor(palette.onSurfaceVariant)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
+                    fitText(DesignTokens.Type.Small)
                 })
                 headerRow.addView(selectedCheckSlot(selected))
                 headerRow.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -10994,10 +11207,10 @@ class MainActivity : Activity() {
                         )
                         openDetailView?.let { animateSubmenuBody(it, false) }
                         detailChevron.contentDescription =
-                            L10n.t("Show configs") + " " + entry.name
+                            L10n.t("Show configs") + " " + L10n.isolate(entry.name)
                         detailChevron.animate().rotation(0f)
                             .setDuration(DesignTokens.Motion.CollapseMs)
-                            .setInterpolator(DesignTokens.Motion.emphasized())
+                            .setInterpolator(DesignTokens.Motion.emphasizedAccelerate())
                             .start()
                     } else {
                         openSubscriptionId = entry.id
@@ -11008,6 +11221,10 @@ class MainActivity : Activity() {
                         )
                         val detailView = renderBody()
                         if (detailView != null) animateSubmenuBody(detailView, true)
+                        detailChevron.animate().rotation(180f)
+                            .setDuration(DesignTokens.Motion.ExpandMs)
+                            .setInterpolator(DesignTokens.Motion.emphasized())
+                            .start()
                     }
                 }
                 addPressScale(detailChevron)
@@ -11043,7 +11260,7 @@ class MainActivity : Activity() {
                     normalColor = palette.surfaceContainerHigh,
                     pressedColor = palette.primaryContainer,
                     description = if (entry.hasUrl) {
-                        L10n.t("Update subscription") + " " + entry.name
+                        L10n.t("Update subscription") + " " + L10n.isolate(entry.name)
                     } else {
                         L10n.t("That subscription has no link to update")
                     },
@@ -11110,7 +11327,7 @@ class MainActivity : Activity() {
                     },
                     description = if (entry.hasUrl) {
                         L10n.t("Auto update every 12 hours") + " " +
-                            entry.name +
+                            L10n.isolate(entry.name) +
                             L10n.t(if (autoOn) ", on" else ", off")
                     } else {
                         L10n.t("That subscription has no link to update")
@@ -11224,7 +11441,7 @@ class MainActivity : Activity() {
                         )
                         background = states
                         contentDescription = L10n.t("Use whole subscription") +
-                            " " + entry.name
+                            " " + L10n.isolate(entry.name)
                         setOnClickListener {
                             Engine.selectSubscription(
                                 this@MainActivity, entry.id,
@@ -11286,7 +11503,7 @@ class MainActivity : Activity() {
                             )
                             background = states
                             contentDescription = L10n.t("Use only this config") +
-                                " " + config.name
+                                " " + L10n.isolate(config.name)
                             setOnClickListener {
                                 Engine.pickSubscriptionExact(
                                     this@MainActivity, entry.id, config.raw,
@@ -11304,15 +11521,13 @@ class MainActivity : Activity() {
                             text = config.name
                             textSize = DesignTokens.Type.Body
                             setTextColor(palette.onSurface)
-                            maxLines = 2
-                            ellipsize = TextUtils.TruncateAt.END
+                            fitText(DesignTokens.Type.Body, lines = 2)
                         })
                         configTexts.addView(TextView(this).apply {
                             text = config.detail
                             textSize = DesignTokens.Type.Small
                             setTextColor(palette.onSurfaceVariant)
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
+                            fitText(DesignTokens.Type.Small)
                         })
                         configRow.addView(
                             selectedCheckSlot(
@@ -11330,7 +11545,8 @@ class MainActivity : Activity() {
                     if (configs.size > openSubscriptionShown) {
                         val remaining = configs.size - openSubscriptionShown
                         detail.addView(TextView(this).apply {
-                            text = L10n.t("Show more configs") + " ($remaining)"
+                            text = L10n.t("Show more configs") + " " +
+                            L10n.isolate("($remaining)")
                             textSize = DesignTokens.Type.Body
                             typeface = rajdhaniBold
                             gravity = Gravity.CENTER
@@ -11382,7 +11598,10 @@ class MainActivity : Activity() {
                     if (opening) DesignTokens.Motion.ExpandMs
                     else DesignTokens.Motion.CollapseMs,
                 )
-                .setInterpolator(DesignTokens.Motion.expandCurve()).start()
+                .setInterpolator(
+                    if (opening) DesignTokens.Motion.emphasized()
+                    else DesignTokens.Motion.emphasizedAccelerate(),
+                ).start()
         }
         val plus = FrameLayout(this).apply {
             background = rounded(palette.surfaceContainerHigh, DesignTokens.Radius.Full)
@@ -11580,12 +11799,16 @@ class MainActivity : Activity() {
                     marginEnd = dp(DesignTokens.Space.S1)
                 },
             )
-            button.addView(TextView(this).apply {
-                text = L10n.t(label)
-                textSize = DesignTokens.Type.Body
-                typeface = rajdhaniSemiBold
-                setTextColor(tint)
-            })
+            button.addView(
+                TextView(this).apply {
+                    text = L10n.t(label)
+                    textSize = DesignTokens.Type.Body
+                    fitText(DesignTokens.Type.Body)
+                    typeface = rajdhaniSemiBold
+                    setTextColor(tint)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
             return button
         }
         val paste = dialogButton(Glyph.PASTE, "Paste", filled = false) {
@@ -12345,6 +12568,7 @@ class MainActivity : Activity() {
         )
         row.addView(TextView(this).apply {
             text = timeFormat.format(Date(step.atMs))
+            textDirection = View.TEXT_DIRECTION_LTR
             textSize = DesignTokens.Type.Small
             setTextColor(palette.onSurfaceVariant)
             setPaddingRelative(dp(DesignTokens.Space.S1), 0, dp(DesignTokens.Space.S1), 0)
@@ -12472,7 +12696,11 @@ class MainActivity : Activity() {
             row.addView(TextView(this).apply {
                 text = L10n.t(label)
                 textSize = DesignTokens.Type.Detail
-                maxLines = 1
+                // Capped share plus autosize: a long label
+                // in any language shrinks instead of
+                // starving the value column.
+                maxWidth = (windowWidthPx() * 0.38f).roundToInt()
+                fitText(DesignTokens.Type.Detail)
                 setTextColor(palette.onSurfaceVariant)
             }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -12489,8 +12717,7 @@ class MainActivity : Activity() {
                 // text itself still reads right to left inside
                 // its left-aligned box.
                 gravity = Gravity.END
-                maxLines = if (fullRoom) 2 else 1
-                ellipsize = TextUtils.TruncateAt.END
+                fitText(DesignTokens.Type.Body, lines = if (fullRoom) 2 else 1)
                 setTextColor(palette.onSurface)
             }
             row.addView(valueView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -12554,7 +12781,8 @@ class MainActivity : Activity() {
                 textSize = DesignTokens.Type.Detail
                 typeface = rajdhaniBold
                 gravity = Gravity.CENTER
-                setPadding(pctW(0.04f), pctH(0.008f), pctW(0.04f), pctH(0.008f))
+                fitText(DesignTokens.Type.Detail)
+                setPadding(pctW(0.02f), pctH(0.008f), pctW(0.02f), pctH(0.008f))
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 gravity = Gravity.CENTER
                 isClickable = true
@@ -12570,9 +12798,10 @@ class MainActivity : Activity() {
                 }
             }
             chips.add(chipProvider to chip)
+            // Equal shares: the row always fits the sheet,
+            // labels autosize inside their share.
             chipRow.addView(chip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
             ).apply { setMargins(pctW(0.01f), 0, pctW(0.01f), 0) })
         }
         styleChips()
@@ -12636,7 +12865,7 @@ class MainActivity : Activity() {
                 textSize = DesignTokens.Type.Detail
                 typeface = rajdhaniBold
                 gravity = Gravity.CENTER
-                maxLines = 1
+                fitText(DesignTokens.Type.Detail)
                 setPadding(pctW(0.01f), pctH(0.008f), pctW(0.01f), pctH(0.008f))
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 isClickable = true
@@ -12692,17 +12921,22 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(dp(10), dp(10)).apply {
                 marginEnd = dp(DesignTokens.Space.S1 / 2)
             })
-            legend.addView(TextView(this).apply {
-                text = L10n.t(label)
-                textSize = DesignTokens.Type.Detail
-                setTextColor(palette.onSurfaceVariant)
-                setPaddingRelative(0, 0, dp(DesignTokens.Space.S2), 0)
-            })
+            legend.addView(
+                TextView(this).apply {
+                    text = L10n.t(label)
+                    textSize = DesignTokens.Type.Detail
+                    fitText(DesignTokens.Type.Detail)
+                    setTextColor(palette.onSurfaceVariant)
+                    setPaddingRelative(0, 0, dp(DesignTokens.Space.S2), 0)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
         }
         gaugeCard.addView(legend)
         val startButton = Button(this).apply {
             text = L10n.t("▶  Start Test")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onPrimary)
@@ -12726,21 +12960,34 @@ class MainActivity : Activity() {
         // dot and gauge arc use for that phase.
         fun tile(label: String, color: Int): TextView {
             val tileCard = cleanCard()
-            tileCard.addView(TextView(this).apply {
-                text = L10n.t(label)
-                textSize = DesignTokens.Type.Detail
-                typeface = rajdhaniBold
-                setTextColor(color)
-            })
+            tileCard.addView(
+                TextView(this).apply {
+                    text = L10n.t(label)
+                    textSize = DesignTokens.Type.Detail
+                    fitText(DesignTokens.Type.Detail)
+                    typeface = rajdhaniBold
+                    setTextColor(color)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
             val value = TextView(this).apply {
                 text = "-"
                 textSize = DesignTokens.Type.Status
+                fitText(DesignTokens.Type.Status)
                 typeface = rajdhaniBold
-                maxLines = 1
                 setTextColor(color)
                 runCatching { fontFeatureSettings = "tnum" }
             }
-            tileCard.addView(value)
+            tileCard.addView(
+                value,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
             return value
         }
         val tileRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -12979,11 +13226,12 @@ class MainActivity : Activity() {
                 )
             }
         }
-        // Swipeable tabs (user order 2026-12-25): drag or tap
-        // moves between pages with the standard transition;
-        // arriving on Connections renders it at once instead
-        // of waiting for its one-second tick.
-        val pager = SwipePagerLayout(
+        // Tab chips only (user order 2026-12-25): the swipe
+        // gesture is gone, tapping a chip slides between
+        // pages with the standard transition; arriving on
+        // Connections renders it at once instead of waiting
+        // for its one-second tick.
+        val pager = TabPagerLayout(
             listOf(speedPage, connectionsPage),
         ) { selected ->
             preservedConnectionsTab = selected
@@ -12998,7 +13246,8 @@ class MainActivity : Activity() {
                 textSize = DesignTokens.Type.Detail
                 typeface = rajdhaniBold
                 gravity = Gravity.CENTER
-                setPadding(pctW(0.05f), pctH(0.008f), pctW(0.05f), pctH(0.008f))
+                fitText(DesignTokens.Type.Detail)
+                setPadding(pctW(0.02f), pctH(0.008f), pctW(0.02f), pctH(0.008f))
                 minHeight = dp(DesignTokens.Component.MinTouchDp)
                 isClickable = true
                 setOnClickListener { pager.setPage(index, animate = true) }
@@ -13057,7 +13306,8 @@ class MainActivity : Activity() {
             textSize = DesignTokens.Type.Detail
             typeface = rajdhaniBold
             gravity = Gravity.CENTER
-            setPadding(pctW(0.035f), pctH(0.007f), pctW(0.035f), pctH(0.007f))
+            fitText(DesignTokens.Type.Detail)
+            setPadding(pctW(0.015f), pctH(0.007f), pctW(0.015f), pctH(0.007f))
             minHeight = dp(DesignTokens.Component.MinTouchDp)
             isClickable = true
             setOnClickListener {
@@ -13073,7 +13323,7 @@ class MainActivity : Activity() {
                 "UDP",
             )
             filterViews.forEachIndexed { index, view ->
-                view.text = labels[index]
+                view.text = L10n.isolateRtl(labels[index])
                 val on = when (index) {
                     0, 1 -> filter == index
                     2 -> tcpOn
@@ -13136,8 +13386,37 @@ class MainActivity : Activity() {
             return "${up.first} ${up.second} ↑  ${down.first} ${down.second} ↓"
         }
         fun bytesText(bytes: Long): String = formatBytes(bytes)
-        var lastSignature: String? = null
+        // Incremental render (device freeze 2026-12-25):
+        // volatile totals and rates must never rebuild the
+        // list. The old signature folded every total and
+        // rate in, so each one-second tick removed and
+        // re-inflated up to thirty cards plus expanded rows
+        // on the main thread, destroying the header under
+        // the user's finger and freezing touch for a
+        // second. Now the signature is structure only
+        // (which groups and rows exist, filter, expanded);
+        // a tick with the same structure updates text in
+        // place through registered updaters, setting text
+        // only when it changed. Full rebuild happens only
+        // when structure truly changes.
+        var lastStructure: String? = null
+        var lastBaseStructure: String? = null
+        var tapExpandedSync = false
+        val valueUpdaters =
+            ArrayList<(Connections.Snapshot) -> Unit>()
+        // Lookup maps built once per tick, so updaters are
+        // O(1) each instead of rescanning every row.
+        var latestGroupByUid: Map<Int, Connections.AppGroup> =
+            emptyMap()
+        var latestEntryById: Map<String, Connections.Entry> =
+            emptyMap()
+        fun setTextIfChanged(view: TextView, value: String) {
+            if (view.text?.toString() != value) view.text = value
+        }
         fun render() {
+            // Never rebuild the list under a running card
+            // expand or collapse: the tick renders after.
+            if (System.currentTimeMillis() < animatingUntilMs) return
             val snapshot = Connections.snapshotAll()
             val active = snapshot.active
             val closed = snapshot.closed
@@ -13150,27 +13429,47 @@ class MainActivity : Activity() {
                     (tcpOn && it.network == "tcp") ||
                         (udpOn && it.network == "udp")
                 }
-            val signature = buildString {
+            val baseStructure = buildString {
                 append(filter).append(tcpOn).append(udpOn)
                 append(Engine.exitCountry).append(Engine.activeName)
-                append(System.currentTimeMillis() / 60000)
                 for (e in shown) {
-                    append(e.id).append(e.upTotal).append(e.downTotal)
-                        .append(e.upRate).append(e.downRate).append(e.closed)
+                    append(e.id).append(e.uid).append(e.network)
+                        .append(e.displayHost).append(e.remotePort)
+                        .append(e.closed)
                 }
                 for (g in snapshot.groups) {
-                    append(g.uid).append(g.sentBytes).append(g.receivedBytes)
-                        .append(g.activeCount)
+                    append(g.uid).append(g.packageName)
                 }
-                append(expandedApps.sorted())
             }
+            val structure = baseStructure + expandedApps.sorted()
             preservedConnectionsFilter = filter
             preservedConnectionsTcp = tcpOn
             preservedConnectionsUdp = udpOn
             preservedConnectionsExpanded.clear()
             preservedConnectionsExpanded.addAll(expandedApps)
-            if (signature == lastSignature && listBox.childCount > 0) return
-            lastSignature = signature
+            // Same structure, or only the expanded set
+            // changed by a tap whose rows already built
+            // lazily in place: update values, never rebuild.
+            if (listBox.childCount > 0 &&
+                (structure == lastStructure ||
+                    (tapExpandedSync &&
+                        baseStructure == lastBaseStructure))
+            ) {
+                lastStructure = structure
+                lastBaseStructure = baseStructure
+                tapExpandedSync = false
+                latestGroupByUid =
+                    snapshot.groups.associateBy { it.uid }
+                latestEntryById =
+                    (snapshot.active + snapshot.closed)
+                        .associateBy { it.id }
+                for (update in valueUpdaters) update(snapshot)
+                return
+            }
+            tapExpandedSync = false
+            lastStructure = structure
+            lastBaseStructure = baseStructure
+            valueUpdaters.clear()
             listBox.removeAllViews()
             if (shown.isEmpty()) {
                 listBox.addView(TextView(this).apply {
@@ -13270,40 +13569,75 @@ class MainActivity : Activity() {
                     marginEnd = pctW(0.03f)
                 })
                 titleRow.addView(TextView(this).apply {
-                    text = identity.second
+                    text = L10n.isolate(identity.second)
                     textSize = DesignTokens.Type.Body
                     typeface = rajdhaniSemiBold
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
+                    fitText(DesignTokens.Type.Body)
                     setTextColor(palette.onSurface)
                 }, LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                 ))
-                titleRow.addView(TextView(this).apply {
-                    text = "${L10n.t("Active")} ${group.activeCount}"
+                val activeCountView = TextView(this).apply {
+                    text = L10n.isolateRtl("${L10n.t("Active")} ${group.activeCount}")
                     textSize = DesignTokens.Type.Detail
+                    maxWidth = (windowWidthPx() * 0.30f).roundToInt()
+                    fitText(DesignTokens.Type.Detail)
                     setTextColor(palette.onSurfaceVariant)
-                })
-                val chevron = TextView(this).apply {
-                    text = "\u25be"
-                    textSize = DesignTokens.Type.Body
-                    setTextColor(palette.onSurfaceVariant)
+                }
+                titleRow.addView(activeCountView)
+                valueUpdaters.add { _ ->
+                    latestGroupByUid[group.uid]
+                        ?.let { latest ->
+                            setTextIfChanged(
+                                activeCountView,
+                                "${L10n.t("Active")} " +
+                                    latest.activeCount,
+                            )
+                        }
+                }
+                // Real vector chevron in a fixed square box,
+                // same road as settings sections: the text
+                // glyph with start padding rotated around a
+                // pivot offset from the glyph, so it orbited
+                // and stuck to the Active text instead of
+                // turning in place (device video 2026-12-25).
+                // Fixed end column, symmetric padding, glyph
+                // centered, rotation only.
+                val chevron = ImageView(this).apply {
+                    setImageResource(R.drawable.ic_chevron)
+                    setColorFilter(palette.onSurfaceVariant)
+                    scaleType = ImageView.ScaleType.CENTER
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
                     importantForAccessibility =
                         View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    setPaddingRelative(pctW(0.02f), 0, 0, 0)
                     rotation = if (expanded) 180f else 0f
                 }
-                titleRow.addView(chevron)
+                titleRow.addView(
+                    chevron,
+                    LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                        marginStart = pctW(0.02f)
+                    },
+                )
                 header.addView(titleRow)
                 if (group.packageName.isNotEmpty()) {
-                    header.addView(TextView(this).apply {
-                        text = group.packageName
-                        textSize = DesignTokens.Type.Detail
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.MIDDLE
-                        setTextColor(palette.onSurfaceVariant)
-                        setPaddingRelative(dp(42) + pctW(0.03f), 0, 0, 0)
-                    })
+                    header.addView(
+                        TextView(this).apply {
+                            text = group.packageName
+                            textDirection = View.TEXT_DIRECTION_LTR
+                            textSize = DesignTokens.Type.Detail
+                            // Dynamic data: shrink first,
+                            // middle truncation only below
+                            // the floor.
+                            ellipsize = TextUtils.TruncateAt.MIDDLE
+                            fitText(DesignTokens.Type.Detail)
+                            setTextColor(palette.onSurfaceVariant)
+                            setPaddingRelative(dp(42) + pctW(0.03f), 0, 0, 0)
+                        },
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ),
+                    )
                 }
                 val rate = formatRate(group.upRate)
                 val downRate = formatRate(group.downRate)
@@ -13312,19 +13646,62 @@ class MainActivity : Activity() {
                     total: Long,
                     ratePair: Pair<String, String>,
                     arrow: String,
-                ): LinearLayout = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(TextView(this@MainActivity).apply {
-                        text = "$labelText ${bytesText(total)} $arrow"
+                    sent: Boolean,
+                ): LinearLayout {
+                    val totalView = TextView(this).apply {
+                        text = L10n.isolateRtl("$labelText ${bytesText(total)} $arrow")
                         textSize = DesignTokens.Type.Detail
+                        fitText(DesignTokens.Type.Detail)
                         typeface = rajdhaniSemiBold
                         setTextColor(palette.onSurface)
-                    })
-                    addView(TextView(this@MainActivity).apply {
-                        text = "${ratePair.first} ${ratePair.second} $arrow"
+                    }
+                    val rateView = TextView(this).apply {
+                        text = L10n.isolate("${ratePair.first} ${ratePair.second} $arrow")
                         textSize = DesignTokens.Type.Detail
+                        fitText(DesignTokens.Type.Detail)
                         setTextColor(palette.onSurfaceVariant)
-                    })
+                    }
+                    valueUpdaters.add { _ ->
+                        latestGroupByUid[group.uid]
+                            ?.let { latest ->
+                                val latestTotal = if (sent) {
+                                    latest.sentBytes
+                                } else {
+                                    latest.receivedBytes
+                                }
+                                val latestRate = formatRate(
+                                    if (sent) latest.upRate
+                                    else latest.downRate,
+                                )
+                                setTextIfChanged(
+                                    totalView,
+                                    "$labelText " +
+                                        "${bytesText(latestTotal)} $arrow",
+                                )
+                                setTextIfChanged(
+                                    rateView,
+                                    "${latestRate.first} " +
+                                        "${latestRate.second} $arrow",
+                                )
+                            }
+                    }
+                    return LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(
+                            totalView,
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ),
+                        )
+                        addView(
+                            rateView,
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ),
+                        )
+                    }
                 }
                 val totalsRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -13332,7 +13709,7 @@ class MainActivity : Activity() {
                 }
                 totalsRow.addView(
                     totalColumn(
-                        L10n.t("Sent"), group.sentBytes, rate, "\u2191",
+                        L10n.t("Sent"), group.sentBytes, rate, "\u2191", true,
                     ),
                     LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
@@ -13341,7 +13718,7 @@ class MainActivity : Activity() {
                 totalsRow.addView(
                     totalColumn(
                         L10n.t("Received"), group.receivedBytes,
-                        downRate, "\u2193",
+                        downRate, "\u2193", false,
                     ),
                     LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
@@ -13358,7 +13735,13 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     visibility = if (expanded) View.VISIBLE else View.GONE
                 }
-                card.addView(body)
+                card.addView(
+                    body,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
                 fun buildRows() {
                     if (body.childCount > 0) return
                     for (entry in rows.take(30)) {
@@ -13374,27 +13757,46 @@ class MainActivity : Activity() {
                         }
                         top.addView(TextView(this).apply {
                             text = "${entry.network}://${entry.displayHost}:${entry.remotePort}"
+                            textDirection = View.TEXT_DIRECTION_LTR
                             textSize = DesignTokens.Type.Body
                             typeface = rajdhaniSemiBold
-                            maxLines = 1
                             ellipsize = TextUtils.TruncateAt.MIDDLE
+                            fitText(DesignTokens.Type.Body)
                             setTextColor(palette.onSurface)
                         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                        top.addView(TextView(this).apply {
+                        val ageView = TextView(this).apply {
                             text = if (entry.closed) L10n.t("Closed")
                             else relativeTime(entry.firstSeenMs)
                             textSize = DesignTokens.Type.Detail
+                            maxWidth = (windowWidthPx() * 0.26f).roundToInt()
+                            fitText(DesignTokens.Type.Detail)
                             setTextColor(palette.onSurfaceVariant)
-                        })
+                        }
+                        top.addView(ageView)
+                        if (!entry.closed) {
+                            valueUpdaters.add {
+                                setTextIfChanged(
+                                    ageView,
+                                    relativeTime(entry.firstSeenMs),
+                                )
+                            }
+                        }
                         row.addView(top)
                         if (entry.displayHost != entry.remoteHost) {
-                            row.addView(TextView(this).apply {
-                                text = entry.remoteHost
-                                textSize = DesignTokens.Type.Detail
-                                maxLines = 1
-                                ellipsize = TextUtils.TruncateAt.MIDDLE
-                                setTextColor(palette.onSurfaceVariant)
-                            })
+                            row.addView(
+                                TextView(this).apply {
+                                    text = entry.remoteHost
+                                    textDirection = View.TEXT_DIRECTION_LTR
+                                    textSize = DesignTokens.Type.Detail
+                                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                                    fitText(DesignTokens.Type.Detail)
+                                    setTextColor(palette.onSurfaceVariant)
+                                },
+                                LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                ),
+                            )
                         }
                         // Rates and totals in two equal columns,
                         // same shape as the app header, nothing
@@ -13405,33 +13807,75 @@ class MainActivity : Activity() {
                             total: Long,
                             ratePair: Pair<String, String>,
                             arrow: String,
-                        ): LinearLayout = LinearLayout(this).apply {
-                            orientation = LinearLayout.VERTICAL
-                            addView(TextView(this@MainActivity).apply {
-                                text = "${bytesText(total)} $arrow"
+                            sent: Boolean,
+                        ): LinearLayout {
+                            val totalView = TextView(this).apply {
+                                text = L10n.isolate("${bytesText(total)} $arrow")
                                 textSize = DesignTokens.Type.Detail
+                                fitText(DesignTokens.Type.Detail)
                                 typeface = rajdhaniSemiBold
                                 setTextColor(palette.onSurface)
-                            })
-                            addView(TextView(this@MainActivity).apply {
+                            }
+                            val rateView = TextView(this).apply {
                                 text = "${ratePair.first} " +
                                     "${ratePair.second} $arrow"
                                 textSize = DesignTokens.Type.Detail
+                                fitText(DesignTokens.Type.Detail)
                                 setTextColor(palette.onSurfaceVariant)
-                            })
+                            }
+                            valueUpdaters.add { _ ->
+                                val latest = latestEntryById[entry.id]
+                                if (latest != null) {
+                                    val latestTotal = if (sent) {
+                                        latest.upTotal
+                                    } else {
+                                        latest.downTotal
+                                    }
+                                    val latestRate = formatRate(
+                                        if (sent) latest.upRate
+                                        else latest.downRate,
+                                    )
+                                    setTextIfChanged(
+                                        totalView,
+                                        "${bytesText(latestTotal)} $arrow",
+                                    )
+                                    setTextIfChanged(
+                                        rateView,
+                                        "${latestRate.first} " +
+                                            "${latestRate.second} $arrow",
+                                    )
+                                }
+                            }
+                            return LinearLayout(this).apply {
+                                orientation = LinearLayout.VERTICAL
+                                addView(
+                                    totalView,
+                                    LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.MATCH_PARENT,
+                                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    ),
+                                )
+                                addView(
+                                    rateView,
+                                    LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.MATCH_PARENT,
+                                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    ),
+                                )
+                            }
                         }
                         val entryTotals = LinearLayout(this).apply {
                             orientation = LinearLayout.HORIZONTAL
                         }
                         entryTotals.addView(
-                            entryColumn(entry.upTotal, upRate, "\u2191"),
+                            entryColumn(entry.upTotal, upRate, "\u2191", true),
                             LinearLayout.LayoutParams(
                                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
                             ),
                         )
                         entryTotals.addView(
                             entryColumn(
-                                entry.downTotal, downRateEntry, "\u2193",
+                                entry.downTotal, downRateEntry, "\u2193", false,
                             ),
                             LinearLayout.LayoutParams(
                                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
@@ -13442,8 +13886,7 @@ class MainActivity : Activity() {
                             row.addView(TextView(this).apply {
                                 text = exitChip
                                 textSize = DesignTokens.Type.Detail
-                                maxLines = 1
-                                ellipsize = TextUtils.TruncateAt.END
+                                fitText(DesignTokens.Type.Detail)
                                 setTextColor(palette.onSurfaceVariant)
                                 background = rounded(
                                     alphaOf(palette.primary, 0.14f),
@@ -13457,7 +13900,7 @@ class MainActivity : Activity() {
                     }
                     if (rows.size > 30) {
                         body.addView(TextView(this@MainActivity).apply {
-                            text = "+${rows.size - 30} more"
+                            text = L10n.t("+${rows.size - 30} more")
                             textSize = DesignTokens.Type.Detail
                             setTextColor(palette.onSurfaceVariant)
                             setPaddingRelative(pctW(0.04f), pctH(0.008f), 0, 0)
@@ -13477,19 +13920,30 @@ class MainActivity : Activity() {
                     } else {
                         expandedApps.remove(group.uid)
                     }
+                    // Rows already exist in place; the next
+                    // tick must update values, not rebuild
+                    // the list under the finger.
+                    tapExpandedSync = true
                     animatingUntilMs = System.currentTimeMillis() +
-                        DesignTokens.Motion.ExpandMs + 60L
+                        (if (opening) DesignTokens.Motion.ExpandMs
+                        else DesignTokens.Motion.CollapseMs) + 300L
                     animateSubmenuBody(body, opening)
                     chevron.animate().rotation(if (opening) 180f else 0f)
-                        .setDuration(DesignTokens.Motion.ExpandMs)
-                        .setInterpolator(DesignTokens.Motion.expandCurve())
+                        .setDuration(
+                            if (opening) DesignTokens.Motion.ExpandMs
+                            else DesignTokens.Motion.CollapseMs,
+                        )
+                        .setInterpolator(
+                            if (opening) DesignTokens.Motion.emphasized()
+                            else DesignTokens.Motion.emphasizedAccelerate(),
+                        )
                         .start()
                 }
                 listBox.addView(card, topMarginParams())
             }
             if (skippedGroups > 0) {
                 listBox.addView(TextView(this).apply {
-                    text = "+$skippedGroups more"
+                    text = L10n.t("+$skippedGroups more")
                     textSize = DesignTokens.Type.Detail
                     gravity = Gravity.CENTER
                     setTextColor(palette.onSurfaceVariant)
@@ -13939,6 +14393,16 @@ class MainActivity : Activity() {
             phasePaint.textSize = size * 0.058f
             phasePaint.color = if (running) phaseColor
                 else palette.onSurfaceVariant
+            // Canvas text fits its measure: shrink toward
+            // the floor inside the inner curve instead of
+            // crossing it on a narrow sheet.
+            val phaseDesired = phasePaint.measureText(phaseLabel)
+            val phaseAvailable = size * 0.62f
+            if (phaseDesired > phaseAvailable) {
+                phasePaint.textSize = (phasePaint.textSize *
+                    phaseAvailable / phaseDesired)
+                    .coerceAtLeast(size * 0.058f * 0.6f)
+            }
             canvas.drawText(phaseLabel, cx, cy - size * 0.045f, phasePaint)
             val liveBps = shownLiveBps
             val mbps = liveBps / 1e6
@@ -13953,6 +14417,13 @@ class MainActivity : Activity() {
             }
             numberPaint.textSize = size * 0.13f
             numberPaint.color = palette.onSurface
+            val numberDesired = numberPaint.measureText(number)
+            val numberAvailable = size * 0.62f
+            if (numberDesired > numberAvailable) {
+                numberPaint.textSize = (numberPaint.textSize *
+                    numberAvailable / numberDesired)
+                    .coerceAtLeast(size * 0.13f * 0.6f)
+            }
             canvas.drawText(number, cx, cy + size * 0.085f, numberPaint)
             unitPaint.textSize = size * 0.055f
             canvas.drawText(
@@ -14098,6 +14569,7 @@ class MainActivity : Activity() {
             val checkNow = Button(this).apply {
                 text = L10n.t("Check now")
                 textSize = DesignTokens.Type.Body
+                fitText(DesignTokens.Type.Body)
                 typeface = rajdhaniBold
                 isAllCaps = false
                 setTextColor(palette.onPrimary)
@@ -14516,14 +14988,19 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPaddingRelative(pctW(0.035f), 0, 0, 0)
         }
-        texts.addView(eyebrow("IP ADDRESS"))
+        texts.addView(
+            eyebrow("IP ADDRESS"),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         texts.addView(TextView(this).apply {
             text = ip
             textSize = DesignTokens.Type.SheetTitle
             typeface = rajdhaniBold
             setTextColor(palette.onSurface)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+            fitText(DesignTokens.Type.SheetTitle)
             setTextIsSelectable(true)
             setPadding(0, dp(1), 0, 0)
             runCatching { fontFeatureSettings = "tnum" }
@@ -14933,6 +15410,7 @@ class MainActivity : Activity() {
         val laterButton = Button(this).apply {
             text = L10n.t("Later")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onSecondaryContainer)
@@ -14947,10 +15425,14 @@ class MainActivity : Activity() {
             setOnClickListener { session.dismiss() }
         }
         addPressScale(laterButton)
-        buttons.addView(laterButton)
+        buttons.addView(
+            laterButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
         val settingsButton = Button(this).apply {
             text = L10n.t("VPN settings")
             textSize = DesignTokens.Type.Body
+            fitText(DesignTokens.Type.Body)
             typeface = rajdhaniBold
             isAllCaps = false
             setTextColor(palette.onPrimary)
@@ -14979,8 +15461,7 @@ class MainActivity : Activity() {
         buttons.addView(
             settingsButton,
             LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
             ).apply { marginStart = dp(DesignTokens.Space.S2) },
         )
         panel.addView(buttons, topMarginParams())

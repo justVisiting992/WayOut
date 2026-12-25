@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.util.Base64
 import javax.imageio.ImageIO
+import java.util.zip.ZipInputStream
 
 plugins {
     id("com.android.application")
@@ -268,6 +269,51 @@ run {
         target.parentFile.mkdirs()
         target.writeBytes(bytes)
     }
+}
+
+
+// Exit-country flags, same self-healing road as the icons and
+// fonts: 251 WebP files (yammadev/flag-icons, MIT, rasterized
+// to 320px) ride as base64 text chunks of one stored zip under
+// app/flags/, because binary files do not survive the text
+// push road. This decode writes them into assets/flags before
+// any resource merge, validating the exact zip sha256, the
+// entry count and names, and every WebP signature, so a
+// corrupt bundle fails the build loudly instead of shipping
+// a card with missing flags.
+run {
+    val flagDir = layout.projectDirectory.dir("flags")
+    val assetsFlags = layout.projectDirectory.dir("src/main/assets/flags")
+    val encoded = generateSequence(0) { it + 1 }
+        .map { flagDir.file("flags.zip.b64.%02d".format(it)).asFile }
+        .takeWhile { it.exists() }
+        .joinToString("") { it.readText() }
+    val zipBytes = Base64.getMimeDecoder().decode(encoded)
+    val sha256 = MessageDigest.getInstance("SHA-256").digest(zipBytes)
+        .joinToString("") { "%02x".format(it) }
+    check(sha256 == "cdd20cb60da87751a129e96f4b9a70dc3889350cceb876c7a8f8c61749e4238b") {
+        "flags.zip decoded from base64 chunks has sha256 $sha256"
+    }
+    assetsFlags.asFile.mkdirs()
+    var count = 0
+    ZipInputStream(ByteArrayInputStream(zipBytes)).use { zip ->
+        var entry = zip.nextEntry
+        while (entry != null) {
+            check(entry.name.matches(Regex("[a-z]{2}\\.webp"))) {
+                "unexpected flag entry ${entry.name}"
+            }
+            val bytes = zip.readBytes()
+            check(
+                bytes.size > 12 &&
+                    String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                    String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP"
+            ) { "${entry.name} decoded from flags.zip is not WebP" }
+            assetsFlags.file(entry.name).asFile.writeBytes(bytes)
+            count++
+            entry = zip.nextEntry
+        }
+    }
+    check(count == 251) { "flags.zip holds $count flags, expected 251" }
 }
 
 dependencies {

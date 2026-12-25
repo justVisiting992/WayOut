@@ -13,6 +13,11 @@ licenses/: Aether, AndroidLibXrayLite and Xray-core, Zeptun,
 hev-socks5-tunnel, CameraX, ZXing, and the Vazirmatn and
 Rajdhani fonts. Nothing in this file relicenses them.
 
+Exit-country flag artwork is from yammadev/flag-icons
+(https://github.com/yammadev/flag-icons), MIT licensed,
+rasterized to WebP for the flag wash. Its license text is
+licenses/flag-icons-LICENSE.txt.
+
 Forks are welcome under the AGPL. FORKING.md is the honest
 road: keep this notice, publish your corresponding source,
 and give your build its own name, icon, package, signing key

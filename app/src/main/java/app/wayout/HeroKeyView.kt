@@ -460,7 +460,20 @@ class HeroKeyView(context: Context) : View(context) {
         if (labelText.isNotEmpty()) {
             labelPaint.color = glyphColor
             labelPaint.alpha = glyphPaint.alpha
-            labelPaint.textSize = labelBasePx * unit / density
+            // Fit the disc chord at the label baseline:
+            // a long state word (Russian) or a large font
+            // scale shrinks toward the floor instead of
+            // spilling past the disc edge. Chord half width
+            // at 36 units below center inside a 79 unit
+            // disc is about 70 units; 132 leaves padding.
+            val baseSize = labelBasePx * unit / density
+            labelPaint.textSize = baseSize
+            val desired = labelPaint.measureText(labelText)
+            val available = 132f * unit
+            if (desired > available) {
+                labelPaint.textSize = (baseSize * available / desired)
+                    .coerceAtLeast(baseSize * 0.6f)
+            }
             canvas.drawText(labelText, cx, glyphCy + gr + 22f * unit, labelPaint)
         }
 
