@@ -53,7 +53,7 @@ fun writeIfChanged(target: File, bytes: ByteArray) {
 // and scripts/verify-apk.sh read this base, so it is the one
 // number a version bump edits, past both offsets of the last
 // release.
-val baseVersionCode = 25
+val baseVersionCode = 28
 
 android {
     namespace = "app.wayout"
@@ -76,7 +76,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = baseVersionCode
-        versionName = "0.9.19-beta"
+        versionName = "0.9.20-beta"
         // Log header truth: exact build and core versions,
         // read from the one pins file and the CI commit, so
         // an exported log names its build without guessing.
