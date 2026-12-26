@@ -237,7 +237,12 @@ class ConnectionsUiTest {
         assertTrue(main.contains("HapticFeedbackConstants.LONG_PRESS"))
         assertFalse(main.contains("wrapper.performHapticFeedback("))
         assertEquals(4, main.split("setOnClickListener {").size - 1)
-        assertTrue(main.split("setHapticClickListener {").size - 1 >= 70)
+        // Exactly 69 haptic click sites stand after the
+        // DNS feature removal took its two dropdown
+        // headers and Test DNS button with it (72 before,
+        // CI red da35e42f). Exact, so a button losing its
+        // haptic or a new silent button fails here.
+        assertEquals(69, main.split("setHapticClickListener {").size - 1)
         // Helper definition, click road, two switch roads
         // and the sheet handle tap road.
         assertEquals(5, main.split("playMainHaptic()").size - 1)
