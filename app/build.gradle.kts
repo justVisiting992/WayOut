@@ -259,13 +259,19 @@ android {
     // on 2026-12-26. The push road cannot delete repo
     // files, so the two asset shells stand empty in the
     // repo and are excluded here: no list ships.
-    sourceSets {
-        getByName("main") {
-            assets.exclude(
-                "encrypted-dns-domains.txt",
-                "encrypted-dns-ips.txt",
-            )
-        }
+    // AndroidSourceDirectorySet has no exclude method in
+    // AGP 8.7, so the founded road is aapt's ignore
+    // patterns. The default patterns stand first because
+    // a non-empty list replaces them whole. Exact names
+    // only: geoip, seed and flags assets are untouched.
+    androidResources {
+        ignoreAssetsPatterns += listOf(
+            "!.svn", "!.git", "!.ds_store", "!*.scc",
+            ".*", "<dir>_*", "!CVS", "!thumbs.db",
+            "!picasa.ini", "!*~",
+            "encrypted-dns-domains.txt",
+            "encrypted-dns-ips.txt",
+        )
     }
 }
 
