@@ -26,9 +26,8 @@ import javax.net.ssl.SSLSocketFactory
  *   encrypted shapes to the exit, exact preset and
  *   serving destinations first and a narrow standard-port
  *   fallback for a staged custom server. The main inbound
- *   is never the test road: a DoH preset there meets the
- *   encrypted-DNS block and false-fails, a plain leg
- *   there meets the port-53 hijack and proves the serving
+ *   is never the test road: a plain leg there meets
+ *   the port-53 hijack and proves the serving
  *   resolver, and any leg there can fall into a manual or
  *   preset direct rule and prove a local road instead of
  *   the named server. The caller refuses while not

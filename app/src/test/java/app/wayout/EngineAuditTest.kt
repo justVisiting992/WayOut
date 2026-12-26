@@ -119,12 +119,10 @@ class EngineAuditTest {
     }
 
     @Test
-    fun geoAndDnsClaimsRetryPendingGeneration() {
+    fun geoClaimRetriesPendingGeneration() {
         val engine = source("Engine.kt")
         assertTrue(engine.contains("geoWorkerPendingGen.set(gen)"))
-        assertTrue(engine.contains("encryptedDnsPendingGen.set(gen)"))
         assertTrue(engine.contains("startGeoWorker(it, pending)"))
-        assertTrue(engine.contains("startEncryptedDnsRefresh(pending)"))
     }
 
     @Test

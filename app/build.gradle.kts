@@ -53,7 +53,7 @@ fun writeIfChanged(target: File, bytes: ByteArray) {
 // and scripts/verify-apk.sh read this base, so it is the one
 // number a version bump edits, past both offsets of the last
 // release.
-val baseVersionCode = 28
+val baseVersionCode = 31
 
 android {
     namespace = "app.wayout"
@@ -76,7 +76,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = baseVersionCode
-        versionName = "0.9.20-beta"
+        versionName = "0.9.20.1-beta"
         // Log header truth: exact build and core versions,
         // read from the one pins file and the CI commit, so
         // an exported log names its build without guessing.
@@ -253,6 +253,18 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+        }
+    }
+    // The encrypted-DNS block and its list were removed
+    // on 2026-12-26. The push road cannot delete repo
+    // files, so the two asset shells stand empty in the
+    // repo and are excluded here: no list ships.
+    sourceSets {
+        getByName("main") {
+            assets.exclude(
+                "encrypted-dns-domains.txt",
+                "encrypted-dns-ips.txt",
+            )
         }
     }
 }

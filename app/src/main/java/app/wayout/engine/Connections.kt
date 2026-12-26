@@ -203,9 +203,6 @@ object Connections {
     @Synchronized
     fun endSession() {
         sessionActive = false
-        // Blocked encrypted-DNS counts log once, counts
-        // only, then clear with the session.
-        EncryptedDns.clearCounts()
         clearState()
         // Resolvers capture the service that injected them.
         // Clearing here means a dead session's service is
@@ -556,11 +553,6 @@ object Connections {
             val portBytes = readFully(cin, 2) ?: return
             val host = hostOf(atyp, addrBytes)
             val port = ((portBytes[0].toInt() and 0xff) shl 8) or (portBytes[1].toInt() and 0xff)
-            // Encrypted-DNS attempt count by shape only,
-            // before Xray's block rule answers: the tap is
-            // the one road that sees the destination, and
-            // no destination is stored or logged.
-            if (cmd == 1) EncryptedDns.noteAttempt(host, port)
             val request = reqHead + addrBytes + portBytes
 
             if (!sessionActive) return
@@ -768,7 +760,6 @@ object Connections {
                     }
                     val parsed = udpDest(buf, packet.length)
                     if (parsed != null) {
-                        EncryptedDns.noteAttempt(parsed.host, parsed.port)
                         countUdp(
                             from, parsed.host, parsed.port,
                             up = (packet.length - parsed.payloadOffset)

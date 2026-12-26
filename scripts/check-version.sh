@@ -75,8 +75,8 @@ if [ -z "$version_name" ] || [ -z "$version_code" ]; then
   echo "::error::Could not read versionName/baseVersionCode from app/build.gradle.kts" >&2
   exit 1
 fi
-if ! printf '%s' "$version_name" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-  echo "::error::versionName $version_name in app/build.gradle.kts is not a X.Y.Z[-suffix] version" >&2
+if ! printf '%s' "$version_name" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$'; then
+  echo "::error::versionName $version_name in app/build.gradle.kts is not a X.Y.Z[.W][-suffix] version" >&2
   exit 1
 fi
 if [ "$version_code" -le 0 ]; then

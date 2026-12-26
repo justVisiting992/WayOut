@@ -88,7 +88,6 @@ import app.wayout.engine.Cleanness
 import app.wayout.engine.Connections
 import app.wayout.engine.CoreManager
 import app.wayout.engine.DnsTest
-import app.wayout.engine.EncryptedDns
 import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
 import app.wayout.engine.GpsSpoof
@@ -6886,12 +6885,6 @@ class MainActivity : Activity() {
                 "yammadev/flag-icons, MIT license",
             ) { openExternal("https://github.com/yammadev/flag-icons") },
         )
-        passport.addView(
-            aboutRow(
-                R.drawable.ic_code, "Encrypted DNS list",
-                "HaGeZi dns-blocklists, GPL-3.0",
-            ) { openExternal("https://github.com/hagezi/dns-blocklists") },
-        )
         content.addView(passport, topMarginParams())
         content.addView(TextView(this).apply {
             text = L10n.t("Update checks talk only to GitHub. While connected " +
@@ -10839,32 +10832,7 @@ class MainActivity : Activity() {
             ) + " · " +
                 L10n.t(if (fakeDnsOn) "FakeDNS on" else "FakeDNS off") +
                 if (dnsStaged) " *" else ""
-            // Bypass narration, exact road: strict
-            // Private DNS hostname breaks under the 853
-            // block instead of falling back, and blocked
-            // encrypted-DNS attempts this session are
-            // counted by shape. Both warn here, where the
-            // DNS choice stands, never silently.
             val warnings = StringBuilder(statusText)
-            if (EncryptedDns.privateDnsStrict(this@MainActivity)) {
-                warnings.append("\n").append(
-                    L10n.t(
-                        "Private DNS is set to a provider hostname. " +
-                            "Set it to Automatic or turn it off, or " +
-                            "pages may not load.",
-                    ),
-                )
-            }
-            val (blocked853, blockedDoh) = EncryptedDns.counts()
-            if (blocked853 > 0 || blockedDoh > 0) {
-                warnings.append("\n").append(
-                    L10n.t("Encrypted DNS attempts blocked this session"),
-                ).append(": ").append(
-                    L10n.isolate(
-                        L10n.counter((blocked853 + blockedDoh).toString()),
-                    ),
-                )
-            }
             dnsStatusLine.text = warnings.toString()
             dnsStatusLine.contentDescription = warnings.toString()
         }

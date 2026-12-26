@@ -2740,64 +2740,6 @@ object Engine {
     private val geoWorkerPendingGen =
         java.util.concurrent.atomic.AtomicInteger(0)
 
-    // Encrypted-DNS list refresh claim, same generation
-    // shape as the geo worker above.
-    private val encryptedDnsClaim =
-        java.util.concurrent.atomic.AtomicInteger(0)
-
-    private val encryptedDnsPendingGen =
-        java.util.concurrent.atomic.AtomicInteger(0)
-
-    /**
-     * Encrypted-DNS list refresh, once per session on the
-     * proven road: staggered behind first traffic like
-     * geo, tunnel only, two small text files. The list
-     * applies at the next serving rebuild; a failed round
-     * keeps the standing list and never touches serving.
-     */
-    private fun startEncryptedDnsRefresh(gen: Int) {
-        val appCtx = appContext ?: return
-        if (gen == 0) return
-        if (!encryptedDnsClaim.compareAndSet(0, gen)) {
-            if (encryptedDnsClaim.get() != gen && sessionAlive(gen)) {
-                encryptedDnsPendingGen.set(gen)
-            }
-            return
-        }
-        try {
-        thread(name = "wayout-encrypted-dns-refresh", isDaemon = true) {
-            try {
-                // Behind first traffic, geo's stagger.
-                Thread.sleep(20_000)
-                if (!sessionAlive(gen) || phase != Phase.CONNECTED) {
-                    return@thread
-                }
-                val refreshed = EncryptedDns.refresh(appCtx)
-                LivingLog.log(
-                    "APP",
-                    if (refreshed) {
-                        "encrypted dns list refresh landed"
-                    } else {
-                        "encrypted dns list refresh kept standing list"
-                    },
-                    mapOf("version" to EncryptedDns.version()),
-                )
-            } catch (_: InterruptedException) {
-                // Session teardown; nothing to heal.
-            } finally {
-                encryptedDnsClaim.compareAndSet(gen, 0)
-                val pending = encryptedDnsPendingGen.getAndSet(0)
-                if (pending != 0 && pending != gen && sessionAlive(pending)) {
-                    startEncryptedDnsRefresh(pending)
-                }
-            }
-        }
-        } catch (e: Throwable) {
-            encryptedDnsClaim.compareAndSet(gen, 0)
-            LivingLog.log("APP", "encrypted dns worker could not start, claim released")
-        }
-    }
-
     /**
      * Routing for the serving build about to start: the
      * connect-time preference and geo files valid on disk
@@ -3066,7 +3008,6 @@ object Engine {
         connectedSinceMs = System.currentTimeMillis()
         countSuccessfulConnection(gen)
         setPhase(Phase.CONNECTED, "Connected")
-        startEncryptedDnsRefresh(gen)
         scoreCleanness(gen, exitIp)
         logSpareReadiness("connected on exit proof")
     }
@@ -3085,7 +3026,6 @@ object Engine {
         LivingLog.log("CHAIN", "connected on watcher real delay reply, exit ip proof still retrying")
         countSuccessfulConnection(gen)
         setPhase(Phase.CONNECTED, "Connected")
-        startEncryptedDnsRefresh(gen)
         logSpareReadiness("connected on watcher reply")
     }
 

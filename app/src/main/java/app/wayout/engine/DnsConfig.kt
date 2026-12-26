@@ -177,57 +177,24 @@ import kotlinx.serialization.json.put
  *   never enters dns-out, no direct rule names the guest
  *   inbound, and the answer still chains to the exit, never
  *   direct to the phone's LAN.
- * - Encrypted DNS bypass (device leak test 2026-12-25,
- *   Dyn selected, Google and Cloudflare answering): the
- *   core road was exact, fakedns skipFallback, domestic and
- *   private scoped, Dyn TCP the only fallback, port 53
- *   hijacked. Browser Secure DNS and Android Private DNS
- *   never touch port 53: DoH on 443 and DoT on 853 ride
- *   the TUN as ordinary TLS to the provider the browser or
- *   system chose, TUN DNS 1.1.1.1 inviting Cloudflare
- *   upgrade, bypassing the dropdown entirely. The TUN
- *   therefore advertises a private DNS address inside its
- *   own subnet (WayOutVpnService TUN_DNS, WhiteDNS's
- *   198.18.0.2 shape), never a known provider address
- *   Chrome or Android can auto-upgrade, and encrypted DNS
- *   is blocked on the internal inbound only, ahead of
- *   manual and preset rules: all of port 853, the
- *   dedicated DoT and DoQ port, to any destination, and
- *   known encrypted-DNS endpoints on every port by
- *   sniffed domain and by address, IPv6 addresses
- *   included, because a listed endpoint on an alternate
- *   port is the same bypass with a different number, and
- *   ECH hides
- *   the inner SNI of a Cloudflare DoH connection and the
- *   IPv6 anycast addresses were the gap in the first
- *   block (latest9 leak test still Google and
- *   Cloudflare, 2026-12-25). Opportunistic Private DNS
- *   and browser Secure
- *   DNS then fall back to system DNS, which is the port-53
- *   hijack into the selected resolver. The core's own
- *   upstream is exempt by inbound tag (the dns-module
- *   and domestic shape tags never match), so selecting
- *   Google or Cloudflare still works through the core.
- *   Port 53 to a listed endpoint meets the hijack ahead
- *   of the block and is answered by the selected
- *   resolver, never blocked and never forwarded. Named
- *   limits:
- *   an unknown or custom encrypted-DNS endpoint still
- *   bypasses, a strict Private DNS hostname breaks
- *   instead of falling back, split-excluded apps bypass
- *   the TUN whole, and LAN guests keep their chained
- *   road. All of 853 is blocked on the internal inbound:
- *   nothing but encrypted DNS legitimately rides that
- *   port, and the known-endpoint-only shape left strict
- *   and unknown DoT hosts answering beside the dropdown.
- *   The known-endpoint half is no longer a hand list:
- *   EncryptedDns carries HaGeZi's maintained encrypted
- *   DNS bypass list (3,582 domains, 1,444 IPv4 addresses
- *   bundled, GPL-3.0, refreshed through the tunnel) over
- *   a hand seed that keeps the IPv6 anycast addresses
- *   and the endpoints the list misses, and counts the
- *   blocked attempts by shape so the status line and
- *   the log can name the bypass.
+ * - Encrypted DNS: browser Secure DNS and Android
+ *   Private DNS never touch port 53, so they can answer
+ *   beside the selected resolver. WayOut does not block
+ *   them: the known-endpoint and port-853 block shipped
+ *   in v0.9.20-beta degraded real connections (listed
+ *   addresses and domains also carry ordinary traffic,
+ *   blocked attempts retry and stall fallback, strict
+ *   Private DNS broke outright), and Arman ordered it
+ *   removed completely on 2026-12-26. What stands is
+ *   the selected-resolver road itself: private TUN DNS
+ *   addresses no browser auto-upgrades, the port-53
+ *   hijack, scoped FakeDNS with skipFallback, plain
+ *   remote DNS through Aether alone, routeOnly so the
+ *   exit never re-resolves a name its own way. A leak
+ *   test can therefore still show a browser or system
+ *   encrypted-DNS provider when the user or browser
+ *   chose one; that is their choice riding the tunnel,
+ *   not the core road leaking.
  * - IPv6: the dns section sets no queryStrategy, PattNG's
  *   shape, so AAAA answers ride as the resolvers give them
  *   and fakedns answers from its default pools. The TUN
@@ -235,10 +202,7 @@ import kotlinx.serialization.json.put
  *   (WayOutVpnService TUN_DNS6, routed /128 in every
  *   state), so a system resolver query over IPv6 meets
  *   the same port-53 hijack instead of leaving beside
- *   the tunnel under bypass-LAN, and the 853 and listed
- *   endpoint blocks match both families because a field
- *   rule with no network condition matches TCP and UDP
- *   alike. The
+ *   the tunnel under bypass-LAN. The
  *   LAN inbound listens on IPv4 only (CoreManager), so
  *   LAN sharing has no IPv6 road at all. Whether an AAAA
  *   answer is usable depends on the exit, outside this
@@ -353,13 +317,11 @@ object DnsConfig {
     private val dnsSectionActive: JsonObject by lazy { buildDnsSectionUncached(true, emptyList(), listOf(REMOTE_DNS)) }
     private val dnsSectionOff: JsonObject by lazy { buildDnsSectionUncached(false, emptyList(), listOf(REMOTE_DNS)) }
     // Rules cache keyed by everything the rules read:
-    // the encrypted-DNS list version, the routing state,
-    // the manual-direct flag and the serving remote
-    // destinations the test inbound allows exactly. A
-    // refreshed list or a changed resolver applies at the
+    // the routing state, the manual-direct flag and the
+    // serving remote destinations the test inbound
+    // allows exactly. A changed resolver applies at the
     // next serving rebuild, never mid-config.
     private data class RulesKey(
-        val version: String,
         val routingActive: Boolean,
         val hasManualDirect: Boolean,
         val remoteSignature: String,
@@ -641,7 +603,7 @@ object DnsConfig {
             .distinct().take(ManualRouting.MAX_DNS_SERVERS)
             .filter { !ManualRouting.isNonPublicDnsServer(it) }
         val key = RulesKey(
-            EncryptedDns.version(), routingActive, hasManualDirect,
+            routingActive, hasManualDirect,
             remote.joinToString(","),
         )
         val cached = rulesCache
@@ -650,13 +612,6 @@ object DnsConfig {
         rulesCache = key to built
         return built
     }
-
-    // Known public encrypted-DNS endpoints blocked on the
-    // internal inbound (class doc) come from EncryptedDns:
-    // HaGeZi's maintained list over the hand seed. Domain
-    // rules ride the TLS and QUIC sniffing the internal
-    // inbound already does; address rules catch IP-literal
-    // DoH and the ECH-hidden IPv6 anycast road.
 
     /**
      * Exact test destinations: every remote preset server
@@ -699,9 +654,8 @@ object DnsConfig {
         // The DNS test inbound (CoreManager DNS_TEST_PORT,
         // loopback only) is the dedicated test road for
         // every remote leg, mirroring the serving shape
-        // without the general internal road: a DoH preset
-        // no longer meets the encrypted-DNS block below
-        // and false-fails, a plain preset no longer rides
+        // without the general internal road: a plain
+        // preset no longer rides
         // the exit that could redirect it, and no leg can
         // fall into a manual or preset direct rule and
         // prove a local road instead of the named server.
@@ -799,45 +753,6 @@ object DnsConfig {
                 put("outboundTag", "dns-out")
                 put("port", "53")
                 put("inboundTag", strings(listOf("socks")))
-            },
-        )
-        // Encrypted-DNS bypass block, internal inbound only
-        // (class doc): all of port 853, TCP and UDP, to any
-        // destination, and known encrypted-DNS endpoints
-        // on every port by sniffed domain and by address,
-        // IPv6 included, so an alternate-port DoH or DoT
-        // endpoint is the same block as 443 and browser
-        // Secure DNS and opportunistic Private DNS fall
-        // back to the hijacked system road. Port 53 meets
-        // the hijack above first. Ahead of manual and
-        // preset rules by construction in CoreManager: a
-        // manual bypass entry naming a resolver endpoint
-        // cannot reopen the leak. The core upstream rides
-        // its shape tags and never matches, and the DNS
-        // test inbound keeps its own exact road above,
-        // the named limit there.
-        add(
-            buildJsonObject {
-                put("type", "field")
-                put("outboundTag", "block")
-                put("port", "853")
-                put("inboundTag", strings(listOf("socks")))
-            },
-        )
-        add(
-            buildJsonObject {
-                put("type", "field")
-                put("outboundTag", "block")
-                put("inboundTag", strings(listOf("socks")))
-                put("domain", strings(EncryptedDns.ruleDomains()))
-            },
-        )
-        add(
-            buildJsonObject {
-                put("type", "field")
-                put("outboundTag", "block")
-                put("inboundTag", strings(listOf("socks")))
-                put("ip", strings(EncryptedDns.ruleIps()))
             },
         )
         // The domestic resolver's own queries go direct: the

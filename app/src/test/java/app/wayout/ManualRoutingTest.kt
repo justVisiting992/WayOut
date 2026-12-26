@@ -4,7 +4,6 @@ package app.wayout
 
 import app.wayout.engine.DnsConfig
 import app.wayout.engine.DnsTest
-import app.wayout.engine.EncryptedDns
 import app.wayout.engine.ManualRouting
 import app.wayout.engine.RoutingRules
 import kotlinx.serialization.json.JsonArray
@@ -698,80 +697,21 @@ class ManualRoutingTest {
             "0-65535",
             testRules.last()["port"]!!.jsonPrimitive.content,
         )
-        // Encrypted-DNS bypass block: all of 853 and known
-        // endpoints on every port blocked on the internal
-        // inbound only, by domain and by address, so
-        // browser Secure DNS and opportunistic Private DNS
-        // fall back to the hijack. The core upstream tags
-        // and the LAN and test inbounds never match.
-        val bypassBlocks = rules.map { it.jsonObject }.filter {
+        // No encrypted-DNS block stands (removed
+        // 2026-12-26, it degraded real connections):
+        // no rule blocks port 853, a known DoH domain
+        // or a known DoH address on the internal
+        // inbound. Browser and system encrypted DNS
+        // ride the tunnel like ordinary traffic.
+        val internalBlocks = rules.map { it.jsonObject }.filter {
             it["outboundTag"]!!.jsonPrimitive.content == "block" &&
                 it["inboundTag"]?.jsonArray
                     ?.map { tag -> tag.jsonPrimitive.content } == listOf("socks")
         }
-        assertEquals(3, bypassBlocks.size)
-        // All of 853, any destination, no domain or ip
-        // condition: the dedicated encrypted-DNS port.
-        assertEquals("853", bypassBlocks[0]["port"]!!.jsonPrimitive.content)
-        assertFalse(bypassBlocks[0].containsKey("domain"))
-        assertFalse(bypassBlocks[0].containsKey("ip"))
-        // No port condition on the listed rules: an
-        // alternate-port endpoint is the same bypass.
-        assertFalse(bypassBlocks[1].containsKey("port"))
-        assertFalse(bypassBlocks[2].containsKey("port"))
-        val blockedDomains = bypassBlocks[1]["domain"]!!.jsonArray
-            .map { it.jsonPrimitive.content }
-        assertTrue(blockedDomains.contains("domain:dns.google"))
-        assertTrue(blockedDomains.contains("domain:cloudflare-dns.com"))
-        assertTrue(blockedDomains.contains("domain:mozilla.cloudflare-dns.com"))
-        assertTrue(blockedDomains.contains("domain:cloudflare-ech.com"))
-        val blockedIps = bypassBlocks[2]["ip"]!!.jsonArray
-            .map { it.jsonPrimitive.content }
-        assertTrue(blockedIps.contains("8.8.8.8"))
-        assertTrue(blockedIps.contains("1.1.1.1"))
-        // IPv6 DoH anycast, the ECH-hidden gap.
-        assertTrue(blockedIps.contains("2606:4700::6810:f8f9"))
-        assertTrue(blockedIps.contains("2606:4700::6810:f9f9"))
-        assertFalse(blockedIps.contains("216.146.35.35"))
-        // Maintained list union: with the bundled
-        // snapshot installed, the same rules carry its
-        // thousands of domains and addresses over the
-        // seed, and the cache follows the list version.
-        val domainsFile = listOf(
-            java.io.File("src/main/assets/encrypted-dns-domains.txt"),
-            java.io.File("app/src/main/assets/encrypted-dns-domains.txt"),
-        ).first { it.isFile }
-        val ipsFile = listOf(
-            java.io.File("src/main/assets/encrypted-dns-ips.txt"),
-            java.io.File("app/src/main/assets/encrypted-dns-ips.txt"),
-        ).first { it.isFile }
-        try {
-            EncryptedDns.installForTest(
-                EncryptedDns.parse(
-                    domainsFile.readText(), ipsFile.readText(),
-                ),
-            )
-            val listed = DnsConfig.buildRules(routingActive = false)
-                .map { it.jsonObject }
-                .filter {
-                    it["outboundTag"]!!.jsonPrimitive.content == "block" &&
-                        it["inboundTag"]?.jsonArray
-                            ?.map { tag -> tag.jsonPrimitive.content } ==
-                        listOf("socks")
-                }
-            val listedDomains = listed[1]["domain"]!!.jsonArray
-                .map { it.jsonPrimitive.content }
-            assertTrue(listedDomains.size > 3_000)
-            assertTrue(listedDomains.contains("domain:doh.18bit.cn"))
-            assertTrue(listedDomains.contains("domain:cloudflare-ech.com"))
-            val listedIps = listed[2]["ip"]!!.jsonArray
-                .map { it.jsonPrimitive.content }
-            assertTrue(listedIps.size > 1_400)
-            assertTrue(listedIps.contains("2606:4700::6810:f8f9"))
-            assertFalse(listedIps.contains("216.146.35.35"))
-        } finally {
-            EncryptedDns.installForTest(null)
-        }
+        assertTrue(internalBlocks.isEmpty())
+        assertFalse(rules.toString().contains("\"853\""))
+        assertFalse(rules.toString().contains("dns.google"))
+        assertFalse(rules.toString().contains("cloudflare-dns.com"))
     }
 
     @Test
@@ -982,7 +922,7 @@ class ManualRoutingTest {
     fun dnsTestEveryRemoteLegRidesTestInbound() {
         // Every remote shape rides the dedicated test
         // inbound, mirroring its serving road: a DoH
-        // preset never meets the encrypted-DNS block, a
+        // preset rides its exact road, a
         // plain leg never meets the hijack, and no leg
         // can prove a manual or preset direct road.
         for (server in listOf(
