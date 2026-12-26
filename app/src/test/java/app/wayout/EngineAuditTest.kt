@@ -132,4 +132,25 @@ class EngineAuditTest {
         assertTrue(engine.contains("handover serving restart failed offline, recovery armed"))
         assertTrue(engine.contains("proof entry restart failed offline, recovery armed"))
     }
+
+    @Test
+    fun listNeverWaitsSeedCacheSelectionFirst() {
+        val engine = source("Engine.kt")
+        // No fetch-before-seed, no ghost loop before selection.
+        assertTrue(!engine.contains("seedServedAfterEntryDeath"))
+        assertTrue(!engine.contains("\"Fetching list\""))
+        assertTrue(!engine.contains("\"Fetching fresh list\""))
+        val load = engine.substringAfter("private fun loadList")
+            .substringBefore("private fun fetchListBody")
+        assertTrue(
+            load.indexOf("built-in seed list serves now") <
+                load.indexOf("fetchListBody(plan.fetchTimeoutMs"),
+        )
+        assertTrue(engine.contains("startListRefresh(context, gen)"))
+        assertTrue(
+            engine.contains(
+                "stale list recovery on built-in seed, refresh in background",
+            ),
+        )
+    }
 }

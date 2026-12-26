@@ -43,18 +43,19 @@ import java.util.concurrent.atomic.AtomicInteger
  * and candidate delay measurement; trace and country proof; entry
  * witness; serving config construction.
  *
- * The serving config carries PattNG's DNS mechanism (see DnsConfig):
- * a dns section with fakedns first while routing is active, a dns-out
- * outbound behind a port-53 hijack rule, and the resolver's upstream
- * queries through the active exit. Routing off omits the fakedns
- * server and the internal inbound's sniffing destOverride,
- * PattNG's fakeDNS-off shape, unless manual bypass domains stand
- * (ManualRouting), which join the fakedns scope and bring their
- * own domestic server and direct rules in either routing state,
- * internal inbound only. The LAN inbound never carries the
- * fakedns destOverride in any state: a fake address is an
- * internal token, and a guest dialing one meets the LAN guard's
- * fakedns-pool block instead of reverting to its domain.
+ * The serving config carries PattNG's DNS mechanism (see DnsConfig),
+ * the v0.9.19 road restored whole: a dns section with FakeDNS
+ * first and no skipFallback, a dns-out outbound behind a
+ * port-53 hijack rule, domestic localhost resolution scoped
+ * to the direct and manual bypass names, and the remote
+ * Google DoH fallback through the active exit. The internal
+ * inbound's sniffing destOverride always carries fakedns
+ * beside http, tls and quic, with no routeOnly, so a fake
+ * address reverts to its domain and the exit resolves it.
+ * The LAN inbound never carries the fakedns destOverride:
+ * a fake address is an internal token, and a guest dialing
+ * one meets the LAN guard's fakedns-pool block instead of
+ * reverting to its domain.
  * Its one direct outbound is
  * the routing preset's, present only when routing is on (see
  * servingConfig).
@@ -64,12 +65,6 @@ object CoreManager {
     // dial it without auth, so it never carries the LAN
     // credentials. The shared LAN inbound defaults to 11080.
     const val SOCKS_PORT = 11079
-    // Loopback SOCKS for the DNS test button alone: its
-    // port-53 road chains to the exit (DnsConfig rules)
-    // instead of meeting the hijack, so a plain preset
-    // server can be proven through the tunnel. LAN sharing
-    // refuses this port like the other internal ports.
-    const val DNS_TEST_PORT = 11077
     // Legacy access log name, deleted wherever found: the access
     // log is off now (see servingConfig), so no file of that name
     // may keep a previous build's destinations on disk.
@@ -307,8 +302,8 @@ object CoreManager {
      */
     /**
      * What one serving start really landed: the fallback shapes
-     * can drop LAN sharing, the manual DNS choice, the manual
-     * bypass list, its geo entries, or the routing preset, and
+     * can drop LAN sharing, the manual bypass list, its geo
+     * entries, or the routing preset, and
      * the caller narrates exactly those drops instead of the
      * settings the user asked for. Internal only.
      */
@@ -317,7 +312,6 @@ object CoreManager {
         val lanIncluded: Boolean = false,
         val routingActive: Boolean = false,
         val droppedLan: Boolean = false,
-        val droppedManualDns: Boolean = false,
         val droppedManualBypass: Boolean = false,
         val droppedManualGeo: Boolean = false,
         val droppedRouting: Boolean = false,
@@ -375,8 +369,8 @@ object CoreManager {
         // building the config and fails the whole start when one is
         // missing. Enabled but incomplete data therefore builds the
         // config without the preset instead, and says so once per build.
-        // The DNS mechanism rides either way (see DnsConfig), with
-        // fakedns present only while routing is active.
+        // The DNS mechanism rides either way (see DnsConfig):
+        // FakeDNS heads the servers in both routing states.
         val routingActive = routingEnabled && GeoAssets.allValid(coreEnvDir)
         when {
             routingActive -> LivingLog.log("CHAIN", "routing active")
@@ -466,7 +460,6 @@ object CoreManager {
         data class Shape(
             val routing: Boolean, val lan: Boolean, val label: String,
             val manualGeo: Boolean,
-            val manualDns: Boolean = true,
             val manualBypass: Boolean = true,
         )
         val shapes = mutableListOf(
@@ -498,7 +491,6 @@ object CoreManager {
                     servingConfig(
                         snapshot, shape.routing, includeLan = shape.lan,
                         includeManualGeo = shape.manualGeo,
-                        includeManualDns = shape.manualDns,
                         includeManualBypass = shape.manualBypass,
                     )
                 }.getOrElse { e ->
@@ -547,7 +539,6 @@ object CoreManager {
                     lanIncluded = build.lanIncluded,
                     routingActive = shape.routing,
                     droppedLan = wantedBuild.lanWanted && !build.lanIncluded,
-                    droppedManualDns = wantedBuild.hasManualDns && !build.hasManualDns,
                     droppedManualBypass = wantedBuild.hasManualBypass &&
                         !build.hasManualBypass,
                     droppedManualGeo = wantedBuild.hasManualGeo && !build.hasManualGeo,
@@ -596,7 +587,6 @@ object CoreManager {
                 if (shapes.any {
                         it.routing == candidate.routing && it.lan == candidate.lan &&
                             it.manualGeo == candidate.manualGeo &&
-                            it.manualDns == candidate.manualDns &&
                             it.manualBypass == candidate.manualBypass
                     }
                 ) {
@@ -620,12 +610,10 @@ object CoreManager {
             // for it would lose them for the session. The
             // no-LAN shape failing as a refusal queues them
             // from there. Order is least loss first: manual
-            // geo entries, then the manual DNS choice (a
-            // custom server shape the core refuses must not
-            // brick the connect; preset resolvers stand in),
-            // then the manual bypass list whole, then the
-            // routing preset. Each drop is this session only;
-            // the stored list is never edited by a fallback.
+            // geo entries, then the manual bypass list whole,
+            // then the routing preset. Each drop is this
+            // session only; the stored list is never edited
+            // by a fallback.
             if (outcome == StartOutcome.FAILED) {
                 if (shape.routing && shape.manualGeo && build.hasManualGeo) {
                     LivingLog.log(
@@ -636,18 +624,6 @@ object CoreManager {
                         shape.copy(
                             label = "manual geo dropped retry",
                             manualGeo = false,
-                        ),
-                    )
-                }
-                if (shape.manualDns && build.hasManualDns) {
-                    LivingLog.log(
-                        "CHAIN",
-                        "serving retry with preset dns, manual dns shape refused by core",
-                    )
-                    queueOnce(
-                        shape.copy(
-                            label = "manual dns dropped retry",
-                            manualDns = false,
                         ),
                     )
                 }
@@ -2309,12 +2285,9 @@ object CoreManager {
         val lanPort: Int = 0,
         // Manual geosite:/geoip: entries stand in this build,
         // so a core refusal can retry dropping only those
-        // before the routing preset gives way.
+        // before the routing preset gives way. Manual bypass
+        // entries stand likewise, droppable whole next.
         val hasManualGeo: Boolean = false,
-        // A non-preset DNS choice stands in this build, and
-        // manual bypass entries stand, so a core refusal can
-        // retry dropping each before the preset gives way.
-        val hasManualDns: Boolean = false,
         val hasManualBypass: Boolean = false,
         // Sharing was asked for in this build, landed or not,
         // so a refused or dropped LAN inbound is reported as
@@ -2345,15 +2318,15 @@ object CoreManager {
      * (rule R1).
      *
      * PattNG's DNS mechanism (DnsConfig) rides in this config: the
-     * dns section, the dns-out outbound after the Aether outbound,
-     * and the DNS rules at the top of the rule list (the port-53
-     * hijack, the domestic resolver's direct rule when routing is
-     * active, and the resolver module's upstream queries through the
-     * active exit). The fakedns server and the internal
-     * inbound's "fakedns" sniffing destOverride ride while
-     * routing is active, or while manual bypass domains stand
-     * routing-off, PattNG's fakeDNS-off shape otherwise
-     * (DnsConfig class doc). The LAN inbound never carries it.
+     * dns section with FakeDNS first and no skipFallback, the
+     * dns-out outbound after the Aether outbound, and the DNS
+     * rules at the top of the rule list (the port-53 hijack,
+     * the domestic localhost direct rule, and the resolver
+     * module's upstream queries through the active exit). The
+     * internal inbound's "fakedns" sniffing destOverride
+     * always rides, no routeOnly, so a fake address reverts
+     * to its domain and the exit resolves it (DnsConfig class
+     * doc). The LAN inbound never carries it.
      * Without the hijack, app
      * DNS queries would fall through to the exit outbound and out the exit
      * config as raw UDP, which an exit server may not relay at all.
@@ -2384,18 +2357,17 @@ object CoreManager {
      * behind the DNS rules and in front of the catch-all rule, and its
      * two outbounds, direct and block, join the outbounds after dns-out:
      * LAN and Iranian traffic and BitTorrent go direct, ads and
-     * UDP 443 are blocked, domestic names resolve direct, and
-     * the rest still takes the chain. Routing is active only
+     * UDP 443 are blocked, domestic names resolve on the phone,
+     * and the rest still takes the chain. Routing is active only
      * when the preference is on and the geo files are present (see
      * startServing); otherwise the preset is absent and the only
      * direct roads are the manual bypass entries and their
-     * domestic resolver (ManualRouting), internal inbound only,
-     * so nothing else leaves the phone direct.
+     * domestic localhost resolution, internal inbound only, so
+     * nothing else leaves the phone direct.
      */
     private fun servingConfig(
         awake: List<ProxyCandidate>, routingActive: Boolean, includeLan: Boolean,
         includeManualGeo: Boolean = routingActive,
-        includeManualDns: Boolean = true,
         includeManualBypass: Boolean = true,
     ): ServingBuild? {
         // One serving outbound: the active config, first in the awake
@@ -2421,23 +2393,23 @@ object CoreManager {
             )
             return null
         }
-        // Manual bypass and manual DNS (ManualRouting), re-read
-        // from Engine at every serving build: an exit switch, a
-        // reconnect and each fallback shape below all see the
-        // current list, an edit beside a live session applies at
-        // the next rebuild, and nothing polls beside traffic.
-        // Geo entries ride only while routing is active, the
-        // state where the geo files are proven present; the
-        // routing-off fallback shape keeps the plain entries and
-        // drops the geo ones, never the whole list, and the
-        // manual-geo-dropped shape ahead of it drops the same
-        // entries while the preset stands. Counts only
-        // in the log, never an entry or a custom server: the
-        // list is the user's own destinations. Manual direct
-        // rides only while this serving core runs, the preset's
-        // own road: a kill-switch TUN hold with the core stopped
-        // holds manual destinations with everything else instead
-        // of leaking them direct.
+        // Manual bypass (ManualRouting), re-read from Engine
+        // at every serving build: an exit switch, a reconnect
+        // and each fallback shape below all see the current
+        // list, an edit beside a live session applies at the
+        // next rebuild, and nothing polls beside traffic. Geo
+        // entries ride only while routing is active, the state
+        // where the geo files are proven present; the
+        // routing-off fallback shape keeps the plain entries
+        // and drops the geo ones, never the whole list, and
+        // the manual-geo-dropped shape ahead of it drops the
+        // same entries while the preset stands. Counts only
+        // in the log, never an entry: the list is the user's
+        // own destinations. Manual direct rides only while
+        // this serving core runs, the preset's own road: a
+        // kill-switch TUN hold with the core stopped holds
+        // manual destinations with everything else instead of
+        // leaking them direct.
         val manualCtx = appContext
         // Fallback shapes drop the manual pieces by building
         // without them, never by editing the stored text: the
@@ -2447,61 +2419,20 @@ object CoreManager {
         } else {
             ManualRouting.parse("")
         }
-        val manualDnsMode = if (manualCtx != null && includeManualDns) {
-            Engine.manualDnsMode(manualCtx)
-        } else {
-            "auto"
-        }
-        val manualDnsCustom = if (manualCtx != null && includeManualDns) {
-            Engine.manualDnsCustom(manualCtx)
-        } else {
-            ""
-        }
-        val manualDnsInvalid = if (manualDnsMode == "custom") {
-            ManualRouting.parseDns(manualDnsCustom, forRemote = true).invalid.size
-        } else {
-            0
-        }
         val manualGeo = routingActive && includeManualGeo
         val manualDomains = ManualRouting.directDomainScopes(manualParsed, includeGeo = manualGeo)
         val privateManualDomains =
             ManualRouting.privateDomainScopes(manualParsed, includeGeo = manualGeo)
         val manualRules = ManualRouting.buildRules(manualParsed, includeGeo = manualGeo)
-        val remoteDnsServers = ManualRouting.dnsPresetServers(manualDnsMode, manualDnsCustom)
-        val domesticDnsMode = if (manualCtx != null && includeManualDns) {
-            Engine.domesticDnsMode(manualCtx)
-        } else {
-            "system"
-        }
-        val domesticDnsCustom = if (manualCtx != null && includeManualDns) {
-            Engine.domesticDnsCustom(manualCtx)
-        } else {
-            ""
-        }
-        val domesticDnsInvalid = if (domesticDnsMode == "custom") {
-            ManualRouting.parseDns(domesticDnsCustom, forRemote = false).invalid.size
-        } else {
-            0
-        }
-        val domesticDnsServers = ManualRouting.domesticDnsServers(domesticDnsMode, domesticDnsCustom)
-        if (manualParsed.entries > 0 || manualParsed.invalid.isNotEmpty() ||
-            manualDnsMode != "auto" || manualDnsInvalid > 0 ||
-            domesticDnsMode != "system" || domesticDnsInvalid > 0
-        ) {
+        if (manualParsed.entries > 0 || manualParsed.invalid.isNotEmpty()) {
             LivingLog.log(
-                "CHAIN", "manual bypass and dns applied to serving config",
+                "CHAIN", "manual bypass applied to serving config",
                 mapOf(
                     "entries" to manualParsed.entries.toString(),
                     "domainRules" to manualParsed.domainRules.size.toString(),
                     "ipRules" to manualParsed.ipRules.size.toString(),
                     "invalid" to manualParsed.invalid.size.toString(),
                     "geoIncluded" to manualGeo.toString(),
-                    "dnsMode" to manualDnsMode,
-                    "dnsServers" to remoteDnsServers.size.toString(),
-                    "dnsInvalid" to manualDnsInvalid.toString(),
-                    "domesticDnsMode" to domesticDnsMode,
-                    "domesticDnsServers" to domesticDnsServers.size.toString(),
-                    "domesticDnsInvalid" to domesticDnsInvalid.toString(),
                 ),
             )
         }
@@ -2588,64 +2519,24 @@ object CoreManager {
                                             add(JsonPrimitive("http"))
                                             add(JsonPrimitive("tls"))
                                             add(JsonPrimitive("quic"))
-                                            // Only with the fakedns server
-                                            // present, PattNG's pairing
-                                            // of the two under one flag.
-                                            // Manual domains bring the
-                                            // fakedns server routing-off
-                                            // too (DnsConfig), so the
-                                            // internal inbound sniffs it
-                                            // whenever either stands.
-                                            if (routingActive || manualDomains.isNotEmpty()) {
-                                                add(JsonPrimitive("fakedns"))
-                                            }
+                                            // Always, PattNG's pairing
+                                            // with the FakeDNS server
+                                            // that heads the dns
+                                            // section in both routing
+                                            // states (DnsConfig): a
+                                            // fake address reverts to
+                                            // its domain here.
+                                            add(JsonPrimitive("fakedns"))
                                         },
                                     )
-                                    // Sniffed http, tls and quic
-                                    // names route only: the
-                                    // destination stays the IP
-                                    // the selected resolver
-                                    // answered, so the exit
-                                    // never receives the domain
-                                    // and cannot re-resolve it
-                                    // with its own resolver.
-                                    // Xray's dispatcher exempts
-                                    // fakedns and fake IPs from
-                                    // routeOnly, so scoped
-                                    // direct and manual names
-                                    // still revert to domains.
-                                    // Latest10 Verisign leak
-                                    // test, 2026-12-25: Chrome
-                                    // BrowserLeaks showed
-                                    // Google and Tiggee IPv6
-                                    // from the Singapore exit
-                                    // while Verisign stood
-                                    // selected, the second
-                                    // resolution routeOnly
-                                    // removes.
-                                    put("routeOnly", true)
-                                },
-                            )
-                        },
-                    )
-                    // DNS test inbound: loopback, no auth, no
-                    // sniffing, so a test query keeps its named
-                    // destination and chains by the DnsConfig
-                    // test rules. Same loopback exposure class
-                    // as the internal inbound above; its rules
-                    // carry port 53 to the exit and block the
-                    // rest, so it is not a second general road.
-                    add(
-                        buildJsonObject {
-                            put("tag", DnsConfig.DNS_TEST_TAG)
-                            put("listen", "127.0.0.1")
-                            put("port", DNS_TEST_PORT)
-                            put("protocol", "socks")
-                            put(
-                                "settings",
-                                buildJsonObject {
-                                    put("auth", "noauth")
-                                    put("udp", true)
+                                    // No routeOnly, the v0.9.19
+                                    // road: a sniffed name
+                                    // replaces the destination,
+                                    // so the exit receives the
+                                    // domain and resolves it
+                                    // itself. That is what
+                                    // makes the instant FakeDNS
+                                    // answer work.
                                 },
                             )
                         },
@@ -2753,7 +2644,6 @@ object CoreManager {
                                     ':' !in user
                             when {
                                 lanPort !in 1..65535 || lanPort == SOCKS_PORT ||
-                                    lanPort == DNS_TEST_PORT ||
                                     lanPort == AetherSupervisor.PORT -> {
                                     LivingLog.log(
                                         "CHAIN",
@@ -2843,13 +2733,14 @@ object CoreManager {
                                                             // keeps its own.
                                                         },
                                                     )
-                                                    // Guest names route
-                                                    // only too, same
-                                                    // no-second-
-                                                    // resolution rule
+                                                    // No routeOnly here
+                                                    // either: a sniffed
+                                                    // guest name replaces
+                                                    // the destination and
+                                                    // the exit resolves
+                                                    // it, the same road
                                                     // as the internal
                                                     // inbound.
-                                                    put("routeOnly", true)
                                                 },
                                             )
                                         },
@@ -2864,8 +2755,7 @@ object CoreManager {
             put(
                 "dns",
                 DnsConfig.buildDnsSection(
-                    routingActive, manualDomains, remoteDnsServers, domesticDnsServers,
-                    privateManualDomains,
+                    routingActive, manualDomains, privateManualDomains,
                 ),
             )
             put(
@@ -2885,16 +2775,11 @@ object CoreManager {
                             // chain to the exit (RoutingRules).
                             for (rule in RoutingRules.lanGuardRules()) add(rule)
                             // DNS rules ahead of manual: the
-                            // port-53 hijack still answers
-                            // internal DNS in the core even for
-                            // a manual resolver address, remote
-                            // resolution rides the chain, and
-                            // only manual names resolve domestic.
-                            for (rule in DnsConfig.buildRules(
-                                routingActive,
-                                hasManualDirect = manualDomains.isNotEmpty() ||
-                                    privateManualDomains.isNotEmpty(),
-                            )) add(rule)
+                            // port-53 hijack answers internal
+                            // DNS in the core, domestic names
+                            // resolve on the phone, and the
+                            // remote fallback rides the chain.
+                            for (rule in DnsConfig.buildRules()) add(rule)
                             // Manual rules ahead of the preset:
                             // the user's explicit bypass wins
                             // over the preset's ads and UDP 443
@@ -2921,8 +2806,6 @@ object CoreManager {
         return ServingBuild(
             json.toString(), lanIncluded, lanPortUsed,
             hasManualGeo = manualGeo && ManualRouting.hasGeoEntries(manualParsed),
-            hasManualDns = includeManualDns &&
-                (manualDnsMode != "auto" || domesticDnsMode != "system"),
             hasManualBypass = includeManualBypass && manualParsed.entries > 0,
             lanWanted = lanWanted,
         )

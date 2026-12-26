@@ -11,7 +11,7 @@ import java.io.File
  * The TUN advertises private DNS in both families, so
  * system queries meet the port-53 hijack and no known
  * provider address stands for a browser or Android to
- * auto-upgrade. This is the selected-DNS road; no
+ * auto-upgrade. This feeds the v0.9.19 FakeDNS road; no
  * encrypted-DNS block stands beside it.
  */
 class TunDnsTest {

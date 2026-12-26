@@ -2182,7 +2182,6 @@ object Engine {
             sessionRouting = result.routingActive
             val dropped = buildList {
                 if (result.droppedLan) add("LAN sharing")
-                if (result.droppedManualDns) add("manual DNS choice")
                 if (result.droppedManualBypass) add("manual bypass list")
                 if (result.droppedManualGeo) add("manual geo entries")
                 if (result.droppedRouting) add("routing")
@@ -2680,15 +2679,6 @@ object Engine {
      */
     @Volatile
     private var lastListFetchEntryCondemned = false
-
-    /**
-     * Seed served after the download died on the entry road:
-     * prepare still owes the three-leg ghost classification
-     * before selection, so the seed never masks a ghost
-     * combination (major 10). Cleared by prepare either way.
-     */
-    @Volatile
-    private var seedServedAfterEntryDeath = false
 
     /** Single-flight background list refresh with one pending slot. */
     private val listRefreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -3729,14 +3719,14 @@ object Engine {
         LivingLog.log("APP", if (enabled) "routing turned on" else "routing turned off")
     }
 
-    // Manual bypass and manual DNS (ManualRouting): the stored
-    // text is the user's own list, so it is never logged, only
-    // its parsed counts. Fresh installs read empty and auto; a
-    // stale or unknown stored mode reads back as auto, and a
-    // stale oversized list is capped at parse time in the core,
-    // never silently trimmed here. CoreManager re-reads these at
-    // every serving build, so an exit switch or reconnect picks
-    // up an edit; nothing polls beside live traffic.
+    // Manual bypass (ManualRouting): the stored text is the
+    // user's own list, so it is never logged, only its parsed
+    // counts. CoreManager re-reads it at every serving build,
+    // so an exit switch or reconnect picks up an edit; nothing
+    // polls beside live traffic. The user-chosen DNS feature
+    // was removed completely on 2026-12-26: its old preference
+    // keys are never read again and stand ignored on upgrade,
+    // harmless beside the v0.9.19 road (DnsConfig).
     fun manualBypass(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .safeString(KEY_MANUAL_BYPASS, "") ?: ""
@@ -3749,72 +3739,6 @@ object Engine {
             "APP", "manual bypass list saved",
             mapOf(
                 "entries" to parsed.entries.toString(),
-                "invalid" to parsed.invalid.size.toString(),
-            ),
-        )
-    }
-
-    fun manualDnsMode(context: Context): String {
-        val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .safeString(KEY_MANUAL_DNS_MODE, "auto")?.trim()?.lowercase() ?: "auto"
-        return if (mode in setOf("auto", "cloudflare", "google", "quad9", "adguard", "verisign", "dyn", "custom")) mode else "auto"
-    }
-
-    fun setManualDnsMode(context: Context, mode: String) {
-        val normalized = mode.trim().lowercase()
-        val stored = if (normalized in setOf("auto", "cloudflare", "google", "quad9", "adguard", "verisign", "dyn", "custom")) {
-            normalized
-        } else {
-            "auto"
-        }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MANUAL_DNS_MODE, stored).apply()
-        LivingLog.log("APP", "manual dns mode saved", mapOf("mode" to stored))
-    }
-
-    fun manualDnsCustom(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .safeString(KEY_MANUAL_DNS_CUSTOM, "") ?: ""
-
-    fun setManualDnsCustom(context: Context, text: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MANUAL_DNS_CUSTOM, text).apply()
-        val parsed = ManualRouting.parseDns(text, forRemote = true)
-        LivingLog.log(
-            "APP", "manual dns custom list saved",
-            mapOf(
-                "servers" to parsed.servers.size.toString(),
-                "invalid" to parsed.invalid.size.toString(),
-            ),
-        )
-    }
-
-    fun domesticDnsMode(context: Context): String {
-        val mode = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .safeString(KEY_DOMESTIC_DNS_MODE, "system")?.trim()?.lowercase() ?: "system"
-        return if (mode in DOMESTIC_DNS_MODES) mode else "system"
-    }
-
-    fun setDomesticDnsMode(context: Context, mode: String) {
-        val normalized = mode.trim().lowercase()
-        val stored = if (normalized in DOMESTIC_DNS_MODES) normalized else "system"
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_DOMESTIC_DNS_MODE, stored).apply()
-        LivingLog.log("APP", "domestic dns mode saved", mapOf("mode" to stored))
-    }
-
-    fun domesticDnsCustom(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .safeString(KEY_DOMESTIC_DNS_CUSTOM, "") ?: ""
-
-    fun setDomesticDnsCustom(context: Context, text: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_DOMESTIC_DNS_CUSTOM, text).apply()
-        val parsed = ManualRouting.parseDns(text, forRemote = false)
-        LivingLog.log(
-            "APP", "domestic dns custom list saved",
-            mapOf(
-                "servers" to parsed.servers.size.toString(),
                 "invalid" to parsed.invalid.size.toString(),
             ),
         )
@@ -4194,8 +4118,8 @@ object Engine {
         // longer carries must not ride into the download URL:
         // every geo fetch would fail against a dead repo and
         // the settings row would name a source no picker
-        // holds. Unknown reads as the default, the manual DNS
-        // mode rule; the stored value itself is left alone
+        // holds. Unknown reads as the default; the stored
+        // value itself is left alone
         // until the user picks again.
         val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .safeString(KEY_GEO_SOURCE, GeoAssets.DEFAULT_SOURCE)
@@ -4577,7 +4501,7 @@ object Engine {
             noteConnectFloor(30)
             if (!sessionAlive(gen)) return false
             startGeoWorker(context, gen)
-            setPhase(Phase.LIST, "Fetching list")
+            setPhase(Phase.LIST, "Parsing list")
             val (listDeathBase, _) = AetherSupervisor.tunnelDeathEvidence()
             // Bound before the list phase runs: a fetch that
             // dies condemns the combination that stood when
@@ -4588,54 +4512,14 @@ object Engine {
             val loaded = loadList(context, gen)
             body = loaded.body
             listSource = loaded.source
-            if (body != null && seedServedAfterEntryDeath) {
-                seedServedAfterEntryDeath = false
-                // The seed stands behind this connect, but the
-                // download died on the entry road: classify
-                // before selection wastes a round on seed
-                // configs through a ghost. Ghost condemns and
-                // retries the fetch on the escape road (seed
-                // still behind it); entry alive or defer keeps
-                // the seed and selection judges the pool.
-                val classified = classifyGhost(
-                    gen, listBinding, "list fetch died, seed served",
-                )
-                val ghostVerdict = classified.verdict
-                if (ghostVerdict == GhostEntryGuard.Verdict.GHOST) {
-                    lastFailureWasGhost = true
-                    val condemnResult = condemnGhostCombination(
-                        "list fetch died, seed served", classified.binding,
-                    )
-                    if (listRounds < INCIDENT_MAX_VERDICTS * 2 &&
-                        condemnFlipAllowed(ghostVerdict, condemnResult)
-                    ) {
-                        listRounds++
-                        body = null
-                        listForgetPending = true
-                        continue
-                    }
-                    if (ghostRoadJam() && roadJamWait(gen)) {
-                        body = null
-                        listForgetPending = false
-                        continue
-                    }
-                    // Budget spent: seed still serves selection;
-                    // a zero round there meets the jam verdict.
-                    LivingLog.log("LIST", "seed serves, ghost escape budget spent")
-                } else if (ghostVerdict == GhostEntryGuard.Verdict.WAIT_OUTSIDE) {
-                    when (witnessAndWait(
-                        gen, "seed list ghost check, outside dead",
-                        preJudged = classified.outside,
-                    )) {
-                        ShitWait.RECOVERED, ShitWait.NETWORK_DOWN -> {
-                            body = null
-                            listForgetPending = false
-                            continue
-                        }
-                        ShitWait.SESSION_ENDED -> return false
-                        ShitWait.ONLINE_FAULT_OURS -> Unit
-                    }
-                }
+            if (body != null && staleListRefreshPending &&
+                startListRefresh(context, gen)
+            ) {
+                // Seed or stale cache already serves selection.
+                // Refresh runs in background through Aether and
+                // never blocks it; ghost escape stays in the
+                // zero-answer selection road below.
+                staleListRefreshPending = false
             }
             if (body == null) {
                 if (!sessionAlive(gen)) return false
@@ -4969,8 +4853,8 @@ object Engine {
                 // A stale cache that proved zero exits would
                 // otherwise serve every later connect the
                 // same dead list, because the refresh queued
-                // after TUN up never arrives. Download first,
-                // seed behind it, latch set before the attempt
+                // after TUN up never arrives. Seed at once,
+                // download in background, latch set before it
                 // so failure cannot loop. Sole picks and
                 // pools that do not draw on the mixed list
                 // (Saved, subscription) never recover here.
@@ -5001,39 +4885,44 @@ object Engine {
                         ),
                     )
                     narrate("Cached list may be stale, fetching fresh list", StepKind.LIST, StepTone.WARN)
-                    setPhase(Phase.LIST, "Fetching fresh list")
+                    setPhase(Phase.LIST, "Parsing list")
                     val seedText = ListSeed.read(context)
                     val seedUsable = seedText != null && ListSeed.isUsableListBody(seedText)
-                    val recoveryCapture = captureSpawn(gen)
-                    lastListFetchEntryCondemned = false
-                    val downloaded = fetchListBody(
-                        timeoutMs = if (seedUsable) {
-                            ListSeed.FETCH_TIMEOUT_WITH_SEED_MS
-                        } else {
-                            ListSeed.FETCH_TIMEOUT_WITHOUT_SEED_MS
-                        },
-                        capture = recoveryCapture,
-                    )
                     var recoveredBody: String? = null
                     var recoveredSource = ListSeed.Source.NONE
-                    if (downloaded != null && ListSeed.isUsableListBody(downloaded)) {
-                        if (sessionAlive(gen) &&
-                            spawnBound(recoveryCapture, allowEpochMove = true)
-                        ) {
-                            storeCache(context, downloaded)
-                        }
-                        recoveredBody = downloaded
-                        recoveredSource = ListSeed.Source.DOWNLOADED
-                        staleListRefreshPending = false
-                    } else if (seedUsable && seedText != null) {
+                    if (seedUsable && seedText != null) {
+                        // Never wait: seed selection retries at
+                        // once, fresh list refreshes in
+                        // background through Aether.
                         LivingLog.log(
-                            "LIST", "stale list recovery download failed, using built-in seed list",
+                            "LIST", "stale list recovery on built-in seed, refresh in background",
                             mapOf("bytes" to seedText.length.toString()),
                         )
-                        narrate("Fresh list unavailable, using built-in list", StepKind.LIST, StepTone.WARN)
                         recoveredBody = seedText
                         recoveredSource = ListSeed.Source.SEED
                         staleListRefreshPending = true
+                        if (startListRefresh(context, gen)) {
+                            staleListRefreshPending = false
+                        }
+                    } else {
+                        // No usable seed stands: download is
+                        // the only road left.
+                        val recoveryCapture = captureSpawn(gen)
+                        lastListFetchEntryCondemned = false
+                        val downloaded = fetchListBody(
+                            timeoutMs = ListSeed.FETCH_TIMEOUT_WITHOUT_SEED_MS,
+                            capture = recoveryCapture,
+                        )
+                        if (downloaded != null && ListSeed.isUsableListBody(downloaded)) {
+                            if (sessionAlive(gen) &&
+                                spawnBound(recoveryCapture, allowEpochMove = true)
+                            ) {
+                                storeCache(context, downloaded)
+                            }
+                            recoveredBody = downloaded
+                            recoveredSource = ListSeed.Source.DOWNLOADED
+                            staleListRefreshPending = false
+                        }
                     }
                     if (!sessionAlive(gen)) return false
                     if (networkDown) {
@@ -12662,9 +12551,12 @@ object Engine {
      * download at all, older with a background refresh queued after TUN
      * up, because refreshing in the connect path stalled the entry and
      * killed the tunnel before testing started (device log
-     * 2026-12-12). No usable cache tries a bounded tunnel download,
-     * then the built-in seed list shipped in the APK, so a fresh
-     * install on a road where the download dies still connects. The
+     * 2026-12-12). No usable cache serves the built-in seed list
+     * shipped in the APK at once, fresh install or old, and the
+     * download runs as background refresh through Aether (user
+     * order 2026-12-26: never wait for the list). Only with no
+     * usable cache and no usable seed does a bounded tunnel
+     * download stand in the connect path. The
      * seed is never written to the cache file. A zero-proved round on
      * a stale cache recovers once in the connect path. Fetching is
      * tunnel-only, never direct, and side effects land only for the
@@ -12729,11 +12621,25 @@ object Engine {
             staleListRefreshPending = true
             return LoadedList(cachedText, ListSeed.Source.STALE_CACHE)
         }
+        if (plan.seedFallback && seedText != null) {
+            // User order 2026-12-26: never wait for the list,
+            // fresh install or old. A usable seed serves
+            // selection at once; the download is background
+            // refresh through Aether, queued by prepare and
+            // stored as cache on first success. The seed is
+            // never written to the cache file.
+            LivingLog.log(
+                "LIST", "built-in seed list serves now, refresh in background",
+                mapOf("bytes" to seedText.length.toString()),
+            )
+            narrate("Reading cached list", StepKind.LIST)
+            staleListRefreshPending = true
+            return LoadedList(seedText, ListSeed.Source.SEED)
+        }
         if (cache.exists()) {
             LivingLog.log("LIST", "on-device cache unusable, fetching")
         }
         lastListFetchEntryCondemned = false
-        seedServedAfterEntryDeath = false
         val capture = captureSpawn(gen)
         val body = fetchListBody(plan.fetchTimeoutMs, capture)
         if (body != null) {
@@ -12746,24 +12652,6 @@ object Engine {
             }
             staleListRefreshPending = false
             return LoadedList(body, ListSeed.Source.DOWNLOADED)
-        }
-        if (plan.seedFallback && seedText != null) {
-            // First start on a road where the download dies:
-            // the built-in seed serves this connect, the
-            // background refresh after TUN up retries the
-            // download through the serving chain, and its
-            // first success is stored as the cache and
-            // replaces the seed for good. The seed itself
-            // is never written to the cache file, so it can
-            // never pose as a fresh cache or overwrite one.
-            LivingLog.log(
-                "LIST", "list download failed, using built-in seed list, refresh queued after connect",
-                mapOf("bytes" to seedText.length.toString()),
-            )
-            narrate("List download failed, using built-in list", StepKind.LIST, StepTone.WARN)
-            staleListRefreshPending = true
-            seedServedAfterEntryDeath = lastListFetchEntryCondemned
-            return LoadedList(seedText, ListSeed.Source.SEED)
         }
         LivingLog.log("LIST", "no list available from any route")
         return LoadedList(null, ListSeed.Source.NONE)
@@ -13008,11 +12896,6 @@ object Engine {
     private const val KEY_COUNTRY = "country"
     private const val KEY_ROUTING_ENABLED = "routing_enabled"
     private const val KEY_MANUAL_BYPASS = "manual_bypass"
-    private const val KEY_MANUAL_DNS_MODE = "manual_dns_mode"
-    private const val KEY_MANUAL_DNS_CUSTOM = "manual_dns_custom"
-    private const val KEY_DOMESTIC_DNS_MODE = "domestic_dns_mode"
-    private const val KEY_DOMESTIC_DNS_CUSTOM = "domestic_dns_custom"
-    private val DOMESTIC_DNS_MODES = setOf("system", "alidns", "electro", "radar", "shecan", "yandex", "custom")
     private const val KEY_BYPASS_LAN = "bypass_lan"
     private const val KEY_MODE = "pref_mode"
     private const val KEY_KILL_SWITCH = "pref_kill_switch"

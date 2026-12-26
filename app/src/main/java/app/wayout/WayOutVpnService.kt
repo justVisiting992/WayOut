@@ -1959,7 +1959,7 @@ class WayOutVpnService : VpnService() {
         // A known provider address here (1.1.1.1 before)
         // invited Chrome and Android to auto-upgrade the
         // system resolver to that provider's encrypted DNS
-        // beside the selected resolver (leak test
+        // beside the core road (leak test
         // 2026-12-25); WhiteDNS advertises 198.18.0.2 in
         // its fake-ip range for the same reason.
         builder.addRoute(TUN_DNS, 32)

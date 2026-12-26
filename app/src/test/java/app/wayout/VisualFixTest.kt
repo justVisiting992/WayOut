@@ -45,8 +45,9 @@ class VisualFixTest {
         assertFalse(main.contains("(value * metrics.density).toInt()"))
         // The encrypted-DNS block counter and Private DNS
         // warning were removed with the block on
-        // 2026-12-26: no warning line may return to the
-        // DNS page geometry.
+        // 2026-12-26, and the whole user-chosen DNS feature
+        // with them: no warning line, dropdown, manual
+        // field, status line or test button may return.
         assertFalse(main.contains("EncryptedDns"))
         assertFalse(main.contains("privateDnsStrict"))
         assertFalse(
@@ -168,9 +169,9 @@ class VisualFixTest {
         assertTrue(main.contains("quickOffLanding"))
         assertTrue(main.contains("private fun View.setHapticClickListener"))
         assertFalse(main.contains("wrapper.performHapticFeedback("))
-        // DNS test voided by a staged change.
-        assertTrue(main.contains("dnsTestInvalidate()"))
-        assertTrue(main.contains("dnsTestGen++"))
+        // No DNS test stands to void: the feature is gone.
+        assertFalse(main.contains("dnsTestInvalidate"))
+        assertFalse(main.contains("Test DNS"))
         // Connections seed once, show more is a control.
         assertTrue(main.contains("preservedConnectionsSeeded"))
         assertTrue(main.contains("groupLimit += 30"))
@@ -222,10 +223,10 @@ class VisualFixTest {
         assertTrue(main.contains("maxOf(bars[3], lastBarInsetsPx[3])"))
         assertTrue(helper.contains("textAlignment = View.TEXT_ALIGNMENT_VIEW_START"))
         assertTrue(helper.contains("gravity = Gravity.START"))
-        // Language, theme, accent, mode, routing source,
-        // DNS header and DNS choices: seven call sites
-        // beside the definition.
-        assertTrue(main.split("selectorLabel(").size == 9)
+        // Language, theme, accent, mode and routing
+        // source: five call sites beside the definition.
+        // The DNS dropdown rows are gone with the feature.
+        assertTrue(main.split("selectorLabel(").size == 7)
         // No bottom dam (user order 2026-12-25, remove
         // it completely): gesture insets never fold into
         // layout padding, the navigation bar is
@@ -346,14 +347,48 @@ class VisualFixTest {
     }
 
     @Test
-    fun sniffedDomainsRouteOnlyNeverExitResolved() {
+    fun noDnsFeatureStandsV0919RoadRestored() {
+        val main = source("MainActivity.kt")
         val core = source("engine/CoreManager.kt")
-        // Both serving inbounds route sniffed names only:
-        // the exit receives the IP the selected resolver
-        // answered and cannot re-resolve the domain with
-        // its own resolver. Fakedns still reverts in the
-        // core dispatcher, so direct names stand.
-        assertTrue(core.split("put(\"routeOnly\", true)").size == 3)
-        assertFalse(core.contains("put(\"routeOnly\", false)"))
+        val engine = source("engine/Engine.kt")
+        val dns = source("engine/DnsConfig.kt")
+        val manual = source("engine/ManualRouting.kt")
+        val l10n = source("L10n.kt")
+        // No dropdown, manual field, status line or test
+        // button in the settings UI, and no DNS strings
+        // left to label one in any language.
+        for (gone in listOf(
+            "Manual DNS", "Remote DNS", "Domestic DNS",
+            "Test DNS", "dnsDropdown", "dnsStatusRefresh",
+            "stagedManualDns", "stagedDomesticDns",
+        )) {
+            assertFalse(gone, main.contains(gone))
+            assertFalse(gone, l10n.contains("\"$gone\""))
+        }
+        // No selected-DNS plumbing: no preference reads, no
+        // parser or presets, no test inbound or its port.
+        for (gone in listOf(
+            "manualDnsMode", "domesticDnsMode", "parseDns",
+            "dnsPresetServers", "domesticDnsServers",
+            "DNS_TEST_PORT", "socks-dns-test", "plain-dns",
+        )) {
+            assertFalse(gone, core.contains(gone))
+            assertFalse(gone, engine.contains(gone))
+            assertFalse(gone, dns.contains(gone))
+            assertFalse(gone, manual.contains(gone))
+        }
+        // No routeOnly on either serving inbound: a sniffed
+        // name replaces the destination and the exit
+        // resolves it, the v0.9.19 road.
+        assertFalse(core.contains("put(\"routeOnly\""))
+        // The internal inbound always sniffs fakedns beside
+        // http, tls and quic; the port-53 hijack stands.
+        assertTrue(core.contains("add(JsonPrimitive(\"fakedns\"))"))
+        assertTrue(dns.contains("put(\"outboundTag\", \"dns-out\")"))
+        assertTrue(dns.contains("put(\"port\", \"53\")"))
+        // Manual bypass, Iran routing and the private TUN
+        // DNS feeding the hijack stand untouched.
+        assertTrue(main.contains("Manual bypass"))
+        assertTrue(source("WayOutVpnService.kt").contains("addDnsServer(TUN_DNS)"))
     }
 }

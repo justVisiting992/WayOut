@@ -66,7 +66,7 @@ object RoutingRules {
         // Whether this rule's domains join the fakedns and
         // domestic DNS scopes. The private-scope rule is
         // the one direct rule whose names must never be
-        // faked or sent to a chosen domestic resolver.
+        // faked or sent to the domestic localhost scope.
         val inDnsScope: Boolean = true,
     )
 
@@ -345,14 +345,6 @@ object RoutingRules {
             },
         )
     }
-
-    /** Direct domain rules as separate lists, PattNG per-rule domestic DNS servers. */
-    private val directRuleDomainList: List<List<String>> by lazy {
-        PRESET.filter { it.outboundTag == "direct" && !it.domain.isNullOrEmpty() }
-            .map { it.domain.orEmpty() }
-    }
-
-    fun directRuleDomains(): List<List<String>> = directRuleDomainList
 
     /**
      * The explicit catch-all, last rule of the serving list:
