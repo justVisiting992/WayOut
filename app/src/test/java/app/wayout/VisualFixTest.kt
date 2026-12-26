@@ -43,6 +43,17 @@ class VisualFixTest {
         // dp lengths round, hairlines never vanish.
         assertTrue(main.contains("coerceAtLeast(1)"))
         assertFalse(main.contains("(value * metrics.density).toInt()"))
+        // The encrypted-DNS block counter and Private DNS
+        // warning were removed with the block on
+        // 2026-12-26: no warning line may return to the
+        // DNS page geometry.
+        assertFalse(main.contains("EncryptedDns"))
+        assertFalse(main.contains("privateDnsStrict"))
+        assertFalse(
+            main.contains(
+                "Encrypted DNS attempts blocked this session",
+            ),
+        )
     }
 
     @Test
