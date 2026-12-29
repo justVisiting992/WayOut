@@ -2,7 +2,7 @@
 
 <div dir="rtl" align="center">
 
-[<img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی](README.fa.md) · [English 🇬🇧](README.md) · [简体中文 🇨🇳](README.zh-CN.md) · [Русский 🇷🇺](README.ru.md)
+&#x200F;[<img src="docs/lion-and-sun-flag.svg" width="22" alt="پرچم شیر و خورشید"> پارسی](README.fa.md) · [English 🇬🇧](README.md) · [简体中文 🇨🇳](README.zh-CN.md) · [Русский 🇷🇺](README.ru.md)
 
 <img src="docs/icon.png" width="128" alt="آیکون WayOut">
 
@@ -10,12 +10,11 @@
 
 **اتصال بی‌وقفه، با یک ضربه.**
 
-WayOut برنامه‌ای اندرویدی برای اتصال از شبکه‌های فیلترشده است،
-به‌خصوص در
-ایران. در حالت پیش‌فرض، ترافیک شما اول از WARP می‌گذرد و بعد از
-یک خروجی بررسی‌شده به اینترنت می‌رسد. اگر بخواهید، حالت فقط WARP
-هم هست؛ آنجا خروجی جداگانه‌ای در کار نیست و کشور خروجی دست شما
-نیست.
+</div>
+
+<p dir="rtl" align="right">&#x200F;WayOut برنامه‌ای اندرویدی برای اتصال از شبکه‌های فیلترشده است، به‌خصوص در ایران. در حالت پیش‌فرض، ترافیک شما اول از WARP می‌گذرد و بعد از یک خروجی بررسی‌شده به اینترنت می‌رسد. اگر بخواهید، حالت فقط WARP هم هست؛ آنجا خروجی جداگانه‌ای در کار نیست و کشور خروجی دست شما نیست.</p>
+
+<div dir="rtl" align="center">
 
 [![Version](https://img.shields.io/badge/version-v0.9.21--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.21-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
@@ -47,7 +46,7 @@ WayOut برنامه‌ای اندرویدی برای اتصال از شبکه‌
 </div>
 
 > [!IMPORTANT]
-> <p dir="rtl" align="right">WayOut هنوز نسخهٔ آزمایشی عمومی است و هر روز روی شبکهٔ واقعی ایران آزمایش می‌شود. اگر مشکلی پیش آمد، گزارش همراه با لاگ بیشترین کمک را می‌کند.</p>
+> <p dir="rtl" align="right">&#x200F;WayOut هنوز نسخهٔ آزمایشی عمومی است و هر روز روی شبکهٔ واقعی ایران آزمایش می‌شود. اگر مشکلی پیش آمد، گزارش همراه با لاگ بیشترین کمک را می‌کند.</p>
 
 <div dir="rtl" align="right">
 
@@ -55,16 +54,12 @@ WayOut برنامه‌ای اندرویدی برای اتصال از شبکه‌
 
 <div dir="rtl" align="center">
 
-<a href="https://github.com/justVisiting992/WayOut/releases/download/v0.9.21-beta/WayOut-v0.9.21-beta-arm64-v8a.apk"><img alt="Download WayOut v0.9.21-beta arm64-v8a APK" src="https://img.shields.io/badge/DOWNLOAD-arm64--v8a_v0.9.21--beta-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
-<a href="https://github.com/justVisiting992/WayOut/releases/download/v0.9.21-beta/WayOut-v0.9.21-beta-armeabi-v7a.apk"><img alt="Download WayOut v0.9.21-beta armeabi-v7a APK" src="https://img.shields.io/badge/DOWNLOAD-armeabi--v7a_v0.9.21--beta-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<p dir="rtl" align="center">&#x200F;<a href="https://github.com/justVisiting992/WayOut/releases/download/v0.9.21-beta/WayOut-v0.9.21-beta-arm64-v8a.apk"><img alt="Download WayOut v0.9.21-beta arm64-v8a APK" src="https://img.shields.io/badge/DOWNLOAD-arm64--v8a_v0.9.21--beta-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a>
+<a href="https://github.com/justVisiting992/WayOut/releases/download/v0.9.21-beta/WayOut-v0.9.21-beta-armeabi-v7a.apk"><img alt="Download WayOut v0.9.21-beta armeabi-v7a APK" src="https://img.shields.io/badge/DOWNLOAD-armeabi--v7a_v0.9.21--beta-1F7A3D?style=for-the-badge&logo=android&logoColor=3DDC84&labelColor=404040"></a></p>
 
 </div>
 
-WayOut روی اندروید ۱۰ (API 29) و بالاتر، روی گوشی و تبلت arm64 و
-armv7 کار می‌کند. هر نسخه دو APK دارد: `arm64-v8a` برای تقریباً
-همهٔ گوشی‌های پس از ۲۰۱۵ و `armeabi-v7a` برای گوشی‌های قدیمی‌تر
-۳۲ بیتی. اگر مطمئن نیستید، اول arm64 را امتحان کنید؛ روی گوشی
-ناسازگار نصب نمی‌شود و آن‌گاه نوبت armv7 است.
+<p dir="rtl" align="right">&#x200F;WayOut روی اندروید ۱۰ (API 29) و بالاتر، روی گوشی و تبلت arm64 و armv7 کار می‌کند. هر نسخه دو APK دارد: <code dir="ltr">arm64-v8a</code> برای تقریباً همهٔ گوشی‌های پس از ۲۰۱۵ و <code dir="ltr">armeabi-v7a</code> برای گوشی‌های قدیمی‌تر ۳۲ بیتی. اگر مطمئن نیستید، اول arm64 را امتحان کنید؛ روی گوشی ناسازگار نصب نمی‌شود و آن‌گاه نوبت armv7 است.</p>
 
 حداقل نسخه برای هر دو معماری اندروید ۱۰ است، چون هسته‌های همراه
 برای همین نسخه ساخته شده‌اند؛ روی اندروید قدیمی‌تر، WayOut نصب
@@ -103,7 +98,7 @@ build-tools اندروید SDK اجرا کنید. اگر اثر انگشت مت�
 <table dir="rtl" align="center">
 <tr>
 <th dir="rtl" align="center">پارسی</th>
-<th dir="rtl" align="center">AMOLED</th>
+<th dir="rtl" align="center">&#x200F;AMOLED</th>
 <th dir="rtl" align="center">روشن</th>
 <th dir="rtl" align="center">تیره</th>
 </tr>
@@ -165,12 +160,12 @@ build-tools اندروید SDK اجرا کنید. اگر اثر انگشت مت�
 </tr>
 <tr>
 <td dir="rtl" align="center">🛡️</td>
-<td dir="rtl" align="right"><b>VPN یا فقط پروکسی</b></td>
+<td dir="rtl" align="right">&#x200F;<b>VPN یا فقط پروکسی</b></td>
 <td dir="rtl" align="right">یا کل گوشی از تونل می‌گذرد، یا فقط پروکسی SOCKS محلی دارید و اجازهٔ VPN لازم نیست.</td>
 </tr>
 <tr>
 <td dir="rtl" align="center">🔒</td>
-<td dir="rtl" align="right"><b>Kill switch و Always-on</b></td>
+<td dir="rtl" align="right">&#x200F;<b>Kill switch و Always-on</b></td>
 <td dir="rtl" align="right">در حالت VPN، هنگام جست‌وجوی خروجی، تعویض آن یا بروز خطا، ترافیک نگه داشته می‌شود تا بدون تونل بیرون نرود. راهنمای Always-on تنظیمات VPN اندروید را باز می‌کند. برنامه‌های کنارگذاشته‌شده در تفکیک برنامه، به انتخاب شما مستقیم می‌مانند.</td>
 </tr>
 <tr>
@@ -304,15 +299,13 @@ WireGuard امتحان می‌شود. گیت‌وی به‌یادمانده او
 
 ## <a id="support"></a>❤️ از من حمایت کنید
 
-WayOut رایگان و مستقل است و یک نفر آن را می‌سازد و نگه می‌دارد.
-این کار وقت و تلاش زیادی می‌خواهد؛ اگر به کارتان آمده است، لطفاً کمک
-مالی را در نظر بگیرید.
+<p dir="rtl" align="right">&#x200F;WayOut رایگان و مستقل است و یک نفر آن را می‌سازد و نگه می‌دارد. این کار وقت و تلاش زیادی می‌خواهد؛ اگر به کارتان آمده است، لطفاً کمک مالی را در نظر بگیرید.</p>
 
 <table dir="rtl" width="100%">
 <tr><th dir="rtl" align="right">ارز</th><th dir="rtl" align="right">شبکه</th><th dir="rtl" align="right">نشانی</th></tr>
-<tr><td dir="rtl" align="right">USDT</td><td dir="rtl" align="right">TRC20</td><td dir="ltr" align="right"><code>TM1af8sE86r61wqwpuicD46EK622FWDnut</code></td></tr>
-<tr><td dir="rtl" align="right">USDT</td><td dir="rtl" align="right">BEP20</td><td dir="ltr" align="right"><code>0xfbd156D521455C7438BB13112dDaEF7dD172a3e2</code></td></tr>
-<tr><td dir="rtl" align="right">TON (GRAM)</td><td dir="rtl" align="right">TON</td><td dir="ltr" align="right"><code>UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5</code></td></tr>
+<tr><td dir="rtl" align="right">&#x200F;USDT</td><td dir="rtl" align="right">&#x200F;TRC20</td><td dir="ltr" align="right"><code>TM1af8sE86r61wqwpuicD46EK622FWDnut</code></td></tr>
+<tr><td dir="rtl" align="right">&#x200F;USDT</td><td dir="rtl" align="right">&#x200F;BEP20</td><td dir="ltr" align="right"><code>0xfbd156D521455C7438BB13112dDaEF7dD172a3e2</code></td></tr>
+<tr><td dir="rtl" align="right">&#x200F;TON (GRAM)</td><td dir="rtl" align="right">&#x200F;TON</td><td dir="ltr" align="right"><code>UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5</code></td></tr>
 </table>
 
 پیش از ارسال شبکه را بررسی کنید؛ ارز دیجیتال روی شبکهٔ اشتباه
@@ -320,39 +313,39 @@ WayOut رایگان و مستقل است و یک نفر آن را می‌ساز�
 
 ## <a id="built-on"></a>🙏 ساخته‌شده بر پایهٔ
 
-WayOut بر کار ثابت‌شدهٔ دیگران ایستاده است و اعتبارشان اینجاست:
+<p dir="rtl" align="right">&#x200F;WayOut بر کار ثابت‌شدهٔ دیگران ایستاده است و اعتبارشان اینجاست:</p>
 
 <table dir="rtl" width="100%">
 <tr>
 <th dir="rtl" align="right">پروژه</th>
-<th dir="rtl" align="right">WayOut چه چیزی از آن گرفته است</th>
+<th dir="rtl" align="right">&#x200F;WayOut چه چیزی از آن گرفته است</th>
 </tr>
 <tr>
-<td dir="rtl" align="right"><a href="https://github.com/patterniha/PattNG">PattNG</a> از patterniha</td>
+<td dir="rtl" align="right">&#x200F;<a href="https://github.com/patterniha/PattNG">PattNG</a> از patterniha</td>
 <td dir="rtl" align="right">روش تونل، بررسی کانفیگ، مسیریابی و DNS</td>
 </tr>
 <tr>
-<td dir="rtl" align="right"><a href="https://github.com/CluvexStudio/Aether">Aether</a> از CluvexStudio، در فورک patterniha</td>
+<td dir="rtl" align="right">&#x200F;<a href="https://github.com/CluvexStudio/Aether">Aether</a> از CluvexStudio، در فورک patterniha</td>
 <td dir="rtl" align="right">ورودی WARP روی MASQUE و WireGuard</td>
 </tr>
 <tr>
-<td dir="rtl" align="right"><a href="https://github.com/patterniha/AndroidLibXrayLite">AndroidLibXrayLite</a> همراه هستهٔ Xray</td>
+<td dir="rtl" align="right">&#x200F;<a href="https://github.com/patterniha/AndroidLibXrayLite">AndroidLibXrayLite</a> همراه هستهٔ Xray</td>
 <td dir="rtl" align="right">موتور پروکسی</td>
 </tr>
 <tr>
-<td dir="rtl" align="right"><a href="https://github.com/Noisemux/Zeptun">Zeptun</a> از Noisemux</td>
+<td dir="rtl" align="right">&#x200F;<a href="https://github.com/Noisemux/Zeptun">Zeptun</a> از Noisemux</td>
 <td dir="rtl" align="right">لایهٔ TUN و جایگزین آن، hev-socks5-tunnel</td>
 </tr>
 <tr>
-<td dir="rtl" align="right"><a href="https://github.com/appshubcc/Bettbox">Bettbox</a></td>
+<td dir="rtl" align="right">&#x200F;<a href="https://github.com/appshubcc/Bettbox">Bettbox</a></td>
 <td dir="rtl" align="right">امتیاز تمیزی IP، طراحی تست سرعت و نمای اتصال‌ها</td>
 </tr>
 <tr>
-<td dir="rtl" align="right">TunnelMonitor از Mullvad</td>
+<td dir="rtl" align="right">&#x200F;TunnelMonitor از Mullvad</td>
 <td dir="rtl" align="right">نگهبان توقف اتصال</td>
 </tr>
 <tr>
-<td dir="rtl" align="right">Windscribe</td>
+<td dir="rtl" align="right">&#x200F;Windscribe</td>
 <td dir="rtl" align="right">لرزش‌ها، مدل Kill switch و Always-on و جعل GPS</td>
 </tr>
 </table>
@@ -360,15 +353,15 @@ WayOut بر کار ثابت‌شدهٔ دیگران ایستاده است و ا�
 اجزای همراه هنگام ساخت با نسخه‌های ثابت گرفته می‌شوند:
 
 <ul dir="rtl" align="right">
-<li dir="rtl" align="right">AndroidLibXrayLite نسخهٔ v26.12.20</li>
-<li dir="rtl" align="right">Aether نسخهٔ v2.5.4</li>
-<li dir="rtl" align="right">Zeptun نسخهٔ v1.1.3</li>
-<li dir="rtl" align="right">hev-socks5-tunnel نسخهٔ 2.20.0 (hev-r6)</li>
+<li dir="rtl" align="right">&#x200F;AndroidLibXrayLite نسخهٔ v26.12.20</li>
+<li dir="rtl" align="right">&#x200F;Aether نسخهٔ v2.5.4</li>
+<li dir="rtl" align="right">&#x200F;Zeptun نسخهٔ v1.1.3</li>
+<li dir="rtl" align="right">&#x200F;hev-socks5-tunnel نسخهٔ 2.20.0 (hev-r6)</li>
 <li dir="rtl" align="right">اسکنر QR با AndroidX CameraX نسخهٔ 1.5.3 و ZXing core نسخهٔ 3.5.4</li>
 <li dir="rtl" align="right">فونت‌های Vazirmatn و Rajdhani</li>
 </ul>
 
-متن مجوزها در پوشهٔ [`licenses/`](licenses/) است.
+متن مجوزها در پوشهٔ <a href="licenses/"><code dir="ltr"><bdi>licenses/</bdi></code></a> است.
 
 ## 🔨 ساخت از سورس
 
@@ -392,29 +385,27 @@ cd WayOut
 هر یک را بررسی می‌کند و سر جایش می‌گذارد:
 
 <ul dir="rtl" align="right">
-<li dir="rtl" align="right"><code dir="ltr">app/libs/libv2ray.aar</code> برای AndroidLibXrayLite</li>
-<li dir="rtl" align="right"><code dir="ltr">libaether.so</code> و <code dir="ltr">libzeptun.so</code> و <code dir="ltr">libzeptun-jni.so</code> و <code dir="ltr">libhev-socks5-tunnel.so</code> در <code dir="ltr">app/src/main/jniLibs/arm64-v8a/</code> و <code dir="ltr">app/src/main/jniLibs/armeabi-v7a/</code></li>
-<li dir="rtl" align="right"><code dir="ltr">app/src/main/assets/mixed_seed.txt</code> برای فهرست فعلی خروجی‌های Collector؛ همان فهرست داخلی که نصب تازه، اگر نخستین دانلود فهرست نشد، به آن بازمی‌گردد.</li>
+<li dir="rtl" align="right">&#x200F;<code dir="ltr">app/libs/libv2ray.aar</code> برای AndroidLibXrayLite</li>
+<li dir="rtl" align="right">&#x200F;<code dir="ltr">libaether.so</code> و <code dir="ltr">libzeptun.so</code> و <code dir="ltr">libzeptun-jni.so</code> و <code dir="ltr">libhev-socks5-tunnel.so</code> در <code dir="ltr"><bdi>app/src/main/jniLibs/arm64-v8a/</bdi></code> و <code dir="ltr"><bdi>app/src/main/jniLibs/armeabi-v7a/</bdi></code></li>
+<li dir="rtl" align="right">&#x200F;<code dir="ltr">app/src/main/assets/mixed_seed.txt</code> برای فهرست فعلی خروجی‌های Collector؛ همان فهرست داخلی که نصب تازه، اگر نخستین دانلود فهرست نشد، به آن بازمی‌گردد.</li>
 </ul>
 
 این فایل‌ها در gitignore هستند و commit نمی‌شوند. همین اسکریپت
 در CI اجرا می‌شود، پس ساخت محلی و GitHub Actions دقیقاً همان
 هسته‌ها را دارند. APKهای دیباگ هر معماری در
-`app/build/outputs/apk/debug/` ساخته می‌شوند. ساخت رسمی فقط در
+<code dir="ltr"><bdi>app/build/outputs/apk/debug/</bdi></code> ساخته می‌شوند. ساخت رسمی فقط در
 GitHub Actions امضا می‌شود و ساخت محلی بدون keystore عمداً بدون
 امضا می‌ماند.
 
 ## 📄 مجوز
 
-WayOut نرم‌افزار آزاد است و با مجوز
-<bdi>GNU Affero General Public License</bdi> نسخهٔ ۳ منتشر
-می‌شود؛ متن کامل در [`LICENSE`](LICENSE) است.
+<p dir="rtl" align="right">&#x200F;WayOut نرم‌افزار آزاد است و با مجوز <bdi>GNU Affero General Public License</bdi> نسخهٔ ۳ منتشر می‌شود؛ متن کامل در <a href="LICENSE"><code dir="ltr">LICENSE</code></a> است.</p>
 
 <div dir="rtl" align="center">
 
-**WayOut** · اتصال بی‌وقفه، با یک ضربه · [⬆️ برگشت به بالا](#wayout)
+<p dir="rtl" align="center">&#x200F;<strong>WayOut</strong> · اتصال بی‌وقفه، با یک ضربه · <a href="#wayout">⬆️ برگشت به بالا</a></p>
 
-ساخته شده با عشق ♥️ در ایران
+<p dir="rtl" align="center">ساخته شده با عشق ♥️ در ایران</p>
 
 </div>
 
