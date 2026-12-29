@@ -8,14 +8,14 @@
 
 **点一下，就连上。**
 
-入口是走 MASQUE 的 WARP 隧道，你的代理配置串在它后面做出口。
+入口是 WARP 隧道，代理配置串在它后面做出口，也可以只走 WARP。
 出口永远不会被直连，所有流量都先经过入口。
 
 [![Version](https://img.shields.io/badge/version-v0.9.21--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.21-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
 
-![Entry](https://img.shields.io/badge/ENTRY-WARP_MASQUE-00838F?style=for-the-badge&labelColor=404040)
-![Exit](https://img.shields.io/badge/EXIT-CHAINED_CONFIGS-00C853?style=for-the-badge&labelColor=404040)
+![Entry](https://img.shields.io/badge/ENTRY-WARP-00838F?style=for-the-badge&labelColor=404040)
+![Exit](https://img.shields.io/badge/EXIT-CHAINED_OR_WARP--ONLY-00C853?style=for-the-badge&labelColor=404040)
 ![Checked first](https://img.shields.io/badge/CHECKED--FIRST-THEN_SERVED-7B1FA2?style=for-the-badge&labelColor=404040)
 
 ![Android](https://img.shields.io/badge/Android-arm64--v8a_%2B_armeabi--v7a-3DDC84?style=for-the-badge&logo=android&logoColor=white&labelColor=404040)
@@ -54,6 +54,8 @@ arm64；装不上的手机会直接拒绝安装，那时再换 armv7 版。两�
 的话，不管是不是 armv7，都装不了 WayOut。旧版本在
 **[发布页面](https://github.com/justVisiting992/WayOut/releases)**。
 新版本可以直接覆盖安装旧版本，设置和保存的 WARP 身份都会保留。
+目前只有 Android 版，Windows 版以后再来，还没有发布。armv7 版
+也还没有在真正的 armv7 设备上验证过。
 
 下载后可以验一下真伪：每个版本的 APK 都用同一张证书签名，
 SHA-256 指纹是
@@ -80,22 +82,24 @@ SHA-256 指纹是
 
 | | 功能 | 说明 |
 |:---:|---|---|
-| 🚪 | **两条入口线路** | MASQUE 的 HTTP/2 和带 STUN opener 的 HTTP/3 会同等测试，谁也不优先。哪条路先打招呼、随后变黑洞，就自动切到另一条：下载列表、检测配置、网络切换、换出口时都一样。 |
-| 👆 | **一键连接** | 先检测，通过了才上岗。另外备着四个备用出口，卡住时或者点「下一个出口」都能立刻切换。电源键按下当下就响应：断开时立刻显示已关，收尾在后台慢慢做；连按多次，永远以最后一次为准。 |
-| 🌍 | **出口任选** | 自动、列表里有的任何国家、你收藏的出口，或者你自己的订阅和单个配置。点星标收藏，点图钉固定。 |
-| 🎮 | **仅 WARP 与游戏模式** | 流量可以只走 WARP，不链式连接出口配置，并先尝试你偏好的协议：自动、MASQUE h2、MASQUE h3 或 WireGuard。游戏模式用 UDP 测量 WARP 线路，只有测得差时才会自动尝试更好的协议。 |
+| 🚪 | **入口线路** | MASQUE 的 HTTP/2 和带 STUN opener 的 HTTP/3 会同等测试，谁也不优先。普通线路走不通时，依次强制 IPv4、强制 IPv6，最后用 WireGuard 脱困。先试记住的网关；记住的死了，或者只握手不传数据，才重新扫描找新的 WARP 网关。 |
+| 👆 | **一键连接** | 先检测，通过了才上岗。健康的入口和出口会自动扫描并用真实流量探活，心跳维持通路；只握手或 ping 通不算证明。链式模式备好四个出口，卡住或点「下一个出口」立刻换上。 |
+| 🌍 | **出口任选** | 国家菜单第一项是仅 WARP，默认自动链式连接；之后是各国、已保存出口、订阅和单个配置。「已保存」里选定的配置重开应用和下次连接都保持，连不上就直接说明。伊朗国旗用狮子与太阳图案。 |
+| 🎮 | **仅 WARP 与游戏模式** | 不链式连接出口配置，Cloudflare IP 显示大致位置。偏好协议先试，自动、MASQUE h2、MASQUE h3 或 WireGuard；失败后其他协议跟上，状态写明实际用的哪一个。游戏模式用 UDP 测线路，差或测不出来才换协议，分应用代理设置原样保留。 |
 | 📚 | **订阅** | 粘贴或扫码就能添加订阅链接或单个配置。它们会加入自动模式；选中某个订阅时，就只在它内部轮换。 |
 | 🛡️ | **VPN 或纯代理** | 要么全手机走 VPN，要么只开本地 SOCKS 代理，连 VPN 权限都不用给。 |
 | 🔒 | **Kill switch 与常开 VPN** | VPN 模式下，搜索、轮换或连接失败时流量会被拦住，不会裸奔直连。常开 VPN 的引导会直接打开 Android 的 VPN 设置。你在分应用代理里放行的应用，按你的选择继续直连。 |
 | 📶 | **局域网共享** | 同一个 Wi-Fi 或热点下的其他手机，扫个二维码就能借你的连接上网。端口和用户名、密码都可以自己设。 |
-| 🧭 | **路由与分应用代理** | 伊朗和本地网站可以直连，广告会被拦截，哪些应用走隧道由你决定。局域网直连就在路由设置里面。 |
+| 🧭 | **路由与分应用代理** | 伊朗和本地网站可以直连，广告会被拦截，哪些应用走隧道由你决定。局域网直连就在路由设置里面。还能手动添加绕过条目，一行一个 IP、CIDR、域名或 SNI，这些地址直连，不进隧道。 |
 | 💧 | **IP 纯净度** | 每个出口都有评分。点一下就能看完整检测清单：安全分、风险、国家、城市、组织和 ASN。 |
-| 🚀 | **速度测试** | 通过整条链路测延迟、抖动、下载和上传。默认轻量，总共约 18 MB；也可以选 20、50、100 或 500 MB 下载配一半上传，上限精确，开始前就把流量成本说清楚。动态仪表会把下载和上传画成两条对应图例颜色的发光曲线，最后停在 DONE，两个结果都标在刻度上。关掉菜单再打开，正在跑的或已跑完的测试都还在。换出口或断开连接会重置测试，旧数字不会挂在新出口名下。 |
+| 🚀 | **速度测试** | 通过整条链路测延迟、抖动、下载和上传。默认约 18 MB，也可以选 20、50、100 或 500 MB 下载配一半上传，开始前说清流量成本。换出口或断开会重置结果。 |
 | 📈 | **实时流量** | 速度和总量计数带图表，就在主屏幕上。 |
-| 🪜 | **连接步骤与日志** | 连接的每个阶段都用大白话写清楚；出问题时，还有完整日志可以分享。 |
+| 🔌 | **连接列表** | 「连接」页按应用列出当前正在走的连接，哪个应用在连什么，一眼能看到。 |
+| 📍 | **GPS 模拟** | 连接时把 GPS 位置模拟到出口所在国家，需要把 WayOut 设为模拟位置应用。分应用代理或纯代理模式下自动停用，断开后恢复真实位置。 |
+| 🪜 | **连接步骤与日志** | 每个阶段都用大白话写清楚，出问题时可分享完整日志。连接建立后，每次入口变化都会追加协议、IP 和端口状态框。Ping 标签点一下才测。 |
 | 🦁 | **English、پارسی、简体中文、Русский** | 波斯语完整翻译，用 Vazirmatn 字体和正确的 RTL 布局；简体中文和俄语也都是自然的人话，不是逐词硬译。首次启动会跟随手机语言。 |
 | 🎨 | **主题** | 深色、浅色、AMOLED 纯黑、跟随系统，七种强调色，还有 Material You。 |
-| 📐 | **自适应布局** | 手机上是单列。横屏和平板上，电源键在左边，状态、流量和国家在右边可滚动的一列里。各部分的逻辑高度不会为了塞下而被压缩；窗口太矮就滚动，不会裁切。旋转屏幕时，打开的菜单、没保存的设置、粘贴的链接、滚动位置和展开状态都原样保留。 |
+| 📐 | **自适应布局** | 手机单列；横屏和平板上电源键在左，状态、流量和国家在右列滚动。窗口太矮就滚动，不裁切。 |
 | 📣 | **公告** | 维护者可以通过本仓库里的一个公开文件，给已安装的应用推送一次性消息。连接成功后，它会以你的语言出现一次。发公告不用发新版本。 |
 | 🔄 | **更新与快捷磁贴** | 检查 GitHub 发布（包括预发布版），有新 APK 就提示你。快捷设置磁贴不用打开应用就能连接，长按则打开主窗口。 |
 
@@ -103,7 +107,7 @@ SHA-256 指纹是
 
 ```mermaid
 flowchart LR
-    A["📱 你的手机"] --> B["🚪 WARP 入口<br/>MASQUE HTTP/2 + HTTP/3 STUN"]
+    A["📱 你的手机"] --> B["🚪 WARP 入口<br/>MASQUE h2/h3 · WireGuard 脱困"]
     B --> C["🌍 出口配置<br/>已检测，国家已验证"]
     C --> D["🌐 互联网"]
 ```
@@ -118,10 +122,13 @@ flowchart LR
    真正承载过下行流量的载体，下次会优先；配置列表完整地通过入口
    下载下来，也算这种证明。SNI、指纹以及已验证的 IPv4 或 IPv6
    网关，都会按每个网络自适应。保存的 WARP 身份会一直留着，
-   所以重连很快。
+   所以重连很快。普通 MASQUE 线路走不通时，依次强制 IPv4、
+   强制 IPv6，最后用 WireGuard 脱困。先试记住的网关；它死了
+   或只握手不传数据时，WayOut 会扫描并找到新的 WARP 网关。
 2. **出口。** 内置列表、你的订阅或收藏出口里的配置，都会通过入口
    逐个检测。第一个能通的（如果设了国家，还要证明自己在那个
-   国家）就成为出口。
+   国家）就成为出口。仅 WARP 时没有出口这一步。在「已保存」
+   里选定的配置就按选定的用，连不上时直接说明。
 3. **隧道。** Zeptun 把手机流量送进 Xray 核心，核心再让它通过
    串在入口后面的出口出去。出口卡住时，现成的备用出口立刻顶上。
    被图钉固定的出口永远不会被换掉。
@@ -148,8 +155,10 @@ flowchart LR
   但知道端口的其他应用可以直接拨号连上，绕过你的路由和分应用
   代理选择。
 - 开启路由后，伊朗和本地的网站与地址直连，BitTorrent 直连，
-  广告和发往 443 端口的 UDP 会被拦截，直连网站的域名由手机
-  自己的 DNS 解析。其余一切都通过整条链路解析和传输。
+  广告和发往 443 端口的 UDP 会被拦截。没有自选 DNS：直连和
+  手动绕过的域名留在 FakeDNS 与本机解析范围内，由手机解析；
+  其余域名在出口一端解析，仅 WARP 时走 WARP，远程解析用
+  Google DoH。
 
 </details>
 
@@ -174,12 +183,12 @@ WayOut 站在别人已经验证过的工作之上，复制和改编时都注明�
 | 项目 | WayOut 从中借鉴了什么 |
 |---|---|
 | [PattNG](https://github.com/patterniha/PattNG)，作者 patterniha | 隧道方法、配置检测、路由与 DNS 系统 |
-| [Aether](https://github.com/CluvexStudio/Aether)，作者 CluvexStudio，使用 patterniha 的 fork | WARP MASQUE 入口 |
+| [Aether](https://github.com/CluvexStudio/Aether)，作者 CluvexStudio，使用 patterniha 的 fork | WARP 入口，MASQUE 与 WireGuard |
 | [AndroidLibXrayLite](https://github.com/patterniha/AndroidLibXrayLite) 与 Xray 核心 | 代理引擎 |
 | [Zeptun](https://github.com/Noisemux/Zeptun)，作者 Noisemux | TUN 层，hev-socks5-tunnel 作为备选 |
-| [Bettbox](https://github.com/appshubcc/Bettbox) | IP 纯净度与速度测试的设计 |
+| [Bettbox](https://github.com/appshubcc/Bettbox) | IP 纯净度、速度测试与连接列表的设计 |
 | Mullvad 的 TunnelMonitor | 卡顿监测 |
-| Windscribe | 触觉反馈、kill switch 与常开 VPN 的模式 |
+| Windscribe | 触觉反馈、kill switch、常开 VPN 与 GPS 模拟的模式 |
 
 内置组件在构建时按固定版本拉取：AndroidLibXrayLite v26.12.20、
 Aether v2.5.4、Zeptun v1.1.3 和 hev-socks5-tunnel 2.20.0
@@ -221,5 +230,9 @@ WayOut 是自由软件，采用 GNU Affero General Public License
 <div align="center">
 
 **WayOut** · 点一下，就连上 · [⬆️ 回到顶部](#wayout)
+
+ساخته شده با عشق ♥️ در ایران
+
+在伊朗用爱制作
 
 </div>
