@@ -8,11 +8,12 @@
 
 **Seamless connection, one tap.**
 
-WARP only sits first in the exit country menu, but Automatic
-chained stays the default: a WARP entry with your exit config
-chained behind it, never dialed directly. In WARP only nothing is
-chained, and the Cloudflare IP announces your approximate location,
-so the exit country is not yours to choose.
+WayOut is an Android app for reaching the open internet on filtered
+networks, especially in Iran, with one tap. By default (Automatic),
+traffic goes through a WARP entry, then a checked exit config that
+is reached only through WARP, never dialed directly. Or choose
+WARP-only, where traffic exits through WARP alone, with an
+approximate Cloudflare location and no country choice.
 
 [![Version](https://img.shields.io/badge/version-v0.9.21--beta-0ea472?style=for-the-badge&labelColor=404040)](https://github.com/justVisiting992/WayOut/releases/tag/v0.9.21-beta)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange?style=for-the-badge&labelColor=404040)](LICENSE)
@@ -31,11 +32,10 @@ so the exit country is not yours to choose.
 
 ---
 
-Press connect. WayOut brings the entry up, loads the config list
-through the tunnel, checks configs in random order, and the first one
-that answers serves. If you picked a country, the exit country is
-proven before it serves. No config browsing, no picking by hand
-unless you want to.
+No config hunting: in Automatic, connect opens the WARP entry, loads
+the config list through the tunnel, and checks configs in random
+order. The first that answers becomes your exit, after proving its
+country if you chose one. You can still pick a config by hand.
 
 > [!IMPORTANT]
 > This is a public beta, in daily testing on a real network in Iran.
@@ -50,26 +50,24 @@ unless you want to.
 
 </div>
 
-Android 10 (API 29) and up, arm64 and armv7 phones and tablets.
-Each release carries two APKs: `arm64-v8a` for almost every phone
-since 2015, and `armeabi-v7a` for older 32-bit ARM phones. If you
-are not sure, try arm64 first; it refuses to install on a phone
-that cannot run it, and then the armv7 one is yours. Android 10 is
-the floor for both: the bundled cores are built for it, so an older
-Android cannot install WayOut at all, armv7 or not. Older versions
-live on the
+WayOut needs Android 10 (API 29) or newer, on arm64 or armv7 phones
+and tablets; the bundled cores set that floor for both APKs, so it
+cannot install on older Android at all. Each release has two APKs: choose `arm64-v8a` for almost
+every phone since 2015, `armeabi-v7a` for older 32-bit ARM phones.
+Unsure? Try arm64 first: it refuses to install where it cannot run,
+and then armv7 is right. Older versions are on the
 **[releases page](https://github.com/justVisiting992/WayOut/releases)**.
-Updates install over the old version and keep your settings and saved
-WARP identity. Android only for now. Windows comes later and is
-not published yet. The armv7 build is still unproven on a real
-armv7 device.
+Updates install over the old version, keeping settings and your
+saved WARP identity.
 
-Verify your download: every release APK is signed with the same
-certificate, SHA-256 fingerprint
+Android only for now: Windows comes later and is not published yet,
+and the armv7 build is not yet proven on a real armv7 device.
+
+Every release APK uses the same signing certificate, SHA-256
+fingerprint
 `b18406d4cdbc2b867b85dbdcbcc92dbd7b06c5254342b87b16f77bc8f4754df6`.
-Check it with `apksigner verify --print-certs WayOut-*.apk` from the
-Android SDK build-tools. A different fingerprint is not a WayOut
-release.
+Verify with `apksigner verify --print-certs WayOut-*.apk` (Android
+SDK build-tools); a different fingerprint is not a WayOut release.
 
 > [!CAUTION]
 > Do not clear the app data. That deletes the saved WARP identity,
@@ -89,26 +87,26 @@ release.
 
 | | Feature | What it does |
 |:---:|---|---|
-| 🚪 | **WARP entry roads** | MASQUE HTTP/2 and HTTP/3 with the STUN opener are tested equally, neither first by right. If the normal roads fail, WayOut tries forced IPv4 and IPv6, then a WireGuard escape. A remembered gateway goes first; if it is dead or handshakes but carries no data, WayOut scans and finds a new WARP gateway. |
-| 👆 | **One tap connect** | Checked first, then served. Healthy entries and exits are auto-scanned and probed with real traffic; a heartbeat maintains the flow. Handshake or ping alone proves nothing. Four chained spares stay ready for a stall or Next exit. |
-| 🌍 | **Exit choice** | WARP only first, Automatic chained by default, then countries, saved exits, subscriptions and single configs. A Saved pick stays picked across reopen and reconnect; if dead, it fails plainly. Iran always carries the lion and sun flag. |
-| 🎮 | **WARP only and gaming** | No exit config chained; the Cloudflare IP announces your approximate location. Preferred protocol first, Automatic, MASQUE h2, MASQUE h3 or WireGuard, others follow and status names the one connected. Gaming measures UDP and tries another protocol only when poor or unknown. Saved split tunneling stays exact. |
-| 📚 | **Subscriptions** | Add a subscription link or a single config by paste or QR scan. They join Automatic, or rotate inside themselves when selected. |
-| 🛡️ | **VPN or proxy only** | Whole-phone VPN, or just a local SOCKS proxy with no VPN permission. |
-| 🔒 | **Kill switch and always-on** | In VPN mode, traffic is held while searching, rotating or failed, instead of leaking direct. Always-on guidance opens Android VPN settings. Split-tunnel bypass apps stay direct by your choice. |
-| 📶 | **Share on your network** | Other phones on the same Wi-Fi or hotspot join through a QR code. Port and username/password are yours to set. |
-| 🧭 | **Routing and split tunneling** | Iranian and local sites can go direct, ads are blocked, you choose which apps use the tunnel. Bypass LAN lives inside routing. Names and addresses you write in manual bypass go direct. |
-| 💧 | **IP cleanness** | Every exit is scored. The full check list is one tap away: safety score, risk, country, city, organization and ASN. |
-| 🚀 | **Speed test** | Delay, jitter, download and upload through the chain. Light by default, about 18 MB total, or 20, 50, 100 or 500 MB download with half upload. Cost is stated before Start; changing exit or disconnecting resets the result. |
-| 📈 | **Live traffic** | Speed and total counters with a graph, right on the main screen. |
-| 🔌 | **Connections** | Every live connection shown with the app that owns it. |
-| 📍 | **GPS spoofing** | Reports your GPS in the exit country while connected. Pick WayOut as the mock location app in Developer options. Proxy mode or split tunneling stands it down completely; disconnect restores your real location. |
-| 🪜 | **Session steps and log** | Each connection stage in plain words, plus a full log to share. After proof, each established entry adds a protocol, IP and port rectangle. The ping chip measures only when tapped. |
-| 🦁 | **English, پارسی, 简体中文, Русский** | Full Persian translation with Vazirmatn and proper RTL layout, plus Simplified Chinese and Russian written naturally, not word-swapped. First launch follows the phone language. |
-| 🎨 | **Themes** | Dark, light, AMOLED true black, system, seven color accents and Material You. |
-| 📐 | **Responsive layout** | One column on phones; landscape and tablets put the power key left and status, traffic and country in a scrollable right column. Short windows scroll instead of clipping. |
-| 📣 | **Announcements** | The maintainer can push a one-time message to installed apps from a public file in this repository. It appears once, in your language, after connecting. No new release needed to announce. |
-| 🔄 | **Updates and tile** | Checks GitHub releases, prereleases included, and offers the new APK. A Quick Settings tile connects without opening the app, and long-press opens the main window. |
+| 🚪 | **WARP entry roads** | MASQUE HTTP/2 and HTTP/3 are tested equally, no preference; HTTP/3 uses a STUN opener for strict firewalls. If normal roads fail: forced IPv4 and IPv6, then a WireGuard escape. A remembered gateway goes first; if it is dead or carries no data, WayOut scans and finds a new WARP gateway. |
+| 👆 | **One tap connect** | Entries and exits are checked before use: WayOut scans for healthy ones, probes with real traffic, and a heartbeat keeps flow going. A handshake or ping alone is never proof. Four spare chained exits stay ready for a stall or your next-exit request. |
+| 🌍 | **Exit choice** | Automatic (default), WARP-only, a country, a saved exit, a subscription, or a single config. A Saved pick stays picked across reopen and reconnect; if dead, WayOut says so plainly instead of quietly switching. Iran always shows the lion and sun flag. |
+| 🎮 | **WARP only and gaming** | No exit config behind WARP, so location comes from the Cloudflare IP and is only approximate. Prefer Automatic, MASQUE h2, MASQUE h3, or WireGuard: preference first, others on failure, status naming what connected. Gaming mode measures UDP and tries another protocol only if poor or unknown. Saved split tunneling stays exactly as set. |
+| 📚 | **Subscriptions** | Paste or QR-scan a subscription link or single config. Added configs join the Automatic pool; selecting one subscription rotates through its configs. |
+| 🛡️ | **VPN or proxy only** | Whole-phone VPN, or local SOCKS proxy only, no VPN permission needed. |
+| 🔒 | **Kill switch and always-on** | In VPN mode, traffic is held while searching, switching exits, or failed, never leaking directly. Always-on guidance opens Android VPN settings. Split-tunneling bypass apps stay direct, as chosen. |
+| 📶 | **Share on your network** | Other phones on the same Wi-Fi or hotspot join by QR code; you choose port, username, and password. |
+| 🧭 | **Routing and split tunneling** | Iranian and local sites can go direct; ads are blocked. Choose which apps use the tunnel. Includes Bypass LAN; manual bypass names and addresses also go direct. |
+| 💧 | **IP cleanness** | Every exit IP is scored; one tap shows the full check: safety score, risk, country, city, organization, ASN. |
+| 🚀 | **Speed test** | Delay, jitter, download, and upload through your connection. Light default: about 18 MB total. Bigger tests: 20, 50, 100, or 500 MB down, half as much up. Data cost shows before Start; changing exit or disconnecting clears the result. |
+| 📈 | **Live traffic** | Current speed, total traffic, and a graph on the main screen. |
+| 🔌 | **Connections** | Every live connection, with its owning app. |
+| 📍 | **GPS spoofing** | While connected, reported GPS sits in the exit country; pick WayOut as mock location app in Developer options. Proxy mode and split tunneling turn it off completely; disconnecting restores real location. |
+| 🪜 | **Session steps and log** | Each connection stage in plain words, plus a shareable full log. Once proven, entry protocol, IP, and port are recorded per carrying entry. Ping runs only when tapped. |
+| 🦁 | **English, پارسی, 简体中文, Русский** | Full Persian with Vazirmatn font and proper right-to-left layout; natural Simplified Chinese and Russian, not word-swapped. First launch follows your phone language. |
+| 🎨 | **Themes** | Dark, light, AMOLED true black, or system; seven color accents plus Material You. |
+| 📐 | **Responsive layout** | Phones: one column. Landscape and tablets: connect button left, status, traffic, and country scrolling right. Short windows scroll instead of cutting content. |
+| 📣 | **Announcements** | A one-time maintainer message to installed apps, from a public file in this repository, shown once in your language after connecting, no new release needed. |
+| 🔄 | **Updates and tile** | Checks GitHub releases, prereleases included, and offers new APKs. Quick Settings tile connects without opening the app; long-press opens the main window. |
 
 ## <a id="how-it-works"></a>🔗 How it works
 
@@ -119,37 +117,32 @@ flowchart LR
     C --> D["🌐 Internet"]
 ```
 
-1. **Entry.** Aether opens a WARP tunnel over MASQUE. HTTP/2 and
-   HTTP/3 are tested equally on a fresh network, neither first by
-   right, and the carriers alternate. The HTTP/3 road carries the
-   STUN opener: before the QUIC handshake, two ICE-style STUN
-   binding requests open the UDP flow, so a firewall that drops an
-   unrecognised UDP flow after a dozen packets lets the whole flow
-   through. If a road greets fine and then blackholes, while the
-   config list downloads or while configs are checked, WayOut
-   flips to the other carrier by itself and retries, a bounded
-   number of rounds. The carrier that carried real received
-   traffic leads next time, and a list that downloads whole
-   through the entry counts as that proof. SNI, fingerprint and
-   proven IPv4 or IPv6 gateways adapt per network. The saved WARP
-   identity is kept, so reconnects are fast. If the normal MASQUE
-   roads fail, forced IPv4 and IPv6 are tried, then a WireGuard
-   escape. A remembered gateway goes first; when it dies or ghosts,
-   WayOut scans and finds a new WARP gateway.
-2. **Exit.** Configs from the built-in list, your subscriptions, or
-   your saved exits are checked through the entry. The first that
-   answers, and proves the chosen country when one is set, becomes
-   the exit. In WARP only there is no exit step at all. A config
-   picked exactly inside Saved exits is used as picked, and fails
-   plainly if dead.
-3. **Tunnel.** Zeptun carries the phone traffic into the Xray core,
-   which routes it through the exit chained behind the entry. If the
-   exit stalls, a ready spare takes over. A pinned exit is never
-   switched.
+1. **Entry.** Aether opens the WARP tunnel over MASQUE. On a fresh
+   network, HTTP/2 and HTTP/3 are tested equally, no preference, and
+   the carriers take turns. HTTP/3 starts with a STUN opener: two
+   ICE-style binding requests before the QUIC handshake open the UDP
+   flow, so firewalls that drop an unrecognised flow after about a
+   dozen packets let the opened flow through whole. If a road answers
+   then goes silent during list download or config checks, WayOut
+   switches carrier and retries, for bounded rounds. The carrier that
+   last carried real received traffic goes first next time; a config
+   list downloaded whole through the entry counts as that proof. SNI,
+   fingerprint, and proven IPv4 or IPv6 gateways adapt per network,
+   and your saved WARP identity keeps reconnects fast. If normal
+   MASQUE roads fail: forced IPv4 and IPv6, then a WireGuard escape.
+   A remembered gateway goes first; dead or data-less, WayOut scans
+   and finds a new WARP gateway.
+2. **Exit.** Configs from the built-in list, subscriptions, or saved
+   exits are checked through the WARP entry; the first that answers
+   becomes the exit, proving its country first if you chose one.
+   WARP-only has no exit step. An exact Saved pick is used as picked
+   and fails plainly if dead.
+3. **Tunnel.** Zeptun carries phone traffic into the Xray core, which
+   routes it through the exit config chained behind WARP. A stalled
+   exit hands over to a ready spare; a pinned exit is never switched.
 
-The config list is fetched through the tunnel and cached on the
-phone, so a stale list still connects and refreshes in the
-background.
+The config list is fetched through the tunnel and cached, so even an
+old list can connect you while it refreshes in the background.
 
 ## <a id="good-to-know"></a>⚠️ Good to know
 
@@ -166,25 +159,23 @@ background.
 
 <br>
 
-- While connected, two SOCKS ports listen on the phone itself: 11079
-  for the full connection and 10819 for the WARP entry alone, both
-  with no password. They stay on the device, but another app that
-  knows a port can dial it and skip your routing and split tunneling
-  choices.
+- While connected, two passwordless SOCKS ports listen on the phone:
+  11079 (full connection) and 10819 (WARP entry alone). They stay on
+  device, but an app that knows a port can use it and skip your
+  routing and split tunneling choices.
 - With routing on, Iranian and local sites and addresses go direct,
-  BitTorrent goes direct, and ads and UDP to port 443 are blocked.
-  Direct and manual bypass names stay inside the FakeDNS and
-  domestic localhost scope and resolve on the phone. Everything
-  else resolves through the exit, or through WARP in WARP only,
-  with Google DoH as the remote road. There is no selected DNS
-  setting to pick.
+  as does BitTorrent. Ads and UDP to port 443 are blocked. Direct and
+  manual bypass names stay in the FakeDNS and domestic localhost
+  scope and resolve on the phone; everything else resolves through
+  the exit, or WARP in WARP-only mode, via Google DoH. There is no
+  selected DNS setting to pick.
 
 </details>
 
 ## <a id="support"></a>❤️ Support Me
 
-WayOut is free and independent, made by one developer. Keeping it
-alive takes a lot of time and effort. If it helped you, please
+WayOut is free, independent, and made by one developer. Keeping it
+alive takes much time and effort, so if it helped you, please
 consider a donation.
 
 | Coin | Network | Address |
@@ -193,15 +184,14 @@ consider a donation.
 | USDT | BEP20 | `0xfbd156D521455C7438BB13112dDaEF7dD172a3e2` |
 | TON (GRAM) | TON | `UQDZaSqKVzSfV3LRy6zYwKjyaM02jKxVDFkvqFw-p4KH7Bp5` |
 
-Check the network before sending. Crypto sent on the wrong network
-can be lost for good.
+Check the network before sending: crypto on the wrong network can be
+lost for good.
 
 ## <a id="built-on"></a>🙏 Built on
 
-WayOut stands on proven work by others, copied and adapted with
-credit:
+Built on proven work by others, copied and adapted with credit:
 
-| Project | What WayOut takes from it |
+| Project | What WayOut uses from it |
 |---|---|
 | [PattNG](https://github.com/patterniha/PattNG) by patterniha | Tunnel methods, config checking, routing and DNS system |
 | [Aether](https://github.com/CluvexStudio/Aether) by CluvexStudio, in patterniha's fork | The WARP entry, MASQUE and WireGuard |
@@ -211,18 +201,16 @@ credit:
 | Mullvad's TunnelMonitor | The stall watcher |
 | Windscribe | The haptics, kill switch, always-on and GPS spoofing model |
 
-Bundled components are fetched at build time at pinned versions:
-AndroidLibXrayLite v26.12.20, Aether v2.5.4, Zeptun v1.1.3 and
-hev-socks5-tunnel 2.20.0 (hev-r6). The QR scanner uses AndroidX
-CameraX 1.5.3 and ZXing core 3.5.4, and the fonts are Vazirmatn
-and Rajdhani. Their license texts are in the
-[`licenses/`](licenses/) folder.
+Bundled components are fetched at build time, pinned:
+AndroidLibXrayLite v26.12.20, Aether v2.5.4, Zeptun v1.1.3,
+hev-socks5-tunnel 2.20.0 (hev-r6). QR scanning uses AndroidX CameraX
+1.5.3 and ZXing core 3.5.4; fonts are Vazirmatn and Rajdhani.
+Licenses are in [`licenses/`](licenses/).
 
 ## 🔨 Build from source
 
-You need JDK 17 and the Android SDK (platform 35, build-tools
-35.0.0). The Gradle wrapper is committed, so no Gradle install is
-needed.
+Needs JDK 17 and the Android SDK (platform 35, build-tools 35.0.0).
+The Gradle wrapper is included; no Gradle install needed.
 
 ```sh
 git clone https://github.com/justVisiting992/WayOut.git
@@ -231,27 +219,27 @@ cd WayOut
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-`scripts/fetch-cores.sh` downloads the pinned native cores listed
-in [`scripts/pins.env`](scripts/pins.env), checks each one against
-its sha256 pin, and places them where the build expects them:
-`app/libs/libv2ray.aar` for AndroidLibXrayLite, and
-`libaether.so`, `libzeptun.so`, `libzeptun-jni.so` and
-`libhev-socks5-tunnel.so` under
+`scripts/fetch-cores.sh` downloads the pinned native cores in
+[`scripts/pins.env`](scripts/pins.env), checks each against its
+sha256 pin, and places them for the build: AndroidLibXrayLite to
+`app/libs/libv2ray.aar`; `libaether.so`, `libzeptun.so`,
+`libzeptun-jni.so`, and `libhev-socks5-tunnel.so` under
 `app/src/main/jniLibs/arm64-v8a/` and
 `app/src/main/jniLibs/armeabi-v7a/`. It also downloads the current
-Collector exit list into `app/src/main/assets/mixed_seed.txt`, the
-built-in seed list a fresh install falls back to when its first
-list download fails. Those files are gitignored and
-never committed. The same script runs in CI, so a local build and
-the GitHub Actions build bundle the exact same cores. The debug
-APKs land at `app/build/outputs/apk/debug/`, one per ABI. Release
-builds are signed in GitHub Actions only; a local release build
-without the keystore stays unsigned on purpose.
+Collector exit list to `app/src/main/assets/mixed_seed.txt`, the
+built-in seed a fresh install falls back to if its first list
+download fails. All downloads are gitignored, never committed.
+
+CI runs the same script, so local and GitHub Actions builds bundle
+exactly the same cores. Debug APKs land in
+`app/build/outputs/apk/debug/`, one per ABI. Releases are signed in
+GitHub Actions only; a local release build without the keystore
+stays unsigned on purpose.
 
 ## 📄 License
 
-WayOut is free software under the GNU Affero General Public License
-version 3. The full text is in the [`LICENSE`](LICENSE) file.
+Free software under the GNU Affero General Public License version 3;
+full text in [`LICENSE`](LICENSE).
 
 <div align="center">
 
