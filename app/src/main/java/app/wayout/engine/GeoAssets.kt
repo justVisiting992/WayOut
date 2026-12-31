@@ -10,10 +10,14 @@ import javax.net.ssl.HttpsURLConnection
 /**
  * The geo data behind the routing rules: geosite.dat and geoip.dat,
  * plus the small geoip-only-cn-private.dat the LAN IP rule resolves
- * through. PattNG's sources and download shape, copied: three GitHub
- * repos offer the pair as release downloads, the first is the default,
- * and the small file always comes from Loyalsoldier/geoip whatever
- * source is picked.
+ * through. Each settings choice names a country preset and the
+ * repo its geo pair downloads from, together, so the row cannot
+ * promise a country whose rules do not run: Iran downloads from
+ * FDeghy/Iran-v2ray-rules, Russia from Loyalsoldier/v2ray-rules-dat
+ * (its pair carries category-ru and geoip ru under the size cap;
+ * runetfreedom's 93 MiB geosite never landed under the 64 MiB cap
+ * and is not offered). The small file always comes from
+ * Loyalsoldier/geoip whatever choice is picked.
  *
  * The files must be real files in filesDir, the directory initCoreEnv
  * points the core at. The library does not extract its bundled copies
@@ -63,15 +67,43 @@ import javax.net.ssl.HttpsURLConnection
  */
 object GeoAssets {
 
-    data class Source(val id: String, val displayName: String)
+    /**
+     * One routing choice: [id] is the stored value, [preset] the
+     * rules it runs, [downloadRepo] where its geo pair comes
+     * from. The Russia id keeps its historical stored spelling
+     * so a saved Russia selection keeps working with no
+     * migration; only its download repo and label are honest
+     * now. A stored id no choice carries (the removed Global
+     * row) resolves to the Iran default, the preset that row
+     * actually ran.
+     */
+    data class Source(
+        val id: String,
+        val displayName: String,
+        val preset: RoutingRules.Preset,
+        val downloadRepo: String,
+    )
 
     data class EnsureResult(val fetched: List<String>, val allPresent: Boolean)
 
     val SOURCES: List<Source> = listOf(
-        Source("FDeghy/Iran-v2ray-rules", "Iran (FDeghy)"),
-        Source("Loyalsoldier/v2ray-rules-dat", "Global (Loyalsoldier)"),
-        Source("runetfreedom/russia-v2ray-rules-dat", "Russia (runetfreedom)"),
+        Source(
+            "FDeghy/Iran-v2ray-rules", "Iran (FDeghy)",
+            RoutingRules.Preset.IRAN, "FDeghy/Iran-v2ray-rules",
+        ),
+        Source(
+            "runetfreedom/russia-v2ray-rules-dat", "Russia (Loyalsoldier)",
+            RoutingRules.Preset.RUSSIA, "Loyalsoldier/v2ray-rules-dat",
+        ),
     )
+
+    /** The stored choice id that actually stands: a known id, else the Iran default. */
+    fun resolveSourceId(stored: String?): String =
+        stored?.takeIf { id -> SOURCES.any { it.id == id } } ?: DEFAULT_SOURCE
+
+    /** The preset the stored choice runs. */
+    fun presetFor(stored: String?): RoutingRules.Preset =
+        SOURCES.first { it.id == resolveSourceId(stored) }.preset
 
     const val DEFAULT_SOURCE: String = "FDeghy/Iran-v2ray-rules"
 
@@ -220,6 +252,17 @@ object GeoAssets {
      */
     private enum class Kind { GEOSITE, GEOIP, SMALL }
 
+    /**
+     * Every category either preset or the manual known set
+     * names, required of any standing set: bundled, FDeghy and
+     * Loyalsoldier pairs all carry them, so switching preset
+     * never waits on a download and a set missing one is
+     * invalid instead of failing the core start later.
+     */
+    internal val REQUIRED_GEOSITE_CODES =
+        setOf("PRIVATE", "CATEGORY-ADS-ALL", "CATEGORY-IR", "CATEGORY-RU")
+    internal val REQUIRED_GEOIP_CODES = setOf("IR", "RU")
+
     private fun kindOf(file: File): Kind = when {
         file.name.startsWith(SMALL_FILE) -> Kind.SMALL
         file.name.startsWith("geosite") -> Kind.GEOSITE
@@ -236,8 +279,8 @@ object GeoAssets {
         // Categories the preset names, per file kind. Codes in
         // the .dat files are uppercase; compare normalized.
         val requiredCodes = when (kind) {
-            Kind.GEOSITE -> setOf("PRIVATE", "CATEGORY-ADS-ALL", "CATEGORY-IR")
-            Kind.GEOIP -> setOf("IR")
+            Kind.GEOSITE -> REQUIRED_GEOSITE_CODES
+            Kind.GEOIP -> REQUIRED_GEOIP_CODES
             Kind.SMALL -> setOf("PRIVATE")
         }
         // Only the required codes are tracked: collecting every
@@ -464,12 +507,13 @@ object GeoAssets {
      * change between updates with no version change here, which
      * is why every staged file is validated before it is applied.
      */
-    private fun downloadsFor(source: String): List<Pair<String, String>> {
+    internal fun downloadsFor(source: String): List<Pair<String, String>> {
         // The source is a stored setting: only a known
-        // source may shape the URL, never an arbitrary
-        // path another build or a corrupt store left.
-        val known = SOURCES.firstOrNull { it.id == source }?.id
-            ?: DEFAULT_SOURCE
+        // choice may shape the URL, never an arbitrary
+        // path another build or a corrupt store left. The
+        // repo is the choice's download repo, which for
+        // Russia is Loyalsoldier, not its stored id.
+        val known = SOURCES.first { it.id == resolveSourceId(source) }.downloadRepo
         return listOf(
             FILE_NAMES[0] to
                 "https://github.com/$known/releases/latest/download/${FILE_NAMES[0]}",

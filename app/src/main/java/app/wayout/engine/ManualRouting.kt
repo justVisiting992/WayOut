@@ -228,8 +228,8 @@ object ManualRouting {
     // that is a distinct warning, never a silent keep and
     // never a refusal of a category that may exist.
     private val KNOWN_GEO_CATEGORIES = setOf(
-        "private", "cn", "ir", "google",
-        "category-ads-all", "category-ir",
+        "private", "cn", "ir", "ru", "google",
+        "category-ads-all", "category-ir", "category-ru",
     )
 
     /**

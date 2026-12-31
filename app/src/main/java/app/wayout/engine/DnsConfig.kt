@@ -142,12 +142,15 @@ object DnsConfig {
         routingActive: Boolean,
         manualDomains: List<String> = emptyList(),
         privateManualDomains: List<String> = emptyList(),
+        preset: RoutingRules.Preset = RoutingRules.Preset.IRAN,
     ): JsonObject =
-        if (manualDomains.isEmpty() && privateManualDomains.isEmpty()) {
+        if (manualDomains.isEmpty() && privateManualDomains.isEmpty() &&
+            preset == RoutingRules.Preset.IRAN
+        ) {
             if (routingActive) dnsSectionActive else dnsSectionOff
         } else {
             buildDnsSectionUncached(
-                routingActive, manualDomains, privateManualDomains,
+                routingActive, manualDomains, privateManualDomains, preset,
             )
         }
 
@@ -155,6 +158,7 @@ object DnsConfig {
         routingActive: Boolean,
         manualDomains: List<String>,
         privateManualDomains: List<String>,
+        preset: RoutingRules.Preset = RoutingRules.Preset.IRAN,
     ): JsonObject = buildJsonObject {
         // Private names stay out of the FakeDNS and domestic
         // scopes and ride the localhost scope below.
@@ -164,7 +168,7 @@ object DnsConfig {
         // scope. Scopes bounded at the manual cap, preset
         // scopes included in the count.
         val presetDomains = if (routingActive) {
-            RoutingRules.directDomains()
+            RoutingRules.directDomains(preset)
                 .filter { !ManualRouting.isPrivateDomainScope(it) }
         } else {
             emptyList()

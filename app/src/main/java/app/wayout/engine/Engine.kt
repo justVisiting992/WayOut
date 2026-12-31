@@ -1148,10 +1148,21 @@ object Engine {
      * Engine initiates and on entry death. Evidence captured
      * before a phase (list fetch, batch, refill, serve,
      * witnesses) defers when any of these moved, instead of
-     * condemning whatever combination stands afterwards. A
-     * core-internal respawn onto the identical combination
-     * under the identical network cannot be told apart here;
-     * the witnesses then judge the road that stands.
+     * condemning whatever combination stands afterwards.
+     * The core also reconnects and revalidates inside one
+     * process, bumping no Engine counter: the tunnel
+     * validation count the supervisor publishes is that
+     * incarnation generation, captured here and rechecked
+     * in bindingBound, so evidence from before a
+     * revalidation never condemns the incarnation standing
+     * after it (2026-12-31 log: revalidated, ghost verdict
+     * two seconds later on the previous incarnation). A
+     * tunnel death with no revalidation after it is the
+     * same incarnation dying and does not unbind; the list
+     * road condemns on exactly that death. A reconnect
+     * that never prints a validation line cannot be told
+     * apart here; the evidence age bound in bindingBound
+     * still limits how old a shape may condemn.
      */
     private val entrySpawnGen = AtomicInteger(0)
 
@@ -1161,16 +1172,25 @@ object Engine {
         val sessionGen: Int,
         val ownershipEpoch: Int,
         val entrySpawnGen: Int,
+        val tunnelDeaths: Int = 0,
+        val tunnelValidations: Int = 0,
     )
 
     private fun captureSpawn(gen: Int): SpawnCapture? {
         val combo = AetherSupervisor.currentCombination() ?: return null
+        // Incarnation counts read last: a revalidation
+        // between the combination read and here belongs to
+        // the road the phase is about to judge, and any
+        // revalidation after this read unbinds the phase.
+        val (deaths, validations) = AetherSupervisor.tunnelDeathEvidence()
         return SpawnCapture(
             combination = combo,
             networkKey = AetherSupervisor.networkKey,
             sessionGen = gen,
             ownershipEpoch = ownershipEpoch.get(),
             entrySpawnGen = entrySpawnGen.get(),
+            tunnelDeaths = deaths,
+            tunnelValidations = validations,
         )
     }
 
@@ -1203,6 +1223,12 @@ object Engine {
         // serve binding captured before the serve may cross
         // that one move, never a spawn or combination move.
         val allowEpochMove: Boolean = false,
+        // When the zero shape completed: batch completion
+        // for batch and serve bindings, phase start for a
+        // binding captured before its phase ran. Read by
+        // bindingBound against the evidence age bound; a
+        // missing stamp never condemns.
+        val evidenceAtMs: Long = 0L,
     ) {
         val evidence: GhostEntryGuard.Evidence?
             get() = capture?.let {
@@ -1213,6 +1239,8 @@ object Engine {
                     ownershipEpoch = it.ownershipEpoch,
                     strongZeroShape = strongZeroShape,
                     proved = proved,
+                    tunnelValidations = it.tunnelValidations,
+                    evidenceAtMs = evidenceAtMs,
                 )
             }
     }
@@ -1233,10 +1261,30 @@ object Engine {
         tested = tested,
         poolSize = poolSize,
         soleExact = soleExact,
+        evidenceAtMs = nowMs(),
     )
 
-    private fun bindingBound(binding: GhostBinding?): Boolean =
-        binding != null && spawnBound(binding.capture, binding.allowEpochMove)
+    /**
+     * A ghost binding stands only while every ground it was
+     * gathered on stands: spawn, combination, network and
+     * epoch through spawnBound, the tunnel incarnation
+     * through the validation count, and the shape itself
+     * inside the evidence age bound. A core-internal
+     * revalidation or an aged batch defers here, before
+     * witnesses burn and before condemnation, instead of
+     * replacing an entry on the previous incarnation's
+     * evidence. Fresh evidence on the standing incarnation
+     * condemns exactly as before.
+     */
+    private fun bindingBound(binding: GhostBinding?): Boolean {
+        if (binding == null) return false
+        val capture = binding.capture ?: return false
+        if (!spawnBound(capture, binding.allowEpochMove)) return false
+        val (_, validations) = AetherSupervisor.tunnelDeathEvidence()
+        return GhostEntryGuard.incarnationBound(
+            capture.tunnelValidations, validations,
+        ) && GhostEntryGuard.evidenceFresh(binding.evidenceAtMs, nowMs())
+    }
 
     /**
      * Immutable evidence of one checked batch or spare refill.
@@ -1275,6 +1323,10 @@ object Engine {
             tested = tested,
             poolSize = poolSize,
             soleExact = soleExact,
+            // The batch completion stamp is the evidence
+            // age bindingBound judges; it was written and
+            // never read before the stale-evidence fix.
+            evidenceAtMs = completedAtMs,
         )
         companion object {
             fun empty(kind: String) = BatchEvidence(kind = kind)
@@ -1816,6 +1868,16 @@ object Engine {
                 "strongZeroShape" to binding.strongZeroShape.toString(),
                 "bound" to boundNow.toString(),
                 "spawnGen" to (capture?.entrySpawnGen?.toString() ?: "-1"),
+                "evidenceAgeMs" to if (binding.evidenceAtMs > 0L) {
+                    (nowMs() - binding.evidenceAtMs).toString()
+                } else {
+                    "-1"
+                },
+                "tunnelValidations" to
+                    (capture?.tunnelValidations?.toString() ?: "-1"),
+                "tunnelValidationsNow" to
+                    AetherSupervisor.tunnelDeathEvidence().second.toString(),
+                "tunnelDeaths" to (capture?.tunnelDeaths?.toString() ?: "-1"),
                 "entryLegs" to result.entryLegs,
                 "outside" to outsideLeg,
                 "outsideMs" to (outside?.latencyMs?.toString() ?: "-1"),
@@ -2798,9 +2860,9 @@ object Engine {
     /** Settings saved while a session runs: say plainly when they land (slice 3). */
     fun narrateSettingsSaved() {
         if (phase == Phase.CONNECTED || phase == Phase.PROVING) {
-            narrate("Settings saved, network changes apply on next connection", StepKind.STATE)
+            narrate("Settings saved, network changes apply at the next connection rebuild", StepKind.STATE)
         } else if (phase != Phase.OFF && phase != Phase.FAILED) {
-            narrate("Settings saved, network changes apply on next connection", StepKind.STATE)
+            narrate("Settings saved, network changes apply at the next connection rebuild", StepKind.STATE)
         }
     }
 
@@ -2946,7 +3008,7 @@ object Engine {
      * that had greeted and validated. An HTTP answer, even
      * an unusable one, is not this: the tunnel carried it.
      * Prepare reads it with the tunnel-death evidence to
-     * condemn the carrier and flip, h2 to h3 STUN, instead
+     * condemn the carrier and flip, h2 to h3, instead
      * of failing No list beside a greeted tunnel (device
      * log 2026-12-16, first run, no cache).
      */
@@ -5572,16 +5634,24 @@ object Engine {
         // until the user picks again.
         val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .safeString(KEY_GEO_SOURCE, GeoAssets.DEFAULT_SOURCE)
-        return stored?.takeIf { id -> GeoAssets.SOURCES.any { it.id == id } }
-            ?: GeoAssets.DEFAULT_SOURCE
+        // The removed Global row's stored id resolves to the
+        // Iran default here, the preset it actually ran; the
+        // stored value itself is left alone until the user
+        // picks again, and nothing else is cleared.
+        return GeoAssets.resolveSourceId(stored)
     }
 
     fun setGeoSource(context: Context, source: String) {
-        val stored = source.takeIf { id -> GeoAssets.SOURCES.any { it.id == id } }
-            ?: GeoAssets.DEFAULT_SOURCE
+        val stored = GeoAssets.resolveSourceId(source)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_GEO_SOURCE, stored).apply()
-        LivingLog.log("APP", "routing data source changed", mapOf("source" to stored))
+        LivingLog.log(
+            "APP", "routing data source changed",
+            mapOf(
+                "source" to stored,
+                "preset" to GeoAssets.presetFor(stored).id,
+            ),
+        )
     }
 
     fun geoUpdatedAt(context: Context): Long =
@@ -6372,7 +6442,7 @@ object Engine {
                 // SOCKS dial or body failure through the
                 // validated tunnel, condemns this carrier
                 // road exactly as a zero-answer selection
-                // round does: flip carrier, h2 to h3 STUN
+                // round does: flip carrier, h2 to h3
                 // here, and fetch again, bounded by the
                 // incident rounds. First run is the case:
                 // no cache, h2 greets, the edge blackholes
@@ -7419,7 +7489,12 @@ object Engine {
                 serveCapture.combination != fillCapture.combination ||
                 serveCapture.networkKey != fillCapture.networkKey ||
                 serveCapture.entrySpawnGen != fillCapture.entrySpawnGen ||
-                serveCapture.ownershipEpoch != fillCapture.ownershipEpoch)
+                serveCapture.ownershipEpoch != fillCapture.ownershipEpoch ||
+                // A revalidation between refill and serve
+                // puts the serve on a new incarnation; the
+                // refill shape belongs to the previous one.
+                serveCapture.tunnelValidations !=
+                fillCapture.tunnelValidations)
         ) {
             return GhostClassification(
                 GhostEntryGuard.Verdict.DEFER, null, null,
@@ -7435,6 +7510,9 @@ object Engine {
             poolSize = fill.poolSize,
             soleExact = fill.soleExact,
             allowEpochMove = true,
+            // The refill completion stamp ages the shape;
+            // the serve proof failure does not refresh it.
+            evidenceAtMs = fill.completedAtMs,
         )
         if (!fill.batchRan || (!fill.strongZeroShape && fill.proved == 0)) {
             return GhostClassification(
@@ -7445,6 +7523,12 @@ object Engine {
         if (fill.proved > 0) {
             return GhostClassification(
                 GhostEntryGuard.Verdict.ENTRY_ALIVE, null, binding,
+            )
+        }
+        if (!bindingBound(binding)) {
+            return GhostClassification(
+                GhostEntryGuard.Verdict.DEFER, null, binding,
+                deferReason = "stale-evidence",
             )
         }
         val witness = entryAliveWitnessDetail()
@@ -8041,6 +8125,23 @@ object Engine {
         return added > 0 && !condemnedStanding
     }
 
+    /**
+     * Bridge failure signal latch, pure: the first frozen
+     * or dead verdict signals at once, then the same
+     * standing verdict re-signals at most once per Mullvad
+     * ping timeout, so a listener that could not act is
+     * not stranded silent and a frozen bridge never probes
+     * and logs every one-second watcher tick. Both bridges
+     * set the latch; only the verdict differs, Zeptun
+     * signals the Hev switch, Hev logs and judges ping-only
+     * with no switch to signal. Counter movement and a
+     * bridge change clear the latch in the watcher loop.
+     */
+    internal fun bridgeSignalDueAt(
+        signalled: Boolean,
+        lastSignalMs: Long,
+        nowMs: Long,
+    ): Boolean = !signalled || nowMs - lastSignalMs >= PING_TIMEOUT_MS
 
     // ---------------------------------------------------------- stall watcher
     // Copied from Mullvad iOS TunnelMonitor (TunnelMonitor.swift,
@@ -10161,7 +10262,7 @@ object Engine {
         // first signal is not stranded silent forever.
         var lastBridgeSignalMs = 0L
         fun bridgeSignalDue(now: Long): Boolean =
-            !bridgeFailureSignalled || now - lastBridgeSignalMs >= PING_TIMEOUT_MS
+            bridgeSignalDueAt(bridgeFailureSignalled, lastBridgeSignalMs, now)
         var lastTickEndMs = nowMs()
         // Frozen-counter bridge watch: TUN byte counters
         // unchanged while traffic is expected and the core
@@ -10713,7 +10814,16 @@ object Engine {
                                 // movement alone logs and sets
                                 // ping-only judging, never
                                 // narrates or signals a switch
-                                // that cannot happen.
+                                // that cannot happen. The latch
+                                // is Zeptun's discipline all the
+                                // same: without it this branch
+                                // probed and logged every tick
+                                // while frozen. Counter movement
+                                // or a bridge change re-arms it,
+                                // and the standing freeze
+                                // re-logs once per ping timeout.
+                                bridgeFailureSignalled = true
+                                lastBridgeSignalMs = now
                                 frozenBlind = true
                                 LivingLog.log(
                                     "NET",
@@ -11332,6 +11442,7 @@ object Engine {
                 var verdict = GhostEntryGuard.Verdict.NO_VERDICT
                 var condemnResult: CondemnResult? = null
                 var outsideVerdict: NetworkWitness.Verdict? = null
+                var deferReason: String? = null
                 if (boundStrong) {
                     val outcome = classifyGhost(
                         gen, batch.binding(),
@@ -11341,6 +11452,7 @@ object Engine {
                     )
                     verdict = outcome.verdict
                     outsideVerdict = outcome.outside
+                    deferReason = outcome.deferReason
                     if (verdict == GhostEntryGuard.Verdict.GHOST) {
                         condemnResult = condemnGhostCombination(
                             "watcher entry dead verdict", outcome.binding,
@@ -11374,6 +11486,7 @@ object Engine {
                     mapOf(
                         "action" to action.name,
                         "verdict" to verdict.name,
+                        "deferReason" to (deferReason ?: "none"),
                         "condemn" to (condemnResult?.name ?: "none"),
                         "boundStrong" to boundStrong.toString(),
                         "retryAttempt" to retryAttempt.toString(),
@@ -11388,10 +11501,26 @@ object Engine {
                         return
                     }
                     GhostEntryGuard.WatcherAction.DEFER -> {
-                        if (!pinnedNow) {
-                            incidentVerdicts = (incidentVerdicts - 1).coerceAtLeast(0)
+                        if (deferReason == "stale-evidence") {
+                            // The batch shape aged out or the
+                            // core revalidated after it: nobody
+                            // is condemned on that shape, and
+                            // refunding would judge the same
+                            // stale batch every verdict forever.
+                            // Fall through to the switch road,
+                            // whose fresh batch gathers shape
+                            // on the standing incarnation and
+                            // can condemn it fresh. The verdict
+                            // stays spent; the switch budget is
+                            // the incident budget.
+                            lastVerdictWasEntry = false
+                        } else {
+                            if (!pinnedNow) {
+                                incidentVerdicts =
+                                    (incidentVerdicts - 1).coerceAtLeast(0)
+                            }
+                            return
                         }
-                        return
                     }
                     GhostEntryGuard.WatcherAction.RECOVER_ENTRY -> {
                         val flip = condemnFlipAllowed(verdict, condemnResult)
@@ -15005,7 +15134,12 @@ object Engine {
                 "LIST", "built-in seed list serves now, refresh in background",
                 mapOf("bytes" to seedText.length.toString()),
             )
-            narrate("Reading cached list", StepKind.LIST)
+            // Seed truth: no cache stands on this road, so
+            // the narration names the built-in list, never
+            // a cached list that does not exist.
+            narrate(
+                "Fresh list unavailable, using built-in list", StepKind.LIST,
+            )
             staleListRefreshPending = true
             return LoadedList(seedText, ListSeed.Source.SEED)
         }

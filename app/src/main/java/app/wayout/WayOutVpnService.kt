@@ -2565,6 +2565,7 @@ class WayOutVpnService : VpnService() {
         // traffic actually rides.
         synchronized(networkLock) {
             Engine.upstreamCaps = upstreamNetwork?.let { networkCandidates[it] }
+            AetherSupervisor.pinnedUpstreamNetwork = upstreamNetwork
         }
         if (schedulePromotion) runCatching { scheduleUpstreamPromotion(gen) }
         if (!isCurrent(gen)) return
@@ -2940,6 +2941,7 @@ class WayOutVpnService : VpnService() {
         synchronized(networkLock) {
             networkCandidates.clear()
             upstreamNetwork = null
+            AetherSupervisor.pinnedUpstreamNetwork = null
             lastUpstreamNetwork = null
             upstreamCaptive = false
             promotionToken++

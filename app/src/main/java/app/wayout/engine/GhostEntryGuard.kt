@@ -365,13 +365,63 @@ object GhostEntryGuard {
         peerCondemned(avoidance, carrier, newPeer)
 
     /**
+     * How old zero-shape evidence may be when the verdict
+     * lands. Every legitimate road is far inside this: a
+     * batch classifies at once, a fill rides one serve
+     * proof and the two witnesses, and the watcher reaches
+     * its verdict inside Mullvad's establish sequence after
+     * the batch that fed serving. Evidence older than this
+     * describes a road from minutes ago, not the road
+     * standing now, so it defers and a fresh batch judges
+     * instead of condemning on memory of a shape.
+     */
+    const val EVIDENCE_MAX_AGE_MS = 120_000L
+
+    /**
+     * Evidence timestamp freshness, pure. A missing stamp
+     * (zero or negative, the gate-busy and empty shapes)
+     * is never fresh, and a stamp from the future is a
+     * clock the caller cannot trust, so neither condemns.
+     * The boundary itself is fresh: the bound is an age
+     * limit, not a race against the exact millisecond.
+     */
+    fun evidenceFresh(evidenceAtMs: Long, nowMs: Long): Boolean =
+        evidenceAtMs > 0L && nowMs >= evidenceAtMs &&
+            nowMs - evidenceAtMs <= EVIDENCE_MAX_AGE_MS
+
+    /**
+     * Incarnation binding, pure. The core reconnects and
+     * revalidates inside one process without any Engine
+     * generation moving: the validation count the
+     * supervisor already publishes is the incarnation
+     * generation readable from Engine. Evidence gathered
+     * before a revalidation belongs to the previous
+     * incarnation, so any validation count move defers,
+     * even on the identical combination (device log
+     * 2026-12-31: revalidated, then two seconds later a
+     * ghost verdict on the previous incarnation replaced
+     * the entry). A tunnel death with no revalidation
+     * after it is the same incarnation dying, not a new
+     * one standing, so death alone never unbinds: the
+     * list road condemns on exactly that death evidence.
+     */
+    fun incarnationBound(
+        capturedValidations: Int,
+        currentValidations: Int,
+    ): Boolean = capturedValidations == currentValidations
+
+    /**
      * Evidence snapshot bound before the witnesses run: the
      * exact combination, session, network ground and
      * ownership epoch the zero shape was gathered under.
      * Witnesses take seconds; if any of these moved while
      * they ran, the verdict belongs to a road that no longer
      * stands and must defer instead of condemning whatever
-     * combination stands now.
+     * combination stands now. [tunnelValidations] is the
+     * incarnation generation at capture and [evidenceAtMs]
+     * when the shape completed; a revalidation or an aged
+     * shape unbinds it the same way, through
+     * [incarnationBound] and [evidenceFresh].
      */
     data class Evidence(
         val combination: Combination,
@@ -380,6 +430,8 @@ object GhostEntryGuard {
         val ownershipEpoch: Int,
         val strongZeroShape: Boolean,
         val proved: Int,
+        val tunnelValidations: Int = -1,
+        val evidenceAtMs: Long = 0L,
     ) {
         fun stillBound(
             currentCombination: Combination?,
@@ -388,11 +440,19 @@ object GhostEntryGuard {
             ownershipEpoch: Int,
             sessionAlive: Boolean,
             networkDown: Boolean,
+            currentValidations: Int = tunnelValidations,
+            nowMs: Long = evidenceAtMs,
         ): Boolean = sessionAlive && !networkDown &&
             currentCombination == combination &&
             sessionGen == this.sessionGen &&
             networkKey == this.networkKey &&
-            ownershipEpoch == this.ownershipEpoch
+            ownershipEpoch == this.ownershipEpoch &&
+            incarnationBound(tunnelValidations, currentValidations) &&
+            // No stamp and no clock is the legacy snapshot
+            // shape; a clock with no stamp, or a stamp aged
+            // past the bound, defers like any stale shape.
+            ((evidenceAtMs <= 0L && nowMs <= 0L) ||
+                evidenceFresh(evidenceAtMs, nowMs))
     }
 
     /**

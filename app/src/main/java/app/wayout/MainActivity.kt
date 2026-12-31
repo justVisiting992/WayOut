@@ -10777,6 +10777,12 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(DesignTokens.Space.S3), 0, dp(DesignTokens.Space.S1))
         })
+        routingBody.addView(TextView(this).startAligned().apply {
+            text = L10n.t("Iran and Russia send local sites direct. Applies on the next connection.")
+            textSize = DesignTokens.Type.Small
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, 0, 0, dp(DesignTokens.Space.S1))
+        })
         val indicators = ArrayList<TextView>()
         val sourceRows = ArrayList<LinearLayout>()
         fun markSources() {

@@ -565,36 +565,6 @@ object L10n {
             }
             "کیفیت UDP در WARP $word است: ${m.groupValues[2]}، ${m.groupValues[3]} ms، افت ${m.groupValues[4]}٪، لرزش ${m.groupValues[5]} ms"
         },
-        Regex("""Trying a better WARP road: (.+), proof within (\d+) seconds""") to { m ->
-            "Пробуем лучшую дорогу WARP: ${m.groupValues[1]}, проверка в течение ${m.groupValues[2]} секунд"
-        },
-        Regex("""Best WARP road: (.+)\. WARP UDP quality (good|fair|poor|unknown), (\d+) ms, (\d+)% loss\. Preferred protocol unchanged""") to { m ->
-            val word = when (m.groupValues[2]) {
-                "good" -> "хорошее"
-                "fair" -> "среднее"
-                "poor" -> "слабое"
-                else -> "неизвестно"
-            }
-            "Лучшая дорога WARP: ${m.groupValues[1]}. Качество UDP в WARP: $word, ${m.groupValues[3]} ms, потери ${m.groupValues[4]}%. Предпочтительный протокол не изменён"
-        },
-        Regex("""Best WARP road: (.+)\. WARP UDP quality (good|fair|poor|unknown), (\d+) ms, (\d+)% loss""") to { m ->
-            val word = when (m.groupValues[2]) {
-                "good" -> "хорошее"
-                "fair" -> "среднее"
-                "poor" -> "слабое"
-                else -> "неизвестно"
-            }
-            "Лучшая дорога WARP: ${m.groupValues[1]}. Качество UDP в WARP: $word, ${m.groupValues[3]} ms, потери ${m.groupValues[4]}%"
-        },
-        Regex("""WARP UDP quality (good|fair|poor|unknown): (.+), (\d+) ms, (\d+)% loss, jitter (\d+) ms""") to { m ->
-            val word = when (m.groupValues[1]) {
-                "good" -> "хорошее"
-                "fair" -> "среднее"
-                "poor" -> "слабое"
-                else -> "неизвестно"
-            }
-            "Качество UDP в WARP: $word: ${m.groupValues[2]}, ${m.groupValues[3]} ms, потери ${m.groupValues[4]}%, джиттер ${m.groupValues[5]} ms"
-        },
     )
 
     // Chinese dynamic sentences: counts take 个, no plural
@@ -879,6 +849,36 @@ object L10n {
             val n = m.groupValues[1]
             "Добавлены только первые $n ${ruCount(n, "ссылка", "ссылки", "ссылок")}"
         },
+        Regex("""Trying a better WARP road: (.+), proof within (\d+) seconds""") to { m ->
+            "Пробуем лучшую дорогу WARP: ${m.groupValues[1]}, проверка в течение ${m.groupValues[2]} секунд"
+        },
+        Regex("""Best WARP road: (.+)\. WARP UDP quality (good|fair|poor|unknown), (\d+) ms, (\d+)% loss\. Preferred protocol unchanged""") to { m ->
+            val word = when (m.groupValues[2]) {
+                "good" -> "хорошее"
+                "fair" -> "среднее"
+                "poor" -> "слабое"
+                else -> "неизвестно"
+            }
+            "Лучшая дорога WARP: ${m.groupValues[1]}. Качество UDP в WARP: $word, ${m.groupValues[3]} ms, потери ${m.groupValues[4]}%. Предпочтительный протокол не изменён"
+        },
+        Regex("""Best WARP road: (.+)\. WARP UDP quality (good|fair|poor|unknown), (\d+) ms, (\d+)% loss""") to { m ->
+            val word = when (m.groupValues[2]) {
+                "good" -> "хорошее"
+                "fair" -> "среднее"
+                "poor" -> "слабое"
+                else -> "неизвестно"
+            }
+            "Лучшая дорога WARP: ${m.groupValues[1]}. Качество UDP в WARP: $word, ${m.groupValues[3]} ms, потери ${m.groupValues[4]}%"
+        },
+        Regex("""WARP UDP quality (good|fair|poor|unknown): (.+), (\d+) ms, (\d+)% loss, jitter (\d+) ms""") to { m ->
+            val word = when (m.groupValues[1]) {
+                "good" -> "хорошее"
+                "fair" -> "среднее"
+                "poor" -> "слабое"
+                else -> "неизвестно"
+            }
+            "Качество UDP в WARP: $word: ${m.groupValues[2]}, ${m.groupValues[3]} ms, потери ${m.groupValues[4]}%, джиттер ${m.groupValues[5]} ms"
+        },
     )
 
     // ---------------------------------------------------------- fixed string table
@@ -1145,8 +1145,9 @@ object L10n {
         "Save settings first, then update routing data." to
             "اول تنظیمات را ذخیره کنید، بعد داده‌های مسیریابی را به‌روز کنید.",
         "Iran (FDeghy)" to "ایران (FDeghy)",
-        "Global (Loyalsoldier)" to "جهانی (Loyalsoldier)",
-        "Russia (runetfreedom)" to "روسیه (runetfreedom)",
+        "Russia (Loyalsoldier)" to "روسیه (Loyalsoldier)",
+        "Iran and Russia send local sites direct. Applies on the next connection." to
+            "ایران و روسیه سایت‌های داخلی را مستقیم می‌فرستند. از اتصال بعدی اعمال می‌شود.",
         "Manual bypass" to "دور زدن دستی",
         "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes:" to "هر خط یکی: IP، بازهٔ CIDR، دامنه یا نام SNI. پیشوندها:",
         "A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
@@ -1488,6 +1489,7 @@ object L10n {
         "Previous connection still stopping" to "اتصال قبلی هنوز در حال قطع شدن است",
         "Proving exit" to "در حال ثابت کردن خروجی",
         "Raising tunnel" to "در حال بالا آوردن تونل",
+        "Reading built-in list" to "در حال خواندن فهرست داخلی برنامه",
         "Reading cached list" to "در حال خواندن فهرست ذخیره‌شده",
         "Reconnect timed out" to "اتصال دوباره به سرانجام نرسید",
         "Routing data unavailable, routing off" to "داده‌های مسیریابی در دسترس نیست؛ مسیریابی خاموش است",
@@ -1498,8 +1500,8 @@ object L10n {
         "Saved exit not proven, staying" to "خروجی ذخیره‌شده ثابت نشد؛ همین‌جا می‌مانیم",
         "Saved exit picked for next connection" to "خروجی ذخیره‌شده برای اتصال بعدی انتخاب شد",
         "Saved exit unreadable" to "خروجی ذخیره‌شده خوانا نیست",
-        "Settings saved, network changes apply on next connection" to
-            "تنظیمات ذخیره شد؛ تغییرات شبکه از اتصال بعدی اعمال می‌شوند",
+        "Settings saved, network changes apply at the next connection rebuild" to
+            "تنظیمات ذخیره شد؛ تغییرات شبکه وقتی اتصال دوباره ساخته شود اعمال می‌شوند",
         "Subscription has no configs" to "اشتراک کانفیگی ندارد",
         "Subscription not found" to "اشتراک پیدا نشد",
         "Switch failed, staying" to "تعویض نشد؛ همین‌جا می‌مانیم",
@@ -1763,8 +1765,9 @@ object L10n {
         "Update routing data" to "更新分流数据",
         "Save settings first, then update routing data." to "请先保存设置，再更新分流数据。",
         "Iran (FDeghy)" to "伊朗（FDeghy）",
-        "Global (Loyalsoldier)" to "全球（Loyalsoldier）",
-        "Russia (runetfreedom)" to "俄罗斯（runetfreedom）",
+        "Russia (Loyalsoldier)" to "俄罗斯（Loyalsoldier）",
+        "Iran and Russia send local sites direct. Applies on the next connection." to
+            "伊朗和俄罗斯会让本地网站直连。下次连接时生效。",
         "Manual bypass" to "手动直连",
         "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes:" to "每行一条：IP、CIDR 网段、域名或 SNI 名称。可用前缀：",
         "A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
@@ -2061,6 +2064,7 @@ object L10n {
         "Previous connection still stopping" to "上一次连接仍在停止",
         "Proving exit" to "正在验证出口",
         "Raising tunnel" to "正在建立隧道",
+        "Reading built-in list" to "正在读取内置列表",
         "Reading cached list" to "正在读取缓存列表",
         "Reconnect timed out" to "重新连接超时",
         "Routing data unavailable, routing off" to "分流数据不可用，分流已关闭",
@@ -2071,7 +2075,7 @@ object L10n {
         "Saved exit not proven, staying" to "已保存出口未经验证，保持当前出口",
         "Saved exit picked for next connection" to "已选定已保存出口，下次连接使用",
         "Saved exit unreadable" to "无法读取已保存出口",
-        "Settings saved, network changes apply on next connection" to "设置已保存，网络相关更改下次连接时生效",
+        "Settings saved, network changes apply at the next connection rebuild" to "设置已保存，网络相关更改会在下次重建连接时生效",
         "Subscription has no configs" to "订阅中没有配置",
         "Subscription not found" to "未找到订阅",
         "Switch failed, staying" to "切换失败，保持当前出口",
@@ -2334,8 +2338,9 @@ object L10n {
         "Update routing data" to "Обновить данные маршрутизации",
         "Save settings first, then update routing data." to "Сначала сохраните настройки, затем обновите данные маршрутизации.",
         "Iran (FDeghy)" to "Иран (FDeghy)",
-        "Global (Loyalsoldier)" to "Глобальная (Loyalsoldier)",
-        "Russia (runetfreedom)" to "Россия (runetfreedom)",
+        "Russia (Loyalsoldier)" to "Россия (Loyalsoldier)",
+        "Iran and Russia send local sites direct. Applies on the next connection." to
+            "Иран и Россия отправляют местные сайты напрямую. Применится при следующем подключении.",
         "Manual bypass" to "Ручной обход",
         "One per line: an IP, a CIDR range, a domain or an SNI name. Prefixes:" to "По одному в строке: IP, диапазон CIDR, домен или имя SNI. Префиксы:",
         "A pasted URL or host:port is read as its host, and *.example.com covers subdomains. For an international domain, use its punycode form (xn--...). Blank lines, # comments and duplicates are fine." to
@@ -2632,6 +2637,7 @@ object L10n {
         "Previous connection still stopping" to "Предыдущее подключение ещё останавливается",
         "Proving exit" to "Подтверждение выхода",
         "Raising tunnel" to "Поднятие туннеля",
+        "Reading built-in list" to "Чтение встроенного списка",
         "Reading cached list" to "Чтение кэшированного списка",
         "Reconnect timed out" to "Время переподключения истекло",
         "Routing data unavailable, routing off" to "Данные маршрутизации недоступны, маршрутизация выключена",
@@ -2642,7 +2648,7 @@ object L10n {
         "Saved exit not proven, staying" to "Сохранённый выход не подтверждён, остаёмся",
         "Saved exit picked for next connection" to "Сохранённый выход выбран для следующего подключения",
         "Saved exit unreadable" to "Сохранённый выход не читается",
-        "Settings saved, network changes apply on next connection" to "Настройки сохранены, сетевые изменения применятся при следующем подключении",
+        "Settings saved, network changes apply at the next connection rebuild" to "Настройки сохранены, сетевые изменения применятся при следующей пересборке соединения",
         "Subscription has no configs" to "В подписке нет конфигов",
         "Subscription not found" to "Подписка не найдена",
         "Switch failed, staying" to "Переключение не удалось, остаёмся",

@@ -401,8 +401,14 @@ object CoreManager {
         // The DNS mechanism rides either way (see DnsConfig):
         // FakeDNS heads the servers in both routing states.
         val routingActive = routingEnabled && GeoAssets.allValid(coreEnvDir)
+        val routingPreset = GeoAssets.presetFor(
+            appContext?.let { Engine.geoSource(it) },
+        )
         when {
-            routingActive -> LivingLog.log("CHAIN", "routing active")
+            routingActive -> LivingLog.log(
+                "CHAIN", "routing active",
+                mapOf("preset" to routingPreset.id),
+            )
             routingEnabled -> LivingLog.log("CHAIN", "routing paused, geo data missing or corrupt")
             else -> LivingLog.log("CHAIN", "routing off")
         }
@@ -2495,6 +2501,13 @@ object CoreManager {
             ManualRouting.parse("")
         }
         val manualGeo = routingActive && includeManualGeo
+        // The preset follows the saved routing choice, read at
+        // every serving build like the manual list: a choice
+        // saved beside a live session applies at the next
+        // rebuild, never by polling beside traffic.
+        val routingPreset = GeoAssets.presetFor(
+            manualCtx?.let { Engine.geoSource(it) },
+        )
         val manualDomains = ManualRouting.directDomainScopes(manualParsed, includeGeo = manualGeo)
         val privateManualDomains =
             ManualRouting.privateDomainScopes(manualParsed, includeGeo = manualGeo)
@@ -2834,6 +2847,7 @@ object CoreManager {
                 "dns",
                 DnsConfig.buildDnsSection(
                     routingActive, manualDomains, privateManualDomains,
+                    routingPreset,
                 ),
             )
             put(
@@ -2866,7 +2880,7 @@ object CoreManager {
                             // so a guest never leaves direct here.
                             for (rule in manualRules) add(rule)
                             if (routingActive) {
-                                for (rule in RoutingRules.buildRules()) add(rule)
+                                for (rule in RoutingRules.buildRules(routingPreset)) add(rule)
                             }
                             // Explicit catch-all last: every
                             // destination no rule above claimed

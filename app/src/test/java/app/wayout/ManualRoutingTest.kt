@@ -717,7 +717,7 @@ class ManualRoutingTest {
 
     @Test
     fun rebindingGuardOrderAndLanFakeBlock() {
-        val rules = RoutingRules.buildRules().map { it.jsonObject }
+        val rules = RoutingRules.buildRules(RoutingRules.Preset.IRAN).map { it.jsonObject }
         fun indexOf(predicate: (JsonObject) -> Boolean): Int =
             rules.indexOfFirst(predicate)
         val guard = indexOf { rule ->
@@ -756,7 +756,7 @@ class ManualRoutingTest {
         assertTrue(lanIp > guard)
         // The private scope never joins the fakedns scope.
         assertFalse(
-            RoutingRules.directDomains().contains("domain:local"),
+            RoutingRules.directDomains(RoutingRules.Preset.IRAN).contains("domain:local"),
         )
         // LAN guard blocks the fake pools and the
         // translated and special ranges.

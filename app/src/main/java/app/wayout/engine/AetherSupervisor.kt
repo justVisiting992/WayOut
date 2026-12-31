@@ -4,6 +4,7 @@ package app.wayout.engine
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import java.io.File
@@ -194,12 +195,18 @@ object AetherSupervisor {
     /**
      * The two MASQUE carriers, tested equally since v0.9.14: neither
      * holds priority. H3_STUN is Patt post 266's road (masque-h3 IPv4,
-     * opener STUN): the same 2.5.4 core, --h2 dropped and --opener stun
-     * added in PattNG's buildArguments place, after the fingerprint
-     * arguments. The opener sends two ICE-style STUN binding requests
-     * on the UDP flow before the QUIC handshake, so a firewall that
-     * drops an unrecognised UDP flow after a dozen packets lets the
-     * whole flow through (CluvexStudio Aether docs, Openers). Which
+     * opener auto since Arman's order 2026-12-31): the same 2.5.4
+     * core, --h2 dropped and --opener auto added in PattNG's
+     * buildArguments place, after the fingerprint arguments. Auto is
+     * Aether's two-candidate opener (opener.rs): STUN plus a QUIC v2
+     * bait packet first, then bait without STUN, and the scan adopts
+     * what answers. The STUN half sends two ICE-style binding
+     * requests on the UDP flow before the QUIC handshake, so a
+     * firewall that drops an unrecognised UDP flow after a dozen
+     * packets lets the whole flow through (CluvexStudio Aether docs,
+     * Openers); the bait half covers roads where STUN alone does not
+     * open the flow. The enum name stays H3_STUN: it is the learned
+     * store's carrier key, and renaming it would orphan memory. Which
      * carrier leads a start comes from evidence only: a ghost escape
      * lead, the other carrier after a condemned one, the network's
      * last RX-proven carrier, else an even split by network key. Patt
@@ -208,6 +215,211 @@ object AetherSupervisor {
      */
     enum class Carrier(val type: String) {
         H2("h2"), H3_STUN("h3-stun"), WG("wg"),
+    }
+
+    /**
+     * Whether WireGuard takes the lead of this start.
+     * Explicit preferred WireGuard always leads. A learned
+     * WireGuard road leads an automatic start (Arman's
+     * order 2026-12-31, his MCI log that evening: manual
+     * WireGuard proved in about 2 s and committed under
+     * the RX gate, then Automatic ignored it and struggled
+     * about 2 minutes through MASQUE ghosts): the last
+     * RX-proven carrier on this network is WireGuard and
+     * its winner stands. It never overrides an explicit
+     * preferred MASQUE protocol, a ghost escape lead, a
+     * condemned-road restart, or a gaming candidate-only
+     * tournament, and a WireGuard road ghost-demoted on
+     * both families does not insist. Failure falls
+     * through to the MASQUE order under the same capped
+     * budget as preferred WireGuard; memory is demoted
+     * only by the standing ghost rules, never deleted.
+     */
+    internal fun wireGuardLeadDecision(
+        preferredCarrier: Carrier?,
+        escapeLeadCarrier: Carrier?,
+        forgetRememberedGateway: Boolean,
+        candidateOnlyCarrier: Carrier?,
+        lastCarrier: Carrier?,
+        hasWireGuardWinner: Boolean,
+        wireGuardDemotedBothFamilies: Boolean,
+    ): Boolean {
+        if (preferredCarrier == Carrier.WG) return true
+        if (preferredCarrier != null) return false
+        if (escapeLeadCarrier != null) return false
+        if (forgetRememberedGateway) return false
+        if (candidateOnlyCarrier != null) return false
+        if (wireGuardDemotedBothFamilies) return false
+        return lastCarrier == Carrier.WG && hasWireGuardWinner
+    }
+
+    /**
+     * Which MASQUE carrier leads a start, pure for tests.
+     * A fresh start keeps the standing order: an explicit
+     * preferred MASQUE protocol first, then a ghost escape
+     * lead, then the flip away from a condemned carrier,
+     * then the last RX-proven MASQUE carrier, then network
+     * key parity. One precedence stands above preference:
+     * when ghost evidence aims the escape at the other
+     * carrier, or the condemned carrier is the preferred
+     * one, the escape carrier leads and the condemned
+     * preferred road no longer puts its next same-carrier
+     * combination in front of the escape. A peer escape
+     * aimed back at the preferred carrier itself is not
+     * that case: same-carrier peer progression stands.
+     */
+    internal fun masqueLeadCarrier(
+        preferredCarrier: Carrier?,
+        escapeLeadCarrier: Carrier?,
+        condemnedCarrier: Carrier?,
+        lastMasqueCarrier: Carrier?,
+        parityEven: Boolean,
+    ): Carrier {
+        val preferredMasque = preferredCarrier?.takeIf { it != Carrier.WG }
+        val escapeMasque = escapeLeadCarrier?.takeIf { it != Carrier.WG }
+        if (escapeMasque != null && escapeMasque != preferredMasque) {
+            return escapeMasque
+        }
+        if (preferredMasque != null && escapeMasque == null &&
+            condemnedCarrier == preferredMasque
+        ) {
+            return if (preferredMasque == Carrier.H2) Carrier.H3_STUN else Carrier.H2
+        }
+        if (preferredMasque != null) return preferredMasque
+        if (escapeMasque != null) return escapeMasque
+        if (condemnedCarrier == Carrier.H2) return Carrier.H3_STUN
+        if (condemnedCarrier == Carrier.H3_STUN) return Carrier.H2
+        if (lastMasqueCarrier != null) return lastMasqueCarrier
+        return if (parityEven) Carrier.H2 else Carrier.H3_STUN
+    }
+
+    /**
+     * Whether the preferred MASQUE lead combinations run
+     * whole before the interleaved rotation, pure for
+     * tests. Fresh starts and a same-carrier peer escape
+     * keep the block first, the user's preference ruling.
+     * A ghost escape aimed at the other carrier, or a
+     * condemned-road restart condemning the preferred
+     * carrier itself, drops the block: the interleaved
+     * rotation then leads with the escape carrier and the
+     * preferred road follows attempt by attempt, never
+     * three same-carrier combinations ahead of the escape.
+     */
+    internal fun preferredLeadBlockFirst(
+        preferredCarrier: Carrier?,
+        escapeLeadCarrier: Carrier?,
+        condemnedCarrier: Carrier?,
+    ): Boolean {
+        val preferredMasque = preferredCarrier?.takeIf { it != Carrier.WG }
+            ?: return false
+        val escapeMasque = escapeLeadCarrier?.takeIf { it != Carrier.WG }
+        if (escapeMasque != null) return escapeMasque == preferredMasque
+        return condemnedCarrier != preferredMasque
+    }
+
+    /**
+     * The last RX-proven MASQUE carrier on this network,
+     * pure for tests: the learned store's last carrier
+     * when it is MASQUE, else the MASQUE winner committed
+     * most recently (a WireGuard winner committed after
+     * both must not erase which MASQUE road proved last),
+     * else null when no MASQUE road ever proved here.
+     * Winner stamps of zero are old-store winners; a lone
+     * winner still names its carrier, and a tie reads h2,
+     * the same fallback the escape aim uses with none.
+     */
+    internal fun lastProvenMasqueCarrier(
+        lastCarrier: Carrier?,
+        h2WinnerAtMs: Long?,
+        h3WinnerAtMs: Long?,
+    ): Carrier? {
+        if (lastCarrier == Carrier.H2 || lastCarrier == Carrier.H3_STUN) {
+            return lastCarrier
+        }
+        if (h2WinnerAtMs == null && h3WinnerAtMs == null) return null
+        if (h3WinnerAtMs == null) return Carrier.H2
+        if (h2WinnerAtMs == null) return Carrier.H3_STUN
+        return if (h3WinnerAtMs > h2WinnerAtMs) Carrier.H3_STUN else Carrier.H2
+    }
+
+    /**
+     * The escape lead this start actually aims at, pure
+     * for tests. Engine aims a WireGuard name ghost at h2
+     * by a hardcoded flip, because WireGuard has no other
+     * carrier to flip to; that aim is re-aimed here, where
+     * the learned store lives, at the last proven MASQUE
+     * carrier, falling back to h2 when none proved. The
+     * re-aim fires only when the incident's avoidance
+     * names a condemned WireGuard name and no MASQUE
+     * combination at all: a MASQUE ghost in the same
+     * incident means the standing h2 aim may be that
+     * ghost's own flip or peer progression, and guessing
+     * over it could lead back onto a condemned road.
+     * Every other aim stands exactly as Engine sent it.
+     */
+    internal fun effectiveEscapeLeadCarrier(
+        escapeLeadCarrier: Carrier?,
+        avoidance: GhostEntryGuard.Avoidance,
+        lastProvenMasque: Carrier?,
+    ): Carrier? {
+        if (escapeLeadCarrier != Carrier.H2) return escapeLeadCarrier
+        val wireGuardNameCondemned = avoidance.condemnedNames.any {
+            it.carrier == Carrier.WG.type
+        }
+        if (!wireGuardNameCondemned) return escapeLeadCarrier
+        if (avoidance.exact.any { it.carrier != Carrier.WG.type }) {
+            return escapeLeadCarrier
+        }
+        return lastProvenMasque ?: Carrier.H2
+    }
+
+    /**
+     * Quick-rotation fingerprint pairing, pure for tests:
+     * each carrier walks its own learned fingerprint
+     * order, paired by rotation place. The other carrier
+     * never inherits the lead carrier's order, so a shape
+     * learned on h3 leads the h3 quick attempts even when
+     * h2 leads the start, and the reverse. Both orders
+     * are the same rotation permuted, so places line up;
+     * a shorter other order holds its last shape rather
+     * than borrowing the lead carrier's.
+     */
+    internal fun <T> quickRotationFingerprints(
+        leadOrder: List<T>,
+        otherOrder: List<T>,
+    ): List<Pair<T, T>> = leadOrder.mapIndexed { index, fingerprint ->
+        fingerprint to (
+            otherOrder.getOrNull(index) ?: otherOrder.lastOrNull() ?: fingerprint
+            )
+    }
+
+    /** Which networks the forced-family route gate may read. */
+    internal enum class RouteGateScope {
+        PINNED_UPSTREAM, ACTIVE_NETWORK, ALL_NETWORKS,
+    }
+
+    /**
+     * Route gate scope, pure for tests. A pinned upstream
+     * is the only road the entry can ride while the VPN
+     * service holds the pin, so only its routes open a
+     * forced family. With no pin (proxy mode, no TUN) the
+     * spawn follows the system default network, so a
+     * known non-VPN active network alone decides. Only
+     * when neither is known, the active network being a
+     * VPN whose upstream nobody published or no default
+     * standing at all, does the gate keep its old
+     * all-networks read rather than closing every forced
+     * road on missing information.
+     */
+    internal fun routeGateScope(
+        pinnedUpstreamPresent: Boolean,
+        activeNetworkPresent: Boolean,
+        activeNetworkNonVpn: Boolean,
+    ): RouteGateScope = when {
+        pinnedUpstreamPresent -> RouteGateScope.PINNED_UPSTREAM
+        activeNetworkPresent && activeNetworkNonVpn ->
+            RouteGateScope.ACTIVE_NETWORK
+        else -> RouteGateScope.ALL_NETWORKS
     }
 
     /**
@@ -954,16 +1166,44 @@ object AetherSupervisor {
      * point defaults can carry no gateway and are still
      * the road out. No such route, no forced attempt on
      * that family: the spawn could only hunt a road the
-     * device does not have. One walk per start, at plan
-     * build; any failure reads as no forced road and the
-     * standing MASQUE rotation runs exactly as before.
+     * device does not have. The walk is scoped by
+     * [routeGateScope]: the pinned upstream alone while
+     * the VPN service holds a pin, else the system
+     * default network when it is a known non-VPN road,
+     * else every network as before. A family route on
+     * some other network the spawn cannot ride, cellular
+     * v6 behind v4-only Wi-Fi, no longer opens a forced
+     * attempt that could only hunt a road the pinned or
+     * default network does not have. One walk per start,
+     * at plan build; any failure reads as no forced road
+     * and the standing MASQUE rotation runs exactly as
+     * before. The scope rides back for the plan log, so
+     * a device log names which road judged the gate.
      */
-    private fun globalRouteFamilies(context: Context): Set<IpFamily> =
+    private fun globalRouteFamilies(
+        context: Context,
+    ): Pair<Set<IpFamily>, RouteGateScope> =
         runCatching {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
-                as? ConnectivityManager ?: return@runCatching emptySet()
+                as? ConnectivityManager
+                ?: return@runCatching emptySet<IpFamily>() to
+                    RouteGateScope.ALL_NETWORKS
+            val pinned = pinnedUpstreamNetwork
+            val active = cm.activeNetwork
+            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+            val scope = routeGateScope(
+                pinnedUpstreamPresent = pinned != null,
+                activeNetworkPresent = active != null,
+                activeNetworkNonVpn = activeCaps != null &&
+                    !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            )
+            val networks = when (scope) {
+                RouteGateScope.PINNED_UPSTREAM -> listOfNotNull(pinned)
+                RouteGateScope.ACTIVE_NETWORK -> listOfNotNull(active)
+                RouteGateScope.ALL_NETWORKS -> cm.allNetworks.toList()
+            }
             val families = HashSet<IpFamily>()
-            for (network in cm.allNetworks) {
+            for (network in networks) {
                 val caps = cm.getNetworkCapabilities(network) ?: continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
@@ -979,8 +1219,8 @@ object AetherSupervisor {
                     }
                 }
             }
-            families
-        }.getOrDefault(emptySet())
+            families to scope
+        }.getOrDefault(emptySet<IpFamily>() to RouteGateScope.ALL_NETWORKS)
 
     // "[+] masque exit: <ip>, IR via FRA, 2400ms to cloudflare, warp on"
     // The WireGuard road prints the same exitloc shape under
@@ -1061,17 +1301,26 @@ object AetherSupervisor {
      * this start: its lead attempts run first under the
      * existing evidence cuts (WireGuard capped at 45 s an
      * attempt), then every other road follows as fallback,
-     * forced-family and WireGuard included.
+     * forced-family and WireGuard included. The one
+     * exception is ghost evidence against the preferred
+     * road itself: an escape aimed at the other carrier
+     * leads, and the preferred road follows in the
+     * interleaved rotation instead of putting its next
+     * same-carrier combination ahead of the escape.
      * [candidateOnlyCarrier] is the gaming automatic search road:
      * only that carrier's lead and forced-family plans
      * stand, remembered gateways first, ghost avoidance
      * whole, under [totalBudgetMs] instead of the standing
      * total bound, so one tournament candidate can never
      * burn the full rotation. Null keeps the
-     * standing order exactly: MASQUE both-family lead and
-     * quick rotation first at unchanged speed, forced
-     * v4/v6 after it, WireGuard v6 then v4, deep MASQUE
-     * last. Avoidance still filters every plan, preferred
+     * standing order, with one learned exception: when
+     * the last RX-proven carrier on this network is
+     * WireGuard, its capped lead runs first and the
+     * MASQUE order follows as fallback. Otherwise MASQUE
+     * both-family lead and quick rotation first at
+     * unchanged speed, forced v4/v6 after it, WireGuard
+     * v6 then v4, deep MASQUE last. Avoidance still
+     * filters every plan, preferred
      * included, so preference never re-enters a condemned
      * name or peer.
      */
@@ -1296,41 +1545,61 @@ object AetherSupervisor {
         // by attempt with identical budgets and evidence
         // windows.
         //
-        // WireGuard never takes the normal lead, even when
-        // it was the last proven carrier: the standing
-        // MASQUE both-family lead keeps its exact speed,
-        // and WG is reached after the lead and quick
-        // rotation and the forced-family roads, remembered
-        // WG peers first inside its own phase. Only an
-        // explicit preferred WG, or a ghost escape aimed at
-        // WG, leads with it, capped so the fallback is
-        // never slowed by a full-budget burn.
+        // WireGuard leads only on evidence or order: an
+        // explicit preferred WG, a ghost escape aimed at
+        // WG, or the learned road, the last RX-proven
+        // carrier on this network being WG with its winner
+        // standing (Arman's order 2026-12-31). Learned WG
+        // never overrides an explicit preferred MASQUE
+        // protocol, an escape lead, a condemned restart or
+        // a gaming candidate tournament. Every WG lead is
+        // capped so the MASQUE fallback is never slowed by
+        // a full-budget burn, and failure falls through to
+        // the standing MASQUE order, memory intact.
         val condemnedCarrier = if (forgetRememberedGateway) carrierBeforeStop else null
         val lastMasqueCarrier = learned?.lastCarrier
             ?.takeIf { it == Carrier.H2 || it == Carrier.H3_STUN }
-        val leadCarrier = when {
-            preferredCarrier != null && preferredCarrier != Carrier.WG ->
-                preferredCarrier
-            // Ghost escape lead (GhostEntryGuard): peer escape
-            // keeps the ghost carrier first, name condemnation
-            // flips. It outranks the generic flip below, which
-            // oscillated back to remembered ghosts.
-            escapeLeadCarrier != null && escapeLeadCarrier != Carrier.WG ->
-                escapeLeadCarrier
-            condemnedCarrier == Carrier.H2 -> Carrier.H3_STUN
-            condemnedCarrier == Carrier.H3_STUN -> Carrier.H2
-            lastMasqueCarrier != null -> lastMasqueCarrier
-            (startNetworkKey?.hashCode() ?: 0) % 2 == 0 -> Carrier.H2
-            else -> Carrier.H3_STUN
-        }
+        // A WireGuard name ghost arrives aimed at h2 by
+        // Engine's hardcoded flip; re-aim it at the last
+        // proven MASQUE carrier here, where the learned
+        // store lives. Every other aim stands as sent.
+        val effectiveEscapeLead = effectiveEscapeLeadCarrier(
+            escapeLeadCarrier = escapeLeadCarrier,
+            avoidance = avoidance,
+            lastProvenMasque = lastProvenMasqueCarrier(
+                lastCarrier = learned?.lastCarrier,
+                h2WinnerAtMs = learned?.winnerFor(Carrier.H2)?.learnedAtMs,
+                h3WinnerAtMs = learned?.winnerFor(Carrier.H3_STUN)?.learnedAtMs,
+            ),
+        )
+        // Ghost escape lead (GhostEntryGuard): peer escape
+        // keeps the ghost carrier first, name condemnation
+        // flips. It outranks the generic condemned flip,
+        // which oscillated back to remembered ghosts, and
+        // an escape aimed at the other carrier outranks a
+        // preferred MASQUE protocol whose road just
+        // ghosted: preference leads fresh starts, never
+        // the next same-carrier combination ahead of the
+        // escape. See masqueLeadCarrier.
+        val leadCarrier = masqueLeadCarrier(
+            preferredCarrier = preferredCarrier,
+            escapeLeadCarrier = effectiveEscapeLead,
+            condemnedCarrier = condemnedCarrier,
+            lastMasqueCarrier = lastMasqueCarrier,
+            parityEven = (startNetworkKey?.hashCode() ?: 0) % 2 == 0,
+        )
         val otherCarrier =
             if (leadCarrier == Carrier.H2) Carrier.H3_STUN else Carrier.H2
-        val wireGuardLeads = preferredCarrier == Carrier.WG ||
-            (preferredCarrier == null && escapeLeadCarrier == Carrier.WG)
+        val preferredBlockFirst = preferredLeadBlockFirst(
+            preferredCarrier = preferredCarrier,
+            escapeLeadCarrier = effectiveEscapeLead,
+            condemnedCarrier = condemnedCarrier,
+        )
         // Route gates, read once at plan build: a forced
         // family with no global non-TUN default route of
-        // that family is not planned at all.
-        val routeFamilies = globalRouteFamilies(context)
+        // that family on the scoped road (pinned upstream,
+        // else the default network) is not planned at all.
+        val (routeFamilies, routeGateScopeUsed) = globalRouteFamilies(context)
         val hasV4Route = IpFamily.V4 in routeFamilies
         val hasV6Route = IpFamily.V6 in routeFamilies
         fun routeOpen(family: IpFamily): Boolean =
@@ -1371,6 +1640,19 @@ object AetherSupervisor {
             ghostsFor(carrier), sni ?: "", fingerprint?.type ?: "",
             nowMs, family.flag,
         )
+        val wireGuardLeads = wireGuardLeadDecision(
+            preferredCarrier = preferredCarrier,
+            escapeLeadCarrier = effectiveEscapeLead,
+            forgetRememberedGateway = forgetRememberedGateway,
+            candidateOnlyCarrier = candidateOnlyCarrier,
+            lastCarrier = learned?.lastCarrier,
+            hasWireGuardWinner = learned?.winnerFor(Carrier.WG) != null,
+            wireGuardDemotedBothFamilies =
+                planNameDemoted(Carrier.WG, null, null, IpFamily.V6) &&
+                    planNameDemoted(Carrier.WG, null, null, IpFamily.V4),
+        ) || (preferredCarrier == null && effectiveEscapeLead == Carrier.WG)
+        val learnedWireGuardLead = wireGuardLeads &&
+            preferredCarrier == null && effectiveEscapeLead == null
         for (carrier in Carrier.values()) {
             if (nameDemoted(carrier)) {
                 LivingLog.log(
@@ -1582,13 +1864,24 @@ object AetherSupervisor {
                 addPlan(leadCarrier, leadA[i].first, leadA[i].second, 0, LEAD_ATTEMPT_BUDGET_MS)
                 addPlan(otherCarrier, leadB[i].first, leadB[i].second, 0, LEAD_ATTEMPT_BUDGET_MS)
             }
-            for (fingerprint in fingerprintsFor(leadCarrier)) {
-                val snisA = snisFor(leadCarrier)
-                val snisB = snisFor(otherCarrier)
+            // Quick rotation: each carrier walks its own
+            // learned fingerprint order, paired by rotation
+            // place, so the other carrier's quick attempts
+            // lead with the shape learned on that carrier,
+            // never the lead carrier's shape order.
+            val snisA = snisFor(leadCarrier)
+            val snisB = snisFor(otherCarrier)
+            for ((fingerprint, otherFingerprint) in quickRotationFingerprints(
+                fingerprintsFor(leadCarrier),
+                fingerprintsFor(otherCarrier),
+            )) {
                 for (i in snisA.indices) {
                     addPlan(leadCarrier, fingerprint, snisA[i], 0, LEAD_ATTEMPT_BUDGET_MS)
                     if (i < snisB.size) {
-                        addPlan(otherCarrier, fingerprint, snisB[i], 0, LEAD_ATTEMPT_BUDGET_MS)
+                        addPlan(
+                            otherCarrier, otherFingerprint, snisB[i],
+                            0, LEAD_ATTEMPT_BUDGET_MS,
+                        )
                     }
                 }
             }
@@ -1681,11 +1974,15 @@ object AetherSupervisor {
                 addWireGuard(LEAD_ATTEMPT_BUDGET_MS)
                 addDeepMasque()
             }
-            preferredCarrier != null -> {
+            preferredCarrier != null && preferredBlockFirst -> {
                 // Preferred MASQUE lead attempts first,
                 // whole, under the lead evidence cuts; the
                 // interleaved rotation then deduplicates
-                // them and every other road follows.
+                // them and every other road follows. A
+                // ghost-condemned preferred road never takes
+                // this branch: preferredBlockFirst is false
+                // then, and the else rotation leads with
+                // the escape carrier instead.
                 for (combo in leadCombos(preferredCarrier)) {
                     addPlan(
                         preferredCarrier, combo.first, combo.second,
@@ -1710,8 +2007,12 @@ object AetherSupervisor {
                 "startSeq" to seq.toString(), "reason" to reason,
                 "leadCarrier" to leadCarrier.type,
                 "preferredCarrier" to (preferredCarrier?.type ?: "none"),
-                "escapeLeadCarrier" to (escapeLeadCarrier?.type ?: "none"),
+                "preferredBlockFirst" to preferredBlockFirst.toString(),
+                "escapeLeadCarrier" to (effectiveEscapeLead?.type ?: "none"),
+                "rawEscapeLeadCarrier" to (escapeLeadCarrier?.type ?: "none"),
                 "wireGuardLeads" to wireGuardLeads.toString(),
+                "learnedWireGuardLead" to learnedWireGuardLead.toString(),
+                "routeGateScope" to routeGateScopeUsed.name.lowercase(),
                 "hasV4Route" to hasV4Route.toString(),
                 "hasV6Route" to hasV6Route.toString(),
                 "mciNetwork" to startMciNetwork.toString(),
@@ -2192,6 +2493,22 @@ object AetherSupervisor {
      */
     @Volatile
     var mciNetwork: Boolean = false
+
+    /**
+     * The upstream network the VPN service pinned with
+     * setUnderlyingNetworks, published beside
+     * Engine.upstreamCaps by WayOutVpnService
+     * evaluateUpstream and cleared with the pin. Null in
+     * proxy mode and whenever no pin stands. The route
+     * gate reads only this network's routes while it
+     * stands, because it is the only road the entry can
+     * ride; see [routeGateScope]. The supervisor never
+     * sets it: the service owns the pin, this is only
+     * its published copy, the same seam shape as
+     * [networkKey] and [mciNetwork].
+     */
+    @Volatile
+    var pinnedUpstreamNetwork: Network? = null
 
     /** The fingerprint the running tunnel was established with. */
     @Volatile
@@ -2894,11 +3211,15 @@ object AetherSupervisor {
                         )
                         // Carrier, PattNG's exact shape: h2 is
                         // the explicit flag; h3 is its
-                        // absence, with --opener stun after
+                        // absence, with --opener auto after
                         // the fingerprint arguments below
-                        // (post 266's prescription, not auto:
-                        // no QUIC v2 bait, no no-STUN scan
-                        // variant). --ip both stays on the
+                        // (Arman's order 2026-12-31, widening
+                        // post 266's stun-only prescription:
+                        // auto keeps STUN and adds the QUIC
+                        // v2 bait candidate, then bait
+                        // without STUN; quic-v2 alone would
+                        // drop STUN and is never used).
+                        // --ip both stays on the
                         // standing lead on both carriers, one
                         // variable changed at a time; post 266
                         // proves IPv4 and both includes it.
@@ -2911,7 +3232,7 @@ object AetherSupervisor {
                         // calls alike.
                         addAll(fingerprint!!.arguments)
                         if (carrier == Carrier.H3_STUN) {
-                            addAll(listOf("--opener", "stun"))
+                            addAll(listOf("--opener", "auto"))
                         }
                     }
                     // PattNG's endpoint, in its buildArguments place:
@@ -2950,7 +3271,7 @@ object AetherSupervisor {
                         "bind,masque,scan-$scanMode,ip-${effectiveFamily.flag},masque-sni," +
                             (if (carrier == Carrier.H2) "h2," else "") +
                             "fingerprint," +
-                            (if (carrier == Carrier.H3_STUN) "opener-stun," else "") +
+                            (if (carrier == Carrier.H3_STUN) "opener-auto," else "") +
                             reconnectFlag.removePrefix("--")
                     },
                     "startSeq" to seq.toString(), "attempt" to attempt.toString(),

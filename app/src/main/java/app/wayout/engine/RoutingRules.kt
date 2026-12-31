@@ -10,9 +10,12 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * PattNG's routing preset, copied whole: the "custom_routing_white_iran"
- * ruleset PattNG ships as an asset and seeds as the default on first run,
- * in its own order and with its own fields. The rules ride at the front
+ * PattNG's country routing presets, copied whole:
+ * "custom_routing_white_iran" and "custom_routing_white_russia",
+ * the rulesets PattNG ships as assets, in their own order and
+ * with their own fields. The settings choice names the preset
+ * and its geo data source together (GeoAssets), so a row can
+ * never promise a country whose rules do not run. The rules ride at the front
  * of the serving config's routing rules, ahead of the catch-all, and
  * name two extra outbounds this file also builds: "direct" (freedom)
  * and "block" (blackhole), the standard v2rayNG template pair.
@@ -32,6 +35,9 @@ import kotlinx.serialization.json.put
 // a LAN guest can never leave the phone except through the chain
 // or be blocked.
 object RoutingRules {
+    /** The country preset a routing choice runs. PattNG RoutingType WHITE_IRAN / WHITE_RUSSIA. */
+    enum class Preset(val id: String) { IRAN("iran"), RUSSIA("russia") }
+
     // LAN SOCKS scoping (named adaptation of PattNG's preset,
     // which has one SOCKS inbound): WayOut has two, the internal
     // loopback inbound tagged "socks" and the shared LAN inbound
@@ -186,56 +192,76 @@ object RoutingRules {
     // no sniffable name (ECH, a literal-IP URL with no
     // Host the sniffer reads) is indistinguishable from
     // legitimate LAN access by address and stays direct.
-    private val PRESET = listOf(
-        // "Block udp443"
-        Rule(outboundTag = "block", port = "443", network = "udp"),
-        // "Block ads"
-        Rule(outboundTag = "block", domain = listOf("geosite:category-ads-all")),
-        // Private-scope names direct: the reserved local
-        // suffixes and single labels, the same scope the
-        // localhost DNS server answers, so a local name
-        // resolving to a LAN address is exempt from the
-        // guard below by name, not by geo category alone.
-        Rule(
-            outboundTag = "direct",
-            domain = ManualRouting.privateDomainRuleScopes(),
-            source = listOf("127.0.0.1/32"), inboundTag = listOf("socks"),
-            inDnsScope = false,
-        ),
-        // "Direct LAN domains"
-        Rule(outboundTag = "direct", domain = listOf("geosite:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
-        // "Bypass Iran domains"
-        Rule(outboundTag = "direct", domain = listOf("domain:ir", "geosite:category-ir"), inboundTag = listOf("socks")),
-        // Rebinding guard: any sniffed name left, dialing
-        // a private or reserved address, blocked. The
-        // domain condition is any name at all; the
-        // exemptions already matched above, and manual
-        // matched ahead of the preset.
-        Rule(
-            outboundTag = "block",
-            domain = listOf("regexp:.+"),
-            ip = REBINDING_CIDRS,
-            inboundTag = listOf("socks"),
-        ),
-        // "Bypass bittorrent"
-        Rule(outboundTag = "direct", protocol = listOf("bittorrent"), inboundTag = listOf("socks")),
-        // "Direct LAN IP"
-        Rule(outboundTag = "direct", ip = listOf("geoip:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
-        // "Bypass Iran IP"
-        Rule(outboundTag = "direct", ip = listOf("geoip:ir"), inboundTag = listOf("socks")),
-    )
+    private fun preset(preset: Preset): List<Rule> {
+        val countryDomain = when (preset) {
+            // "Bypass Iran domains"
+            Preset.IRAN -> Rule(outboundTag = "direct", domain = listOf("domain:ir", "geosite:category-ir"), inboundTag = listOf("socks"))
+            // "Bypass Russia domains" (PattNG names no domain:ru;
+            // category-ru is its whole domain scope, copied as is)
+            Preset.RUSSIA -> Rule(outboundTag = "direct", domain = listOf("geosite:category-ru"), inboundTag = listOf("socks"))
+        }
+        val countryIp = when (preset) {
+            // "Bypass Iran IP"
+            Preset.IRAN -> Rule(outboundTag = "direct", ip = listOf("geoip:ir"), inboundTag = listOf("socks"))
+            // "Bypass Russia IP"
+            Preset.RUSSIA -> Rule(outboundTag = "direct", ip = listOf("geoip:ru"), inboundTag = listOf("socks"))
+        }
+        return listOf(
+            // "Block udp443"
+            Rule(outboundTag = "block", port = "443", network = "udp"),
+            // "Block ads": in PattNG's Iran preset, absent from
+            // its Russia preset. Kept for Russia as a named
+            // adaptation: ads blocking is standing WayOut
+            // behavior under every routing choice, and removing
+            // it silently for one country would be a behavior
+            // change no label announces.
+            Rule(outboundTag = "block", domain = listOf("geosite:category-ads-all")),
+            // Private-scope names direct: the reserved local
+            // suffixes and single labels, the same scope the
+            // localhost DNS server answers, so a local name
+            // resolving to a LAN address is exempt from the
+            // guard below by name, not by geo category alone.
+            Rule(
+                outboundTag = "direct",
+                domain = ManualRouting.privateDomainRuleScopes(),
+                source = listOf("127.0.0.1/32"), inboundTag = listOf("socks"),
+                inDnsScope = false,
+            ),
+            // "Direct LAN domains"
+            Rule(outboundTag = "direct", domain = listOf("geosite:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
+            countryDomain,
+            // Rebinding guard: any sniffed name left, dialing
+            // a private or reserved address, blocked. The
+            // domain condition is any name at all; the
+            // exemptions already matched above, and manual
+            // matched ahead of the preset.
+            Rule(
+                outboundTag = "block",
+                domain = listOf("regexp:.+"),
+                ip = REBINDING_CIDRS,
+                inboundTag = listOf("socks"),
+            ),
+            // "Bypass bittorrent"
+            Rule(outboundTag = "direct", protocol = listOf("bittorrent"), inboundTag = listOf("socks")),
+            // "Direct LAN IP"
+            Rule(outboundTag = "direct", ip = listOf("geoip:private"), source = listOf("127.0.0.1/32"), inboundTag = listOf("socks")),
+            countryIp,
+        )
+    }
 
     // Built once: the preset and the guard are constants, and a
     // serving rebuild beside live traffic must not reallocate
     // them. The JSON elements are immutable.
-    private val presetRules: JsonArray by lazy { buildPresetRules() }
+    private val presetRules: Map<Preset, JsonArray> by lazy {
+        Preset.entries.associateWith { buildPresetRules(it) }
+    }
     private val guardRules: JsonArray by lazy { buildLanGuardRules() }
 
     /** The preset as routing rules JSON, in preset order, with PattNG's geoip rewrite applied. */
-    fun buildRules(): JsonArray = presetRules
+    fun buildRules(preset: Preset): JsonArray = presetRules.getValue(preset)
 
-    private fun buildPresetRules(): JsonArray = buildJsonArray {
-        for (rule in PRESET) {
+    private fun buildPresetRules(preset: Preset): JsonArray = buildJsonArray {
+        for (rule in preset(preset)) {
             add(
                 buildJsonObject {
                     // PattNG RulesBean key order.
@@ -312,12 +338,15 @@ object RoutingRules {
      * DnsConfig scopes its fakedns and domestic DNS servers to exactly
      * these domains, taken from here so the strings live in one place.
      */
-    private val directDomainList: List<String> by lazy {
-        PRESET.filter { it.outboundTag == "direct" && it.inDnsScope }.flatMap { it.domain.orEmpty() }.distinct()
+    private val directDomainLists: Map<Preset, List<String>> by lazy {
+        Preset.entries.associateWith { preset ->
+            preset(preset).filter { it.outboundTag == "direct" && it.inDnsScope }
+                .flatMap { it.domain.orEmpty() }.distinct()
+        }
     }
 
-    /** Contract: distinct direct domain scopes, preset order; DnsConfig is the consumer. */
-    fun directDomains(): List<String> = directDomainList
+    /** Contract: distinct direct domain scopes of [preset], preset order; DnsConfig is the consumer. */
+    fun directDomains(preset: Preset): List<String> = directDomainLists.getValue(preset)
 
     /**
      * The "direct" outbound the preset's direct rules name.

@@ -87,7 +87,7 @@ SDK build-tools); a different fingerprint is not a WayOut release.
 
 | | Feature | What it does |
 |:---:|---|---|
-| 🚪 | **WARP entry roads** | MASQUE HTTP/2 and HTTP/3 are tested equally, no preference; HTTP/3 uses a STUN opener for strict firewalls. If normal roads fail: forced IPv4 and IPv6, then a WireGuard escape. A remembered gateway goes first; if it is dead or carries no data, WayOut scans and finds a new WARP gateway. |
+| 🚪 | **WARP entry roads** | MASQUE HTTP/2 and HTTP/3 are tested equally, no preference; HTTP/3 uses an automatic STUN and QUIC v2 opener for strict firewalls. If normal roads fail: forced IPv4 and IPv6, then a WireGuard escape. A WireGuard road that last carried real traffic on this network goes first next time. A remembered gateway goes first; if it is dead or carries no data, WayOut scans and finds a new WARP gateway. |
 | 👆 | **One tap connect** | Entries and exits are checked before use: WayOut scans for healthy ones, probes with real traffic, and a heartbeat keeps flow going. A handshake or ping alone is never proof. Four spare chained exits stay ready for a stall or your next-exit request. |
 | 🌍 | **Exit choice** | Automatic (default), WARP-only, a country, a saved exit, a subscription, or a single config. A Saved pick stays picked across reopen and reconnect; if dead, WayOut says so plainly instead of quietly switching. Iran always shows the lion and sun flag. |
 | 🎮 | **WARP only and gaming** | No exit config behind WARP, so location comes from the Cloudflare IP and is only approximate. Prefer Automatic, MASQUE h2, MASQUE h3, or WireGuard: preference first, others on failure, status naming what connected. Gaming mode measures UDP and tries another protocol only if poor or unknown. Saved split tunneling stays exactly as set. |
@@ -119,10 +119,11 @@ flowchart LR
 
 1. **Entry.** Aether opens the WARP tunnel over MASQUE. On a fresh
    network, HTTP/2 and HTTP/3 are tested equally, no preference, and
-   the carriers take turns. HTTP/3 starts with a STUN opener: two
-   ICE-style binding requests before the QUIC handshake open the UDP
-   flow, so firewalls that drop an unrecognised flow after about a
-   dozen packets let the opened flow through whole. If a road answers
+   the carriers take turns. HTTP/3 starts with an automatic opener:
+   STUN binding requests and a QUIC v2 bait packet before the QUIC
+   handshake open the UDP flow, so firewalls that drop an
+   unrecognised flow after about a dozen packets let the opened flow
+   through whole. If a road answers
    then goes silent during list download or config checks, WayOut
    switches carrier and retries, for bounded rounds. The carrier that
    last carried real received traffic goes first next time; a config
