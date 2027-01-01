@@ -13,7 +13,6 @@ conservatism here cannot fail a healthy seed.
 """
 import base64
 import json
-import re
 import uuid
 from urllib.parse import unquote, urlsplit
 
